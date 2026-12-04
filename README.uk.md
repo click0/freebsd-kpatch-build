@@ -102,7 +102,6 @@ python3 -m unittest discover -s tests -v
 
 * Автор: Vladyslav V. Prodan
 * Контакт: github.com/click0
-* Телефон: +38(099)6053340
 * Ідея та підсистема live patching ядра: **Federico Angelilli**
   (FreeBSD GSoC 2026, D59491)
 * Версія: 0.1.0

@@ -183,7 +183,6 @@ activity (`tools/check-upstream.sh`).
 
 * Author: Vladyslav V. Prodan
 * Contact: github.com/click0
-* Phone: +38(099)6053340
 * Idea and kernel live-patching subsystem: **Federico Angelilli**
   (FreeBSD GSoC 2026, D59491)
 * Version: 0.1.0

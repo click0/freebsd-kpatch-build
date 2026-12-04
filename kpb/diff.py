@@ -9,7 +9,6 @@ function elsewhere in the file does not mark unrelated functions as changed.
 
 Author: Vladyslav V. Prodan
 Contact: github.com/click0
-Phone: +38(099)6053340
 Version: 0.1.0
 Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 """
