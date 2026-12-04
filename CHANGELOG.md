@@ -1,0 +1,25 @@
+# Changelog
+
+## 0.1.0 — 2026-12-04
+
+First public version.
+
+- `kpatch-build build`: full pipeline on a FreeBSD build host. It applies the
+  patch, discovers affected objects and their compile commands with
+  `make -n`, compiles patched and original sources with function/data
+  sections, compares them, extracts the changed code, generates metadata for
+  `buildpatch.mk`, and builds the `.ko`. The tree and its timestamps are
+  restored afterwards.
+- Object comparison with normalized relocations: string literals compared
+  by contents, constants by bytes, jump tables by digest, section-relative
+  references mapped back to symbols.
+- Symbol positions computed with the kernel's own counting rules, always
+  passed explicitly (`PATCH_USING_SYMPOS`).
+- Pre-flight checks: build-id, compiler identity, target size and prologue,
+  `kpatch_*` protection, refusal of data/linker-set/assembly changes,
+  warnings for SYSINIT callbacks and unresolved externals.
+- `diff`, `extract` and `kernel-info` subcommands for debugging.
+- Tests against a synthetic kernel and the upstream `buildpatch(8)`, with an
+  emulation of the kernel's resolution of the result.
+- `docs/ANALYSIS.md`: review of D59491 and branch `gsoc-livepatch` (author of
+  the kernel work and of the idea: Federico Angelilli).

@@ -1,0 +1,45 @@
+name: upstream-watch
+
+# Weekly check of the upstream kernel live-patching work (Federico Angelilli:
+# Phabricator D59491 and branches of fedang/freebsd-src).  Opens an issue, or
+# comments on the open one, when something changes.
+
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compare with upstream
+        id: check
+        run: |
+          set +e
+          sh tools/check-upstream.sh > report.md
+          rc=$?
+          cat report.md
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          [ "$rc" -eq 2 ] && exit 1
+          exit 0
+      - name: Report as issue
+        if: steps.check.outputs.rc == '10'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh label create upstream --color 0E8A16 \
+            --description "Upstream live-patching changes" --force
+          num=$(gh issue list --label upstream --state open \
+                  --json number --jq '.[0].number // empty')
+          if [ -n "$num" ]; then
+            gh issue comment "$num" --body-file report.md
+          else
+            gh issue create --label upstream --body-file report.md \
+              --title "Upstream live-patching changed ($(date -u +%F))"
+          fi

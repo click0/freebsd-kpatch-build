@@ -1,0 +1,401 @@
+"""test_pipeline.py — end-to-end tests on a fake kernel (kpatch-build)
+
+Runs on any x86-64 host with clang and ld.lld (FreeBSD or Linux):
+
+  1. builds a small "kernel.full" from kernel-like C files, with homonymous
+     static symbols spread over several files;
+  2. compiles the original and patched versions of a file with
+     -ffunction-sections -fdata-sections;
+  3. runs diff + extract and checks what was detected;
+  4. if the upstream branch is reachable (tests/fetch_upstream.sh) and libelf
+     is installed, builds the real buildpatch(8), post-processes the patch
+     module with it and emulates the kernel's symbol resolution on the
+     result.
+
+Author: Vladyslav V. Prodan
+Contact: github.com/click0
+Phone: +38(099)6053340
+Version: 0.1.0
+Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+"""
+
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+
+from kpb import build, diff, elf, extract, meta  # noqa: E402
+from kpb.kernel import KernelImage  # noqa: E402
+
+FIX = os.path.join(HERE, "fixtures")
+CC = os.environ.get("CC", "clang")
+LD = os.environ.get("LD", "ld.lld")
+TARGET = ["--target=x86_64-unknown-freebsd14.0"]
+KFLAGS = TARGET + ["-O2", "-ffreestanding", "-fno-builtin", "-nostdinc",
+                   "-mcmodel=kernel", "-mno-red-zone", "-fno-pic",
+                   "-fno-omit-frame-pointer", "-mno-omit-leaf-frame-pointer",
+                   # FreeBSD amd64 kernel flags plus what a kernel meant for
+                   # live patching needs: no shrink-wrapping, so every
+                   # function starts with 'push %rbp' (see docs/ANALYSIS.md)
+                   "-mllvm", "-enable-shrink-wrap=false",
+                   "-fno-asynchronous-unwind-tables",
+                   "-mno-mmx", "-mno-sse", "-msoft-float", "-fno-common",
+                   "-fno-stack-protector", "-Wall", "-Wno-unused-function"]
+SPLIT = ["-ffunction-sections", "-fdata-sections"]
+SHN_FREEBSD_KPATCH = 0xFF20 + 1      # SHN_LOOS + 1, see sys/elf_common.h
+
+
+def sh(argv, cwd=None):
+    p = subprocess.run(argv, cwd=cwd, stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT, universal_newlines=True)
+    if p.returncode != 0:
+        raise AssertionError("failed: %s\n%s" % (" ".join(argv), p.stdout))
+    return p.stdout
+
+
+def have(tool):
+    return shutil.which(tool) is not None
+
+
+@unittest.skipUnless(have(CC) and have(LD), "needs clang and ld.lld")
+class PipelineTest(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="kpb-test.")
+        t = cls.tmp
+        objs = []
+        for rel, extra in (("kernel/start.c", []),
+                           ("kernel/kern_aaa.c", []),
+                           ("orig/kern_demo.c", []),
+                           ("kernel/kern_other.c", []),
+                           ("bad_orig/kern_bad.c", ["-fomit-frame-pointer"])):
+            out = os.path.join(t, "k_" + os.path.basename(rel)[:-2] + ".o")
+            sh([CC, "-c"] + KFLAGS + extra + [os.path.join(FIX, rel),
+                                              "-o", out])
+            objs.append(out)
+        cls.kernel = os.path.join(t, "kernel.full")
+        sh([LD, "-o", cls.kernel, "--build-id=sha1", "-e", "_start",
+            "-Ttext=0xffffffff80300000", "-z", "norelro"] + objs)
+        for d in ("orig", "patched", "bad_orig", "bad_patched"):
+            os.makedirs(os.path.join(t, d))
+        for d, f in (("orig", "kern_demo.c"), ("patched", "kern_demo.c"),
+                     ("bad_orig", "kern_bad.c"), ("bad_patched",
+                                                  "kern_bad.c")):
+            sh([CC, "-c"] + KFLAGS + SPLIT +
+               [os.path.join(FIX, d, f), "-o",
+                os.path.join(t, d, f[:-2] + ".o")])
+        cls.kimg = KernelImage(cls.kernel)
+
+    @classmethod
+    def tearDownClass(cls):
+        if not os.environ.get("KPB_KEEP"):
+            shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def pair(self, a, b, name):
+        return (diff.ObjInfo(os.path.join(self.tmp, a, name)),
+                diff.ObjInfo(os.path.join(self.tmp, b, name)))
+
+    # -- kernel image -------------------------------------------------------
+
+    def test_kernel_identity(self):
+        self.assertEqual(len(self.kimg.build_id), 20)
+        self.assertTrue(any(v[0] == "clang"
+                            for v in self.kimg.compiler_versions()))
+
+    def test_sympos_counts_like_the_kernel(self):
+        # kern_aaa.c (object), kern_demo.c (func), kern_other.c (func)
+        m = self.kimg.matches("demo_helper")
+        self.assertEqual([s.file for s in m],
+                         ["kern_aaa.c", "kern_demo.c", "kern_other.c"])
+        pos, sym = self.kimg.find("demo_helper", "kern_demo.c")
+        self.assertEqual(pos, 1)
+        self.assertEqual(sym.type, elf.STT_FUNC)
+        # A FUNC-only count (what upstream buildpatch does) gives 0 here,
+        # which the kernel would resolve to the *object* in kern_aaa.c.
+        funcs_only = [s for s in m if s.type == elf.STT_FUNC]
+        self.assertEqual(funcs_only.index(sym), 0)
+
+    def test_patchable_checks(self):
+        _pos, good = self.kimg.find("demo_handler", want_local=False)
+        self.assertEqual(self.kimg.check_patchable(good), [])
+        _pos, leaf = self.kimg.find("bad_leaf", want_local=False)
+        self.assertTrue(any("push %rbp" in p
+                            for p in self.kimg.check_patchable(leaf)))
+
+    # -- diff ---------------------------------------------------------------
+
+    def test_diff_detects_only_real_changes(self):
+        o, p = self.pair("orig", "patched", "kern_demo.o")
+        d = diff.diff_objects(o, p)
+        self.assertEqual(sorted(d.changed), ["demo_handler", "demo_helper"])
+        self.assertEqual(d.new_funcs, ["demo_validate"])
+        # demo_log/demo_unchanged reference strings that moved in .rodata;
+        # demo_switch has a jump table: none of them may show up as changed.
+        for name in ("demo_log", "demo_unchanged", "demo_switch"):
+            self.assertNotIn(name, d.changed)
+        self.assertEqual(d.errors, [])
+
+    def test_diff_refuses_data_and_linker_set_changes(self):
+        o, p = self.pair("bad_orig", "bad_patched", "kern_bad.o")
+        d = diff.diff_objects(o, p)
+        joined = "\n".join(d.errors)
+        self.assertIn("static data 'bad_limit' changed", joined)
+        self.assertIn("static data 'bad_sysinit' changed", joined)
+        self.assertIn("linker set 'set_sysinit_set' changed", joined)
+        self.assertTrue(any("SYSINIT" in w for w in d.warnings))
+
+    def test_extract_refuses_function_without_frame_pointer(self):
+        o, p = self.pair("bad_orig", "bad_patched", "kern_bad.o")
+        d = diff.diff_objects(o, p)
+        d.errors = []          # look past the data errors
+        d.changed = ["bad_leaf"]
+        ex = extract.extract(d, p, self.kimg, 9,
+                             os.path.join(self.tmp, "bad.o"))
+        self.assertTrue(any("push %rbp" in e for e in ex.errors))
+
+    # -- extract ------------------------------------------------------------
+
+    def run_extract(self):
+        o, p = self.pair("orig", "patched", "kern_demo.o")
+        d = diff.diff_objects(o, p)
+        out = os.path.join(self.tmp, "kpb_tu0.o")
+        return extract.extract(d, p, self.kimg, 0, out)
+
+    def test_extract_object(self):
+        ex = self.run_extract()
+        self.assertEqual(ex.errors, [])
+        funcs = {f.name: f for f in ex.funcs}
+        self.assertEqual(funcs["demo_helper"].sympos, 1)
+        self.assertTrue(funcs["demo_helper"].local)
+        self.assertEqual(funcs["demo_handler"].sympos, 0)
+        relocs = {r.real_name: r for r in ex.relocs}
+        # demo_counter: kern_aaa.c object (#0), kern_demo.c (#1), other (#2)
+        self.assertEqual(relocs["demo_counter"].sympos, 1)
+        self.assertIn("demo_log", relocs)
+        self.assertIn("demo_names", relocs)
+        self.assertNotIn("demo_helper", relocs)   # replaced, called directly
+
+        o = elf.ElfFile(ex.out_path)
+        syms = {s.name: s for s in o.symbols if s.name}
+        self.assertEqual(syms["__kpb_new_0_demo_handler"].bind,
+                         elf.STB_GLOBAL)
+        self.assertTrue(syms["__kpb_new_0_demo_handler"].defined)
+        self.assertTrue(syms["demo_validate"].defined)
+        self.assertFalse(syms["__kpb_0_demo_counter"].defined)
+        self.assertFalse(syms["printf"].defined)
+        self.assertNotIn("demo_switch", syms)
+        self.assertNotIn("demo_unchanged", syms)
+        # strings used by the new code travel with it
+        strs = b"".join(bytes(s.data) for s in o.sections
+                        if s.flags & elf.SHF_STRINGS)
+        self.assertIn(b"demo: rejected %d\n", strs)
+        # the object links on its own (relocatable link)
+        sh([LD, "-r", "-o", os.path.join(self.tmp, "relink.o"),
+            ex.out_path])
+
+    # -- metadata + upstream buildpatch -------------------------------------
+
+    def test_meta_and_upstream_buildpatch(self):
+        ex = self.run_extract()
+        up = os.path.join(HERE, ".upstream", "repo")
+        try:
+            sh(["sh", os.path.join(HERE, "fetch_upstream.sh")])
+        except AssertionError as e:
+            self.skipTest("upstream not reachable: %s" % e)
+        bph = os.path.join(up, "tools", "tools", "buildpatch")
+        src = meta.render_meta_c("kpb_demo", [ex])
+        mc = os.path.join(self.tmp, "kpb_meta.c")
+        with open(mc, "w") as fh:
+            fh.write(src)
+        mo = os.path.join(self.tmp, "kpb_meta.o")
+        sh([CC, "-c"] + KFLAGS + ["-I", os.path.join(HERE, "stubs"),
+                                  "-I", bph, mc, "-o", mo])
+        raw = os.path.join(self.tmp, "raw.ko")
+        sh([LD, "-r", "-o", raw, ex.out_path, mo])
+
+        if not os.path.exists("/usr/include/gelf.h") and \
+                not os.path.exists("/usr/local/include/gelf.h") and \
+                not sys.platform.startswith("freebsd"):
+            self.skipTest("libelf headers not installed")
+        shim = os.path.join(self.tmp, "shim", "sys")
+        os.makedirs(shim)
+        for h in ("kpatch.h", "elf_common.h"):
+            shutil.copy(os.path.join(up, "sys", "sys", h), shim)
+        tool = os.path.join(self.tmp, "buildpatch")
+        sh(["cc", "-O1", "-w", "-include", "stdint.h",
+            "-I", os.path.dirname(shim),
+            os.path.join(bph, "buildpatch.c")] +
+           ([] if sys.platform.startswith("freebsd") else
+            [os.path.join(HERE, "stubs", "libelf_compat.c")]) +
+           ["-o", tool, "-lelf"])
+        final = os.path.join(self.tmp, "final.ko")
+        log = sh([tool, raw, final, self.kernel])
+        self.assertIn("Created .kpatch.info", log)
+        self.check_final_module(final, ex)
+
+    def check_final_module(self, path, ex):
+        """Emulate kpatch_detect()/kpatch_resolve() on the final module."""
+        ko = elf.ElfFile(path)
+        info = ko.section(".kpatch.info")
+        self.assertIsNotNone(info)
+        data = bytes(info.data)
+        version, = struct.unpack_from("<i", data, 0)
+        bid_len, = struct.unpack_from("<Q", data, 8)
+        self.assertEqual(version, 0)
+        self.assertEqual(data[16:16 + bid_len], self.kimg.build_id)
+
+        def ptr(sec, off):
+            for r in ko.relas_for(sec.index):
+                if r.offset == off:
+                    sym = ko.symbols[r.sym]
+                    tsec = ko.sections[sym.shndx]
+                    return tsec, sym.value + r.addend, sym
+            return None
+
+        def string(sec, off):
+            tsec, toff, _sym = ptr(sec, off)
+            return elf.cstring_at(tsec.data, toff).decode()
+
+        funcs = ko.section(".kpatch.funcs")
+        want = {f.name: f for f in ex.funcs}
+        seen = set()
+        for i in range(funcs.size // 32):
+            base = i * 32
+            name = string(funcs, base + 8)
+            sympos, _flags = struct.unpack_from("<ii", bytes(funcs.data),
+                                                base + 24)
+            _t, _o, newsym = ptr(funcs, base)
+            self.assertEqual(newsym.name, want[name].new_name)
+            target = self.kimg.matches(name)[sympos]
+            self.assertEqual(target.type, elf.STT_FUNC, name)
+            if target.local:    # STT_FILE scoping only applies to locals
+                self.assertEqual(target.file, "kern_demo.c", name)
+            seen.add(name)
+        self.assertEqual(seen, set(want))
+
+        relocs = ko.section(".kpatch.relocs")
+        rmeta = []
+        for i in range(relocs.size // 24):
+            base = i * 24
+            name = string(relocs, base)
+            sympos, = struct.unpack_from("<i", bytes(relocs.data), base + 16)
+            target = self.kimg.matches(name)[sympos]
+            self.assertTrue(target.local, name)
+            self.assertEqual(target.file, "kern_demo.c", name)
+            rmeta.append(name)
+        marked = {s.name: s.value for s in ko.symbols
+                  if s.shndx == SHN_FREEBSD_KPATCH}
+        by_local = {r.local_name: r.real_name for r in ex.relocs}
+        self.assertEqual(set(marked), set(by_local))
+        for local, idx in marked.items():
+            self.assertEqual(rmeta[idx], by_local[local])
+
+    # -- full build pipeline on a fake tree -----------------------------------
+
+    @unittest.skipUnless(have("make") and have("patch"), "needs make, patch")
+    def test_build_pipeline_on_fake_tree(self):
+        import argparse
+        import difflib
+        t = os.path.join(self.tmp, "tree")
+        kern = os.path.join(t, "src", "sys", "kern")
+        objdir = os.path.join(t, "obj", "sys", "GENERIC")
+        os.makedirs(kern)
+        os.makedirs(objdir)
+        units = [("kernel", "start.c"), ("kernel", "kern_aaa.c"),
+                 ("orig", "kern_demo.c"), ("kernel", "kern_other.c"),
+                 ("bad_orig", "kern_bad.c")]
+        for d, f in units:
+            shutil.copy(os.path.join(FIX, d, f), kern)
+        objs = " ".join(f[:-2] + ".o" for _d, f in units)
+        mk = ["S=\t%s" % os.path.join(t, "src", "sys"),
+              "CC=\t%s" % CC,
+              "CFLAGS=\t%s" % " ".join(KFLAGS),
+              "",
+              "kernel.full: %s" % objs,
+              "\t%s -o kernel.full --build-id=sha1 -e _start "
+              "-Ttext=0xffffffff80300000 -z norelro %s" % (LD, objs)]
+        for _d, f in units:
+            mk += ["", "%s.o: $(S)/kern/%s" % (f[:-2], f),
+                   "\t$(CC) -c $(CFLAGS) -MD -MF.depend.%s.o -Werror "
+                   "$(S)/kern/%s" % (f[:-2], f)]
+        with open(os.path.join(objdir, "Makefile"), "w") as fh:
+            fh.write("\n".join(mk) + "\n")
+        sh(["make", "kernel.full"], cwd=objdir)
+
+        src = os.path.join(kern, "kern_demo.c")
+        with open(src) as fh:
+            before = fh.read()
+        with open(os.path.join(FIX, "patched", "kern_demo.c")) as fh:
+            after = fh.read()
+        patch = os.path.join(t, "fix-demo.patch")
+        with open(patch, "w") as fh:
+            fh.writelines(difflib.unified_diff(
+                before.splitlines(True), after.splitlines(True),
+                "a/sys/kern/kern_demo.c", "b/sys/kern/kern_demo.c"))
+        os.utime(src, ns=(10 ** 18, 10 ** 18))   # recognisable timestamp
+        obj_mtime = os.stat(os.path.join(objdir, "kern_demo.o")).st_mtime_ns
+        dep = os.path.join(objdir, ".depend.kern_demo.o")
+        dep_mtime = os.stat(dep).st_mtime_ns
+
+        args = argparse.Namespace(
+            srcdir=os.path.join(t, "src"), objdir=objdir,
+            workdir=os.path.join(t, "work"), patches=[patch], strip=1,
+            jobs=2, name="fix_demo", make_target=None,
+            skip_compiler_check=False, check_running=False, no_module=True,
+            hooks=None, buildpatch=None, output_dir=t,
+            pre_patch=None, post_patch=None, pre_unpatch=None,
+            post_unpatch=None)
+        kmoddir = build.build(args)
+
+        import json
+        with open(os.path.join(args.workdir, "report.json")) as fh:
+            rep = json.load(fh)
+        self.assertEqual(sorted(f["name"] for f in rep["patched_functions"]),
+                         ["demo_handler", "demo_helper"])
+        for f in ("kpb_tu0.o", "kpb_meta.c", "Makefile"):
+            self.assertTrue(os.path.exists(os.path.join(kmoddir, f)), f)
+        # the tree is back to its original state, timestamps included
+        with open(src) as fh:
+            self.assertEqual(fh.read(), before)
+        self.assertEqual(os.stat(src).st_mtime_ns, 10 ** 18)
+        self.assertEqual(os.stat(os.path.join(objdir,
+                                              "kern_demo.o")).st_mtime_ns,
+                         obj_mtime)
+        # dependency files of the real build are not rewritten
+        self.assertEqual(os.stat(dep).st_mtime_ns, dep_mtime)
+
+    # -- make -n parsing ----------------------------------------------------
+
+    def test_parse_make_n(self):
+        out = "\n".join([
+            "cc -target x86_64-unknown-freebsd15.0 --sysroot=/x -c -O2 "
+            "-MD -MF.depend.kern_mib.o -MTkern_mib.o -Werror "
+            "../../../kern/kern_mib.c",
+            "ctfconvert -L VERSION -g kern_mib.o",
+            "MAKE=make sh ../../../conf/newvers.sh GENERIC",
+            "cc -c -O2 vers.c",
+            "/usr/local/bin/ccache cc -c -O2 -I. /usr/src/sys/x/y.c "
+            "-o y_alt.o",
+        ])
+        cmds = build.parse_make_n(out, "/usr/obj/sys/GENERIC")
+        self.assertEqual(sorted(cmds), ["kern_mib.o", "vers.o", "y_alt.o"])
+        c = cmds["kern_mib.o"]
+        self.assertEqual(c.src, "/usr/kern/kern_mib.c")
+        v = c.variant("/w/kern_mib.o")
+        for bad in ("-MD", "-MF.depend.kern_mib.o", "-MTkern_mib.o",
+                    "-Werror"):
+            self.assertNotIn(bad, v)
+        self.assertEqual(v[-2:], ["-o", "/w/kern_mib.o"])
+        self.assertIn("-ffunction-sections", v)
+        self.assertNotIn("y_alt.o", cmds["y_alt.o"].variant("/w/y.o")[:-1])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

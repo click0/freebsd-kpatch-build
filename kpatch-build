@@ -1,0 +1,20 @@
+#!/usr/bin/env python3
+"""kpatch-build — launcher script (kpatch-build)
+
+Builds FreeBSD kernel live-patch modules from source diffs.
+
+Author: Vladyslav V. Prodan
+Contact: github.com/click0
+Phone: +38(099)6053340
+Version: 0.1.0
+Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+"""
+
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+
+from kpb.cli import main  # noqa: E402
+
+sys.exit(main())

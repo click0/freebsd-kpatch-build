@@ -1,0 +1,8 @@
+# kind:name                 value
+# Checked by tools/check-upstream.sh; see docs/UPSTREAM.md.
+branch:gsoc-livepatch       4754573dd97453c99c7649b73c7e53d7566415be
+branch:kpatch-backup        ff759c7605d134e7c97d348da482c5072083759d
+branch:link-elf             bb501e5f8aba24cc141e2f1a53513796a7e86cab
+branch:link-set             0c9650ba35a3c64af17de0373245f9666cdbd352
+branch:manpages             be76e5c2876cade0de97ec86564cdd61b335adbb
+phab:D59491                 186144
