@@ -13,9 +13,10 @@ ordinary source diffs: the FreeBSD counterpart of Linux `kpatch-build` /
   Phabricator https://reviews.freebsd.org/D59491, code in
   https://github.com/fedang/freebsd-src branch `gsoc-livepatch`).
   Keep this credit in README.md, README.uk.md, docs and file headers.
-- This repository is an independent companion tool by Vladyslav V. Prodan
-  (github.com/click0). It is not affiliated with FreeBSD, dynup/kpatch or
-  the author of the kernel work.
+- This repository is an independent companion project by Vladyslav V.
+  Prodan (github.com/click0): the build tool and `kernel/`, an independent
+  kernel side for the same module format (docs/DESIGN.md). It is not
+  affiliated with FreeBSD, dynup/kpatch or the author of the kernel work.
 - Status: experimental, amd64 only, verified on a synthetic kernel and
   against the real upstream `buildpatch(8)`; first real-kernel run in
   QEMU passed on 2026-12-05 (one small patch; see docs/UPSTREAM.md).
@@ -31,20 +32,26 @@ README.uk.md is the Ukrainian README.
 ```
 kpatch-build          launcher script (python3)
 kpb/elf.py            ELF64 reader/writer, stdlib only
+kpb/x86.py            x86-64 instruction length decoder (PC-relative bias)
 kpb/kernel.py         kernel.full: build-id, compiler, sympos (kernel rules)
 kpb/diff.py           per-function object comparison, normalized relocations
 kpb/extract.py        builds the patch object, PATCH_RELOC for statics
-kpb/meta.py           kpb_meta.c + Makefile for buildpatch.mk
+kpb/module.py         module records (kpatch_info), Makefile, finalize, reader
+kpb/meta.py           kpb_meta.c + Makefile for buildpatch.mk (--buildpatch)
 kpb/build.py          FreeBSD pipeline: patch, make -n, compile x2, revert
-kpb/cli.py            subcommands: build, diff, extract, kernel-info
+kpb/cli.py            subcommands: build, diff, extract, finalize, inspect,
+                      kernel-info
+kernel/               kernel side: sys/ overlay, link_elf_obj.c.diff, apply.sh
 tests/                unittest suite, fixtures, stubs, fetch_upstream.sh
-tests/realkernel/     KPATCH, KPATCH-MINI configs, hostname.patch + .vm script
+tests/realkernel/     KPATCH, KPATCH-MINI, LIVEPATCH-MINI configs; patches
+                      (hostname, nanosleep) + .vm scripts
 tools/vmtest/vm.py    drives a FreeBSD VM in QEMU over the serial console
 tools/vmtest/run-cycle.sh  kernel + live patch + VM test in one command
 tools/cloud-setup.sh  setup script for cloud sessions (Ubuntu 24.04)
 docs/CLOUD-TEST.md    real-kernel test plan: cross-build + QEMU
 tools/check-upstream.sh  compares docs/upstream.lock with upstream
 docs/ANALYSIS.md      review of D59491 / gsoc-livepatch (findings A1-D2)
+docs/DESIGN.md        design of the tool + kernel/, limits, roadmap
 docs/UPSTREAM.md      tracked upstream state and log
 ```
 
@@ -92,6 +99,8 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
 - **Do not copy or vendor code from fedang/freebsd-src.** Its new files have
   no license headers (finding C6). Talk to the interface; the tests fetch
   upstream files at a pinned commit (`tests/fetch_upstream.sh`, `REF`).
+  `kernel/` is written independently; keep it that way (stock FreeBSD
+  context lines in `kernel/patches/` are fine).
 - When the interface changes (`buildpatch.h`, `sys/kpatch.h`,
   `SHN_FREEBSD_KPATCH`, `kpatch_resolve()` counting rules), update
   `kpb/meta.py` / `kpb/kernel.py`, bump the pin in `tests/fetch_upstream.sh`
@@ -108,10 +117,16 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   symbol with the same name and `st_value != 0`, any type, in symbol table
   order. Upstream `buildpatch` counts only `STT_FUNC` (C1); we always pass
   `PATCH_USING_SYMPOS`.
-- The kernel side accepts only functions larger than 5 bytes whose first
-  byte is `push %rbp` (0x55). clang shrink-wrapping breaks this; kernels to
-  be patched should use
+- Target rules depend on the kernel side (`KernelImage.live_patch_side`):
+  `kernel/` takes any `STT_FUNC` of 5+ bytes; the upstream branch only
+  functions larger than 5 bytes whose first byte is `push %rbp` (0x55).
+  clang shrink-wrapping breaks the latter; such kernels should use
   `makeoptions CONF_CFLAGS="-mllvm -enable-shrink-wrap=false"`.
+- `kernel/` (docs/DESIGN.md): hooks only in `link_elf_obj.c`; transitions
+  stop every CPU with `smp_rendezvous()` and scan every kernel stack
+  conservatively; disable checks the whole module range. Keep its sysctl
+  names compatible with the upstream branch (`kern.patch.<set>.enable`,
+  `kern.patch.trampolines`).
 - Patches must be compiled with the same compiler as the kernel (checked
   against `.comment`); run `build` inside `make buildenv` of the same tree.
 - Only the `kernel` object is a valid target; modules are not supported by

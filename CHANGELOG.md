@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- `kernel/`: an independent kernel side for the same module format, as an
+  overlay for a stock source tree (`kernel/apply.sh`, `options LIVEPATCH`).
+  Four hooks in the module linker check every record before any module code
+  runs; sets appear as `kern.patch.<set>.{enable,syms,file}`. Enabling
+  writes `jmp rel32` at the entry of each old function (any function of 5+
+  bytes, no compiler options) after a rendezvous in which every kernel
+  stack is scanned for addresses in the affected code: the old functions
+  on enable, the whole module on disable, so a module is never unloaded
+  under a thread (findings A1, A2, A4, A5, B3, B9, B10, D2). Busy
+  transitions are retried (`kern.patch.transition_tries`) and fail with
+  `EBUSY`, naming the thread. Design and limits: `docs/DESIGN.md`.
+- `tests/realkernel/LIVEPATCH-MINI` and `nanosleep.patch` / `nanosleep.vm`:
+  VM test of the consistency check (enable refused while a thread sleeps in
+  the old function) and of a write to a kernel static through a patch
+  relocation. `run-cycle.sh --overlay` applies `kernel/` first and picks
+  the config from the tree.
+- `kpb/kernel.py` applies the target rules of the kernel side found in
+  `kernel.full` (`kernel/`: at least 5 bytes; upstream branch: larger than
+  5 bytes and `push %rbp`).
 - Patch modules are now written in the kernel's record format by
   kpatch-build itself (`kpb/module.py`): the C compiler lays out
   `kpatch_info` and the `.kpatch.*` arrays (layout pinned with

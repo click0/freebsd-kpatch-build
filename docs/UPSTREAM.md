@@ -73,3 +73,22 @@ Times: kernel build from scratch about 1 minute after the toolchain
 (`tools/vmtest/run-cycle.sh`: kernel, patch, two VM boots, checks) about
 4 minutes under TCG: builds 5 seconds, boot of the image's own kernel
 1 minute, reboot into the test kernel 2.5 minutes, checks 20 seconds.
+
+### 2026-12-05: kernel/ (own kernel side) in the VM
+
+`kernel/` of this repository applied with `kernel/apply.sh` to a stock
+tree: `gsoc-livepatch@4754573dd974` with the branch's own kernel changes
+reverted (its base, FreeBSD main of late October 2026). Config
+`tests/realkernel/LIVEPATCH-MINI` (no shrink-wrap option), same compiler,
+QEMU and image as above. `patches/link_elf_obj.c.diff` also applies
+(with line offsets) to `sys/kern/link_elf_obj.c` of FreeBSD main as of
+2026-12-05; a kernel from main was not built.
+
+| Test | Result |
+|---|---|
+| build | kernel without warnings; toolchain bootstrap 2.5 min, kernel 1.3 min for a new tree |
+| `hostname.vm` | pass: `kldload`, `kern.patch.hostname_tag.{enable,syms,file}`, enable → `kpatched-freebsd`, trampolines list `sysctl_hostname`, disable, `kldunload` |
+| `nanosleep.vm` | pass: with `sleep 300` blocked in `kern_clock_nanosleep()`, `enable=1` fails with `EBUSY` after the retries and the console names the thread: `thread 100060 (pid 1467, sleep) is in kern_clock_nanosleep (0xffffffff8057f672)`, which is `kern_clock_nanosleep+0x252` in `procstat -kk`; after `pkill sleep` it succeeds; `sleep 4242` fails with `EDOM`; `sleep 4243` clears `nanosleep_precise` (`movb $0` into `.data.read_mostly`, reloc through `SHN_FREEBSD_KPATCH`) and `kern.timecounter.nanosleep_precise` reads 0; `kldunload` refused while enabled; after disable `sleep 4242` sleeps again; unload OK |
+
+Each cycle took about 4 minutes, as with the upstream branch. The B10
+panic does not apply: `kernel/` creates no kernel thread.

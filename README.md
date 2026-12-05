@@ -4,30 +4,42 @@ Build **live patches for the FreeBSD kernel from ordinary source diffs**:
 the FreeBSD counterpart of Linux
 [`kpatch-build`](https://github.com/dynup/kpatch) / `klp-build`.
 
-> **Idea and kernel subsystem: Federico Angelilli.** The kernel side
-> (live-patching subsystem, `buildpatch(8)`, `buildpatch.mk`) is his work from
+> **Idea and kernel subsystem: Federico Angelilli.** Live patching for the
+> FreeBSD kernel (live-patching subsystem, `buildpatch(8)`, `buildpatch.mk`)
+> is his work from
 > [FreeBSD Google Summer of Code 2026](https://wiki.freebsd.org/SummerOfCode2026Projects): Phabricator
 > [D59491](https://reviews.freebsd.org/D59491), branch
 > [`fedang/freebsd-src@gsoc-livepatch`](https://github.com/fedang/freebsd-src/tree/gsoc-livepatch).
-> This repository is an independent companion tool that automates the step
-> his subsystem leaves to a human: writing the patch module by hand. It is
-> not affiliated with the FreeBSD Project, with the dynup/kpatch project, or
-> with the author of the kernel work.
+> This repository is an independent companion project: a tool that writes
+> the patch module from a diff, and `kernel/`, an independent kernel side
+> for the same module format. It is not affiliated with the FreeBSD
+> Project, with the dynup/kpatch project, or with the author of the kernel
+> work.
 
-[Українською](README.uk.md) · [Review of the kernel code](docs/ANALYSIS.md) ·
-[Roadmap](TODO.md) · [Upstream tracking](docs/UPSTREAM.md)
+[Українською](README.uk.md) · [Design](docs/DESIGN.md) ·
+[Review of the kernel code](docs/ANALYSIS.md) · [Roadmap](TODO.md) ·
+[Upstream tracking](docs/UPSTREAM.md)
 
 ## Status
 
-**Experimental.** The kernel side is work in progress and not in FreeBSD yet;
-read [docs/ANALYSIS.md](docs/ANALYSIS.md) before loading any patch on a
-machine you care about. The tool is tested against a synthetic kernel image
-and against the real `buildpatch(8)` from the author's branch (see
-[Testing](#testing)). On 2026-12-05 one small patch went through the whole
-cycle on a real kernel from the author's branch in QEMU: build, load,
-enable, disable, unload ([docs/UPSTREAM.md](docs/UPSTREAM.md)); the branch
-tip needed a local fix to boot (B10 in docs/ANALYSIS.md). amd64 only,
-because the kernel side is amd64 only.
+**Experimental.** Live patching is not in FreeBSD yet; read
+[docs/ANALYSIS.md](docs/ANALYSIS.md) and [docs/DESIGN.md](docs/DESIGN.md)
+before loading any patch on a machine you care about. amd64 only.
+
+Two kernel sides can load the modules this tool writes:
+
+* the author's branch `gsoc-livepatch` (work in progress; its tip needs a
+  local fix to boot, B10 in docs/ANALYSIS.md). On 2026-12-05 one small
+  patch went through the whole cycle on it in QEMU: build, load, enable,
+  disable, unload ([docs/UPSTREAM.md](docs/UPSTREAM.md));
+* [`kernel/`](kernel/README.md) of this repository: an overlay for a stock
+  source tree (`options LIVEPATCH`), written from the same interface and the
+  review's findings: a `jmp` at the entry of any function of 5+ bytes, a
+  stop-the-world switch that scans every kernel stack, unloading only when
+  no thread can still run the module ([docs/DESIGN.md](docs/DESIGN.md)).
+
+The tool is tested against a synthetic kernel image and against the real
+`buildpatch(8)` from the author's branch (see [Testing](#testing)).
 
 ## What it does
 
@@ -48,8 +60,9 @@ fix.patch ──► apply to /usr/src ──► make -n in the kernel build dir
           static  -> PATCH_RELOC record, exact symbol position
                                       │
                                       ▼
-        generate metadata (PATCH_DECLARE / func_metadata / reloc_metadata)
-        and build the .ko with buildpatch.mk + buildpatch(8)
+        write the kernel's records (kpatch_info: sets, functions, relocs),
+        build the .ko with bsd.kmod.mk, mark the static references
+        (or, with --buildpatch, buildpatch.mk + buildpatch(8))
 ```
 
 The source tree is reverted and file timestamps restored afterwards, so the
@@ -63,8 +76,9 @@ Checks before anything is built:
 * the compiler that compiles the patch must be the one recorded in
   `kernel.full`'s `.comment` (different inlining could leave old code in
   place silently);
-* every target function must exist in `kernel.full`, be larger than 5 bytes
-  and start with `push %rbp` (what the kernel side accepts);
+* every target function must exist in `kernel.full` and be one the kernel
+  side accepts: at least 5 bytes for `kernel/`; larger than 5 bytes and
+  starting with `push %rbp` for the author's branch;
 * symbol positions (`sympos`) are computed with **the kernel's** counting
   rules and passed explicitly. This avoids a mismatch in the upstream
   `buildpatch` that can select the wrong symbol (finding C1 in
@@ -78,22 +92,28 @@ Checks before anything is built:
 On the FreeBSD build host:
 
 * the kernel source tree **at the exact commit of the running kernel**, with
-  the live-patching branch applied (kernel side, `tools/tools/buildpatch`,
-  `share/mk/buildpatch.mk`);
+  a kernel side: `kernel/` of this repository (`kernel/apply.sh /usr/src`,
+  then `options LIVEPATCH` in the kernel configuration) or the author's
+  live-patching branch;
 * the kernel build directory of that kernel (`kernel.full` and the object
   files), for example `/usr/obj/usr/src/amd64.amd64/sys/GENERIC`. Keep it
   for every kernel you deploy: a patch is built against it;
 * `python3` (3.6 or newer, standard library only), `patch(1)`, `make(1)`.
 
-Recommended for kernels meant to be live-patched (see B3 in the review):
+```
+# kernel configuration file, with kernel/ applied to the tree
+options 	LIVEPATCH
+```
+
+With the author's branch instead, add (see B3 in the review):
 
 ```
-# in the kernel configuration file
 makeoptions	CONF_CFLAGS="-mllvm -enable-shrink-wrap=false"
 ```
 
 Without it, clang moves the frame setup of functions with an early-exit
-fast path away from the entry point, and the kernel side refuses them.
+fast path away from the entry point, and that kernel side refuses them.
+`kernel/` does not need it.
 
 ## Usage
 
@@ -127,7 +147,7 @@ kldunload fix_foo
 | `-O, --output-dir` | where to put the `.ko` |
 | `-w, --workdir` | keep intermediate files here (objects, `report.json`) |
 | `-j, --jobs` | parallel compiles |
-| `--buildpatch` | path to `buildpatch(8)`; otherwise `$PATH`, otherwise built from the tree |
+| `--buildpatch PATH\|auto` | pack the module with `buildpatch(8)` of the author's branch (`auto`: from `$PATH` or built from the tree) instead of writing the records itself |
 | `--hooks FILE.c` + `--pre-patch/--post-patch/--pre-unpatch/--post-unpatch FUNC` | callbacks run around enabling and disabling |
 | `--check-running` | require the running kernel to have the same build-id |
 | `--skip-compiler-check` | do not compare compiler versions (not recommended) |
@@ -141,6 +161,7 @@ kpatch-build diff orig/kern_mib.o:patched/kern_mib.o        # what changed
 kpatch-build extract --kernel kernel.full -n fix -o out \
     orig/kern_mib.o:patched/kern_mib.o                       # objects + metadata
 kpatch-build kernel-info kernel.full --symbol sysctl_hostname --file kern_mib.c
+kpatch-build inspect --kernel kernel.full fix.ko             # records, checked
 ```
 
 ## What cannot be live-patched
@@ -151,8 +172,9 @@ kpatch-build kernel-info kernel.full --symbol sysctl_hostname --file kern_mib.c
 * assembly files; code in kernel modules (`.ko`), since the kernel side
   supports only the kernel itself as a target;
 * functions the kernel side refuses (see above), and functions that are
-  always on some thread's stack, until the per-task consistency model is
-  finished.
+  always on some thread's stack (the scheduler, sleep queues, idle loops),
+  until a per-task consistency model is finished; functions called from NMI
+  handlers ([docs/DESIGN.md](docs/DESIGN.md#6-limitations)).
 
 A change to an inline function shows up as changes to all its callers, and
 they are all patched, which is what you want. Kernels with `WITNESS` or
@@ -187,7 +209,10 @@ Test on a real kernel without a FreeBSD machine (Ubuntu cloud session,
 cross-build + QEMU): [docs/CLOUD-TEST.md](docs/CLOUD-TEST.md), setup script
 `tools/cloud-setup.sh`. After the first setup, `tools/vmtest/run-cycle.sh`
 rebuilds the kernel and the patch and runs the checks in a VM in about
-4 minutes.
+4 minutes; `--overlay` applies `kernel/` to a stock tree first.
+`tests/realkernel/nanosleep.vm` checks that a set cannot be enabled while
+a thread sleeps in the old function, and that the patch writes a kernel
+static at the right address.
 
 ## Author and license
 

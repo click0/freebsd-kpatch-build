@@ -13,12 +13,16 @@ on the kernel side and are tracked, not implemented, here.
       `kpatch-backup` (the code of D59491, `jmp` instead of `int3`).
 - [ ] Stress run: read `kern.hostname` in a loop while enabling and
       disabling (B2, B5), and 64+ enable/disable cycles (B5).
-- [ ] Relocations into static data from instructions with an immediate
-      operand (`movb $1, flag(%rip)`: addend -5, not -4) make `extract`
-      refuse the patch ("relocation into the middle of writable section");
-      find the target from the field's end, as kpatch/objtool do.
+- [x] Relocations into static data from instructions with an immediate
+      operand (`movb $1, flag(%rip)`: addend -5, not -4): the tool decodes
+      instruction ends (`kpb/x86.py`).
+- [x] Write modules without buildpatch(8) (`kpb/module.py`).
+- [x] Independent kernel side `kernel/` (`options LIVEPATCH`,
+      docs/DESIGN.md).
+- [ ] VM: `nanosleep.vm` on `LIVEPATCH-MINI` in every cycle; stress run
+      (enable/disable under load, many cycles); `GENERIC` + `LIVEPATCH`.
 - [ ] Draft a note for the author about B10 (boot panic) for the owner to
-      send.
+      send (drafted 2026-12-05; the owner sends it).
 - [ ] Measure how many kernel functions fail the `push %rbp` rule with and
       without `-enable-shrink-wrap=false` (`kpatch-build kernel-info` over
       all `STT_FUNC` symbols).
@@ -41,7 +45,17 @@ on the kernel side and are tracked, not implemented, here.
       every published kernel, publish patches as release assets next to it.
 - [ ] FreeBSD port (`sysutils/kpatch-build`).
 
-## Kernel-side items worth tracking
+## Kernel side (`kernel/`)
+
+- [ ] `-fpatchable-function-entry` NOPs and the `int3`-first protocol:
+      patch without stopping every CPU.
+- [ ] Per-task consistency model with asynchronous transitions, for
+      functions that are always on some stack.
+- [ ] Text ownership shared with DTrace FBT and kinst (A3).
+- [ ] Scan NMI/IST stacks, or refuse functions reachable from them.
+- [ ] Atomic replace, shadow variables, module targets, arm64.
+
+## Upstream items worth tracking
 
 From `docs/ANALYSIS.md`, in priority order: single-instruction patch site
 (A1, B3), FRED entry and lock-free lookup (B1, B2), unload safety (A2, B7),

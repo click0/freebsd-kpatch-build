@@ -23,9 +23,21 @@ WORK=$HOME/kpb-work tools/vmtest/run-cycle.sh            # KPATCH-MINI, hostname
 tools/vmtest/run-cycle.sh -k KPATCH -p my.patch -n my_fix -s my.vm
 ```
 
-It also bootstraps the toolchain and builds `buildpatch(8)` on the first
-run. After a kernel-side change only the changed files are recompiled
-(seconds with `KPATCH-MINI`).
+It also bootstraps the toolchain on the first run (and `buildpatch(8)`
+with `--buildpatch`). After a kernel-side change only the changed files
+are recompiled (seconds with `KPATCH-MINI`).
+
+The kernel side of this repository (`kernel/`) is tested the same way on a
+stock tree; `--overlay` applies it first and the config defaults to
+`LIVEPATCH-MINI`. A stock tree can be a separate worktree of the same
+checkout with the branch's kernel changes reversed, or a clone of FreeBSD
+main (each source path gets its own object directory and toolchain):
+
+```sh
+SRC=$WORK/src-lp tools/vmtest/run-cycle.sh --overlay      # hostname.patch
+SRC=$WORK/src-lp tools/vmtest/run-cycle.sh --no-kernel -n nanosleep_edom \
+    -p tests/realkernel/nanosleep.patch -s tests/realkernel/nanosleep.vm
+```
 
 ## 0. Environment (set up once in claude.ai/code → Cloud environments)
 
