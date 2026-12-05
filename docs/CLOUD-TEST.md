@@ -66,6 +66,15 @@ cp $KPB/tests/realkernel/KPATCH $SRC/sys/amd64/conf/KPATCH
 `__LINE__`; disabling shrink-wrapping makes every function start with
 `push %rbp`, which the kernel side requires (ANALYSIS.md, B3).
 
+For fast iterations use `KPATCH-MINI` instead (copy it the same way and
+pass `KERNCONF=KPATCH-MINI` below): `MINIMAL-NODEBUG` with the same
+compiler flag, `FFS` and `MSDOSFS` built in (there are no modules) and no
+CTF pass. It compiles far fewer files than `GENERIC` and probes fewer
+devices at boot. `FIRECRACKER` is not an alternative here: it needs KVM,
+enables `INVARIANTS`/`WITNESS` (`__LINE__` in lock macros) and boots
+without `loader(8)`, which loads the full symbol table that static targets
+such as `sysctl_hostname` need.
+
 ## 3. Cross-build the kernel
 
 Same commands as FreeBSD CI, with our config:
@@ -149,15 +158,19 @@ Use the CI image: serial console, `root` without password
 
 ```sh
 cd $WORK
-U=https://download.freebsd.org/snapshots/CI-IMAGES/16.0-CURRENT/amd64/Latest
-curl -fLO $U/FreeBSD-16.0-CURRENT-amd64-BASIC-CI-ufs.raw.xz
-curl -fLO $U/CHECKSUM.SHA256 && grep BASIC-CI-ufs CHECKSUM.SHA256   # compare
-unxz FreeBSD-16.0-CURRENT-amd64-BASIC-CI-ufs.raw.xz
+V=15.2-STABLE      # see https://download.freebsd.org/snapshots/CI-IMAGES/
+U=https://download.freebsd.org/snapshots/CI-IMAGES/$V/amd64/Latest
+curl -fLO $U/FreeBSD-$V-amd64-BASIC-CI-ufs.raw.xz
+curl -fLO $U/CHECKSUM.SHA256 && grep BASIC-CI CHECKSUM.SHA256   # compare
+sha256sum FreeBSD-$V-amd64-BASIC-CI-ufs.raw.xz
+unxz FreeBSD-$V-amd64-BASIC-CI-ufs.raw.xz
+cp --sparse=always FreeBSD-$V-amd64-BASIC-CI-ufs.raw vm.raw   # keep a pristine copy
 ```
 
-The snapshot's userland is newer than the branch's kernel (branch base:
-2026-10-06). For a boot plus `sysctl`/`kldload` test that is acceptable;
-note it in the results.
+On 2026-12-05 the mirror had CI images for 14.5-STABLE and 15.2-STABLE
+only, no 16.0-CURRENT. The branch's kernel (16.0-CURRENT, base 2026-10-06)
+with 15.2 userland is the supported direction (newer kernel, older
+userland, `COMPAT_FREEBSD15`); note the image date in the results.
 
 Transfer disk with the kernel and the patch, FAT via mtools (no root
 needed):
@@ -174,17 +187,25 @@ Boot (TCG without KVM; QEMU 8.2 has no FRED, which avoids ANALYSIS.md B1):
 
 ```sh
 qemu-system-x86_64 -m 2048 -smp 2 -cpu qemu64 -nographic \
-  -drive file=FreeBSD-16.0-CURRENT-amd64-BASIC-CI-ufs.raw,format=raw,if=virtio \
+  -drive file=vm.raw,format=raw,if=virtio \
   -drive file=xfer.img,format=raw,if=virtio \
   -netdev user,id=n0 -device virtio-net-pci,netdev=n0
 # with /dev/kvm: add -enable-kvm and use -cpu host (QEMU 8.2 does not
 # expose FRED; with a newer QEMU on FRED hardware add ",-fred")
 ```
 
-Drive the serial console with a small `pexpect` script (write it as
-`tools/vmtest/vm.py`): wait for `login:`, log in as `root`, wait for the
-`#` prompt after every command, log everything to `$WORK/vm.log`. Under
-TCG allow several minutes per boot.
+`tools/vmtest/vm.py` does this over the serial console: it starts QEMU,
+logs in as `root`, runs a script of commands with `@expect REGEX`,
+`@expect-rc N` and `@reboot` checks, logs the console, and on a panic
+collects `bt` from ddb (exit status 3):
+
+```sh
+python3 $KPB/tools/vmtest/vm.py --image vm.raw --xfer xfer.img \
+    --log $WORK/vm.log commands.vm
+```
+
+Measured on 2026-12-05 (4 vCPU cloud VM, TCG, `-smp 2`): the stock
+15.2-STABLE `GENERIC` image reaches `login:` in about 80 seconds.
 
 ## 7. In the VM
 

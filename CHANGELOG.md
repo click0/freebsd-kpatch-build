@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- `tests/realkernel/KPATCH-MINI`: small kernel config (MINIMAL-NODEBUG
+  without modules) for fast build and boot cycles under QEMU without KVM.
+- `tools/vmtest/vm.py`: drives a FreeBSD BASIC-CI VM over the serial
+  console (login, command scripts with `@expect`/`@expect-rc`/`@reboot`,
+  ddb backtrace on panic).
+- `tools/cloud-setup.sh`: install `time` and `flex`, which the FreeBSD
+  cross-build on Ubuntu needs.
+- `docs/CLOUD-TEST.md`: 15.2-STABLE CI image (no 16.0-CURRENT images on
+  the mirror), `KPATCH-MINI`, `vm.py`, measured boot time.
 - `docs/CLOUD-TEST.md`: step-by-step real-kernel test for a cloud session
   (cross-build with `make.py`, QEMU, BASIC-CI image); `tools/cloud-setup.sh`;
   `tests/realkernel/` with the `KPATCH` kernel config and a smoke-test patch.

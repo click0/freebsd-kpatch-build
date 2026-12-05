@@ -26,7 +26,7 @@ PKGS="
 	qemu-system-x86 qemu-utils
 	xz-utils mtools dosfstools
 	python3-pexpect expect
-	patch curl ca-certificates
+	patch curl ca-certificates time flex
 "
 
 export DEBIAN_FRONTEND=noninteractive

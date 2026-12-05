@@ -38,7 +38,8 @@ kpb/meta.py           kpb_meta.c + Makefile for buildpatch.mk
 kpb/build.py          FreeBSD pipeline: patch, make -n, compile x2, revert
 kpb/cli.py            subcommands: build, diff, extract, kernel-info
 tests/                unittest suite, fixtures, stubs, fetch_upstream.sh
-tests/realkernel/     KPATCH kernel config + smoke-test patch for real kernels
+tests/realkernel/     KPATCH, KPATCH-MINI kernel configs + smoke-test patch
+tools/vmtest/vm.py    drives a FreeBSD VM in QEMU over the serial console
 tools/cloud-setup.sh  setup script for cloud sessions (Ubuntu 24.04)
 docs/CLOUD-TEST.md    real-kernel test plan: cross-build + QEMU
 tools/check-upstream.sh  compares docs/upstream.lock with upstream
