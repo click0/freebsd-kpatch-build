@@ -6,7 +6,7 @@ the FreeBSD counterpart of Linux
 
 > **Idea and kernel subsystem: Federico Angelilli.** The kernel side
 > (live-patching subsystem, `buildpatch(8)`, `buildpatch.mk`) is his work from
-> FreeBSD Google Summer of Code 2026: Phabricator
+> [FreeBSD Google Summer of Code 2026](https://wiki.freebsd.org/SummerOfCode2026Projects): Phabricator
 > [D59491](https://reviews.freebsd.org/D59491), branch
 > [`fedang/freebsd-src@gsoc-livepatch`](https://github.com/fedang/freebsd-src/tree/gsoc-livepatch).
 > This repository is an independent companion tool that automates the step
@@ -184,7 +184,8 @@ activity (`tools/check-upstream.sh`).
 * Author: Vladyslav V. Prodan
 * Contact: github.com/click0
 * Idea and kernel live-patching subsystem: **Federico Angelilli**
-  (FreeBSD GSoC 2026, D59491)
+  ([FreeBSD GSoC 2026 project "Live-patching for the FreeBSD kernel"](https://wiki.freebsd.org/SummerOfCode2026Projects),
+  Phabricator [D59491](https://reviews.freebsd.org/D59491))
 * Version: 0.1.0
 * License: BSD 3-Clause "New" or "Revised" License (see [LICENSE](LICENSE))
 * Year: 2026

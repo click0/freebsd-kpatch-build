@@ -6,7 +6,7 @@
 
 > **Автор ідеї та підсистеми ядра — Federico Angelilli.** Ядерна частина
 > (підсистема live patching, `buildpatch(8)`, `buildpatch.mk`) — його робота
-> в межах FreeBSD Google Summer of Code 2026: Phabricator
+> в межах [FreeBSD Google Summer of Code 2026](https://wiki.freebsd.org/SummerOfCode2026Projects): Phabricator
 > [D59491](https://reviews.freebsd.org/D59491), гілка
 > [`fedang/freebsd-src@gsoc-livepatch`](https://github.com/fedang/freebsd-src/tree/gsoc-livepatch).
 > Цей репозиторій — незалежний супутній інструмент. Він автоматизує крок,
@@ -103,7 +103,8 @@ python3 -m unittest discover -s tests -v
 * Автор: Vladyslav V. Prodan
 * Контакт: github.com/click0
 * Ідея та підсистема live patching ядра: **Federico Angelilli**
-  (FreeBSD GSoC 2026, D59491)
+  ([проєкт FreeBSD GSoC 2026 «Live-patching for the FreeBSD kernel»](https://wiki.freebsd.org/SummerOfCode2026Projects),
+  Phabricator [D59491](https://reviews.freebsd.org/D59491))
 * Версія: 0.1.0
 * Ліцензія: BSD 3-Clause "New" or "Revised" License ([LICENSE](LICENSE))
 * Рік: 2026

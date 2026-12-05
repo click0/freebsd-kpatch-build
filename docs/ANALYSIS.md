@@ -1,7 +1,8 @@
 # Review of the FreeBSD kernel live-patching work (D59491 / `gsoc-livepatch`)
 
 Author of the reviewed work and of the idea: **Federico Angelilli**
-(FreeBSD Google Summer of Code 2026, "Live-patching for the FreeBSD kernel").
+([FreeBSD Google Summer of Code 2026](https://wiki.freebsd.org/SummerOfCode2026Projects), "Live-patching for the FreeBSD kernel",
+Phabricator [D59491](https://reviews.freebsd.org/D59491)).
 This review is an independent reading of public code; it is meant as
 constructive input, not as a verdict on a work in progress that its author
 already marks "WIP, do not merge".
