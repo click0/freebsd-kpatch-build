@@ -1,0 +1,154 @@
+#!/bin/bash
+# run-cycle.sh — build a kernel and a live patch, test them in a FreeBSD VM (kpatch-build)
+#
+# One command for the edit-build-test loop of docs/CLOUD-TEST.md on an
+# Ubuntu host (cloud session): incremental kernel build with make.py,
+# kpatch-build inside 'make buildenv', a FAT transfer disk, and the VM run
+# with tools/vmtest/vm.py.  The first run also bootstraps the toolchain and
+# builds buildpatch(8).
+#
+#   tools/vmtest/run-cycle.sh [-k KERNCONF] [-n NAME] [-p PATCH] [-s SCRIPT]
+#                             [--no-kernel] [--no-vm]
+#
+# Defaults: KPATCH-MINI, hostname_tag, tests/realkernel/hostname.patch,
+# tests/realkernel/hostname.vm.  Environment: WORK (default ~/kpb-work),
+# SRC ($WORK/src, a checkout of the live-patching branch), MAKEOBJDIRPREFIX
+# ($WORK/obj), IMAGE ($WORK/vm.raw, a BASIC-CI image), LLVM_BIN
+# (/usr/lib/llvm-18/bin).  Logs: $WORK/{toolchain,kernel,patch,vm}.log.
+# Exit status: that of vm.py (0 passed, 1 check failed, 2 VM error,
+# 3 kernel panic), or 4 when a build step fails.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.1.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+
+set -euo pipefail
+
+KPB=$(cd "$(dirname "$0")/../.." && pwd)
+WORK=${WORK:-$HOME/kpb-work}
+SRC=${SRC:-$WORK/src}
+export MAKEOBJDIRPREFIX=${MAKEOBJDIRPREFIX:-$WORK/obj}
+IMAGE=${IMAGE:-$WORK/vm.raw}
+LLVM_BIN=${LLVM_BIN:-/usr/lib/llvm-18/bin}
+
+KERNCONF=KPATCH-MINI
+NAME=hostname_tag
+PATCH=$KPB/tests/realkernel/hostname.patch
+SCRIPT=$KPB/tests/realkernel/hostname.vm
+DO_KERNEL=1
+DO_VM=1
+while [ $# -gt 0 ]; do
+	case "$1" in
+	-k) KERNCONF=$2; shift 2 ;;
+	-n) NAME=$2; shift 2 ;;
+	-p) PATCH=$(realpath "$2"); shift 2 ;;
+	-s) SCRIPT=$(realpath "$2"); shift 2 ;;
+	--no-kernel) DO_KERNEL=0; shift ;;
+	--no-vm) DO_VM=0; shift ;;
+	*) echo "usage: $0 [-k KERNCONF] [-n NAME] [-p PATCH] [-s SCRIPT]" \
+	       "[--no-kernel] [--no-vm]" >&2; exit 2 ;;
+	esac
+done
+
+log() { echo "run-cycle: $(date -u +%H:%M:%S) $*" >&2; }
+fail() { log "FAILED: $*"; exit 4; }
+
+[ -f "$SRC/sys/kern/kern_kpatch.c" ] ||
+    fail "$SRC is not a checkout of the live-patching branch (docs/CLOUD-TEST.md, step 2)"
+mkdir -p "$WORK" "$MAKEOBJDIRPREFIX" "$WORK/bin"
+
+# With full paths for all binutils, Makefile.inc1 does not build LLVM's
+# binutils and libllvm from source in the cross-tools stage.
+export XAR=$LLVM_BIN/llvm-ar XNM=$LLVM_BIN/llvm-nm \
+    XOBJCOPY=$LLVM_BIN/llvm-objcopy XSIZE=$LLVM_BIN/llvm-size \
+    XSTRINGS=$LLVM_BIN/llvm-strings XSTRIPBIN=$LLVM_BIN/llvm-strip
+MK=("$SRC/tools/build/make.py" "--cross-bindir=$LLVM_BIN"
+    TARGET=amd64 TARGET_ARCH=amd64)
+mk() { (cd "$SRC" && "${MK[@]}" "$@"); }
+
+LEGACY=$MAKEOBJDIRPREFIX$SRC/amd64.amd64/tmp/legacy
+if [ ! -d "$LEGACY/bin" ]; then
+	log "bootstrapping bmake and the kernel toolchain"
+	mk -n > "$WORK/bmake.log" 2>&1 || fail "bmake bootstrap, see $WORK/bmake.log"
+	mk kernel-toolchain -s -j"$(nproc)" -DWITH_DISK_IMAGE_TOOLS_BOOTSTRAP \
+	    > "$WORK/toolchain.log" 2>&1 || fail "kernel-toolchain, see $WORK/toolchain.log"
+fi
+# The build links host tools into $LEGACY/bin.  When 'rm' on the host PATH
+# is a wrapper that hands over to the next rm on PATH (Claude Code cloud
+# sessions put one first), the build's own PATH has no next rm: give the
+# wrapper one, after it on the build's PATH.
+if [ -L "$LEGACY/bin/rm" ] && [ ! -e "$LEGACY/usr/libexec/rm" ]; then
+	case "$(readlink "$LEGACY/bin/rm")" in
+	/bin/rm|/usr/bin/rm) ;;
+	*) ln -s /usr/bin/rm "$LEGACY/usr/libexec/rm" ;;
+	esac
+fi
+
+if [ -f "$KPB/tests/realkernel/$KERNCONF" ]; then
+	cp "$KPB/tests/realkernel/$KERNCONF" "$SRC/sys/amd64/conf/$KERNCONF"
+fi
+KOBJ=$MAKEOBJDIRPREFIX$SRC/amd64.amd64/sys/$KERNCONF
+if [ "$DO_KERNEL" = 1 ] || [ ! -f "$KOBJ/kernel.full" ]; then
+	log "building kernel $KERNCONF (incremental)"
+	mk KERNCONF="$KERNCONF" NO_MODULES=yes -DNO_KERNELCLEAN buildkernel \
+	    -s -j"$(nproc)" > "$WORK/kernel.log" 2>&1 ||
+	    fail "buildkernel, see $WORK/kernel.log"
+fi
+BUILD_ID=$(python3 -c 'import sys
+sys.path.insert(0, sys.argv[1])
+from kpb.kernel import KernelImage
+print(KernelImage(sys.argv[2]).build_id_hex)' "$KPB" "$KOBJ/kernel.full")
+log "kernel $KOBJ/kernel.full, build-id $BUILD_ID"
+
+BP=$WORK/bin/buildpatch
+if [ ! -x "$BP" ]; then
+	log "building buildpatch(8) for Linux"
+	mkdir -p "$WORK/shim/sys"
+	cp "$SRC/sys/sys/kpatch.h" "$SRC/sys/sys/elf_common.h" "$WORK/shim/sys/"
+	cc -O1 -w -include stdint.h -I "$WORK/shim" \
+	    "$SRC/tools/tools/buildpatch/buildpatch.c" \
+	    "$KPB/tests/stubs/libelf_compat.c" -o "$BP" -lelf ||
+	    fail "buildpatch build (libelf-dev installed?)"
+fi
+
+# Inside buildenv only the build's own tools are on PATH and
+# MAKEOBJDIRPREFIX is not passed on: give kpatch-build what it needs.
+INNER=$WORK/bin/kpb-in-env.sh
+cat > "$INNER" <<EOF
+#!/bin/sh
+set -eu
+PATH=\$PATH:/usr/local/bin:/usr/bin:/bin
+export PATH
+rm -rf '$WORK/kpb' '$WORK/out'
+exec python3 '$KPB/kpatch-build' build \\
+    --make '$MAKEOBJDIRPREFIX/bmake-install/bin/bmake -m $SRC/share/mk' \\
+    -s '$SRC' -d '$KOBJ' -n '$NAME' -O '$WORK/out' -w '$WORK/kpb' \\
+    --buildpatch '$BP' '$PATCH'
+EOF
+chmod +x "$INNER"
+log "building live patch $NAME from $(basename "$PATCH")"
+mk KERNCONF="$KERNCONF" buildenv BUILDENV_SHELL="$INNER" \
+    > "$WORK/patch.log" 2>&1 || {
+	grep -E '^(kpatch-build|  |    )' "$WORK/patch.log" >&2 || true
+	fail "kpatch-build, see $WORK/patch.log"
+}
+grep -E '^(  |    )' "$WORK/patch.log" >&2 || true
+
+log "preparing transfer disk"
+rm -rf "$WORK/xfer" "$WORK/xfer.img"
+mkdir "$WORK/xfer"
+cp "$KOBJ/kernel" "$WORK/xfer/kernel"
+cp "$WORK/out/$NAME.ko" "$WORK/xfer/"
+truncate -s 64M "$WORK/xfer.img"
+mkfs.vfat -n KPBXFER "$WORK/xfer.img" > /dev/null
+mcopy -i "$WORK/xfer.img" "$WORK"/xfer/* ::/
+
+[ "$DO_VM" = 1 ] || { log "done (--no-vm)"; exit 0; }
+[ -f "$IMAGE" ] || fail "no VM image $IMAGE (docs/CLOUD-TEST.md, step 6)"
+log "running $(basename "$SCRIPT") in the VM (log: $WORK/vm.log)"
+rc=0
+KPB_BUILD_ID=$BUILD_ID python3 "$KPB/tools/vmtest/vm.py" --image "$IMAGE" \
+    --xfer "$WORK/xfer.img" --log "$WORK/vm.log" "$SCRIPT" || rc=$?
+log "vm.py exit status $rc"
+exit $rc

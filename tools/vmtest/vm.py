@@ -9,7 +9,8 @@ Script format (one item per line):
 
     command ...         run in the VM's shell; its exit status is recorded
     @reboot [command]   run 'reboot' (or the command), wait for login again
-    @expect REGEX       the output of the previous command must match
+    @expect REGEX       the output of the previous command must match;
+                        ${VAR} is replaced with the host environment's VAR
     @expect-rc N        the previous command must have exited with N
     # comment           ignored
 
@@ -201,7 +202,9 @@ def main(argv=None):
                         break
                     continue
                 if s.startswith("@expect"):
-                    rx = s[len("@expect"):].strip()
+                    rx = re.sub(r"\$\{(\w+)\}",
+                                lambda m: os.environ.get(m.group(1), ""),
+                                s[len("@expect"):].strip())
                     if not re.search(rx, last_out):
                         vm.note("line %d: FAILED: output does not match %r"
                                 % (n, rx))
