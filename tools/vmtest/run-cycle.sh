@@ -8,13 +8,17 @@
 # builds buildpatch(8).
 #
 #   tools/vmtest/run-cycle.sh [-k KERNCONF] [-n NAME] [-p PATCH] [-s SCRIPT]
-#                             [--buildpatch] [--no-kernel] [--no-vm]
+#                             [--overlay] [--buildpatch] [--no-kernel]
+#                             [--no-vm]
 #
-# --buildpatch packs the module with buildpatch(8) of the upstream branch
-# (built for Linux on first use) instead of kpatch-build's own writer.
-# Defaults: KPATCH-MINI, hostname_tag, tests/realkernel/hostname.patch,
-# tests/realkernel/hostname.vm.  Environment: WORK (default ~/kpb-work),
-# SRC ($WORK/src, a checkout of the live-patching branch), MAKEOBJDIRPREFIX
+# SRC is either a checkout of the upstream live-patching branch or a stock
+# tree with the kernel side of this repository (kernel/); --overlay applies
+# kernel/apply.sh to SRC first.  --buildpatch packs the module with
+# buildpatch(8) of the upstream branch (built for Linux on first use)
+# instead of kpatch-build's own writer.  Defaults: LIVEPATCH-MINI for a tree
+# with kernel/, else KPATCH-MINI; hostname_tag,
+# tests/realkernel/hostname.patch, tests/realkernel/hostname.vm.
+# Environment: WORK (default ~/kpb-work), SRC ($WORK/src), MAKEOBJDIRPREFIX
 # ($WORK/obj), IMAGE ($WORK/vm.raw, a BASIC-CI image), LLVM_BIN
 # (/usr/lib/llvm-18/bin).  Logs: $WORK/{toolchain,kernel,patch,vm}.log.
 # Exit status: that of vm.py (0 passed, 1 check failed, 2 VM error,
@@ -34,32 +38,45 @@ export MAKEOBJDIRPREFIX=${MAKEOBJDIRPREFIX:-$WORK/obj}
 IMAGE=${IMAGE:-$WORK/vm.raw}
 LLVM_BIN=${LLVM_BIN:-/usr/lib/llvm-18/bin}
 
-KERNCONF=KPATCH-MINI
+KERNCONF=
 NAME=hostname_tag
 PATCH=$KPB/tests/realkernel/hostname.patch
 SCRIPT=$KPB/tests/realkernel/hostname.vm
 DO_KERNEL=1
 DO_VM=1
 USE_BP=0
+OVERLAY=0
 while [ $# -gt 0 ]; do
 	case "$1" in
 	-k) KERNCONF=$2; shift 2 ;;
 	-n) NAME=$2; shift 2 ;;
 	-p) PATCH=$(realpath "$2"); shift 2 ;;
 	-s) SCRIPT=$(realpath "$2"); shift 2 ;;
+	--overlay) OVERLAY=1; shift ;;
 	--buildpatch) USE_BP=1; shift ;;
 	--no-kernel) DO_KERNEL=0; shift ;;
 	--no-vm) DO_VM=0; shift ;;
 	*) echo "usage: $0 [-k KERNCONF] [-n NAME] [-p PATCH] [-s SCRIPT]" \
-	       "[--no-kernel] [--no-vm]" >&2; exit 2 ;;
+	       "[--overlay] [--buildpatch] [--no-kernel] [--no-vm]" >&2
+	   exit 2 ;;
 	esac
 done
 
 log() { echo "run-cycle: $(date -u +%H:%M:%S) $*" >&2; }
 fail() { log "FAILED: $*"; exit 4; }
 
-[ -f "$SRC/sys/kern/kern_kpatch.c" ] ||
-    fail "$SRC is not a checkout of the live-patching branch (docs/CLOUD-TEST.md, step 2)"
+if [ "$OVERLAY" = 1 ]; then
+	log "applying kernel/ to $SRC"
+	"$KPB/kernel/apply.sh" "$SRC" >&2 || fail "kernel/apply.sh"
+fi
+if [ -f "$SRC/sys/kern/kern_livepatch.c" ]; then
+	: "${KERNCONF:=LIVEPATCH-MINI}"
+elif [ -f "$SRC/sys/kern/kern_kpatch.c" ]; then
+	: "${KERNCONF:=KPATCH-MINI}"
+else
+	fail "$SRC has no live-patching kernel side: use --overlay," \
+	    "or a checkout of the upstream branch (docs/CLOUD-TEST.md, step 2)"
+fi
 mkdir -p "$WORK" "$MAKEOBJDIRPREFIX" "$WORK/bin"
 
 # With full paths for all binutils, Makefile.inc1 does not build LLVM's

@@ -1,0 +1,85 @@
+# nanosleep.vm — consistency and static-data test for nanosleep.patch in a FreeBSD VM (kpatch-build)
+#
+# Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh
+# (-n nanosleep_edom -p tests/realkernel/nanosleep.patch -s this file).
+# While a thread sleeps in nanosleep(2) the set cannot be enabled (the old
+# kern_clock_nanosleep() is on its stack); once it is gone, it can.  The
+# patched function then fails 4242 s requests with EDOM, and 4243 s
+# requests also clear the static nanosleep_precise with an immediate store,
+# which checks the relocation of static data (instruction-end bias).
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.1.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+
+mount -t msdosfs /dev/vtbd1 /mnt
+@expect-rc 0
+mkdir -p /boot/kernel.kpatch && cp /mnt/kernel /boot/kernel.kpatch/kernel
+@expect-rc 0
+nextboot -k kernel.kpatch
+@expect-rc 0
+@reboot
+
+uname -a
+sysctl -n kern.build_id
+@expect ${KPB_BUILD_ID}
+mount -t msdosfs /dev/vtbd1 /mnt
+@expect-rc 0
+# cron sleeps in nanosleep(2) between its minutes.
+service cron onestop
+pkill -x sleep; true
+sysctl -n kern.timecounter.nanosleep_precise
+@expect (?m)^1\s*$
+
+kldload /mnt/nanosleep_edom.ko
+@expect-rc 0
+sysctl kern.patch.nanosleep_edom.syms
+@expect kern_clock_nanosleep
+
+# A thread inside the old function blocks the switch.
+daemon -f sleep 300
+@expect-rc 0
+sleep 1
+procstat -kk $(pgrep -x sleep)
+sysctl kern.patch.nanosleep_edom.enable=1
+@expect-rc 1
+@expect Device busy
+dmesg | tail -3
+@expect livepatch: nanosleep_edom: thread \d+ \(pid \d+, sleep\)
+
+pkill -x sleep
+@expect-rc 0
+sleep 1
+sysctl kern.patch.nanosleep_edom.enable=1
+@expect-rc 0
+sysctl kern.patch.trampolines
+@expect kern_clock_nanosleep
+
+sleep 4242
+@expect-rc 1
+@expect Numerical argument out of domain
+sysctl -n kern.timecounter.nanosleep_precise
+@expect (?m)^1\s*$
+sleep 4243
+@expect-rc 1
+sysctl -n kern.timecounter.nanosleep_precise
+@expect (?m)^0\s*$
+sysctl kern.timecounter.nanosleep_precise=1
+@expect-rc 0
+sleep 0.2
+@expect-rc 0
+
+# An enabled set keeps its module loaded.
+kldunload nanosleep_edom
+@expect-rc 1
+sysctl kern.patch.nanosleep_edom.enable=0
+@expect-rc 0
+timeout 2 sleep 4242
+@expect-rc 124
+kldunload nanosleep_edom
+@expect-rc 0
+sysctl kern.patch
+@expect-rc 0
+dmesg | tail -12
+service cron onestart

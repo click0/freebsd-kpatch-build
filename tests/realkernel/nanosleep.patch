@@ -1,0 +1,17 @@
+--- a/sys/kern/kern_time.c
++++ b/sys/kern/kern_time.c
+@@ -522,6 +522,14 @@ kern_clock_nanosleep(struct thread *td, clockid_t clock_id, int flags,
+ 	int error;
+ 	bool is_abs_real, precise;
+ 
++	/*
++	 * kpatch-build test: a request of 4242 s fails with EDOM; 4243 s
++	 * also clears a static of this file (an immediate store).
++	 */
++	if (rqt->tv_sec == 4243)
++		nanosleep_precise = false;
++	if (rqt->tv_sec == 4242 || rqt->tv_sec == 4243)
++		return (EDOM);
+ 	if (rqt->tv_nsec < 0 || rqt->tv_nsec >= NS_PER_SEC)
+ 		return (EINVAL);
+ 	if ((flags & ~TIMER_ABSTIME) != 0)
