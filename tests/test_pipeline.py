@@ -29,7 +29,7 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 
-from kpb import build, diff, elf, extract, meta, x86  # noqa: E402
+from kpb import build, diff, elf, extract, meta, module, x86  # noqa: E402
 from kpb.kernel import KernelImage  # noqa: E402
 
 FIX = os.path.join(HERE, "fixtures")
@@ -370,6 +370,55 @@ class PipelineTest(unittest.TestCase):
         with self.assertRaises(diff.DiffError):
             pi.section_target(r)
 
+    # -- module in the kernel's record format (no buildpatch) ---------------
+
+    def build_native_module(self, tag="native"):
+        ex = self.run_extract()
+        d = os.path.join(self.tmp, tag)
+        os.makedirs(d, exist_ok=True)
+        mc = os.path.join(d, "kpb_meta.c")
+        with open(mc, "w") as fh:
+            fh.write(module.render_meta_c("kpb_demo", [ex],
+                                          self.kimg.build_id))
+        mo = os.path.join(d, "kpb_meta.o")
+        sh([CC, "-c"] + KFLAGS + ["-I", os.path.join(HERE, "stubs"), mc,
+                                  "-o", mo])
+        ko = os.path.join(d, "kpb_demo.ko")
+        sh([LD, "-r", "-o", ko, ex.out_path, mo])
+        return ex, ko
+
+    def test_native_module(self):
+        ex, ko = self.build_native_module()
+        names = [r.local_name for r in module.reloc_order([ex])]
+        self.assertEqual(module.finalize(ko, names), len(names))
+        # idempotent
+        self.assertEqual(module.finalize(ko, names), len(names))
+        self.check_final_module(ko, ex)
+        pm = module.PatchModule(ko)
+        self.assertEqual(pm.version, 0)
+        self.assertEqual([s["name"] for s in pm.sets], ["kpb_demo"])
+        self.assertEqual(sorted(f["old_sym"] for f in pm.sets[0]["funcs"]),
+                         ["demo_handler", "demo_helper"])
+        self.assertEqual({f["flags"] for f in pm.sets[0]["funcs"]},
+                         {module.PATCH_USING_SYMPOS})
+        self.assertEqual(pm.marked, {n: i for i, n in enumerate(names)})
+        with self.assertRaises(module.ModuleError):
+            module.finalize(ko, names + ["no_such_symbol"])
+
+    def test_finalize_refuses_local_symbols(self):
+        ex, ko = self.build_native_module("native_local")
+        names = [r.local_name for r in module.reloc_order([ex])]
+        loc = os.path.join(self.tmp, "native_local", "local.ko")
+        objcopy = shutil.which("llvm-objcopy") or shutil.which("objcopy")
+        if objcopy is None:
+            self.skipTest("needs objcopy")
+        sh([objcopy, "-L", names[0], ko, loc])
+        if elf.ElfFile(loc).symbols and [
+                s for s in elf.ElfFile(loc).symbols
+                if s.name == names[0] and s.local]:
+            with self.assertRaises(module.ModuleError):
+                module.finalize(loc, names)
+
     # -- metadata + upstream buildpatch -------------------------------------
 
     def test_meta_and_upstream_buildpatch(self):
@@ -409,6 +458,18 @@ class PipelineTest(unittest.TestCase):
         log = sh([tool, raw, final, self.kernel])
         self.assertIn("Created .kpatch.info", log)
         self.check_final_module(final, ex)
+        # The module written without buildpatch(8) carries the same records.
+        _ex, nko = self.build_native_module("native_cmp")
+        module.finalize(nko, [r.local_name for r in ex.relocs])
+        up_m, nat_m = module.PatchModule(final), module.PatchModule(nko)
+        self.assertEqual(up_m.build_id, nat_m.build_id)
+        self.assertEqual(up_m.relocs, nat_m.relocs)
+        self.assertEqual(up_m.marked, nat_m.marked)
+        strip = [dict(st, funcs=[dict(f, new_sym=None) for f in st["funcs"]])
+                 for st in up_m.sets]
+        self.assertEqual(strip, [dict(st, funcs=[dict(f, new_sym=None)
+                                                 for f in st["funcs"]])
+                                 for st in nat_m.sets])
 
     def check_final_module(self, path, ex):
         """Emulate kpatch_detect()/kpatch_resolve() on the final module."""

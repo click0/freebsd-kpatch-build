@@ -1,7 +1,8 @@
 """kernel.py — kernel image inspection: build-id, compiler, symbol positions (kpatch-build)
 
 Mirrors the symbol resolution rules of the kernel side of the live-patching
-subsystem (sys/kern/kern_kpatch.c, kpatch_resolve()):
+subsystem (sys/kern/kern_kpatch.c, kpatch_resolve(), in the upstream branch;
+kernel/sys/kern/kern_livepatch.c here uses the same rules):
 
   * the kernel walks its full symbol table (as loaded by loader(8)) in order;
   * every symbol with a matching name and st_value != 0 counts, whatever its
@@ -123,16 +124,41 @@ class KernelImage:
     def is_ambiguous(self, name):
         return len(self.matches(name)) > 1
 
+    @property
+    def live_patch_side(self):
+        """Which kernel side the image contains.
+
+        'livepatch': kernel/ of this repository (options LIVEPATCH);
+        'kpatch': the upstream branch gsoc-livepatch; None: neither.
+        """
+        if self.matches("livepatch_link_lookup"):
+            return "livepatch"
+        if self.matches("kpatch_register"):
+            return "kpatch"
+        return None
+
     def check_patchable(self, sym):
         """Return a list of problems that the kernel would reject.
 
-        Mirrors kpatch_func_validate() on amd64 (gsoc-livepatch branch):
-        the function must be larger than a 5-byte jmp and start with
-        'push %rbp' (0x55), which the int3-based path emulates.
+        kernel/ of this repository (options LIVEPATCH) needs room for a
+        5-byte jmp and refuses its own livepatch_* functions.  The upstream
+        branch (kpatch_func_validate() on amd64) also wants the function
+        larger than 5 bytes and starting with 'push %rbp' (0x55), which its
+        int3-based path emulates; that rule applies unless the image is
+        known to carry kernel/.
         """
         problems = []
         if sym.type != elf.STT_FUNC:
             problems.append("not a function (type %d)" % sym.type)
+            return problems
+        ours = self.live_patch_side == "livepatch"
+        if ours:
+            if sym.size < AMD64_JMP_LEN:
+                problems.append("too small (%d bytes, need %d)" %
+                                (sym.size, AMD64_JMP_LEN))
+            if sym.name.startswith("livepatch_"):
+                problems.append("livepatch_* functions are protected by the "
+                                "kernel")
             return problems
         if sym.size <= AMD64_JMP_LEN:
             problems.append("too small (%d bytes, need > %d)" %

@@ -27,7 +27,7 @@ import shutil
 import subprocess
 import sys
 
-from . import diff, extract, meta
+from . import diff, extract, meta, module
 from .kernel import KernelImage
 
 COMPILERS = re.compile(r"(^|/)(cc|c\+\+|clang(\+\+)?(-\d+)?|gcc\d*|"
@@ -266,8 +266,66 @@ def compile_all(cmds, outdir, objdir, env, jobs):
         return dict(zip([c.obj for c in cmds], ex.map(one, cmds)))
 
 
+def finalize_command():
+    """Command line that runs 'kpatch-build finalize' with this Python."""
+    tool = os.path.join(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__))), "kpatch-build")
+    return "%s %s finalize" % (shlex.quote(sys.executable), shlex.quote(tool))
+
+
+def write_module_sources(kmoddir, name, extractions, kimg, hooks, sources,
+                         srcdir, objdir, kpath, extra, buildpatch=None):
+    """kpb_meta.c and Makefile; the kernel's record format unless
+    buildpatch names buildpatch(8) (then buildpatch.h records)."""
+    objs = [x.out_path for x in extractions]
+    if buildpatch:
+        with open(os.path.join(kmoddir, "kpb_meta.c"), "w") as fh:
+            fh.write(meta.render_meta_c(name, extractions, hooks, sources))
+        with open(os.path.join(kmoddir, "Makefile"), "w") as fh:
+            fh.write(meta.render_makefile(
+                name, objs, srcdir, objdir, kpath,
+                "buildpatch" if buildpatch == "auto" else buildpatch, extra))
+        return
+    with open(os.path.join(kmoddir, "kpb_meta.c"), "w") as fh:
+        fh.write(module.render_meta_c(name, extractions, kimg.build_id,
+                                      hooks, sources))
+    with open(os.path.join(kmoddir, module.RELOCS_LIST), "w") as fh:
+        fh.write(module.render_relocs_list(extractions))
+    with open(os.path.join(kmoddir, "Makefile"), "w") as fh:
+        fh.write(module.render_makefile(name, objs, srcdir,
+                                        finalize_command(), extra))
+
+
+def check_module(ko, name, extractions, kimg):
+    """Read the finished module back and compare it with what was meant."""
+    try:
+        pm = module.PatchModule(ko)
+    except module.ModuleError as e:
+        raise BuildError("module check: %s" % e)
+    funcs = [f for x in extractions for f in x.funcs]
+    relocs = module.reloc_order(extractions)
+    problems = []
+    if pm.build_id != kimg.build_id:
+        problems.append("build-id differs from the kernel's")
+    if [st["name"] for st in pm.sets] != [name]:
+        problems.append("unexpected sets %r" % [st["name"] for st in pm.sets])
+    else:
+        got = [(f["old_sym"], f["sympos"]) for f in pm.sets[0]["funcs"]]
+        if got != [(f.name, f.sympos) for f in funcs]:
+            problems.append("function records %r" % got)
+    if [(r["sym"], r["sympos"]) for r in pm.relocs] != \
+            [(r.real_name, r.sympos) for r in relocs]:
+        problems.append("relocation records differ")
+    want = {r.local_name: i for i, r in enumerate(relocs)}
+    if pm.marked != want:
+        problems.append("marked symbols %r, expected %r" % (pm.marked, want))
+    if problems:
+        raise BuildError("module check of %s failed: %s" %
+                         (ko, "; ".join(problems)))
+
+
 def find_buildpatch(args, workdir, env):
-    if args.buildpatch:
+    if args.buildpatch and args.buildpatch != "auto":
         return os.path.abspath(args.buildpatch)
     found = shutil.which("buildpatch")
     if found:
@@ -424,28 +482,28 @@ def build(args):
     if args.hooks:
         extra.append(args.hooks)
         shutil.copy(args.hooks, kmoddir)
-    with open(os.path.join(kmoddir, "kpb_meta.c"), "w") as fh:
-        fh.write(meta.render_meta_c(args.name, extractions, hooks,
-                                    args.patches))
+    objs = [x.out_path for x in extractions]
+    native = not args.buildpatch
+    write_module_sources(kmoddir, args.name, extractions, kimg, hooks,
+                         args.patches, srcdir, objdir, kpath, extra,
+                         None if native else args.buildpatch)
     if args.no_module:
-        with open(os.path.join(kmoddir, "Makefile"), "w") as fh:
-            fh.write(meta.render_makefile(
-                args.name, [x.out_path for x in extractions], srcdir, objdir,
-                kpath, args.buildpatch or "buildpatch", extra))
         log("module sources left in %s (--no-module)" % kmoddir)
         return kmoddir
-    bp = find_buildpatch(args, workdir, env)
-    with open(os.path.join(kmoddir, "Makefile"), "w") as fh:
-        fh.write(meta.render_makefile(args.name,
-                                      [x.out_path for x in extractions],
-                                      srcdir, objdir, kpath, bp, extra))
-    log("building module")
+    if not native:
+        bp = find_buildpatch(args, workdir, env)
+        with open(os.path.join(kmoddir, "Makefile"), "w") as fh:
+            fh.write(meta.render_makefile(args.name, objs, srcdir, objdir,
+                                          kpath, bp, extra))
+    log("building module (%s)" % ("kernel format, no buildpatch(8)"
+                                  if native else "buildpatch(8)"))
     menv = dict(env, MAKEOBJDIR=kmoddir)
     run(make_argv(args) + ["-m", os.path.join(srcdir, "share", "mk"),
                            "-C", kmoddir], env=menv, capture=True)
     ko = os.path.join(kmoddir, args.name + ".ko")
     if not os.path.exists(ko):
         raise BuildError("module build did not produce %s" % ko)
+    check_module(ko, args.name, extractions, kimg)
     os.makedirs(args.output_dir, exist_ok=True)
     dest = os.path.join(args.output_dir, args.name + ".ko")
     shutil.copy(ko, dest)

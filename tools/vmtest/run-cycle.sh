@@ -8,8 +8,10 @@
 # builds buildpatch(8).
 #
 #   tools/vmtest/run-cycle.sh [-k KERNCONF] [-n NAME] [-p PATCH] [-s SCRIPT]
-#                             [--no-kernel] [--no-vm]
+#                             [--buildpatch] [--no-kernel] [--no-vm]
 #
+# --buildpatch packs the module with buildpatch(8) of the upstream branch
+# (built for Linux on first use) instead of kpatch-build's own writer.
 # Defaults: KPATCH-MINI, hostname_tag, tests/realkernel/hostname.patch,
 # tests/realkernel/hostname.vm.  Environment: WORK (default ~/kpb-work),
 # SRC ($WORK/src, a checkout of the live-patching branch), MAKEOBJDIRPREFIX
@@ -38,12 +40,14 @@ PATCH=$KPB/tests/realkernel/hostname.patch
 SCRIPT=$KPB/tests/realkernel/hostname.vm
 DO_KERNEL=1
 DO_VM=1
+USE_BP=0
 while [ $# -gt 0 ]; do
 	case "$1" in
 	-k) KERNCONF=$2; shift 2 ;;
 	-n) NAME=$2; shift 2 ;;
 	-p) PATCH=$(realpath "$2"); shift 2 ;;
 	-s) SCRIPT=$(realpath "$2"); shift 2 ;;
+	--buildpatch) USE_BP=1; shift ;;
 	--no-kernel) DO_KERNEL=0; shift ;;
 	--no-vm) DO_VM=0; shift ;;
 	*) echo "usage: $0 [-k KERNCONF] [-n NAME] [-p PATCH] [-s SCRIPT]" \
@@ -102,7 +106,8 @@ print(KernelImage(sys.argv[2]).build_id_hex)' "$KPB" "$KOBJ/kernel.full")
 log "kernel $KOBJ/kernel.full, build-id $BUILD_ID"
 
 BP=$WORK/bin/buildpatch
-if [ ! -x "$BP" ]; then
+BPARG=
+if [ "$USE_BP" = 1 ] && [ ! -x "$BP" ]; then
 	log "building buildpatch(8) for Linux"
 	mkdir -p "$WORK/shim/sys"
 	cp "$SRC/sys/sys/kpatch.h" "$SRC/sys/sys/elf_common.h" "$WORK/shim/sys/"
@@ -121,10 +126,12 @@ set -eu
 PATH=\$PATH:/usr/local/bin:/usr/bin:/bin
 export PATH
 rm -rf '$WORK/kpb' '$WORK/out'
-exec python3 '$KPB/kpatch-build' build \\
+python3 '$KPB/kpatch-build' build \\
     --make '$MAKEOBJDIRPREFIX/bmake-install/bin/bmake -m $SRC/share/mk' \\
     -s '$SRC' -d '$KOBJ' -n '$NAME' -O '$WORK/out' -w '$WORK/kpb' \\
-    --buildpatch '$BP' '$PATCH'
+    $BPARG '$PATCH'
+python3 '$KPB/kpatch-build' inspect --kernel '$KOBJ/kernel.full' \\
+    '$WORK/out/$NAME.ko'
 EOF
 chmod +x "$INNER"
 log "building live patch $NAME from $(basename "$PATCH")"
@@ -133,7 +140,7 @@ mk KERNCONF="$KERNCONF" buildenv BUILDENV_SHELL="$INNER" \
 	grep -E '^(kpatch-build|  |    )' "$WORK/patch.log" >&2 || true
 	fail "kpatch-build, see $WORK/patch.log"
 }
-grep -E '^(  |    )' "$WORK/patch.log" >&2 || true
+grep -E '^(  |    )|^(module|build-id|set|problem):' "$WORK/patch.log" >&2 || true
 
 log "preparing transfer disk"
 rm -rf "$WORK/xfer" "$WORK/xfer.img"

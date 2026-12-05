@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Patch modules are now written in the kernel's record format by
+  kpatch-build itself (`kpb/module.py`): the C compiler lays out
+  `kpatch_info` and the `.kpatch.*` arrays (layout pinned with
+  `_Static_assert`), `bsd.kmod.mk` links the module, and the new
+  `kpatch-build finalize` step marks static references with
+  `SHN_FREEBSD_KPATCH`. buildpatch(8) and buildpatch.mk are no longer
+  needed; `--buildpatch PATH|auto` keeps the old path. Every built module
+  is read back and checked. The records match those of buildpatch(8)
+  (test), and a module built this way passed the VM cycle on the
+  upstream kernel.
+- `kpatch-build inspect MODULE.ko [--kernel kernel.full]`: show a patch
+  module's records and resolve them like the kernel does.
 - Fix: references to static data from instructions with an immediate
   operand (`movb $1, flag(%rip)`: `section + off - 5`) were mapped with a
   fixed 4-byte bias and could resolve to the neighbouring variable when
