@@ -39,13 +39,19 @@ R_X86_64_NONE = 0
 R_X86_64_64 = 1
 R_X86_64_PC32 = 2
 R_X86_64_PLT32 = 4
+R_X86_64_GOTPCREL = 9
 R_X86_64_32 = 10
 R_X86_64_32S = 11
 R_X86_64_PC64 = 24
+R_X86_64_GOTPCRELX = 41
+R_X86_64_REX_GOTPCRELX = 42
 
 PCREL_TYPES = frozenset((R_X86_64_PC32, R_X86_64_PLT32, R_X86_64_PC64))
 SUPPORTED_RELOCS = frozenset((R_X86_64_64, R_X86_64_PC32, R_X86_64_PLT32,
                               R_X86_64_32, R_X86_64_32S, R_X86_64_PC64))
+# GOT-relative loads that a static linker may rewrite into direct references.
+# The kernel's module linker has no GOT, so extract.py rewrites them itself.
+RELAXABLE_GOT_RELOCS = frozenset((R_X86_64_GOTPCRELX, R_X86_64_REX_GOTPCRELX))
 
 NT_GNU_BUILD_ID = 3
 

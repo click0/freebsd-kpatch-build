@@ -199,6 +199,68 @@ class PipelineTest(unittest.TestCase):
         sh([LD, "-r", "-o", os.path.join(self.tmp, "relink.o"),
             ex.out_path])
 
+    def test_relax_gotpcrel_instructions(self):
+        rex = elf.R_X86_64_REX_GOTPCRELX
+        # movq foo@GOTPCREL(%rip), %rbx -> leaq foo(%rip), %rbx
+        d = bytearray(b"\x48\x8b\x1d\0\0\0\0")
+        self.assertEqual(extract.relax_gotpcrel(d, 3, rex),
+                         (elf.R_X86_64_PC32, 3))
+        self.assertEqual(bytes(d[:3]), b"\x48\x8d\x1d")
+        # call *foo@GOTPCREL(%rip) -> addr32 call foo
+        d = bytearray(b"\xff\x15\0\0\0\0")
+        self.assertEqual(
+            extract.relax_gotpcrel(d, 2, elf.R_X86_64_GOTPCRELX),
+            (elf.R_X86_64_PC32, 2))
+        self.assertEqual(bytes(d[:2]), b"\x67\xe8")
+        # jmp *foo@GOTPCREL(%rip) -> jmp foo; nop (field moves back a byte)
+        d = bytearray(b"\xff\x25\0\0\0\0")
+        self.assertEqual(
+            extract.relax_gotpcrel(d, 2, elf.R_X86_64_GOTPCRELX),
+            (elf.R_X86_64_PC32, 1))
+        self.assertEqual(bytes(d), b"\xe9\0\0\0\0\x90")
+        # anything else is refused: addq foo@GOTPCREL(%rip), %rax;
+        # a 32-bit mov would truncate a kernel address
+        for code, rtype in ((b"\x48\x03\x05\0\0\0\0", rex),
+                            (b"\x8b\x05\0\0\0\0", elf.R_X86_64_GOTPCRELX),
+                            (b"\x48\x8b\x05\0\0\0\0", elf.R_X86_64_GOTPCREL)):
+            with self.assertRaises(extract.ExtractError):
+                extract.relax_gotpcrel(bytearray(code), len(code) - 4, rtype)
+
+    def test_extract_rewrites_got_loads(self):
+        # clang <= 18 loads __stack_chk_guard through the GOT on FreeBSD
+        # targets; the module linker has no GOT.  Inline assembly makes the
+        # test independent of the compiler version.
+        d = os.path.join(self.tmp, "got")
+        os.makedirs(d, exist_ok=True)
+        src = os.path.join(d, "kern_got.c")
+        with open(src, "w") as fh:
+            fh.write("int printf(const char *, ...);\n"
+                     "void *got_user(void) {\n"
+                     "\tvoid *p;\n"
+                     "\t__asm__ volatile(\"movq printf@GOTPCREL(%%rip), %0\"\n"
+                     "\t    : \"=r\"(p));\n"
+                     "\treturn p;\n"
+                     "}\n")
+        obj = os.path.join(d, "kern_got.o")
+        sh([CC, "-c"] + KFLAGS + SPLIT + [src, "-o", obj])
+        pi = diff.ObjInfo(obj)
+        self.assertIn(elf.R_X86_64_REX_GOTPCRELX,
+                      [r.type for r in pi.elf.relas_for(
+                          pi.funcs["got_user"].shndx)])
+        td = diff.TUDiff("kern_got.c", obj, obj)
+        td.new_funcs = ["got_user"]
+        out = os.path.join(d, "kpb_tu0.o")
+        ex = extract.extract(td, pi, self.kimg, 0, out)
+        self.assertEqual(ex.errors, [])
+        self.assertEqual(ex.relaxed, 1)
+        o = elf.ElfFile(out)
+        sec = [s for s in o.sections if s.name == ".text.got_user"][0]
+        relas = o.relas_for(sec.index)
+        self.assertEqual([r.type for r in relas], [elf.R_X86_64_PC32])
+        self.assertEqual(o.symbols[relas[0].sym].name, "printf")
+        self.assertEqual(sec.data[relas[0].offset - 2], 0x8D)   # lea
+        sh([LD, "-r", "-o", os.path.join(d, "relink.o"), out])
+
     # -- metadata + upstream buildpatch -------------------------------------
 
     def test_meta_and_upstream_buildpatch(self):

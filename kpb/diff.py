@@ -92,7 +92,8 @@ class ObjInfo:
 def _target_bias(rela):
     # PC-relative fields on x86-64 are encoded relative to the end of the
     # 4-byte field; assume no trailing immediate (true for call/jmp/lea).
-    if rela.type in (elf.R_X86_64_PC32, elf.R_X86_64_PLT32):
+    if rela.type in (elf.R_X86_64_PC32, elf.R_X86_64_PLT32) or \
+            rela.type in elf.RELAXABLE_GOT_RELOCS:
         return 4
     if rela.type == elf.R_X86_64_PC64:
         return 8
@@ -260,7 +261,8 @@ def diff_objects(orig, patched):
     for name in res.changed + res.new_funcs:
         sec = patched.sec(patched.funcs[name].shndx)
         for r in patched.elf.relas_for(sec.index):
-            if r.type not in elf.SUPPORTED_RELOCS:
+            if r.type not in elf.SUPPORTED_RELOCS and \
+                    r.type not in elf.RELAXABLE_GOT_RELOCS:
                 res.errors.append("'%s': unsupported relocation type %d"
                                   % (name, r.type))
                 break

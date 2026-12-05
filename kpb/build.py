@@ -331,6 +331,9 @@ def print_report(diffs, extractions, fh=sys.stderr):
         for e in d.errors:
             print("    ERROR: %s" % e, file=fh)
     for ex in extractions:
+        if ex.relaxed:
+            print("    note: %d GOT reference(s) rewritten as direct ones" %
+                  ex.relaxed, file=fh)
         for r in ex.relocs:
             print("    static ref %s (%s, sympos %d)" %
                   (r.real_name, r.srcfile, r.sympos), file=fh)
