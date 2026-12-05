@@ -25,7 +25,6 @@ Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 import re
 
 from . import elf
-from .diff import _target_bias
 from .kernel import KernelError
 
 
@@ -253,7 +252,7 @@ class _Extractor:
         if sym.type != elf.STT_SECTION:
             return self.resolve(sym), rela.addend
         tsec = self.obj.sec(sym.shndx)
-        owner = self.obj.symbol_at(tsec.index, rela.addend + _target_bias(rela))
+        _, owner = self.obj.section_target(rela)
         if owner is not None:
             return self.resolve(owner), rela.addend - owner.value
         if tsec.flags & elf.SHF_WRITE and self.obj.owner.get(tsec.index):

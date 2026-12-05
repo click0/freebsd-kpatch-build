@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Fix: references to static data from instructions with an immediate
+  operand (`movb $1, flag(%rip)`: `section + off - 5`) were mapped with a
+  fixed 4-byte bias and could resolve to the neighbouring variable when
+  several statics share a section (`__read_mostly` and similar), so the
+  patch would write the wrong variable. The tool now decodes instruction
+  boundaries (`kpb/x86.py`, checked against llvm-objdump on a whole amd64
+  kernel) and uses the real end of each instruction; if a function cannot
+  be decoded, an ambiguous reference stops the build.
 - First real-kernel run (2026-12-05): build, load, enable, disable and
   unload of `tests/realkernel/hostname.patch` on a `gsoc-livepatch` kernel
   in QEMU. It also found that the branch tip panics at boot (B10 in

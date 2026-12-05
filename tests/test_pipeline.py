@@ -29,7 +29,7 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 
-from kpb import build, diff, elf, extract, meta  # noqa: E402
+from kpb import build, diff, elf, extract, meta, x86  # noqa: E402
 from kpb.kernel import KernelImage  # noqa: E402
 
 FIX = os.path.join(HERE, "fixtures")
@@ -260,6 +260,115 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(o.symbols[relas[0].sym].name, "printf")
         self.assertEqual(sec.data[relas[0].offset - 2], 0x8D)   # lea
         sh([LD, "-r", "-o", os.path.join(d, "relink.o"), out])
+
+    # -- instruction ends of PC-relative references ------------------------
+
+    def test_x86_lengths(self):
+        cases = [
+            ("c6 05 00 00 00 00 01", 7),              # movb $1, x(%rip)
+            ("66 c7 05 00 00 00 00 02 00", 9),        # movw $2, x(%rip)
+            ("c7 05 00 00 00 00 03 00 00 00", 10),    # movl $3, x(%rip)
+            ("48 c7 05 00 00 00 00 03 00 00 00", 11),  # movq $3, x(%rip)
+            ("80 3d 00 00 00 00 03", 7),              # cmpb $3, x(%rip)
+            ("f7 05 00 00 00 00 00 01 00 00", 10),    # testl $256, x(%rip)
+            ("f6 05 00 00 00 00 01", 7),              # testb $1, x(%rip)
+            ("f7 1d 00 00 00 00", 6),                 # negl x(%rip)
+            ("48 b8 11 22 33 44 55 66 77 88", 10),    # movabs $imm64, %rax
+            ("66 b8 34 12", 4),                       # movw $0x1234, %ax
+            ("0f 84 00 00 00 00", 6),                 # je rel32
+            ("f3 0f 1e fa", 4),                       # endbr64
+            ("f0 48 0f b1 0d 00 00 00 00", 9),        # lock cmpxchg
+            ("0f 01 f8", 3),                          # swapgs
+            ("0f a2", 2),                             # cpuid
+            ("c4 e2 79 18 05 00 00 00 00", 9),        # vbroadcastss
+            ("c4 e3 79 0f c1 04", 6),                 # vpalignr $4
+            ("62 f1 7c 48 28 05 00 00 00 00", 10),    # vmovaps (EVEX)
+            ("c8 10 00 01", 4),                       # enter $16, $1
+            ("a1 00 00 00 00 00 00 00 80", 9),        # movabs moffs, %eax
+        ]
+        for hexcode, n in cases:
+            code = bytes.fromhex(hexcode.replace(" ", ""))
+            self.assertEqual(x86.insn_length(code, 0), n, hexcode)
+        with self.assertRaises(x86.DecodeError):
+            x86.insn_length(b"\x06", 0)               # push %es: invalid
+
+    @unittest.skipUnless(have("llvm-objdump"), "needs llvm-objdump")
+    def test_x86_decoder_matches_objdump(self):
+        import re
+        obj = os.path.join(self.tmp, "k_kern_demo.o")
+        out = sh(["llvm-objdump", "-d", "--no-show-raw-insn", obj])
+        o = elf.ElfFile(obj)
+        text = [s for s in o.sections if s.flags & elf.SHF_EXECINSTR]
+        want, got = set(), set()
+        for line in out.splitlines():
+            m = re.match(r"^\s*([0-9a-f]+):\s", line)
+            if m:
+                want.add(int(m.group(1), 16))
+        for sec in text:
+            for ins in x86.decode(sec.data):
+                got.add(ins.start)
+        self.assertEqual(got, want)
+
+    def test_reference_with_trailing_immediate(self):
+        # Statics that share one section (like __read_mostly variables):
+        # 'movb $1, imm_flag(%rip)' is encoded as section+4-5, which a
+        # fixed 4-byte bias would map to imm_count, the variable before it.
+        d = os.path.join(self.tmp, "imm")
+        os.makedirs(d, exist_ok=True)
+        decl = ("#define RM __attribute__((section(\".data.read_mostly\")))\n"
+                "static int imm_count RM = 1;\n"
+                "static char imm_flag RM;\n"
+                "static short imm_word RM;\n"
+                "static int imm_mode RM;\n"
+                "int imm_get(void) { return imm_flag + imm_word + imm_mode; }"
+                "\nvoid imm_reset(int v) { imm_flag = v; imm_word = v; "
+                "imm_mode = v; }\n")
+        body = {"orig": "int imm_set(int x) { imm_count += x; "
+                        "return imm_count; }\n",
+                "patched": "int imm_set(int x) { imm_flag = 1; "
+                           "imm_word = 2; imm_mode = 3; imm_count += x; "
+                           "return imm_count; }\n"}
+        objs = {}
+        for v in ("orig", "patched"):
+            os.makedirs(os.path.join(d, v), exist_ok=True)
+            src = os.path.join(d, v, "kern_imm.c")
+            with open(src, "w") as fh:
+                fh.write(decl + body[v])
+            objs[v] = os.path.join(d, v, "kern_imm.o")
+            sh([CC, "-c"] + KFLAGS + SPLIT + [src, "-o", objs[v]])
+        kobj = os.path.join(d, "k_kern_imm.o")
+        sh([CC, "-c"] + KFLAGS + [os.path.join(d, "orig", "kern_imm.c"),
+                                  "-o", kobj])
+        kernel = os.path.join(d, "kernel.full")
+        sh([LD, "-o", kernel, "--build-id=sha1", "-e", "imm_set",
+            "-Ttext=0xffffffff80300000", "-z", "norelro", kobj])
+        oi, pi = diff.ObjInfo(objs["orig"]), diff.ObjInfo(objs["patched"])
+        td = diff.diff_objects(oi, pi)
+        self.assertEqual(td.changed, ["imm_set"])
+        self.assertEqual(td.errors, [])
+        ex = extract.extract(td, pi, KernelImage(kernel), 0,
+                             os.path.join(d, "kpb_tu0.o"))
+        self.assertEqual(ex.errors, [])
+        by_local = {r.local_name: r.real_name for r in ex.relocs}
+        o = elf.ElfFile(ex.out_path)
+        sec = [s for s in o.sections if s.name == ".text.__kpb_new_0_imm_set"
+               or s.name == ".text.imm_set"][0]
+        addends = {}
+        for r in o.relas_for(sec.index):
+            name = by_local.get(o.symbols[r.sym].name)
+            if name:
+                addends.setdefault(name, set()).add(r.addend)
+        self.assertEqual(addends["imm_flag"], {-5})
+        self.assertEqual(addends["imm_word"], {-6})
+        self.assertEqual(addends["imm_mode"], {-8})
+        self.assertEqual(addends["imm_count"], {-4})
+        # Without the decoded instruction ends the reference is ambiguous
+        # and must be refused, not guessed.
+        r = [r for r in pi.elf.relas_for(pi.funcs["imm_set"].shndx)
+             if r.addend == -5][0]
+        r.bias = None
+        with self.assertRaises(diff.DiffError):
+            pi.section_target(r)
 
     # -- metadata + upstream buildpatch -------------------------------------
 

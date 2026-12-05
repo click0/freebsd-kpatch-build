@@ -46,7 +46,9 @@ R_X86_64_PC64 = 24
 R_X86_64_GOTPCRELX = 41
 R_X86_64_REX_GOTPCRELX = 42
 
-PCREL_TYPES = frozenset((R_X86_64_PC32, R_X86_64_PLT32, R_X86_64_PC64))
+PC_RELATIVE_RELOCS = frozenset((R_X86_64_PC32, R_X86_64_PLT32,
+                                R_X86_64_PC64, R_X86_64_GOTPCREL,
+                                R_X86_64_GOTPCRELX, R_X86_64_REX_GOTPCRELX))
 SUPPORTED_RELOCS = frozenset((R_X86_64_64, R_X86_64_PC32, R_X86_64_PLT32,
                               R_X86_64_32, R_X86_64_32S, R_X86_64_PC64))
 # GOT-relative loads that a static linker may rewrite into direct references.
@@ -121,13 +123,17 @@ class Symbol:
 
 
 class Rela:
-    __slots__ = ("offset", "sym", "type", "addend")
+    __slots__ = ("offset", "sym", "type", "addend", "bias")
 
     def __init__(self, offset, info, addend):
         self.offset = offset
         self.sym = info >> 32
         self.type = info & 0xFFFFFFFF
         self.addend = addend
+        # Distance from the relocated field to the point a PC-relative
+        # value is relative to (the end of the instruction); set by
+        # diff.ObjInfo, None while unknown.
+        self.bias = None
 
     def __repr__(self):
         return "<Rela off=%#x sym=%d type=%d addend=%d>" % (

@@ -15,7 +15,7 @@ Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 
 import hashlib
 
-from . import elf
+from . import elf, x86
 
 # Sections that never matter for code comparison.
 IGNORED_PREFIXES = (".debug", ".comment", ".note", ".llvm_addrsig",
@@ -25,6 +25,10 @@ IGNORED_PREFIXES = (".debug", ".comment", ".note", ".llvm_addrsig",
 
 # FreeBSD linker sets: SYSINIT, SYSCTL, MODULE metadata, DPCPU, VNET, ...
 LINKER_SET_PREFIX = "set_"
+
+# Possible distances from a 4-byte PC-relative field to the end of its
+# instruction: no immediate, imm8, imm16, imm32.
+POSSIBLE_BIASES = (4, 5, 6, 8)
 
 
 class DiffError(Exception):
@@ -66,6 +70,67 @@ class ObjInfo:
                                              self.elf.sections[sym.shndx].name,
                                              ", ".join(p.name for p in peers
                                                        if p is not sym)))
+        self.decode_errors = {}  # section index -> why biases are unknown
+        self._set_biases()
+
+    def _set_biases(self):
+        """Set Rela.bias from the instruction that holds each field."""
+        for sec in self.elf.sections:
+            relas = self.elf.relas_for(sec.index)
+            if not relas:
+                continue
+            if not sec.flags & elf.SHF_EXECINSTR:
+                # Data: a PC-relative value is relative to the field itself.
+                for r in relas:
+                    r.bias = 0
+                continue
+            try:
+                insns = x86.decode(sec.data)
+            except x86.DecodeError as e:
+                self.decode_errors[sec.index] = str(e)
+                insns = None
+            for r in relas:
+                if r.type not in elf.PC_RELATIVE_RELOCS:
+                    r.bias = 0
+                    continue
+                if insns is None:
+                    continue
+                ins = x86.containing(insns, r.offset)
+                width = 8 if r.type == elf.R_X86_64_PC64 else 4
+                if ins is None or r.offset == ins.start or \
+                        r.offset + width > ins.end:
+                    self.decode_errors[sec.index] = (
+                        "relocation at %#x does not fall inside an "
+                        "instruction" % r.offset)
+                    continue
+                r.bias = ins.end - r.offset
+
+    def section_target(self, rela):
+        """(offset, owner) that a section-relative relocation points to.
+
+        owner is the named function or object covering the offset, or None.
+        When the instruction could not be decoded, every possible
+        instruction end must lead to the same owner; otherwise DiffError.
+        """
+        sym = self.elf.symbols[rela.sym]
+        tsec = self.sec(sym.shndx)
+        if rela.bias is not None:
+            off = rela.addend + rela.bias
+            return off, self.symbol_at(tsec.index, off)
+        owners = [self.symbol_at(tsec.index, rela.addend + b)
+                  for b in POSSIBLE_BIASES]
+        if any(o is not owners[0] for o in owners):
+            src = [s for s, rl in self.elf.relas.items() if rela in rl]
+            where = self.sec(src[0]).name if src else "?"
+            raise DiffError(
+                "%s: cannot tell which object the reference at %s+%#x "
+                "points to (%s); candidates: %s" % (
+                    self.path, where, rela.offset,
+                    self.decode_errors.get(src[0] if src else -1,
+                                           "instruction not decoded"),
+                    ", ".join(sorted(set(o.name if o else "-"
+                                         for o in owners)))))
+        return rela.addend + POSSIBLE_BIASES[0], owners[0]
 
     def sec(self, idx):
         return self.elf.sections[idx]
@@ -89,23 +154,12 @@ class ObjInfo:
                 if start <= r.offset < end]
 
 
-def _target_bias(rela):
-    # PC-relative fields on x86-64 are encoded relative to the end of the
-    # 4-byte field; assume no trailing immediate (true for call/jmp/lea).
-    if rela.type in (elf.R_X86_64_PC32, elf.R_X86_64_PLT32) or \
-            rela.type in elf.RELAXABLE_GOT_RELOCS:
-        return 4
-    if rela.type == elf.R_X86_64_PC64:
-        return 8
-    return 0
-
-
 def describe_target(obj, rela, seen=None):
     """Normalized, comparable description of a relocation target."""
     sym = obj.elf.symbols[rela.sym]
     if sym.type == elf.STT_SECTION:
         tsec = obj.sec(sym.shndx)
-        off = rela.addend + _target_bias(rela)
+        off, owner = obj.section_target(rela)
         if tsec.flags & elf.SHF_MERGE and tsec.flags & elf.SHF_STRINGS:
             s = elf.cstring_at(tsec.data, off)
             if s is not None:
@@ -114,7 +168,6 @@ def describe_target(obj, rela, seen=None):
             start = off - off % tsec.entsize
             return ("const", bytes(tsec.data[start:start + tsec.entsize]),
                     off - start)
-        owner = obj.symbol_at(tsec.index, off)
         if owner is not None:
             return ("sym", owner.name, rela.addend - owner.value)
         return ("sec", tsec.name, rela.addend,
