@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- `CLAUDE.md` with project rules for AI agents (credits, conventions,
+  upstream rules, next steps).
+- Credits link the FreeBSD GSoC 2026 project page and Phabricator D59491.
+- Phone number removed from file headers (public repository).
+
 ## 0.1.0 — 2026-12-04
 
 First public version.

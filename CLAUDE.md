@@ -1,0 +1,134 @@
+# CLAUDE.md
+
+Guidance for Claude Code (and other AI agents) working in this repository.
+
+## Project
+
+`kpatch-build` builds live-patch modules (`.ko`) for the FreeBSD kernel from
+ordinary source diffs: the FreeBSD counterpart of Linux `kpatch-build` /
+`klp-build`.
+
+- **Idea and the kernel live-patching subsystem: Federico Angelilli**
+  (FreeBSD GSoC 2026, https://wiki.freebsd.org/SummerOfCode2026Projects,
+  Phabricator https://reviews.freebsd.org/D59491, code in
+  https://github.com/fedang/freebsd-src branch `gsoc-livepatch`).
+  Keep this credit in README.md, README.uk.md, docs and file headers.
+- This repository is an independent companion tool by Vladyslav V. Prodan
+  (github.com/click0). It is not affiliated with FreeBSD, dynup/kpatch or
+  the author of the kernel work.
+- Status: experimental, amd64 only, verified on a synthetic kernel and
+  against the real upstream `buildpatch(8)`; **not yet run on a real
+  FreeBSD kernel**.
+
+## Talking to the owner
+
+The owner writes in Ukrainian (sometimes Russian). Answer in Ukrainian.
+Code, comments, commit messages and English docs stay in English;
+README.uk.md is the Ukrainian README.
+
+## Layout
+
+```
+kpatch-build          launcher script (python3)
+kpb/elf.py            ELF64 reader/writer, stdlib only
+kpb/kernel.py         kernel.full: build-id, compiler, sympos (kernel rules)
+kpb/diff.py           per-function object comparison, normalized relocations
+kpb/extract.py        builds the patch object, PATCH_RELOC for statics
+kpb/meta.py           kpb_meta.c + Makefile for buildpatch.mk
+kpb/build.py          FreeBSD pipeline: patch, make -n, compile x2, revert
+kpb/cli.py            subcommands: build, diff, extract, kernel-info
+tests/                unittest suite, fixtures, stubs, fetch_upstream.sh
+tools/check-upstream.sh  compares docs/upstream.lock with upstream
+docs/ANALYSIS.md      review of D59491 / gsoc-livepatch (findings A1-D2)
+docs/UPSTREAM.md      tracked upstream state and log
+```
+
+## Commands
+
+```sh
+python3 -m unittest discover -s tests -v   # needs clang, ld.lld; libelf-dev
+                                           # + network for the compat test
+KPB_KEEP=1 python3 -m unittest ...         # keep /tmp/kpb-test.* for debugging
+./kpatch-build --help
+sh tools/check-upstream.sh                 # 0 = no change, 10 = changed
+```
+
+CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
+`upstream-watch.yml` checks upstream weekly and opens an issue.
+
+## Conventions
+
+- Python 3.6+, **standard library only** (it must run on a stock FreeBSD
+  host with nothing but python3). Keep syntax compatible with 3.6; no
+  third-party packages.
+- Every source file starts with a header:
+
+  ```
+  """<file> — <short description> (kpatch-build)
+
+  <optional longer description>
+
+  Author: Vladyslav V. Prodan
+  Contact: github.com/click0
+  Version: x.y.z
+  Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+  """
+  ```
+
+  Shell and C files carry the same fields as comments. **Do not add a phone
+  number**: the repository is public.
+- Version lives in `kpb/__init__.py`; bump it together with the headers,
+  README "Author and license" sections and CHANGELOG.md.
+- License: BSD 3-Clause (LICENSE).
+- Keep README.md and README.uk.md in sync.
+
+## Upstream code: rules
+
+- **Do not copy or vendor code from fedang/freebsd-src.** Its new files have
+  no license headers (finding C6). Talk to the interface; the tests fetch
+  upstream files at a pinned commit (`tests/fetch_upstream.sh`, `REF`).
+- When the interface changes (`buildpatch.h`, `sys/kpatch.h`,
+  `SHN_FREEBSD_KPATCH`, `kpatch_resolve()` counting rules), update
+  `kpb/meta.py` / `kpb/kernel.py`, bump the pin in `tests/fetch_upstream.sh`
+  and `docs/upstream.lock`, and add a log entry in `docs/UPSTREAM.md`.
+- Never post to Phabricator, mailing lists or the author's repository on the
+  owner's behalf. Draft text for the owner instead.
+- A weekly scheduled task updates docs/ANALYSIS.md and docs/UPSTREAM.md and
+  opens PRs (branch `upstream-sync-<date>`) for code changes. Check open PRs
+  before starting similar work.
+
+## Key technical facts
+
+- Symbol positions (`sympos`) must follow the kernel's rule: count every
+  symbol with the same name and `st_value != 0`, any type, in symbol table
+  order. Upstream `buildpatch` counts only `STT_FUNC` (C1); we always pass
+  `PATCH_USING_SYMPOS`.
+- The kernel side accepts only functions larger than 5 bytes whose first
+  byte is `push %rbp` (0x55). clang shrink-wrapping breaks this; kernels to
+  be patched should use
+  `makeoptions CONF_CFLAGS="-mllvm -enable-shrink-wrap=false"`.
+- Patches must be compiled with the same compiler as the kernel (checked
+  against `.comment`); run `build` inside `make buildenv` of the same tree.
+- Only the `kernel` object is a valid target; modules are not supported by
+  the kernel side yet.
+- STT_FILE scoping applies to local symbols only; globals ignore the file.
+
+## Next step (see TODO.md)
+
+Run the tool on a real FreeBSD amd64 kernel, ideally in a bhyve VM:
+
+1. Check out FreeBSD src at the base of `gsoc-livepatch`, apply the branch,
+   build and install a kernel with the shrink-wrap option above, keep the
+   kernel build directory.
+2. Build `tools/tools/buildpatch`.
+3. Write a small, safe patch (e.g. change a sysctl handler's output),
+   build it with `kpatch-build build`, then `kldload`,
+   `sysctl kern.patch.<name>.enable=1`, verify, disable, `kldunload`.
+4. Record results (what worked, panics, dmesg) in TODO.md and
+   docs/UPSTREAM.md. Use a VM: the kernel side is WIP and can panic
+   (see docs/ANALYSIS.md, A1-A3, B1-B2).
+
+## Commits
+
+Small, focused commits with English messages. Run the test suite before
+pushing. Default branch: `main`.
