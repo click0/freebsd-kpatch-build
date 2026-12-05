@@ -88,6 +88,9 @@ def main(argv=None):
     b.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 1)
     b.add_argument("--buildpatch", help="path to buildpatch(8)")
     b.add_argument("--make-target", help="kernel target for 'make -n'")
+    b.add_argument("--make", default="make",
+                   help="make(1) command to run; on non-FreeBSD hosts use "
+                        "e.g. \"bmake -m /usr/src/share/mk\" (default: make)")
     b.add_argument("--skip-compiler-check", action="store_true")
     b.add_argument("--no-module", action="store_true",
                    help="stop after generating the module sources")

@@ -346,7 +346,7 @@ class PipelineTest(unittest.TestCase):
         args = argparse.Namespace(
             srcdir=os.path.join(t, "src"), objdir=objdir,
             workdir=os.path.join(t, "work"), patches=[patch], strip=1,
-            jobs=2, name="fix_demo", make_target=None,
+            jobs=2, name="fix_demo", make_target=None, make="make",
             skip_compiler_check=False, check_running=False, no_module=True,
             hooks=None, buildpatch=None, output_dir=t,
             pre_patch=None, post_patch=None, pre_unpatch=None,

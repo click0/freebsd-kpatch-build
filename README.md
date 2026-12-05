@@ -129,6 +129,7 @@ kldunload fix_foo
 | `--check-running` | require the running kernel to have the same build-id |
 | `--skip-compiler-check` | do not compare compiler versions (not recommended) |
 | `--no-module` | stop after writing the module sources (debugging) |
+| `--make CMD` | make(1) to run; on Linux e.g. `"bmake -m /usr/src/share/mk"` |
 
 Lower-level subcommands, useful for debugging and on non-FreeBSD hosts:
 
@@ -178,6 +179,10 @@ The suite:
 
 CI runs the same suite on every push, and a weekly job reports new upstream
 activity (`tools/check-upstream.sh`).
+
+Test on a real kernel without a FreeBSD machine (Ubuntu cloud session,
+cross-build + QEMU): [docs/CLOUD-TEST.md](docs/CLOUD-TEST.md), setup script
+`tools/cloud-setup.sh`.
 
 ## Author and license
 

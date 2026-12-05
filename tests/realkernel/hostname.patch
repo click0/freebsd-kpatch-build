@@ -1,0 +1,18 @@
+--- a/sys/kern/kern_mib.c
++++ b/sys/kern/kern_mib.c
+@@ -370,6 +370,15 @@
+ 	bcopy((char *)pr + pr_offset, tmpname, len);
+ 	mtx_unlock(&pr->pr_mtx);
+ 
++	/* kpatch-build smoke test: make the live patch visible on read. */
++	if (req->newptr == NULL &&
++	    pr_offset == offsetof(struct prison, pr_hostname)) {
++		char tagged[MAXHOSTNAMELEN];
++
++		snprintf(tagged, sizeof(tagged), "kpatched-%s", tmpname);
++		strlcpy(tmpname, tagged, sizeof(tmpname));
++	}
++
+ 	error = sysctl_handle_string(oidp, tmpname, len, req);
+ 	if (error != 0 || req->newptr == NULL)
+ 		return (error);

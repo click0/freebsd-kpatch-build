@@ -38,6 +38,9 @@ kpb/meta.py           kpb_meta.c + Makefile for buildpatch.mk
 kpb/build.py          FreeBSD pipeline: patch, make -n, compile x2, revert
 kpb/cli.py            subcommands: build, diff, extract, kernel-info
 tests/                unittest suite, fixtures, stubs, fetch_upstream.sh
+tests/realkernel/     KPATCH kernel config + smoke-test patch for real kernels
+tools/cloud-setup.sh  setup script for cloud sessions (Ubuntu 24.04)
+docs/CLOUD-TEST.md    real-kernel test plan: cross-build + QEMU
 tools/check-upstream.sh  compares docs/upstream.lock with upstream
 docs/ANALYSIS.md      review of D59491 / gsoc-livepatch (findings A1-D2)
 docs/UPSTREAM.md      tracked upstream state and log
@@ -115,7 +118,10 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
 
 ## Next step (see TODO.md)
 
-Run the tool on a real FreeBSD amd64 kernel, ideally in a bhyve VM:
+Run the tool on a real FreeBSD amd64 kernel. In a cloud session (Ubuntu VM,
+no FreeBSD host) follow **docs/CLOUD-TEST.md** step by step: cross-build the
+kernel with `tools/build/make.py`, boot it in QEMU, test the patch in
+`tests/realkernel/`. On a FreeBSD host the short version is:
 
 1. Check out FreeBSD src at the base of `gsoc-livepatch`, apply the branch,
    build and install a kernel with the shrink-wrap option above, keep the

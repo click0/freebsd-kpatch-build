@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `docs/CLOUD-TEST.md`: step-by-step real-kernel test for a cloud session
+  (cross-build with `make.py`, QEMU, BASIC-CI image); `tools/cloud-setup.sh`;
+  `tests/realkernel/` with the `KPATCH` kernel config and a smoke-test patch.
+- `build --make CMD`: run bmake with FreeBSD's `share/mk` on non-FreeBSD
+  hosts.
 - `CLAUDE.md` with project rules for AI agents (credits, conventions,
   upstream rules, next steps).
 - Credits link the FreeBSD GSoC 2026 project page and Phabricator D59491.

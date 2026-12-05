@@ -98,6 +98,10 @@ python3 -m unittest discover -s tests -v
 Потрібні `clang` і `ld.lld`. Для тесту сумісності зі справжнім `buildpatch`
 потрібні мережа та заголовки libelf.
 
+Перевірка на справжньому ядрі без FreeBSD-машини (хмарна сесія Ubuntu,
+крос-збирання + QEMU): [docs/CLOUD-TEST.md](docs/CLOUD-TEST.md), скрипт
+підготовки `tools/cloud-setup.sh`.
+
 ## Автор і ліцензія
 
 * Автор: Vladyslav V. Prodan

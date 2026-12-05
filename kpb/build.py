@@ -192,8 +192,14 @@ def parse_make_n(output, objdir):
     return result
 
 
-def discover(objdir, target, env):
-    out = run(["make", "-n", target], cwd=objdir, env=env, capture=True)
+def make_argv(args):
+    """The make(1) command; bmake with FreeBSD's share/mk on other hosts."""
+    return shlex.split(getattr(args, "make", None) or "make")
+
+
+def discover(objdir, target, env, make=("make",)):
+    out = run(list(make) + ["-n", target], cwd=objdir, env=env,
+              capture=True)
     return parse_make_n(out, objdir)
 
 
@@ -274,7 +280,7 @@ def find_buildpatch(args, workdir, env):
     os.makedirs(bpobj, exist_ok=True)
     benv = dict(env, MAKEOBJDIR=bpobj)
     log("building buildpatch from %s" % tooldir)
-    run(["make", "-C", tooldir, "all"], env=benv, capture=True)
+    run(make_argv(args) + ["-C", tooldir, "all"], env=benv, capture=True)
     path = os.path.join(bpobj, "buildpatch")
     if not os.path.exists(path):
         raise BuildError("buildpatch build did not produce %s" % path)
@@ -369,7 +375,7 @@ def build(args):
     sp.check()
     try:
         sp.apply()
-        cmds = discover(objdir, target, env)
+        cmds = discover(objdir, target, env, make_argv(args))
         cmds = {k: v for k, v in cmds.items()
                 if os.path.basename(v.src) not in ALWAYS_REBUILT}
         asm = [c.src for c in cmds.values() if not c.src.endswith(".c")]
@@ -432,8 +438,8 @@ def build(args):
                                       srcdir, objdir, kpath, bp, extra))
     log("building module")
     menv = dict(env, MAKEOBJDIR=kmoddir)
-    run(["make", "-m", os.path.join(srcdir, "share", "mk"), "-C", kmoddir],
-        env=menv, capture=True)
+    run(make_argv(args) + ["-m", os.path.join(srcdir, "share", "mk"),
+                           "-C", kmoddir], env=menv, capture=True)
     ko = os.path.join(kmoddir, args.name + ".ko")
     if not os.path.exists(ko):
         raise BuildError("module build did not produce %s" % ko)

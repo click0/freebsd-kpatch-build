@@ -1,0 +1,18 @@
+#
+# KPATCH — kernel configuration for live-patching tests (kpatch-build)
+#
+# GENERIC without debugging options, so lock macros do not embed __LINE__
+# (a patch that shifts lines would otherwise touch many functions), and
+# without clang shrink-wrapping, so every function starts with
+# 'push %rbp' as the kernel side requires (docs/ANALYSIS.md, B3).
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.1.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+#
+
+include		GENERIC-NODEBUG
+ident		KPATCH
+
+makeoptions	CONF_CFLAGS="-mllvm -enable-shrink-wrap=false"
