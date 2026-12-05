@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- First real-kernel run (2026-12-05): build, load, enable, disable and
+  unload of `tests/realkernel/hostname.patch` on a `gsoc-livepatch` kernel
+  in QEMU. It also found that the branch tip panics at boot (B10 in
+  `docs/ANALYSIS.md`).
+- `tools/vmtest/run-cycle.sh`: one command for the edit-build-test loop
+  (incremental kernel build, live patch in `make buildenv`, transfer disk,
+  VM run with `tests/realkernel/hostname.vm`).
+- GOT-relative references (`R_X86_64_GOTPCRELX`, `R_X86_64_REX_GOTPCRELX`)
+  in patched code are rewritten as direct ones, as a static linker does
+  (`mov` → `lea`, `call`/`jmp` through the GOT → direct). clang up to 18
+  loads `__stack_chk_guard` through the GOT on FreeBSD targets, and the
+  kernel's module linker has no GOT: without this, any patched function
+  with a stack protector failed to build. Found on the first real-kernel
+  build.
 - `tests/realkernel/KPATCH-MINI`: small kernel config (MINIMAL-NODEBUG
   without modules) for fast build and boot cycles under QEMU without KVM.
 - `tools/vmtest/vm.py`: drives a FreeBSD BASIC-CI VM over the serial

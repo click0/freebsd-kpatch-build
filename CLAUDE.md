@@ -17,8 +17,8 @@ ordinary source diffs: the FreeBSD counterpart of Linux `kpatch-build` /
   (github.com/click0). It is not affiliated with FreeBSD, dynup/kpatch or
   the author of the kernel work.
 - Status: experimental, amd64 only, verified on a synthetic kernel and
-  against the real upstream `buildpatch(8)`; **not yet run on a real
-  FreeBSD kernel**.
+  against the real upstream `buildpatch(8)`; first real-kernel run in
+  QEMU passed on 2026-12-05 (one small patch; see docs/UPSTREAM.md).
 
 ## Talking to the owner
 
@@ -38,8 +38,9 @@ kpb/meta.py           kpb_meta.c + Makefile for buildpatch.mk
 kpb/build.py          FreeBSD pipeline: patch, make -n, compile x2, revert
 kpb/cli.py            subcommands: build, diff, extract, kernel-info
 tests/                unittest suite, fixtures, stubs, fetch_upstream.sh
-tests/realkernel/     KPATCH, KPATCH-MINI kernel configs + smoke-test patch
+tests/realkernel/     KPATCH, KPATCH-MINI configs, hostname.patch + .vm script
 tools/vmtest/vm.py    drives a FreeBSD VM in QEMU over the serial console
+tools/vmtest/run-cycle.sh  kernel + live patch + VM test in one command
 tools/cloud-setup.sh  setup script for cloud sessions (Ubuntu 24.04)
 docs/CLOUD-TEST.md    real-kernel test plan: cross-build + QEMU
 tools/check-upstream.sh  compares docs/upstream.lock with upstream
@@ -119,10 +120,11 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
 
 ## Next step (see TODO.md)
 
-Run the tool on a real FreeBSD amd64 kernel. In a cloud session (Ubuntu VM,
-no FreeBSD host) follow **docs/CLOUD-TEST.md** step by step: cross-build the
-kernel with `tools/build/make.py`, boot it in QEMU, test the patch in
-`tests/realkernel/`. On a FreeBSD host the short version is:
+The first real-kernel run passed on 2026-12-05 (docs/UPSTREAM.md), after
+a local fix for the boot panic B10. In a cloud session, set up once with
+**docs/CLOUD-TEST.md** (steps 1-2 and 6), then iterate with
+`tools/vmtest/run-cycle.sh` (kernel, patch and VM test in one command).
+Open items are in TODO.md. On a FreeBSD host the short version is:
 
 1. Check out FreeBSD src at the base of `gsoc-livepatch`, apply the branch,
    build and install a kernel with the shrink-wrap option above, keep the

@@ -23,8 +23,11 @@ the FreeBSD counterpart of Linux
 read [docs/ANALYSIS.md](docs/ANALYSIS.md) before loading any patch on a
 machine you care about. The tool is tested against a synthetic kernel image
 and against the real `buildpatch(8)` from the author's branch (see
-[Testing](#testing)); it has not been run on a real FreeBSD kernel yet.
-amd64 only, because the kernel side is amd64 only.
+[Testing](#testing)). On 2026-12-05 one small patch went through the whole
+cycle on a real kernel from the author's branch in QEMU: build, load,
+enable, disable, unload ([docs/UPSTREAM.md](docs/UPSTREAM.md)); the branch
+tip needed a local fix to boot (B10 in docs/ANALYSIS.md). amd64 only,
+because the kernel side is amd64 only.
 
 ## What it does
 
@@ -182,7 +185,9 @@ activity (`tools/check-upstream.sh`).
 
 Test on a real kernel without a FreeBSD machine (Ubuntu cloud session,
 cross-build + QEMU): [docs/CLOUD-TEST.md](docs/CLOUD-TEST.md), setup script
-`tools/cloud-setup.sh`.
+`tools/cloud-setup.sh`. After the first setup, `tools/vmtest/run-cycle.sh`
+rebuilds the kernel and the patch and runs the checks in a VM in about
+4 minutes.
 
 ## Author and license
 

@@ -5,9 +5,20 @@ on the kernel side and are tracked, not implemented, here.
 
 ## Next
 
-- [ ] Run on a real FreeBSD amd64 kernel (bhyve VM) built from the
-      `gsoc-livepatch` branch: build, load, enable, disable, unload; record
-      the result in this file.
+- [x] Run on a real FreeBSD amd64 kernel built from the `gsoc-livepatch`
+      branch: build, load, enable, disable, unload (2026-12-05, QEMU,
+      `KPATCH-MINI`; needed a local fix for the boot panic B10; see
+      docs/UPSTREAM.md). `tools/vmtest/run-cycle.sh` repeats it.
+- [ ] Same cycle with the `KPATCH` (GENERIC-NODEBUG) config and with
+      `kpatch-backup` (the code of D59491, `jmp` instead of `int3`).
+- [ ] Stress run: read `kern.hostname` in a loop while enabling and
+      disabling (B2, B5), and 64+ enable/disable cycles (B5).
+- [ ] Relocations into static data from instructions with an immediate
+      operand (`movb $1, flag(%rip)`: addend -5, not -4) make `extract`
+      refuse the patch ("relocation into the middle of writable section");
+      find the target from the field's end, as kpatch/objtool do.
+- [ ] Draft a note for the author about B10 (boot panic) for the owner to
+      send.
 - [ ] Measure how many kernel functions fail the `push %rbp` rule with and
       without `-enable-shrink-wrap=false` (`kpatch-build kernel-info` over
       all `STT_FUNC` symbols).

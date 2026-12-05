@@ -32,3 +32,44 @@ Full review in [ANALYSIS.md](ANALYSIS.md). Compatibility: `kpatch-build`
 0.1.0 generates metadata for the `buildpatch.h` interface of
 `gsoc-livepatch@4754573dd974` and has been checked against the
 `buildpatch(8)` from that commit.
+
+### 2026-12-05: first real-kernel run
+
+Upstream unchanged since the review (`tools/check-upstream.sh`: no change).
+First end-to-end test of `kpatch-build` with the author's kernel side, in
+a Claude Code cloud session (Ubuntu 24.04, 4 CPUs, no KVM), following
+[CLOUD-TEST.md](CLOUD-TEST.md):
+
+| Item | Value |
+|---|---|
+| Source | `fedang/freebsd-src` `gsoc-livepatch@4754573dd974` |
+| Kernel config | `tests/realkernel/KPATCH-MINI` (MINIMAL-NODEBUG, no modules, no shrink-wrapping) |
+| Compiler | Ubuntu clang 18.1.3, ld.lld 18.1.3 (cross-build with `make.py`) |
+| VM | QEMU 8.2.2, TCG, `-cpu qemu64 -smp 2`, FreeBSD 15.2-STABLE BASIC-CI image of 2026-11-26 (`1c7d92d51f26`) |
+| Patch | `tests/realkernel/hostname.patch` (`sysctl_hostname()` in `kern_mib.c`) |
+
+Results:
+
+1. **The branch tip panics at boot** (new finding B10 in ANALYSIS.md):
+   `kthread_add()` is called from a SYSINIT at `SI_SUB_KLD`, before
+   `proc0` exists. For the rest of the test the call was moved, in the
+   local checkout only, into a separate SYSINIT at `SI_SUB_KTHREAD_INIT`
+   (not committed anywhere).
+2. `kpatch-build build` inside `make buildenv` (path A) found the one
+   affected object, exactly one changed function (`sysctl_hostname`) and
+   built `hostname_tag.ko` with `bsd.kmod.mk`, `buildpatch.mk` and the
+   upstream `buildpatch(8)`. It first stopped at GOT relocations in the
+   patched code (clang 18 and `__stack_chk_guard`), now rewritten by the
+   tool; see the toolchain note in ANALYSIS.md §5a.
+3. In the VM: `kldload` OK, `kern.patch.hostname_tag.*` present;
+   `enable=1` → `kern.patch.trampolines` lists `sysctl_hostname`,
+   `kern.hostname` reads `kpatched-freebsd`; `enable=0` → `freebsd`;
+   `kldunload` OK, `kldstat` shows only the kernel, the system keeps
+   running. Boot also prints `Kernel thread "[kpatch]" (pid 0) exited
+   prematurely` (B4).
+
+Times: kernel build from scratch about 1 minute after the toolchain
+(1078 objects), incremental rebuild 2 seconds; the whole cycle
+(`tools/vmtest/run-cycle.sh`: kernel, patch, two VM boots, checks) about
+4 minutes under TCG: builds 5 seconds, boot of the image's own kernel
+1 minute, reboot into the test kernel 2.5 minutes, checks 20 seconds.

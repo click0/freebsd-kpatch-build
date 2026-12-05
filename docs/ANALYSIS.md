@@ -201,6 +201,27 @@ tracked.
 **B8. Low: `kpatch_set_attach()` returns an uninitialized `error`** when a
 set has no functions (`kern_kpatch.c:641`, returned at 682).
 
+**B10. High: a kernel built from the branch tip panics at boot.**
+`kpatch_init()` runs as `SYSINIT(kpatch, SI_SUB_KLD, SI_ORDER_ANY)` and
+calls `kthread_add()` for the stack walker (`kern_kpatch.c:880,885`).
+`SI_SUB_KLD` (`0x2000000`) comes before `SI_SUB_INTRINSIC` (`0x2200000`),
+where `proc0` is set up, and `kthread_add()` panics while
+`proc0.p_stats` is NULL (`kern_kthread.c:269-270`). Found on the first
+real-kernel run (2026-12-05, QEMU, `KPATCH-MINI`):
+
+```
+panic: kthread_add called too soon
+kthread_add() at kthread_add+0x3a8
+kpatch_init() at kpatch_init+0x8f
+mi_startup() at mi_startup+0x1d7
+```
+
+This is the "tmp" commit `4754573`; every kernel configuration is
+affected because `kern_kpatch.c` is `standard`. *Suggestion:* create the
+thread from a separate SYSINIT after `SI_SUB_INTRINSIC` (the test used
+`SI_SUB_KTHREAD_INIT`), or with `kproc_kthread_add()` at the time the
+walker is first needed.
+
 **B9. Low: target type is not checked.** `kpatch_resolve()` accepts any
 symbol type for a function target (`kern_kpatch.c:197-287`). Only the
 first-byte test stands between a wrong match (see C1) and patching data.
@@ -261,6 +282,7 @@ then fails, module code has already run.
 
 ## 4. Priorities
 
+0. B10: the branch tip does not boot; a one-line move of `kthread_add()`.
 1. A1/B3: a single-instruction patch site (`-fpatchable-function-entry=5`)
    removes A1 and B3 together and simplifies B6.
 2. B1, B2: required before the int3 path can be enabled anywhere real.
@@ -278,7 +300,30 @@ then fails, module code has already run.
 | B3 | checks every target in `kernel.full` (size > 5, first byte `0x55`) before building; documents the shrink-wrapping issue |
 | B9 | only `STT_FUNC` targets are accepted |
 | C3, C4 | always generates exactly one set with at least one function |
-| A1, A2, A3, B1, B2, B4-B7 | kernel side; documented in README, nothing a build tool can fix |
+| A1, A2, A3, B1, B2, B4-B7, B10 | kernel side; documented in README, nothing a build tool can fix |
+
+## 5a. Real-kernel test, 2026-12-05
+
+First end-to-end run on a real kernel: branch `gsoc-livepatch@4754573`,
+config `KPATCH-MINI`, Ubuntu clang 18.1.3, QEMU 8.2 (TCG), FreeBSD
+15.2-STABLE BASIC-CI userland; details in `UPSTREAM.md`.
+
+| Finding | Result |
+|---|---|
+| B10 | **new, confirmed**: panic at boot; with the thread created later the kernel boots |
+| B4 | confirmed: `Kernel thread "[kpatch]" (pid 0) exited prematurely` at boot |
+| per-task path | works for new threads: after `enable=1` a new `sysctl` process runs the replacement, after `enable=0` the original; `kldunload` succeeds and the system keeps running |
+| C5 | confirmed: the module from `buildpatch(8)` keeps named `LOCAL`/`SHN_UNDEF` symbols (`__patch_hostname_tag_info`, `__kpb_func_0`); the loader accepts them |
+| B3 | not hit: with `-enable-shrink-wrap=false` the target starts with `push %rbp` |
+| A1-A3, B1, B2, B5-B7 | not exercised by this test (no concurrency, FBT or FRED; one enable/disable cycle) |
+
+Toolchain note: clang 18 references `__stack_chk_guard` through the GOT
+(`R_X86_64_REX_GOTPCRELX`) for FreeBSD targets; newer LLVM in the FreeBSD
+tree does not. In the kernel, ld.lld rewrites these references while
+linking, but the module linker (`sys/amd64/amd64/elf_machdep.c`) has no
+GOT relocations at all. `kpatch-build` now rewrites them itself, as a
+static linker does. Whether ordinary modules built with that compiler
+load was not tested.
 
 ## 6. Tracking
 

@@ -6,9 +6,26 @@ of **Federico Angelilli** (branch `gsoc-livepatch`), boot it in QEMU, build a
 live patch with `kpatch-build` from a source diff, load it, enable it,
 check that it works, disable it, unload it, and record what happened.
 
-Nobody has run this end to end yet. Steps marked **(unverified)** are the
-best current plan; if one fails, use the listed fallback, fix the tool if
-needed, and write down what you changed. Report to the owner in Ukrainian.
+The steps below were run end to end on 2026-12-05 (docs/UPSTREAM.md). If
+one fails on a newer tree or image, use the listed fallback, fix the tool
+if needed, and write down what you changed. Report to the owner in
+Ukrainian.
+
+## Fast loop (after the first setup)
+
+First run on 2026-12-05 passed (docs/UPSTREAM.md). Once steps 1, 2 and 6
+are done (tools, sources, VM image), one command repeats steps 3-7:
+incremental kernel build, live patch inside `make buildenv`, transfer
+disk, VM run with checks:
+
+```sh
+WORK=$HOME/kpb-work tools/vmtest/run-cycle.sh            # KPATCH-MINI, hostname.patch
+tools/vmtest/run-cycle.sh -k KPATCH -p my.patch -n my_fix -s my.vm
+```
+
+It also bootstraps the toolchain and builds `buildpatch(8)` on the first
+run. After a kernel-side change only the changed files are recompiled
+(seconds with `KPATCH-MINI`).
 
 ## 0. Environment (set up once in claude.ai/code → Cloud environments)
 
@@ -61,6 +78,13 @@ git -C $SRC rev-parse HEAD          # record this SHA
 cp $KPB/tests/realkernel/KPATCH $SRC/sys/amd64/conf/KPATCH
 ```
 
+At `4754573` the kernel panics at boot (ANALYSIS.md, B10): `kpatch_init()`
+calls `kthread_add()` from a SYSINIT at `SI_SUB_KLD`, before `proc0`
+exists. In the local checkout, move that `kthread_add(...)` call out of
+`kpatch_init()` into a function of its own, registered with
+`SYSINIT(kpatch_td, SI_SUB_KTHREAD_INIT, SI_ORDER_ANY, ...)`. Do not
+commit or push this change anywhere.
+
 `KPATCH` is `GENERIC-NODEBUG` plus `CONF_CFLAGS="-mllvm
 -enable-shrink-wrap=false"`. NODEBUG keeps lock macros from embedding
 `__LINE__`; disabling shrink-wrapping makes every function start with
@@ -82,6 +106,11 @@ Same commands as FreeBSD CI, with our config:
 ```sh
 cd $SRC
 MK="./tools/build/make.py --cross-bindir=/usr/lib/llvm-18/bin TARGET=amd64 TARGET_ARCH=amd64"
+# Without full paths for all of these, the cross-tools stage builds LLVM's
+# binutils and libllvm from source with the host g++ (an hour on 4 CPUs).
+L=/usr/lib/llvm-18/bin
+export XAR=$L/llvm-ar XNM=$L/llvm-nm XOBJCOPY=$L/llvm-objcopy XSIZE=$L/llvm-size \
+    XSTRINGS=$L/llvm-strings XSTRIPBIN=$L/llvm-strip
 $MK -n                                                        # bootstraps bmake
 $MK kernel-toolchain -s -j$(nproc) -DWITH_DISK_IMAGE_TOOLS_BOOTSTRAP > $WORK/toolchain.log 2>&1
 $MK KERNCONF=KPATCH NO_MODULES=yes buildkernel -s -j$(nproc) > $WORK/kernel.log 2>&1
@@ -114,15 +143,31 @@ The patch `tests/realkernel/hostname.patch` changes only `sysctl_hostname()`
 in `sys/kern/kern_mib.c`: on read, `kern.hostname` gets a `kpatched-`
 prefix.
 
-**Path A, preferred (unverified):** run inside the build environment of
-the same tree, so `CC`, `make` and paths match the kernel build:
+**Path A, preferred (verified 2026-12-05):** run inside the build
+environment of the same tree, so `CC`, `make` and paths match the kernel
+build. Inside `buildenv` only the build's own tools are on `PATH` (no
+`python3`) and `MAKEOBJDIRPREFIX` is not passed on, so run a small script
+as `BUILDENV_SHELL` (`tools/vmtest/run-cycle.sh` writes this one):
 
 ```sh
-cd $SRC
-$MK KERNCONF=KPATCH buildenv BUILDENV_SHELL="$KPB/kpatch-build build \
-    -s $SRC -d $KOBJ -n hostname_tag -O $WORK/out -w $WORK/kpb \
-    --buildpatch $WORK/bin/buildpatch $KPB/tests/realkernel/hostname.patch"
+cat > $WORK/bin/kpb-in-env.sh <<EOF
+#!/bin/sh
+PATH=\$PATH:/usr/local/bin:/usr/bin:/bin
+exec python3 $KPB/kpatch-build build \\
+    --make '$MAKEOBJDIRPREFIX/bmake-install/bin/bmake -m $SRC/share/mk' \\
+    -s $SRC -d $KOBJ -n hostname_tag -O $WORK/out -w $WORK/kpb \\
+    --buildpatch $WORK/bin/buildpatch $KPB/tests/realkernel/hostname.patch
+EOF
+chmod +x $WORK/bin/kpb-in-env.sh
+cd $SRC && $MK KERNCONF=KPATCH buildenv BUILDENV_SHELL=$WORK/bin/kpb-in-env.sh
 ```
+
+In a Claude Code cloud session `rm` on `PATH` is a wrapper that hands
+over to the next `rm` on `PATH`; the build links it into its legacy
+`bin` directory, where no other `rm` follows, and linking `kernel.full`
+fails with `rm: command not found`. Give it one after it on the build's
+`PATH`: `ln -s /usr/bin/rm $MAKEOBJDIRPREFIX$SRC/amd64.amd64/tmp/legacy/usr/libexec/rm`
+(`run-cycle.sh` does this).
 
 **Path B, fallback:** if `buildenv` does not work through `make.py`, set
 the environment by hand and stop before the module step:
