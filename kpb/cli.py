@@ -229,7 +229,8 @@ def cmd_inspect(args):
             sym = m[pos]
             res["resolved"].append({"kind": kind, "name": name,
                                     "sympos": pos, "address": sym.value,
-                                    "file": sym.file, "size": sym.size})
+                                    "file": sym.file if sym.local else None,
+                                    "size": sym.size})
             if kind == "func":
                 problems += ["%s: %s" % (name, p)
                              for p in kimg.check_patchable(sym)]
@@ -253,8 +254,8 @@ def cmd_inspect(args):
                                                  or "unused"))
     for r in res.get("resolved", ()):
         print("  %-5s %s #%d = %#x (%s, %d bytes)" % (
-            r["kind"], r["name"], r["sympos"], r["address"], r["file"] or "?",
-            r["size"]))
+            r["kind"], r["name"], r["sympos"], r["address"],
+            r["file"] or "global", r["size"]))
     for p in problems:
         print("problem: %s" % p)
     return 1 if problems else 0
