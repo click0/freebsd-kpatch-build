@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- `kernel-info --functions [--side SIDE]`: how many of a kernel's
+  functions each kernel side accepts as targets, why the others are
+  refused, and which first bytes stand where the `gsoc-livepatch` branch
+  wants `push %rbp`.
+- Target rules for the code of D59491 (branch `kpatch-backup`, side
+  `kpatch-jmp`): functions larger than 5 bytes, without the `push %rbp`
+  rule of `gsoc-livepatch`. The side is told by the missing
+  `kpatch_trap_handler`; before, such a kernel got the stricter rule.
 - `tests/realkernel/LIVEPATCH-GENERIC`: `GENERIC` (every driver,
   `WITNESS`, `INVARIANTS`, DTrace hooks) with `options LIVEPATCH`. The
   whole suite passes on it with 4 CPUs.

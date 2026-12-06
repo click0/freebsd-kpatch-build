@@ -147,11 +147,14 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   symbol with the same name and `st_value != 0`, any type, in symbol table
   order. Upstream `buildpatch` counts only `STT_FUNC` (C1); we always pass
   `PATCH_USING_SYMPOS`.
-- Target rules depend on the kernel side (`KernelImage.live_patch_side`):
-  `kernel/` takes any `STT_FUNC` of 5+ bytes; the upstream branch only
-  functions larger than 5 bytes whose first byte is `push %rbp` (0x55).
-  clang shrink-wrapping breaks the latter; such kernels should use
+- Target rules depend on the kernel side (`KernelImage.live_patch_side`,
+  `kpb/kernel.py` `SIDES`): `livepatch` (`kernel/`) takes any `STT_FUNC`
+  of 5+ bytes; `kpatch-jmp` (D59491, branch `kpatch-backup`, no
+  `kpatch_trap_handler`) functions larger than 5 bytes; `kpatch` (branch
+  `gsoc-livepatch`) only those whose first byte is also `push %rbp`
+  (0x55). clang shrink-wrapping breaks the latter; such kernels should use
   `makeoptions CONF_CFLAGS="-mllvm -enable-shrink-wrap=false"`.
+  `kernel-info --functions` counts what each rule accepts.
 - `kernel/` (docs/DESIGN.md): hooks only in `link_elf_obj.c`; transitions
   stop every CPU with `smp_rendezvous()` and scan every kernel stack for
   return addresses (call-preceded) and trap-frame PCs in the affected

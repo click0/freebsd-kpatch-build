@@ -78,8 +78,10 @@ Checks before anything is built:
   `kernel.full`'s `.comment` (different inlining could leave old code in
   place silently);
 * every target function must exist in `kernel.full` and be one the kernel
-  side accepts: at least 5 bytes for `kernel/`; larger than 5 bytes and
-  starting with `push %rbp` for the author's branch;
+  side accepts: at least 5 bytes for `kernel/`; larger than 5 bytes for
+  the code of D59491 (`kpatch-backup`); larger than 5 bytes and starting
+  with `push %rbp` for the author's branch `gsoc-livepatch`
+  (`kernel-info --functions` counts the functions each rule accepts);
 * symbol positions (`sympos`) are computed with **the kernel's** counting
   rules and passed explicitly. This avoids a mismatch in the upstream
   `buildpatch` that can select the wrong symbol (finding C1 in
@@ -162,6 +164,7 @@ kpatch-build diff orig/kern_mib.o:patched/kern_mib.o        # what changed
 kpatch-build extract --kernel kernel.full -n fix -o out \
     orig/kern_mib.o:patched/kern_mib.o                       # objects + metadata
 kpatch-build kernel-info kernel.full --symbol sysctl_hostname --file kern_mib.c
+kpatch-build kernel-info kernel.full --functions             # patchable, per side
 kpatch-build inspect --kernel kernel.full fix.ko             # records, checked
 ```
 

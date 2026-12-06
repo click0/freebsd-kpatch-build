@@ -127,6 +127,52 @@ class PipelineTest(unittest.TestCase):
         _pos, leaf = self.kimg.find("bad_leaf", want_local=False)
         self.assertTrue(any("push %rbp" in p
                             for p in self.kimg.check_patchable(leaf)))
+        # D59491 and kernel/ (options LIVEPATCH) only need room for the jmp.
+        self.assertEqual(self.kimg.check_patchable(leaf, "kpatch-jmp"), [])
+        self.assertEqual(self.kimg.check_patchable(leaf, "livepatch"), [])
+        self.assertIsNone(self.kimg.live_patch_side)    # strictest rule
+
+    def test_function_stats(self):
+        funcs = self.kimg.functions()
+        names = [s.name for s in funcs]
+        self.assertIn("bad_leaf", names)
+        self.assertNotIn("bad_limit", names)            # an object
+        up = self.kimg.function_stats("kpatch")
+        jmp = self.kimg.function_stats("kpatch-jmp")
+        lp = self.kimg.function_stats("livepatch")
+        for st in (up, jmp, lp):
+            self.assertEqual(st["functions"], len(funcs))
+            self.assertEqual(st["patchable"] +
+                             len([s for s in funcs
+                                  if self.kimg.problems(s, st["side"])]),
+                             len(funcs))
+        # bad_leaf has no frame: refused by the upstream rule only, and
+        # counted with its first byte.
+        self.assertGreaterEqual(up["problems"]["push-rbp"], 1)
+        self.assertNotIn("push-rbp", lp["problems"])
+        self.assertNotIn("push-rbp", jmp["problems"])
+        self.assertGreater(jmp["patchable"], up["patchable"])
+        self.assertGreaterEqual(lp["patchable"], jmp["patchable"])
+        _pos, leaf = self.kimg.find("bad_leaf", want_local=False)
+        first = self.kimg.elf.read_vaddr(leaf.value, 1)[0]
+        self.assertGreaterEqual(up["first_bytes"][first], 1)
+        with self.assertRaises(ValueError):
+            self.kimg.problems(leaf, "other")
+        from kpb import cli
+        out = os.path.join(self.tmp, "kernel-info.txt")
+        with open(out, "w") as fh:
+            old, sys.stdout = sys.stdout, fh
+            try:
+                rc = cli.main(["kernel-info", self.kernel, "--functions"])
+            finally:
+                sys.stdout = old
+        self.assertEqual(rc, 0)
+        with open(out) as fh:
+            text = fh.read()
+        for side in ("kpatch", "kpatch-jmp", "livepatch"):
+            self.assertIn("\n%s rules (" % side, text)
+        self.assertIn("no 'push %rbp' first", text)
+        self.assertIn("first byte instead: %#04x" % first, text)
 
     # -- diff ---------------------------------------------------------------
 

@@ -20,7 +20,7 @@ import sys
 import tempfile
 
 from . import __version__, build, diff, meta, module, patchmap
-from .kernel import KernelError, KernelImage
+from .kernel import SIDES, KernelError, KernelImage
 
 
 def default_objdir(srcdir, kernconf):
@@ -156,6 +156,13 @@ def main(argv=None):
     k.add_argument("kernel")
     k.add_argument("--symbol")
     k.add_argument("--file", help="source file name for static symbols")
+    k.add_argument("--functions", action="store_true",
+                   help="count the functions that the rules of each kernel "
+                   "side accept (or of --side)")
+    k.add_argument("--side", choices=SIDES,
+                   help="rules for --symbol and --functions: 'kpatch' "
+                   "(gsoc-livepatch branch), 'kpatch-jmp' (D59491) or "
+                   "'livepatch' (kernel/); default: what the image carries")
 
     args = ap.parse_args(argv)
     if not args.cmd:
@@ -314,10 +321,42 @@ def cmd_kernel_info(args):
                 s.file or "?", s.value, s.size))
         if args.file is not None or not kimg.is_ambiguous(args.symbol):
             pos, sym = kimg.find(args.symbol, args.file)
-            probs = kimg.check_patchable(sym) if sym.type == 2 else []
+            probs = (kimg.check_patchable(sym, args.side)
+                     if sym.type == 2 else [])
             print("selected:  sympos %d%s" % (
                 pos, "" if not probs else " (" + "; ".join(probs) + ")"))
+    if args.functions:
+        print("side:      %s" % (kimg.live_patch_side or "none"))
+        for side in ([args.side] if args.side else SIDES):
+            print_function_stats(kimg.function_stats(side))
     return 0
+
+
+FUNCTION_RULES = {
+    "kpatch": "gsoc-livepatch: more than 5 bytes, first byte 'push %rbp'",
+    "kpatch-jmp": "D59491: more than 5 bytes",
+    "livepatch": "kernel/: at least 5 bytes"}
+PROBLEM_NAMES = [("push-rbp", "no 'push %rbp' first"),
+                 ("small", "too small"),
+                 ("protected", "the side's own functions"),
+                 ("no-code", "code not in the image")]
+
+
+def print_function_stats(st):
+    n = st["functions"]
+    pct = 100.0 * st["patchable"] / n if n else 0.0
+    print("%s rules (%s):" % (st["side"], FUNCTION_RULES[st["side"]]))
+    print("  %-26s %7d (%d addresses)" % ("functions", n,
+                                            st["addresses"]))
+    print("  %-26s %7d (%.1f%%)" % ("patchable", st["patchable"], pct))
+    for code, label in PROBLEM_NAMES:
+        if st["problems"].get(code):
+            print("  %-26s %7d" % (label, st["problems"][code]))
+    if st["first_bytes"]:
+        top = sorted(st["first_bytes"].items(), key=lambda kv: (-kv[1],
+                                                                kv[0]))
+        print("  first byte instead: %s" % ", ".join(
+            "%#04x %d" % kv for kv in top[:8]))
 
 
 COMMANDS = {"build": cmd_build, "diff": cmd_diff, "extract": cmd_extract,
