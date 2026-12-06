@@ -175,3 +175,19 @@ static write; 200 of 200 switches under load (readers: 43786 old, 34210
 new values, nothing else), 30 load-to-unload cycles, no `WITNESS` report
 about `kern_livepatch.c`. 6 minutes 22 seconds in all, about a third of
 three separate runs.
+
+### 2026-12-06: GENERIC + LIVEPATCH
+
+`tests/realkernel/LIVEPATCH-GENERIC` is `GENERIC` with `options LIVEPATCH`:
+every driver, `WITNESS`, `INVARIANTS` and the DTrace hooks, the
+configuration most -CURRENT systems run. `run-cycle.sh --overlay
+-k LIVEPATCH-GENERIC --suite` with `SMP=4` on the stock tree: the kernel
+built in 126 seconds (4 host CPUs, no modules, no CTF), and the patches
+came out as on `LIVEPATCH-DEBUG` (`hostname_tag`: `sysctl_hostname`, 4
+functions left out as `__LINE__`-only; `nanosleep_edom`:
+`kern_clock_nanosleep`, 15 left out). The suite passed (23 `@expect`):
+`EBUSY` while `sleep 300` is in `kern_clock_nanosleep()`, then `EDOM` and
+the static write; 200 of 200 switches under load (readers: 40778 old,
+32017 new values, nothing else), 30 load-to-unload cycles, malloc type
+`livepatch` back to 0, and no lock order reversal or other `WITNESS`
+report at all. 9 minutes 25 seconds in all, kernel build included.

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `tests/realkernel/LIVEPATCH-GENERIC`: `GENERIC` (every driver,
+  `WITNESS`, `INVARIANTS`, DTrace hooks) with `options LIVEPATCH`. The
+  whole suite passes on it with 4 CPUs.
 - VM scripts share one boot: `@include` (each file once per run) and
   `@module NAME PATCH` in `tools/vmtest/vm.py`, `tests/realkernel/boot.vm`,
   and `suite.vm` / `suite-upstream.vm`. `run-cycle.sh` builds every module

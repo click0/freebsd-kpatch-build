@@ -27,7 +27,8 @@ on the kernel side and are tracked, not implemented, here.
       idle thread's stack; docs/UPSTREAM.md).
 - [x] VM: `nanosleep.vm` and `stress.vm` in every cycle
       (`run-cycle.sh --suite`, one boot).
-- [ ] VM: `GENERIC` + `LIVEPATCH`.
+- [x] VM: `GENERIC` + `LIVEPATCH` (`tests/realkernel/LIVEPATCH-GENERIC`,
+      `--suite`, 4 CPUs, 2026-12-06; docs/UPSTREAM.md).
 - [ ] Measure how many kernel functions fail the `push %rbp` rule with and
       without `-enable-shrink-wrap=false` (`kpatch-build kernel-info` over
       all `STT_FUNC` symbols).

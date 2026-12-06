@@ -148,7 +148,8 @@ python3 -m unittest discover -s tests -v
 перемикає набір 200 разів під навантаженням і 30 разів завантажує та
 вивантажує модуль, найкраще на ядрі `LIVEPATCH-DEBUG` (`WITNESS`,
 `INVARIANTS`) з `SMP=4`. `run-cycle.sh --suite` проганяє їх усі за одне
-завантаження віртуальної машини.
+завантаження віртуальної машини; вони проходять і на `LIVEPATCH-GENERIC`
+(`GENERIC` з `options LIVEPATCH`).
 
 ## Автор і ліцензія
 

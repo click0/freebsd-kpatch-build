@@ -47,6 +47,8 @@ SRC=$WORK/src-lp tools/vmtest/run-cycle.sh --no-kernel \
     -s tests/realkernel/nanosleep.vm
 SRC=$WORK/src-lp SMP=4 tools/vmtest/run-cycle.sh --overlay \
     -k LIVEPATCH-DEBUG --suite                           # all, WITNESS, load
+SRC=$WORK/src-lp SMP=4 tools/vmtest/run-cycle.sh --overlay \
+    -k LIVEPATCH-GENERIC --suite                         # the same on GENERIC
 ```
 
 The VM image is not reset between runs; scripts that leave files behind

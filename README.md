@@ -221,7 +221,8 @@ a thread sleeps in the old function, and that the patch writes a kernel
 static at the right address; `tests/realkernel/stress.vm` switches a set
 200 times under load and loads and unloads it 30 times, best on the
 `LIVEPATCH-DEBUG` kernel (`WITNESS`, `INVARIANTS`) with `SMP=4`.
-`run-cycle.sh --suite` runs all of them in one boot of the VM.
+`run-cycle.sh --suite` runs all of them in one boot of the VM; they also
+pass on `LIVEPATCH-GENERIC` (`GENERIC` with `options LIVEPATCH`).
 
 ## Author and license
 

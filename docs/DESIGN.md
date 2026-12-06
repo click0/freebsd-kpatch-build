@@ -285,7 +285,8 @@ safe trap handling first (A1, B1, B2); see the roadmap.
     `INVARIANTS`) with `SMP=4`: 200 switches while two processes read the
     patched sysctl, then 30 load-enable-disable-unload cycles; no report
     of the debug kernel may name `kern_livepatch.c`;
-  - `--suite` (`tests/realkernel/suite.vm`): all three in one boot.
+  - `--suite` (`tests/realkernel/suite.vm`): all three in one boot; also
+    on `LIVEPATCH-GENERIC` (`GENERIC`: every driver, DTrace hooks).
 
 Results are logged in `UPSTREAM.md`.
 

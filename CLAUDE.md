@@ -45,8 +45,9 @@ kpb/cli.py            subcommands: build, diff, extract, finalize, inspect,
                       kernel-info
 kernel/               kernel side: sys/ overlay, link_elf_obj.c.diff, apply.sh
 tests/                unittest suite, fixtures, stubs, fetch_upstream.sh
-tests/realkernel/     KPATCH, KPATCH-MINI, LIVEPATCH-MINI, LIVEPATCH-DEBUG
-                      configs; patches (hostname, nanosleep) + .vm scripts
+tests/realkernel/     KPATCH, KPATCH-MINI, LIVEPATCH-MINI, LIVEPATCH-DEBUG,
+                      LIVEPATCH-GENERIC configs; patches (hostname,
+                      nanosleep) + .vm scripts
                       (stress.vm: switching and load cycles under load;
                       stress-upstream.vm: the same for the upstream branch;
                       boot.vm, included by all; suite*.vm: all in one boot)
