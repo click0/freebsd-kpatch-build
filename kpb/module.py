@@ -275,6 +275,11 @@ def read_list(path):
 
 # -- reader (tests, 'kpatch-build inspect') -----------------------------------
 
+_I32 = struct.Struct("<i")
+_I32X2 = struct.Struct("<ii")
+_U64 = struct.Struct("<Q")
+
+
 class PatchModule:
     """Decodes the records of a finished patch module (.ko)."""
 
@@ -285,17 +290,20 @@ class PatchModule:
         if not syms or not syms[0].defined:
             raise ModuleError("%s: no '%s' symbol" % (path, METADATA_SYMBOL))
         info = syms[0]
-        self._info_sec = self.elf.sections[info.shndx]
+        self._info_sec = self.elf.sec(info.shndx)
         base = info.value
-        d = bytes(self._info_sec.data)
         f = LAYOUT["info"][1]
-        self.version, = struct.unpack_from("<i", d, base + f["version"])
-        blen, = struct.unpack_from("<Q", d, base + f["build_id_len"])
+        if base + LAYOUT["info"][0] > len(self._info_sec.data):
+            raise ModuleError("%s: '%s' does not fit in section %s" % (
+                path, METADATA_SYMBOL, self._info_sec.name))
+        d = bytes(self._info_sec.data)
+        self.version, = _I32.unpack_from(d, base + f["version"])
+        blen, = _U64.unpack_from(d, base + f["build_id_len"])
         if blen > BUILD_ID_MAX:
             raise ModuleError("%s: bad build-id length %d" % (path, blen))
         self.build_id = d[base + f["build_id"]:base + f["build_id"] + blen]
-        nsets, = struct.unpack_from("<Q", d, base + f["sets_count"])
-        nrel, = struct.unpack_from("<Q", d, base + f["relocs_count"])
+        nsets, = _U64.unpack_from(d, base + f["sets_count"])
+        nrel, = _U64.unpack_from(d, base + f["relocs_count"])
         self.sets = []
         if nsets:
             ssec, soff = self._ptr(self._info_sec, base + f["sets"])
@@ -308,8 +316,7 @@ class PatchModule:
             for i in range(nrel):
                 o = roff + i * LAYOUT["reloc"][0]
                 fr = LAYOUT["reloc"][1]
-                sympos, flags = struct.unpack_from(
-                    "<ii", bytes(rsec.data), o + fr["sympos"])
+                sympos, flags = rsec.unpack(_I32X2, o + fr["sympos"])
                 self.relocs.append({
                     "sym": self._str(rsec, o + fr["sym"]),
                     "obj": self._str(rsec, o + fr["obj"]),
@@ -329,7 +336,7 @@ class PatchModule:
             raise ModuleError("%s: no pointer at %s+%#x" % (self.path,
                                                             sec.name, off))
         sym = self.elf.symbols[r.sym]
-        return self.elf.sections[sym.shndx], sym.value + r.addend
+        return self.elf.sec(sym.shndx), sym.value + r.addend
 
     def _sym(self, sec, off):
         r = self._rela(sec, off)
@@ -341,21 +348,19 @@ class PatchModule:
             return None
         tsec, toff = self._ptr(sec, off)
         s = elf.cstring_at(tsec.data, toff)
-        return None if s is None else s.decode()
+        return None if s is None else s.decode("utf-8", "replace")
 
     def _set(self, sec, off):
         f = LAYOUT["set"][1]
-        d = bytes(sec.data)
-        nfuncs, = struct.unpack_from("<Q", d, off + f["funcs_count"])
-        flags, = struct.unpack_from("<i", d, off + f["flags"])
+        nfuncs, = sec.unpack(_U64, off + f["funcs_count"])
+        flags, = sec.unpack(_I32, off + f["flags"])
         funcs = []
         if nfuncs:
             fsec, foff = self._ptr(sec, off + f["funcs"])
             ff = LAYOUT["func"][1]
-            fd = bytes(fsec.data)
             for i in range(nfuncs):
                 o = foff + i * LAYOUT["func"][0]
-                sympos, fl = struct.unpack_from("<ii", fd, o + ff["sympos"])
+                sympos, fl = fsec.unpack(_I32X2, o + ff["sympos"])
                 new = self._sym(fsec, o + ff["new_addr"])
                 funcs.append({"old_sym": self._str(fsec, o + ff["old_sym"]),
                               "old_obj": self._str(fsec, o + ff["old_obj"]),

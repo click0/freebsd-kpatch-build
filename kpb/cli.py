@@ -19,7 +19,8 @@ import re
 import sys
 import tempfile
 
-from . import __version__, build, diff, meta, module, patchmap
+from . import (__version__, build, diff, elf, extract, meta, module,
+               patchmap)
 from .kernel import SIDES, KernelError, KernelImage
 
 
@@ -170,8 +171,9 @@ def main(argv=None):
         return 2
     try:
         return COMMANDS[args.cmd](args)
-    except (build.BuildError, diff.DiffError, KernelError,
-            module.ModuleError, OSError, ValueError) as e:
+    except (build.BuildError, diff.DiffError, elf.ElfError,
+            extract.ExtractError, KernelError, module.ModuleError, OSError,
+            ValueError) as e:
         print("kpatch-build: error: %s" % e, file=sys.stderr)
         return 1
 

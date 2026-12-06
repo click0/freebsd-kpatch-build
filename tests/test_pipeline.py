@@ -205,6 +205,50 @@ class PipelineTest(unittest.TestCase):
                              os.path.join(self.tmp, "bad.o"))
         self.assertTrue(any("push %rbp" in e for e in ex.errors))
 
+    def test_extract_reports_what_it_cannot_hold(self):
+        # A construct the patch object cannot express is an error of the
+        # report, not an exception, and no object is written.
+        o, p = self.pair("orig", "patched", "kern_demo.o")
+        d = diff.diff_objects(o, p)
+        sym = p.funcs["demo_handler"]
+        relas = p.relas_in(sym.shndx, sym.value, sym.value + sym.size)
+        relas[0].type = 0x63
+        out = os.path.join(self.tmp, "cannot.o")
+        ex = extract.extract(d, p, self.kimg, 3, out)
+        self.assertTrue(any("unsupported relocation type 99" in e
+                            for e in ex.errors), ex.errors)
+        self.assertFalse(os.path.exists(out))
+
+    def test_reader_errors_are_one_line(self):
+        from kpb import cli
+        notelf = os.path.join(self.tmp, "notelf")
+        with open(notelf, "w") as fh:
+            fh.write("#!/bin/sh\n")
+        short = os.path.join(self.tmp, "short.o")
+        with open(os.path.join(self.tmp, "orig", "kern_demo.o"), "rb") as fh:
+            data = fh.read()
+        with open(short, "wb") as fh:
+            fh.write(data[:len(data) // 2])
+        log = os.path.join(self.tmp, "err.txt")
+        for argv, text in (
+                (["inspect", notelf], "not an ELF file"),
+                (["kernel-info", short], "truncated?"),
+                (["diff", "%s:%s" % (short, short)], "truncated?")):
+            with open(log, "w") as fh:
+                old, sys.stderr = sys.stderr, fh
+                try:
+                    rc = cli.main(argv)
+                finally:
+                    sys.stderr = old
+            with open(log) as fh:
+                err = fh.read()
+            self.assertEqual(rc, 1, argv)
+            self.assertTrue(err.startswith("kpatch-build: error: "), err)
+            self.assertIn(text, err)
+            self.assertEqual(err.count("\n"), 1, err)
+        with self.assertRaises(elf.ElfError):
+            elf.ElfFile(short)
+
     # -- extract ------------------------------------------------------------
 
     def run_extract(self):

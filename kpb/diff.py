@@ -145,7 +145,7 @@ class ObjInfo:
         return rela.addend + POSSIBLE_BIASES[0], owners[0]
 
     def sec(self, idx):
-        return self.elf.sections[idx]
+        return self.elf.sec(idx)
 
     def symbol_at(self, sec_index, offset):
         """Named function/object symbol covering offset in a section."""

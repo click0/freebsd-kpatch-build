@@ -285,6 +285,19 @@ class _Extractor:
     # -- driver --------------------------------------------------------------
 
     def run(self):
+        """Fill in and return the Extraction.  Something the patch object
+        cannot hold is one of its errors, like the other findings, and no
+        object is written."""
+        try:
+            self.collect()
+        except ExtractError as e:
+            self.res.errors.append("cannot build the patch object: %s" % e)
+            return self.res
+        self.w.add_section(".note.GNU-stack", elf.SHT_PROGBITS, 0)
+        self.w.write(self.res.out_path)
+        return self.res
+
+    def collect(self):
         fsyms = self.obj.funcs
         for name in self.d.changed:
             sym = fsyms[name]
@@ -307,9 +320,6 @@ class _Extractor:
             self.define_included_func(fsyms[name])
         while self.queue:
             self.process(self.queue.pop(0))
-        self.w.add_section(".note.GNU-stack", elf.SHT_PROGBITS, 0)
-        self.w.write(self.res.out_path)
-        return self.res
 
 
 def extract(tudiff, patched_obj, kimg, tu_id, out_path):
