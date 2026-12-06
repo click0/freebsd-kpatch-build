@@ -447,6 +447,17 @@ class BuildPiecesTest(TmpCase):
                          ["kern/a.c", "kern/new.c"])
         self.assertEqual(build.patched_files(p, 0),
                          ["b/sys/kern/a.c", "b/sys/kern/new.c"])
+        # Every file the patch touches, for what must be put back.
+        self.assertEqual(build.patched_files(p, 1, removed=True),
+                         ["sys/kern/a.c", "sys/kern/gone.c",
+                          "sys/kern/new.c"])
+        with open(p, "a") as fh:
+            fh.write("--- a/sys/kern/a.c\n+++ b/sys/kern/a.c\n"
+                     "@@ -9 +9 @@\n-a\n+b\n"
+                     "+++ /dev/null\n")
+        self.assertEqual(build.patched_files(p, 1, removed=True),
+                         ["sys/kern/a.c", "sys/kern/gone.c",
+                          "sys/kern/new.c"])
 
     def test_make_n_lines(self):
         out = "\n".join([
@@ -541,8 +552,9 @@ GHOST_PATCHED = GHOST_ORIG.replace(
 
 @unittest.skipUnless(tp.have(tp.CC) and tp.have(tp.LD),
                      "needs clang and ld.lld")
-class BuildTest(unittest.TestCase):
-    """Needs the compiler: the fake tree of the pipeline test."""
+class BuildCase(unittest.TestCase):
+    """The fake tree of the pipeline test (needs the compiler), and a
+    build() that checks the tree afterwards."""
 
     @classmethod
     def setUpClass(cls):
@@ -613,6 +625,11 @@ class BuildTest(unittest.TestCase):
                 old.splitlines(True), new.splitlines(True),
                 "a/" + rel, "b/" + rel))
         return p
+
+
+@unittest.skipUnless(tp.have(tp.CC) and tp.have(tp.LD),
+                     "needs clang and ld.lld")
+class BuildTest(BuildCase):
 
     # -- the whole command ---------------------------------------------------
 
@@ -766,6 +783,19 @@ class BuildTest(unittest.TestCase):
     def test_patch_that_does_not_apply(self):
         p = self.write_patch("stale.patch", "sys/kern/kern_demo.c",
                              "int nothing_like_it;\n", "int at_all;\n")
+        with self.assertRaisesRegex(build.BuildError, "command failed"):
+            self.build(patches=[p])
+
+    def test_patch_that_removes_a_file(self):
+        # The file comes back with its old timestamp (build() checks).
+        rel = "sys/kern/kern_other.c"
+        with open(os.path.join(self.srcdir, rel)) as fh:
+            lines = fh.read().splitlines(True)
+        p = os.path.join(self.tmp, "remove.patch")
+        with open(p, "w") as fh:
+            fh.write("--- a/%s\n+++ /dev/null\n@@ -1,%d +0,0 @@\n" %
+                     (rel, len(lines)))
+            fh.writelines("-" + line for line in lines)
         with self.assertRaisesRegex(build.BuildError, "command failed"):
             self.build(patches=[p])
 

@@ -16,6 +16,6 @@ jobs:
       - name: Install clang, lld and libelf
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q clang lld llvm libelf-dev
+          sudo apt-get install -y -q clang lld llvm libelf-dev bmake
       - name: Run tests
         run: python3 -m unittest discover -s tests -v

@@ -29,7 +29,11 @@
 # Environment: WORK (default ~/kpb-work), SRC ($WORK/src), SMP (VM CPUs,
 # default 2), MAKEOBJDIRPREFIX
 # ($WORK/obj), IMAGE ($WORK/vm.raw, a BASIC-CI image), LLVM_BIN
-# (/usr/lib/llvm-18/bin).  Logs: $WORK/{toolchain,kernel,patch,vm}.log.
+# (/usr/lib/llvm-18/bin); KERNEL_MAKE_ARGS, more arguments for
+# buildkernel (a kernel in meta mode: "WITH_META_MODE=yes -DNO_FILEMON",
+# best with a KERNCONF of its own), and KPB_BUILD_ARGS, more arguments
+# for 'kpatch-build build' (e.g. "--commands make").
+# Logs: $WORK/{toolchain,kernel,patch,vm}.log.
 # Exit status: that of vm.py (0 passed, 1 check failed, 2 VM error,
 # 3 kernel panic), or 4 when a build step fails.
 #
@@ -138,7 +142,9 @@ fi
 KOBJ=$MAKEOBJDIRPREFIX$SRC/amd64.amd64/sys/$KERNCONF
 if [ "$DO_KERNEL" = 1 ] || [ ! -f "$KOBJ/kernel.full" ]; then
 	log "building kernel $KERNCONF (incremental)"
-	mk KERNCONF="$KERNCONF" NO_MODULES=yes -DNO_KERNELCLEAN buildkernel \
+	# shellcheck disable=SC2086
+	mk KERNCONF="$KERNCONF" NO_MODULES=yes -DNO_KERNELCLEAN \
+	    ${KERNEL_MAKE_ARGS:-} buildkernel \
 	    -s -j"$(nproc)" > "$WORK/kernel.log" 2>&1 ||
 	    fail "buildkernel, see $WORK/kernel.log"
 fi
@@ -174,7 +180,7 @@ while read -r name patch; do
 	python3 '$KPB/kpatch-build' build \\
 	    --make '$MAKEOBJDIRPREFIX/bmake-install/bin/bmake -m $SRC/share/mk' \\
 	    -s '$SRC' -d '$KOBJ' -n "\$name" -O '$WORK/out' \\
-	    -w "$WORK/kpb/\$name" $BPARG "\$patch"
+	    -w "$WORK/kpb/\$name" $BPARG ${KPB_BUILD_ARGS:-} "\$patch"
 	python3 '$KPB/kpatch-build' inspect --kernel '$KOBJ/kernel.full' \\
 	    "$WORK/out/\$name.ko"
 done < '$WORK/modules.txt'

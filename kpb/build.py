@@ -2,8 +2,10 @@
 
 Pipeline:
   1. apply the source patch to the kernel tree;
-  2. ask make(1) in the kernel build directory which objects are now out of
-     date and how each of them is compiled ("make -n");
+  2. find the objects the patched files go into and how each of them is
+     compiled: from the meta files of a kernel built in meta mode
+     (bmeta.py), else by asking make(1) in the kernel build directory
+     what is now out of date ("make -n");
   3. compile those files with the same command plus -ffunction-sections
      -fdata-sections, once patched and once (after reverting) original;
   4. compare the object pairs (diff.py) and extract changed code (extract.py);
@@ -27,7 +29,7 @@ import shutil
 import subprocess
 import sys
 
-from . import diff, extract, meta, module, patchmap
+from . import bmeta, diff, extract, meta, module, patchmap
 from .kernel import KernelImage
 
 COMPILERS = re.compile(r"(^|/)(cc|c\+\+|clang(\+\+)?(-\d+)?|gcc\d*|"
@@ -64,16 +66,26 @@ def run(argv, cwd=None, env=None, capture=False):
 
 # -- patch handling ----------------------------------------------------------
 
-def patched_files(patch_path, strip):
+def patched_files(patch_path, strip, removed=False):
+    """Files a patch changes or adds; with removed, also those it
+    deletes."""
     files = []
+    old = None
     with open(patch_path, errors="replace") as fh:
         for line in fh:
-            if line.startswith("+++ "):
+            if line.startswith("--- "):
+                old = line[4:].split("\t")[0].strip()
+            elif line.startswith("+++ "):
                 path = line[4:].split("\t")[0].strip()
                 if path == "/dev/null":
-                    continue
+                    if not removed or old in (None, "/dev/null"):
+                        continue
+                    path = old
                 parts = path.split("/")
-                files.append("/".join(parts[strip:]))
+                name = "/".join(parts[strip:])
+                if name not in files:
+                    files.append(name)
+                old = None
     return files
 
 
@@ -86,9 +98,12 @@ class SourcePatch:
         self.strip = strip
         self.applied = []
         self.mtimes = {}
+        self.files = []         # every file the patches touch
         for p in patches:
-            for f in patched_files(p, strip):
+            for f in patched_files(p, strip, removed=True):
                 full = os.path.join(srcdir, f)
+                if full not in self.files:
+                    self.files.append(full)
                 if os.path.exists(full) and full not in self.mtimes:
                     st = os.stat(full)
                     self.mtimes[full] = (st.st_atime_ns, st.st_mtime_ns)
@@ -201,6 +216,63 @@ def discover(objdir, target, env, make=("make",)):
     out = run(list(make) + ["-n", target], cwd=objdir, env=env,
               capture=True)
     return parse_make_n(out, objdir)
+
+
+def discover_meta(objdir, files):
+    """The same answer from the meta files of a kernel built in meta mode
+    (bmeta.py): the compile commands of the objects that depend on one of
+    files (the files a patch touches), as bmake ran them, without a look
+    at any timestamp of the sources.  Raises bmeta.MetaError when the
+    meta files cannot tell, and BuildError for what no way of asking
+    would make right."""
+    metas = bmeta.scan(objdir)
+    real = bmeta.Resolver()
+    want = {real(objdir, f): f for f in files}
+    robj = os.path.realpath(objdir)
+    cmds, generated, incomplete = {}, [], []
+    direct, used = set(), set()
+    for m in metas:
+        if real(m.cwd, ".") != robj:
+            raise bmeta.MetaError("%s was written in %s" % (m.path, m.cwd))
+        cc = parse_make_n("\n".join(m.shell_commands()), m.cwd).get(m.target)
+        deps = m.reads
+        if deps is None and cc is not None:
+            deps = bmeta.read_depend(
+                os.path.join(objdir, ".depend." + m.target), m.cwd)
+        known = set(m.mentions())
+        if deps is not None:
+            known |= deps
+        hit = sorted(want[r] for r in {real(*d) for d in known}
+                     if r in want)
+        if cc is None:
+            if hit and m.target not in ALWAYS_REBUILT:
+                generated.append("%s (from %s)" % (m.target, hit[0]))
+            continue
+        direct.add(real(m.cwd, cc.src))
+        if deps is None and os.path.basename(cc.src) not in ALWAYS_REBUILT:
+            incomplete.append(m.target)
+        if not hit:
+            continue
+        used.update(hit)
+        obj = os.path.join(objdir, m.target)
+        if m.reads is not None and os.path.exists(obj) and \
+                os.stat(obj).st_mtime_ns > os.stat(m.path).st_mtime_ns:
+            raise bmeta.MetaError(
+                "%s is newer than its meta file; was the kernel rebuilt "
+                "without meta mode?" % obj)
+        cmds[m.target] = cc
+    if generated:
+        raise BuildError("the patch changes what the build generates other "
+                         "files from, not supported: %s" %
+                         ", ".join(sorted(generated)))
+    if incomplete and any(r not in direct for r in want):
+        raise bmeta.MetaError(
+            "no dependency data for %s (neither filemon data nor a .depend "
+            "file)" % incomplete[0])
+    for f in files:
+        if f not in used and os.path.exists(f):
+            log("note: no object of the kernel reads %s" % f)
+    return cmds
 
 
 # -- compiler identity --------------------------------------------------------
@@ -444,12 +516,27 @@ def build(args):
 
     sp = SourcePatch(srcdir, args.patches, args.strip)
     sp.check()
+    # The meta files answer for the tree as it is; make is asked about
+    # the patched one.
+    how = getattr(args, "commands", None) or "auto"
+    cmds = None
+    if how != "make":
+        try:
+            cmds = discover_meta(objdir, sp.files)
+            log("compile commands from the meta files of %s" % objdir)
+        except bmeta.MetaError as e:
+            if how == "meta":
+                raise BuildError("--commands meta: %s" % e)
+            if not isinstance(e, bmeta.NoMeta):
+                log("meta files not used (%s); asking make" % e)
     # Whatever happens, the tree gets its sources and their timestamps
     # back, so the next make(1) there rebuilds nothing because of us.
     try:
         try:
             sp.apply()
-            cmds = discover(objdir, target, env, make_argv(args))
+            asked = cmds is None
+            if asked:
+                cmds = discover(objdir, target, env, make_argv(args))
             cmds = {k: v for k, v in cmds.items()
                     if os.path.basename(v.src) not in ALWAYS_REBUILT}
             asm = [c.src for c in cmds.values() if not c.src.endswith(".c")]
@@ -457,8 +544,11 @@ def build(args):
                 raise BuildError("assembly sources changed, not supported: "
                                  "%s" % ", ".join(asm))
             if not cmds:
-                raise BuildError("make -n reports nothing to rebuild; is %s "
-                                 "the build directory of this tree?" % objdir)
+                raise BuildError("%s; is %s the build directory of this "
+                                 "tree?" % (
+                                     "make -n reports nothing to rebuild"
+                                     if asked else "no object depends on "
+                                     "the patched files", objdir))
             clist = sorted(cmds.values(), key=lambda c: c.obj)
             if not args.skip_compiler_check:
                 check_compiler(kimg, clist[0], env)

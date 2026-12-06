@@ -107,6 +107,13 @@ def main(argv=None):
     b.add_argument("--make", default="make",
                    help="make(1) command to run; on non-FreeBSD hosts use "
                         "e.g. \"bmake -m /usr/src/share/mk\" (default: make)")
+    b.add_argument("--commands", choices=("auto", "meta", "make"),
+                   default="auto",
+                   help="where the compile commands come from: the meta "
+                        "files of a kernel built in meta mode "
+                        "(WITH_META_MODE), or 'make -n' on the patched "
+                        "tree (default: meta files when the build "
+                        "directory has them)")
     b.add_argument("--skip-compiler-check", action="store_true")
     b.add_argument("--no-module", action="store_true",
                    help="stop after generating the module sources")
