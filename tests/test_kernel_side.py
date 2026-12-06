@@ -113,8 +113,8 @@ class KernelSideTest(unittest.TestCase):
                      os.path.join(rk, "LIVEPATCH-DEBUG"),
                      os.path.join(rk, "LIVEPATCH-GENERIC"),
                      os.path.join(rk, "KPATCH-DEBUG"),
-                     os.path.join(ROOT, "tools", "vmtest", "fuzz-guest.sh"),
-                     os.path.join(ROOT, "tools", "vmtest", "fuzzmod.py"),
+                     os.path.join(ROOT, "tests", "fuzz", "fuzz-guest.sh"),
+                     os.path.join(ROOT, "tests", "fuzz", "fuzzmod.py"),
                      os.path.join(ROOT, "tests", "stubs", "fakemake.py"),
                      os.path.join(rk, "stress.vm"),
                      os.path.join(rk, "stress-upstream.vm")):

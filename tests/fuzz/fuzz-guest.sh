@@ -2,12 +2,12 @@
 # fuzz-guest.sh — load damaged live-patch modules in the VM (kpatch-build)
 #
 # Runs in the FreeBSD guest, from the transfer disk (run-cycle.sh puts it
-# there for a script with @fuzz lines; see tests/realkernel/fuzz.vm):
+# there for a script with @fuzz lines; see fuzz.vm in this directory):
 #
 #   sh fuzz-guest.sh DIR SET [CHECK]
 #
 # DIR holds the mutants of one module and their 'index', as written by
-# tools/vmtest/fuzzmod.py.  Every mutant is given to kldload(8).  The
+# fuzzmod.py.  Every mutant is given to kldload(8).  The
 # kernel side may refuse it; one that loads has its sysctls read and is
 # unloaded again.  Mutants of kind 'e' differ from the module only in
 # fields the kernel side ignores: when they load, the set SET is enabled,

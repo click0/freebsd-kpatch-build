@@ -1,0 +1,66 @@
+# Fuzz tests
+
+Everything `kpatch-build` and its kernel side read comes from outside.
+The tests here feed them damaged and random input. Idea of the kernel
+live-patching work: Federico Angelilli (FreeBSD GSoC 2026).
+
+## On the host
+
+Part of the ordinary suite (`python3 -m unittest discover -s tests`);
+alone, and longer:
+
+```sh
+python3 -m unittest discover -s tests/fuzz
+KPB_FUZZ_N=3000 KPB_FUZZ_SEED=7 python3 -m unittest discover -s tests/fuzz
+```
+
+`KPB_FUZZ_N` is the number of inputs per target (default 300),
+`KPB_FUZZ_SEED` the seed (default 1). The inputs are pseudo-random and
+repeatable; a failure names the seed and the input number and keeps the
+input in a directory it prints.
+
+| File | Target | Must hold |
+|---|---|---|
+| `test_fuzz_elf.py` | objects, kernel image and patch module, damaged: `ElfFile`, `KernelImage`, `PatchModule`, `finalize`, `diff`, `extract`, the command line | ends in one of the tool's own errors, printed as one line |
+| `test_fuzz_elfwriter.py` | `ElfWriter` on random objects | what is written reads back the same |
+| `test_fuzz_x86.py` | the instruction length decoder on random bytes and random encodings | contiguous instructions of 1 to 15 bytes or `DecodeError`; the lengths of llvm-objdump |
+| `test_fuzz_patchmap.py` | line maps of random edits; damaged diffs and sources | the map of `difflib`; nothing but `ValueError` |
+| `test_fuzz_bmeta.py` | damaged bmake meta files and `.depend` files | compile commands, or `MetaError` / `BuildError` |
+| `test_fuzz_scripts.py` | random VM scripts for `tools/vmtest/vm.py`; damaged sources for `tools/b10-workaround.sh` | a message, no endless include, no half-done change |
+| `test_fuzz_vm.py` | the pieces of the VM run below, checked on the host | mutants are repeatable, stay loadable objects and are sorted into the right kinds; `fuzz-guest.sh` counts right |
+
+`fuzzlib.py` holds what they share: the seed, the mutation of binary
+input, and `FuzzCase`, which runs a function over generated inputs. A
+new reader of the tool gets a target here.
+
+## In a VM: the kernel side
+
+`fuzz.vm` gives damaged copies of two test modules to `kldload` on a
+kernel with `kernel/` of this repository (best a debug kernel):
+
+```sh
+SRC=$WORK/src-lp SMP=4 tools/vmtest/run-cycle.sh --overlay \
+    -k LIVEPATCH-DEBUG -s tests/fuzz/fuzz.vm
+```
+
+`run-cycle.sh` builds the modules, has `fuzzmod.py` write the copies
+(300 of each; `KPB_FUZZ_N`, `KPB_FUZZ_SEED`) and puts them on the
+transfer disk with `fuzz-guest.sh`, which loads them in the guest.
+
+`fuzzmod.py` keeps a copy a well-formed relocatable object and changes
+only what the kernel side itself reads (record fields, counters,
+build-id, the relocations and symbols of the record sections, strings):
+the stock module linker trusts section headers and relocation offsets of
+any module. Each copy is of one of three kinds, the first letter of its
+file name:
+
+- `e`: differs only in fields the kernel side ignores. If it loads, the
+  set is enabled, checked and disabled.
+- `r`: a replacement function or a hook no longer points to the start of
+  a function. It must be refused.
+- `l`: anything else. Loaded when the kernel takes it, its sysctls are
+  read, and it is unloaded; never enabled.
+
+No copy may panic the kernel, fail a check, stay loaded or leave memory
+behind, and the undamaged modules must still work afterwards. Results
+are logged in `docs/UPSTREAM.md`.

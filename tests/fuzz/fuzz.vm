@@ -3,9 +3,9 @@
 # Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh (-s this
 # file) on a tree with kernel/ of this repository, best with a debug
 # kernel (--overlay -k LIVEPATCH-DEBUG, SMP=4).  The @fuzz lines make
-# run-cycle.sh write mutants of the two modules (tools/vmtest/fuzzmod.py:
-# what is changed and why) to /mnt/fuzz/NAME on the transfer disk, with
-# tools/vmtest/fuzz-guest.sh, which loads each of them.  KPB_FUZZ_N and
+# run-cycle.sh write mutants of the two modules (fuzzmod.py in this
+# directory: what is changed and why) to /mnt/fuzz/NAME on the transfer
+# disk, with fuzz-guest.sh, which loads each of them.  KPB_FUZZ_N and
 # KPB_FUZZ_SEED in the environment of run-cycle.sh override the count and
 # the seed.  No mutant may panic the kernel, stay loaded or leave memory
 # behind; the modules themselves must still work afterwards.
@@ -15,11 +15,11 @@
 # Version: 0.1.0
 # Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 
-@module hostname_tag hostname.patch
-@module nanosleep_edom nanosleep.patch
+@module hostname_tag ../realkernel/hostname.patch
+@module nanosleep_edom ../realkernel/nanosleep.patch
 @fuzz hostname_tag 300
 @fuzz nanosleep_edom 300
-@include boot.vm
+@include ../realkernel/boot.vm
 # cron sleeps in nanosleep(2) between its minutes.
 service cron onestop
 pkill -x sleep; true

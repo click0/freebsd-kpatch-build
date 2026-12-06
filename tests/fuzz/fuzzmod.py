@@ -2,9 +2,9 @@
 """fuzzmod.py — damaged copies of a live-patch module for the kernel side (kpatch-build)
 
 Writes mutants of a finished patch module (.ko) for a fuzz run of the
-kernel side (kernel/ of this repository) in a VM: tests/realkernel/fuzz.vm
-with tools/vmtest/fuzz-guest.sh, set up by run-cycle.sh from the script's
-@fuzz lines.
+kernel side (kernel/ of this repository) in a VM: fuzz.vm with
+fuzz-guest.sh in this directory, set up by tools/vmtest/run-cycle.sh from
+the script's @fuzz lines.
 
     fuzzmod.py [--seed N] [--count N] MODULE.ko OUTDIR
 

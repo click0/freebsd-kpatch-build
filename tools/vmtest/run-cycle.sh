@@ -19,9 +19,9 @@
 # tools/b10-workaround.sh (boot panic B10) first.  The modules to build
 # come from the script's @module lines (tools/vmtest/vm.py), or from -p
 # PATCH (named -n NAME, default <patch>_tag).  For the script's @fuzz lines
-# (tests/realkernel/fuzz.vm) the transfer disk also gets damaged copies of
-# those modules (tools/vmtest/fuzzmod.py) in fuzz/NAME, and
-# tools/vmtest/fuzz-guest.sh; KPB_FUZZ_N and KPB_FUZZ_SEED override the
+# (tests/fuzz/fuzz.vm) the transfer disk also gets damaged copies of
+# those modules (tests/fuzz/fuzzmod.py) in fuzz/NAME, and
+# tests/fuzz/fuzz-guest.sh; KPB_FUZZ_N and KPB_FUZZ_SEED override the
 # count and the seed of the lines.  --suite runs every script
 # that applies to the tree in one boot (tests/realkernel/suite.vm, or
 # suite-upstream.vm).  Defaults: LIVEPATCH-MINI for a tree with kernel/,
@@ -204,14 +204,14 @@ cp "$WORK"/out/*.ko "$WORK/xfer/"
 if [ -z "$PATCH" ]; then
 	python3 "$KPB/tools/vmtest/vm.py" --fuzz "$SCRIPT" |
 	    while read -r name count seed; do
-		python3 "$KPB/tools/vmtest/fuzzmod.py" \
+		python3 "$KPB/tests/fuzz/fuzzmod.py" \
 		    --count "${KPB_FUZZ_N:-$count}" \
 		    --seed "${KPB_FUZZ_SEED:-$seed}" \
 		    "$WORK/out/$name.ko" "$WORK/xfer/fuzz/$name" >&2 ||
 		    fail "fuzzmod.py $name"
 	done
 	[ ! -d "$WORK/xfer/fuzz" ] ||
-	    cp "$KPB/tools/vmtest/fuzz-guest.sh" "$WORK/xfer/"
+	    cp "$KPB/tests/fuzz/fuzz-guest.sh" "$WORK/xfer/"
 fi
 # FAT with room for the files (mutants take a cluster or more each).
 SIZE=$(du -sm "$WORK/xfer" | awk '{ n = $1 * 2 + 16; print n < 64 ? 64 : n }')

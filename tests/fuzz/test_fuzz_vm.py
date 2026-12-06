@@ -1,0 +1,394 @@
+"""test_fuzz_vm.py — the fuzz run of the kernel side, checked on the host (kpatch-build)
+
+fuzzmod.py damages patch modules for the run in a VM (fuzz.vm,
+fuzz-guest.sh): its mutants are repeatable, stay inside what that run
+may change, and are sorted into the right kinds.  fuzz-guest.sh is run
+with stand-ins for the guest's tools, and fuzz.vm is checked for what it
+asks of the VM driver.
+
+Author: Vladyslav V. Prodan
+Contact: github.com/click0
+Version: 0.1.0
+Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+"""
+
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+import fuzzlib  # noqa: E402
+import fuzzmod  # noqa: E402
+import test_pipeline as tp  # noqa: E402
+import vm  # noqa: E402
+from kpb import elf, module  # noqa: E402
+
+RK = os.path.join(fuzzlib.TESTS, "realkernel")
+
+
+class ModuleMutantTest(unittest.TestCase):
+    """fuzzmod.py: the damaged modules for the VM run."""
+
+    @classmethod
+    def setUpClass(cls):
+        tp.PipelineTest.setUpClass()
+        cls.tmp = tp.PipelineTest.tmp
+        helper = tp.PipelineTest("test_native_module")
+        ex, cls.ko = helper.build_native_module("mutants")
+        module.finalize(cls.ko, [r.local_name
+                                 for r in module.reloc_order([ex])])
+        cls.out = os.path.join(cls.tmp, "mutants-out")
+        cls.lines = fuzzmod.write_mutants(cls.ko, cls.out, max(fuzzlib.N, 300), fuzzlib.SEED)
+        with open(cls.ko, "rb") as fh:
+            cls.data = fh.read()
+
+    @classmethod
+    def tearDownClass(cls):
+        tp.PipelineTest.tearDownClass()
+
+    def entries(self):
+        for line in self.lines:
+            name, kind, what = line.split(" ", 2)
+            with open(os.path.join(self.out, name), "rb") as fh:
+                yield name, kind, what, fh.read()
+
+    def test_index(self):
+        with open(os.path.join(self.out, "index")) as fh:
+            self.assertEqual(fh.read().splitlines(), self.lines)
+        self.assertEqual(len(self.lines), max(fuzzlib.N, 300))
+        names = [line.split()[0] for line in self.lines]
+        self.assertEqual(len(set(names)), len(names))
+        for name, kind, what, data in self.entries():
+            self.assertRegex(name, r"^[elr]\d{4}\.ko$")  # 8.3 for msdosfs
+            self.assertEqual(name[0], kind)
+            self.assertTrue(what)
+            self.assertNotEqual(data, self.data, name)
+        self.assertEqual(len({d for _n, _k, _w, d in self.entries()}),
+                         len(names))
+
+    def test_repeatable(self):
+        again = os.path.join(self.tmp, "mutants-again")
+        self.assertEqual(fuzzmod.write_mutants(self.ko, again, 40, fuzzlib.SEED),
+                         self.lines[:40])
+        for line in self.lines[:40]:
+            name = line.split()[0]
+            with open(os.path.join(again, name), "rb") as a, \
+                    open(os.path.join(self.out, name), "rb") as b:
+                self.assertEqual(a.read(), b.read(), name)
+        other = os.path.join(self.tmp, "mutants-other")
+        self.assertNotEqual(
+            fuzzmod.write_mutants(self.ko, other, 40, fuzzlib.SEED + 1),
+            self.lines[:40])
+
+    def test_every_kind_of_change(self):
+        text = "\n".join(self.lines)
+        for mark in ("bits)", "_count ", "ignored field", "build-id",
+                     ": addend ", ": symbol ", ": offset ", ": type ",
+                     "reloc index", "mark removed", ": marked,",
+                     "kpatch_info: value", "kpatch_info: size",
+                     "kpatch_info: section", "kpatch_info: st_info",
+                     "string at"):
+            self.assertIn(mark, text)
+        kinds = [line.split()[1] for line in self.lines]
+        self.assertGreater(kinds.count("e"), len(kinds) // 20)
+        self.assertGreater(kinds.count("l"), len(kinds) // 2)
+        self.assertGreater(kinds.count("r"), 0)
+
+    def test_mutants_stay_loadable_objects(self):
+        # The stock module linker trusts the file's structure, so the
+        # run must not hand it a broken one: same headers, same code,
+        # relocations inside their sections, nothing that runs code.
+        ref = elf.ElfFile(self.ko)
+        self.addCleanup(ref.close)
+        shoff, = struct.unpack_from("<Q", self.data, 0x28)
+        fixed = [(0, 64), (shoff, len(ref.sections) * 64)]
+        fixed += [(s.offset, s.size) for s in ref.sections
+                  if s.name in (".text", ".shstrtab", ".strtab") or
+                  s.type == elf.SHT_RELA and
+                  ref.sec(s.info).name not in fuzzmod.RECORD_SECTIONS]
+        for name, kind, what, data in self.entries():
+            self.assertEqual(len(data), len(self.data), name)
+            for off, size in fixed:
+                self.assertEqual(data[off:off + size],
+                                 self.data[off:off + size], (name, what))
+            ef = elf.ElfFile(os.path.join(self.out, name))
+            try:
+                for sym in ef.symbols:
+                    self.assertNotEqual(sym.type, 10, name)   # IFUNC
+                for sec in ef.sections:
+                    if sec.type != elf.SHT_RELA:
+                        continue
+                    target = ef.sec(sec.info)
+                    for r in ef.relas_for(target.index):
+                        self.assertIn(r.type, fuzzmod.RELA_TYPES,
+                                      (name, what))
+                        if target.name in fuzzmod.RECORD_SECTIONS:
+                            self.assertLessEqual(r.offset + 8, target.size,
+                                                 (name, what))
+                            self.assertEqual(r.offset % 8, 0, (name, what))
+            finally:
+                ef.close()
+
+    def test_mutants_to_enable_are_the_same_patch(self):
+        def view(pm):
+            return ([(s["name"], s["hooks"],
+                      [(f["old_sym"], f["old_obj"], f["sympos"],
+                        f["new_sym"]) for f in s["funcs"]])
+                     for s in pm.sets],
+                    [(r["sym"], r["obj"], r["sympos"]) for r in pm.relocs],
+                    pm.marked, pm.version, pm.build_id)
+        ref = module.PatchModule(self.ko)
+        self.addCleanup(ref.elf.close)
+        seed = fuzzmod.Seed(self.ko)
+        ignored = set()
+        for off, size in seed.ignored:
+            ignored.update(range(off, off + size))
+        decoded = 0
+        for name, kind, what, data in self.entries():
+            diff_at = {i for i in range(len(data))
+                       if data[i] != self.data[i]}
+            self.assertEqual(kind == "e", diff_at <= ignored, (name, what))
+            if kind == "r":
+                self.assertLessEqual(diff_at, seed.rela_bytes, (name, what))
+            try:
+                pm = module.PatchModule(os.path.join(self.out, name))
+            except (elf.ElfError, module.ModuleError):
+                self.assertNotEqual(kind, "e", (name, what))
+                continue
+            decoded += 1
+            if kind == "e":
+                self.assertEqual(view(pm), view(ref), (name, what))
+            pm.elf.close()
+        self.assertGreater(decoded, len(self.lines) // 3)
+
+    def test_mutants_to_refuse(self):
+        # 'r': a replacement or a hook that is certainly not the start
+        # of a function of the module, by a change of relocations alone.
+        seed = fuzzmod.Seed(self.ko)
+        ref = elf.ElfFile(self.ko)
+        self.addCleanup(ref.close)
+        place = [p for p, hook in seed.code if not hook][0]
+        hook = [p for p, hook in seed.code if hook][0]
+        by_place = {}                   # place -> entry, section, symbol
+        for off, (toff, _size) in seed.relas:
+            r_off, info, addend = struct.unpack_from("<QQq", seed.data, off)
+            by_place[toff + r_off] = (off, toff, info >> 32, addend)
+        rela, funcs, new_sym, addend = by_place[place]
+        self.assertEqual(ref.symbols[new_sym].type, elf.STT_FUNC)
+        self.assertEqual(addend, 0)
+        self.assertNotIn(hook, by_place)
+        old_sym = by_place[seed.fields[("func", "old_sym")][0]][0]
+        name, sets = by_place[seed.fields[("set", "name")][0]][:2]
+        undefined = seed.undefined[0]
+        text = [s.index for s in ref.symbols
+                if s.type == elf.STT_SECTION and
+                s.shndx == ref.symbols[new_sym].shndx][0]
+
+        def kind(*changes):
+            buf = bytearray(seed.data)
+            for off, fmt, value in changes:
+                struct.pack_into(fmt, buf, off, value)
+            return fuzzmod.classify(seed, bytes(buf))
+
+        def info(sym, rtype=1):
+            return sym << 32 | rtype
+
+        self.assertEqual(kind(), "e")
+        # Into the function, at an undefined symbol, at a section.
+        self.assertEqual(kind((rela + 16, "<q", 4)), "r")
+        self.assertEqual(kind((rela + 16, "<q", -8)), "l")   # not certain
+        self.assertEqual(kind((rela + 8, "<Q", info(undefined))), "r")
+        self.assertEqual(kind((rela + 8, "<Q", info(seed.info_sym))), "r")
+        # The same place by other means stays loadable.
+        self.assertEqual(kind((rela + 8, "<Q", info(new_sym, 6))), "l")
+        self.assertEqual(kind((rela + 8, "<Q", info(new_sym, 7)),
+                              (rela + 16, "<q", 4)), "l")
+        self.assertEqual(kind((rela + 8, "<Q", info(text)),
+                              (rela + 16, "<q",
+                               ref.symbols[new_sym].value)), "l")
+        self.assertEqual(kind((rela + 8, "<Q", info(text)),
+                              (rela + 16, "<q",
+                               ref.symbols[new_sym].value + 1)), "r")
+        # Types that store something else: not judged.
+        self.assertEqual(kind((rela + 8, "<Q", info(new_sym, 2)),
+                              (rela + 16, "<q", 4)), "l")
+        # No relocation left for the replacement; one put on a hook; two
+        # on the replacement.
+        self.assertEqual(kind((rela, "<Q", place - funcs + 8)), "r")
+        self.assertEqual(kind((name, "<Q", hook - sets)), "r")
+        self.assertEqual(kind((old_sym, "<Q", place - funcs)), "l")
+        # Something else changed as well: the records may no longer hold
+        # that function.
+        count = seed.fields[("set", "funcs_count")][0]
+        self.assertEqual(kind((rela + 16, "<q", 4), (count, "<Q", 0)), "l")
+        self.assertEqual(kind((rela + 16, "<q", 4),
+                              (seed.ignored[0][0], "<B", 0x55)), "l")
+        self.assertEqual(kind((seed.ignored[0][0], "<B", 0x55)), "e")
+
+    def test_command_line(self):
+        out = os.path.join(self.tmp, "mutants-cli")
+        script = os.path.join(HERE, "fuzzmod.py")
+        res = subprocess.run([sys.executable, script, "--count", "5",
+                              "--seed", "3", self.ko, out],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             universal_newlines=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertRegex(res.stdout, r"5 mutants in .* \(seed 3\), \d+ of "
+                         r"them to enable, \d+ to be refused")
+        self.assertEqual(len(os.listdir(out)), 6)
+        res = subprocess.run([sys.executable, script, script, out],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             universal_newlines=True)
+        self.assertEqual(res.returncode, 1)
+        self.assertRegex(res.stderr, r"^fuzzmod\.py: .*\n$")
+
+
+
+class FuzzScriptTest(unittest.TestCase):
+    """fuzz.vm: what it asks of vm.py and run-cycle.sh."""
+
+    def test_fuzz_script(self):
+        fuzz = []
+        items, mods = vm.parse_script(os.path.join(HERE, "fuzz.vm"), fuzz=fuzz)
+        declared = [m for m, _p in mods]
+        self.assertEqual(declared, ["hostname_tag", "nanosleep_edom"])
+        self.assertEqual([f[0] for f in fuzz], declared)
+        lines = [line for _label, line in items]
+        for name, _count, _seed in fuzz:
+            # the mutants of each module are run, with room to finish
+            run = [i for i, line in enumerate(lines)
+                   if "fuzz-guest.sh /mnt/fuzz/%s %s " % (name, name) in line]
+            self.assertEqual(len(run), 1, name)
+            self.assertRegex(lines[run[0] - 1], r"^@timeout \d{4}$")
+            self.assertEqual(lines[run[0] + 1], "@expect-rc 0")
+            self.assertRegex(lines[run[0] + 2],
+                             r"^@expect FUZZ: %s: .* 0 bad$" % name)
+        # No other script asks for mutants: the suites stay short.
+        for name in sorted(os.listdir(RK)):
+            if name.endswith(".vm"):
+                fuzz = []
+                vm.parse_script(os.path.join(RK, name), fuzz=fuzz)
+                self.assertEqual(fuzz, [], name)
+
+
+STUBS = {
+    "kldload": """#!/bin/sh
+echo "kldload $(basename "$1")" >> "$STATE/log"
+grep -q refuse "$1" && { echo "kldload: cannot load $1" >&2; exit 1; }
+cp "$1" "$STATE/current"
+""",
+    "kldunload": """#!/bin/sh
+echo "kldunload $1" >> "$STATE/log"
+grep -q stuck "$STATE/current" && exit 1
+rm -f "$STATE/current"
+""",
+    "sysctl": """#!/bin/sh
+echo "sysctl $*" >> "$STATE/log"
+case "$1" in
+*.enable=1) ! grep -q busy "$STATE/current" || exit 1
+	touch "$STATE/enabled" ;;
+*.enable=0) ! grep -q nodisable "$STATE/current" || exit 1
+	rm -f "$STATE/enabled" ;;
+esac
+exit 0
+""",
+}
+
+
+class FuzzGuestTest(unittest.TestCase):
+    """fuzz-guest.sh, with stand-ins for the guest's tools:
+    a 'module' is a text file whose words say how it behaves."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="kpb-guest.")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.bin = os.path.join(self.tmp, "bin")
+        self.state = os.path.join(self.tmp, "state")
+        self.dir = os.path.join(self.tmp, "mutants")
+        for d in (self.bin, self.state, self.dir):
+            os.makedirs(d)
+        for name, text in STUBS.items():
+            p = os.path.join(self.bin, name)
+            with open(p, "w") as f:
+                f.write(text)
+            os.chmod(p, 0o755)
+
+    def run_guest(self, mutants, check=None):
+        """mutants: (file, kind, behaviour words).  Returns (exit status,
+        output lines, what the stand-ins were asked to do)."""
+        with open(os.path.join(self.dir, "index"), "w") as index:
+            for name, kind, words in mutants:
+                with open(os.path.join(self.dir, name), "w") as f:
+                    f.write(words + "\n")
+                index.write("%s %s changed %s; and more\n" % (name, kind,
+                                                             words))
+        log = os.path.join(self.state, "log")
+        if os.path.exists(log):
+            os.unlink(log)
+        argv = ["sh", os.path.join(HERE, "fuzz-guest.sh"),
+                self.dir, "demo"] + ([check] if check else [])
+        env = dict(os.environ, STATE=self.state,
+                   PATH=self.bin + os.pathsep + os.environ["PATH"])
+        res = subprocess.run(argv, env=env, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, universal_newlines=True)
+        self.assertEqual(res.stderr, "")
+        with open(log) as f:
+            return res.returncode, res.stdout.splitlines(), f.read()
+
+    def test_counts(self):
+        rc, out, log = self.run_guest([
+            ("e0001.ko", "e", "fine"),
+            ("l0002.ko", "l", "refuse"),
+            ("l0003.ko", "l", "fine"),
+            ("e0004.ko", "e", "busy"),
+            ("e0005.ko", "e", "refuse"),
+            ("r0006.ko", "r", "refuse"),
+        ], 'test -f "$STATE/enabled"')
+        self.assertEqual(out, ["FUZZ: demo: 6 mutants, 3 loaded, 3 refused, "
+                               "1 enabled, 1 busy, 0 bad"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(log.splitlines(), [
+            "kldload e0001.ko", "sysctl kern.patch",
+            "sysctl kern.patch.demo.enable=1",
+            "sysctl kern.patch.demo.enable=0", "kldunload e0001.ko",
+            "kldload l0002.ko",
+            # loaded, read, unloaded: never enabled
+            "kldload l0003.ko", "sysctl kern.patch", "kldunload l0003.ko",
+            "kldload e0004.ko", "sysctl kern.patch",
+            "sysctl kern.patch.demo.enable=1", "kldunload e0004.ko",
+            "kldload e0005.ko", "kldload r0006.ko"])
+        self.assertFalse(os.path.exists(os.path.join(self.state,
+                                                     "current")))
+
+    def test_without_a_check(self):
+        rc, out, _log = self.run_guest([("e0001.ko", "e", "fine")])
+        self.assertEqual((rc, out), (0, [
+            "FUZZ: demo: 1 mutants, 1 loaded, 0 refused, 1 enabled, 0 busy, "
+            "0 bad"]))
+
+    def test_misbehaving_mutants(self):
+        rc, out, _log = self.run_guest([
+            ("e0001.ko", "e", "fine"),
+            ("e0002.ko", "e", "nodisable"),
+            ("l0003.ko", "l", "stuck"),
+            ("r0004.ko", "r", "fine"),
+        ], "false")
+        self.assertEqual(rc, 1)
+        self.assertEqual(out, [
+            "FUZZ: e0001.ko: check failed (changed fine; and more)",
+            "FUZZ: e0002.ko: check failed (changed nodisable; and more)",
+            "FUZZ: e0002.ko: cannot disable (changed nodisable; and more)",
+            "FUZZ: l0003.ko: cannot unload (changed stuck; and more)",
+            "FUZZ: r0004.ko: loaded, should be refused (changed fine; and "
+            "more)",
+            "FUZZ: demo: 4 mutants, 4 loaded, 0 refused, 2 enabled, 0 busy, "
+            "5 bad"])
+
+if __name__ == "__main__":
+    unittest.main()
