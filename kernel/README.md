@@ -56,6 +56,16 @@ example `livepatch: fix_foo: thread 100123 (pid 42, sleep) is in
 kern_clock_nanosleep`. `kern.patch.transition_tries` (default 20, 100 ms
 apart) sets how long it keeps trying.
 
+## License
+
+BSD 2-Clause ([LICENSE](LICENSE)), the license FreeBSD asks for in new
+contributions; the rest of the kpatch-build repository is BSD 3-Clause.
+Each file starts with the FreeBSD template for new files (copyright line
+and `SPDX-License-Identifier: BSD-2-Clause`), followed by the repository's
+own header, which can be dropped for a submission. The changes in
+`patches/link_elf_obj.c.diff` are contributed under that file's
+BSD-2-Clause terms.
+
 ## Tested on
 
 The base of `gsoc-livepatch` (FreeBSD main, October 2026) with the

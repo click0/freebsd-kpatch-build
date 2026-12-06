@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `kernel/` is now BSD 2-Clause (`kernel/LICENSE`), the license the
+  FreeBSD license guide asks for in new contributions; the files use its
+  template (copyright line, `SPDX-License-Identifier: BSD-2-Clause`, no
+  "All rights reserved"). The rest of the repository stays BSD 3-Clause.
 - `kernel/`: an independent kernel side for the same module format, as an
   overlay for a stock source tree (`kernel/apply.sh`, `options LIVEPATCH`).
   Four hooks in the module linker check every record before any module code

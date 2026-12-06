@@ -1,15 +1,16 @@
-/*-
- * SPDX-License-Identifier: BSD-3-Clause
+/*
+ * Copyright (c) 2026 Vladyslav V. Prodan
  *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+/*
  * livepatch_machdep.c — kernel live patching: amd64 text redirection (kpatch-build)
  *
  * Author: Vladyslav V. Prodan
  * Contact: github.com/click0
  * Version: 0.1.0
  * Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
- *
- * Copyright (c) 2026 Vladyslav V. Prodan
- * All rights reserved.  See LICENSE in the kpatch-build repository.
  */
 
 /*

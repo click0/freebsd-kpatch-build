@@ -6,7 +6,8 @@ kernel/ is built only inside a FreeBSD source tree (tools/vmtest/run-cycle.sh
   1. the record structs of kernel/sys/sys/livepatch.h have the layout
      kpb/module.py writes (compiled with clang, _Static_assert);
   2. every hook the module linker diff calls is declared in the header and
-     defined in kern_livepatch.c, and every file has the repository header;
+     defined in kern_livepatch.c, and every file has the repository header
+     and the FreeBSD BSD-2-Clause template (kernel/LICENSE);
   3. kernel/apply.sh refuses a directory that is not a source tree.
 
 Author: Vladyslav V. Prodan
@@ -114,6 +115,26 @@ class KernelSideTest(unittest.TestCase):
                           "Contact: github.com/click0", "Version: ",
                           "Idea: Federico Angelilli"):
                 self.assertIn(field, text, path)
+
+    def test_bsd2_license(self):
+        # FreeBSD license guide: new files use BSD-2-Clause with the
+        # template "Copyright (c) <year> <name>" + SPDX line, no "All
+        # rights reserved", and not the obsolete BSD-2-Clause-FreeBSD.
+        lic = read(os.path.join(KERNEL, "LICENSE"))
+        self.assertTrue(lic.startswith("BSD 2-Clause License\n"))
+        self.assertIn("\n2. Redistributions in binary form", lic)
+        self.assertNotIn("\n3. ", lic)
+        for path in (HEADER, MI, MD, APPLY):
+            head = read(path)[:400]
+            self.assertRegex(head, r"Copyright \(c\) 20\d\d Vladyslav V\. "
+                             r"Prodan\n( \*|#)\n( \*|#) SPDX-License-"
+                             r"Identifier: BSD-2-Clause\n", path)
+            text = read(path)
+            self.assertNotIn("All rights reserved", text, path)
+            self.assertNotIn("BSD-2-Clause-FreeBSD", text, path)
+            self.assertNotIn("BSD-3-Clause", text, path)
+            self.assertNotIn("@", head, path)          # no e-mail address
+        self.assertIn("BSD-2-Clause", read(DIFF)[:1200])
 
     @unittest.skipUnless(shutil.which("sh"), "needs sh")
     def test_apply_refuses_other_directories(self):

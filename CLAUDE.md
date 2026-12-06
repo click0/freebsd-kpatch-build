@@ -89,9 +89,24 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
 
   Shell and C files carry the same fields as comments. **Do not add a phone
   number**: the repository is public.
+- Files in `kernel/` (meant for the FreeBSD tree) start with the FreeBSD
+  license template, then the header above as a separate comment:
+
+  ```
+  /*
+   * Copyright (c) 2026 Vladyslav V. Prodan
+   *
+   * SPDX-License-Identifier: BSD-2-Clause
+   */
+  ```
+
+  `BSD-2-Clause`, never `BSD-2-Clause-FreeBSD`; no "All rights reserved";
+  no e-mail address. Changes to existing FreeBSD files (`kernel/patches/`)
+  get no copyright line.
 - Version lives in `kpb/__init__.py`; bump it together with the headers,
   README "Author and license" sections and CHANGELOG.md.
-- License: BSD 3-Clause (LICENSE).
+- License: BSD 3-Clause (LICENSE); `kernel/` is BSD 2-Clause
+  (kernel/LICENSE), as FreeBSD asks for new contributions.
 - Keep README.md and README.uk.md in sync.
 
 ## Upstream code: rules

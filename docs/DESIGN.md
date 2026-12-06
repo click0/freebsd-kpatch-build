@@ -264,8 +264,28 @@ Results are logged in `UPSTREAM.md`.
 
 ## 9. License and upstreaming
 
-`kernel/` is under this repository's BSD 3-Clause license. The FreeBSD
-base system prefers the 2-clause license for new code; relicensing
-`kernel/` for a submission is the owner's decision. Nothing here is
+`kernel/` is under the BSD 2-Clause license (`kernel/LICENSE`), the
+license the FreeBSD license guide asks for in new contributions; the rest
+of the repository stays BSD 3-Clause (`LICENSE`). The files follow the
+guide's template for new files:
+
+```
+/*
+ * Copyright (c) 2026 Vladyslav V. Prodan
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+```
+
+That is the SPDX identifier `BSD-2-Clause` (not the obsolete
+`BSD-2-Clause-FreeBSD`), no "All rights reserved", and no full license
+text in each file (SPDX-only marking is the preferred form; in the
+FreeBSD tree the text lives in the top-level license directory, here in
+`kernel/LICENSE`). The repository's own header (author, version, credit)
+is a separate comment below it, so it can be dropped when the files are
+submitted. The changes to `link_elf_obj.c` and `elf_common.h` (both
+BSD-2-Clause) are contributed under those files' terms, without a
+copyright line of their own, as the guide expects for small changes to
+existing files. Nothing here is
 posted upstream on the owner's behalf; drafts for discussion with the
 author of the GSoC work are prepared separately.

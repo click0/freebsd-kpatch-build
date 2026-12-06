@@ -1,4 +1,9 @@
 #!/bin/sh
+#
+# Copyright (c) 2026 Vladyslav V. Prodan
+#
+# SPDX-License-Identifier: BSD-2-Clause
+#
 # apply.sh — add the live-patching kernel side to a FreeBSD source tree (kpatch-build)
 #
 #   kernel/apply.sh [-n] SRCDIR

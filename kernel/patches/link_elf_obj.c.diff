@@ -6,6 +6,11 @@
 # all relocations and at unload; everything is under #ifdef LIVEPATCH
 # except that a SHN_FREEBSD_KPATCH symbol never resolves to its index.
 #
+# License: the changed file is BSD-2-Clause (Doug Rabson et al.); these
+# changes are contributed under the same terms, as the FreeBSD license
+# guide expects for changes to an existing file, without a copyright line
+# of their own.
+#
 # Author: Vladyslav V. Prodan
 # Contact: github.com/click0
 # Version: 0.1.0
