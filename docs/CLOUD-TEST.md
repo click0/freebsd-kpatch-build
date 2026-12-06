@@ -49,7 +49,15 @@ SRC=$WORK/src-lp SMP=4 tools/vmtest/run-cycle.sh --overlay \
     -k LIVEPATCH-DEBUG --suite                           # all, WITNESS, load
 SRC=$WORK/src-lp SMP=4 tools/vmtest/run-cycle.sh --overlay \
     -k LIVEPATCH-GENERIC --suite                         # the same on GENERIC
+SRC=$WORK/src-lp SMP=4 tools/vmtest/run-cycle.sh --overlay \
+    -k LIVEPATCH-DEBUG -s tests/realkernel/fuzz.vm       # damaged modules
 ```
+
+`fuzz.vm` gives 300 damaged copies of each test module to `kldload`
+(8 minutes on the debug kernel). `KPB_FUZZ_N` and `KPB_FUZZ_SEED` in the
+environment change the count and the seed (default 1); the copies and
+an `index` that says what was changed in each stay in `$WORK/xfer/fuzz/`.
+Run it after a change to what `kernel/` reads from a module.
 
 The code of D59491 (branch `kpatch-backup`) has its own base, so it is
 a third tree; the same scripts apply:
@@ -58,7 +66,11 @@ a third tree; the same scripts apply:
 git clone --depth 1 --branch kpatch-backup \
     https://github.com/fedang/freebsd-src $WORK/src-kb
 SRC=$WORK/src-kb SMP=4 tools/vmtest/run-cycle.sh --suite
+SRC=$WORK/src-kb SMP=4 tools/vmtest/run-cycle.sh -k KPATCH-DEBUG --suite
 ```
+
+`KPATCH-DEBUG` (`WITNESS`, `INVARIANTS`) is for both upstream trees what
+`LIVEPATCH-DEBUG` is for `kernel/`.
 
 The VM image is not reset between runs; scripts that leave files behind
 should remove them first (`stress.vm` does).

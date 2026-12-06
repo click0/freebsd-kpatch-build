@@ -12,8 +12,14 @@ on the kernel side and are tracked, not implemented, here.
 - [x] Same cycle with the `KPATCH` (GENERIC-NODEBUG) config and with
       `kpatch-backup` (the code of D59491, `jmp` instead of `int3`)
       (2026-12-06, `--suite`, 4 CPUs; docs/UPSTREAM.md).
-- [ ] D59491 on a debug kernel (`WITNESS`, `INVARIANTS`): its stack walk
-      sets `scheduler_stopped` (A4).
+- [x] D59491 on a debug kernel (`WITNESS`, `INVARIANTS`): its stack walk
+      sets `scheduler_stopped` (A4) (`tests/realkernel/KPATCH-DEBUG`,
+      2026-12-06, also the branch: no report names the code;
+      docs/UPSTREAM.md).
+- [x] Fuzz tests: damaged input for every reader of the tool
+      (`tests/test_fuzz.py`), damaged modules against `kernel/` in the VM
+      (`tests/realkernel/fuzz.vm`), unit tests for the error paths
+      (`tests/test_units.py`) (2026-12-06; docs/UPSTREAM.md).
 - [x] Upstream branch: stress run, `kern.hostname` read in a loop while
       enabling and disabling (B2, B5), and 64+ enable/disable cycles (B5)
       (`tests/realkernel/stress-upstream.vm` with `KPATCH-MINI`,

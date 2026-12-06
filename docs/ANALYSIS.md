@@ -348,6 +348,15 @@ D59491 (`kpatch-backup@ff759c7`), 2026-12-06, `KPATCH-MINI`, 4 CPUs,
 | A1 | not hit in 68 switches under load |
 | B4, B5, B10 | do not apply to this code: no kernel thread, no set ids; the kernel boots, a reloaded module enables again |
 
+Both codes on a debug kernel (`KPATCH-DEBUG`: `WITNESS`, `INVARIANTS`),
+2026-12-06, 4 CPUs, `suite-upstream.vm`:
+
+| Finding | Result |
+|---|---|
+| A4 | no report: in 70 switches under load neither `WITNESS` nor `INVARIANTS` names `kpatch_*` (all 52 and 56 reports come from the stock `vtnet` driver at boot); the length of the stop was not measured |
+| A6 | D59491: 6 of 70 enables returned `EBUSY`, the next ones succeeded |
+| B4, B5 | `gsoc-livepatch`: both again, as on the other kernels |
+
 Toolchain note: clang 18 references `__stack_chk_guard` through the GOT
 (`R_X86_64_REX_GOTPCRELX`) for FreeBSD targets; newer LLVM in the FreeBSD
 tree does not. In the kernel, ld.lld rewrites these references while

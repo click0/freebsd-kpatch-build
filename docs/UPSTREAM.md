@@ -261,3 +261,96 @@ kernel's internal `struct kpatch_set`. The kernel has no
 | B5 | does not apply: after `kldunload` and a new `kldload` the set enables again |
 | B4 | does not apply: no kernel thread, nothing printed at boot |
 | A1 | not hit (a thread would have to stop inside the first 5 bytes of `sysctl_hostname` at a switch) |
+
+### 2026-12-06: both upstream codes on a debug kernel
+
+New config `tests/realkernel/KPATCH-DEBUG` (`MINIMAL` with its
+`std.debug`: `WITNESS`, `INVARIANTS`; plus FFS and MSDOSFS), the
+counterpart of `LIVEPATCH-DEBUG`. `run-cycle.sh -k KPATCH-DEBUG --suite`
+with `SMP=4` on both trees. The question was finding A4: the stack walk
+of D59491 runs with every CPU stopped and sets `scheduler_stopped` to
+quiet the lock assertions.
+
+| | D59491 (`kpatch-backup@ff759c7`) | `gsoc-livepatch@4754573` |
+|---|---|---|
+| whole cycle | 12 min 18 s, passes | 7 min 54 s, passes |
+| enables under load | 64 of 70; 6 returned `EBUSY` (the first at the 36th), a reader was inside `sysctl_hostname` | 63; the 64th and all later ones fail (B5), also after a reload |
+| readers | 17313 old and 9686 new values, nothing else | 22988 and 4011, nothing else |
+| `WITNESS` / `INVARIANTS` reports | 52, all from the stock `vtnet` driver at boot; none names `kpatch_*` | 56, all `vtnet`; none names `kpatch_*` |
+| other | a reloaded module enables again | B4 again: `Kernel thread "[kpatch]" (pid 0) exited prematurely` |
+
+So a debug kernel has nothing to say about either code in 70 switches
+under load: the override in A4 does what it is meant to. What A4 is
+about, the length of the stop on a machine with many threads, was not
+measured.
+
+### 2026-12-06: fuzzing the tool and kernel/
+
+**The tool.** `tests/test_fuzz.py` damages the objects, the kernel
+image and the module of the pipeline test (bit flips, truncation,
+fields set to boundary values) and gives them to every reader and to
+the command line; it also compares the x86 length decoder with
+llvm-objdump on random encodings, line maps with `difflib`, and feeds
+damaged diffs, VM scripts and sources to the helpers. Seeded
+(`KPB_FUZZ_SEED`, `KPB_FUZZ_N`; 300 cases per target by default). Found and fixed: the ELF reader trusted offsets and
+indexes of the file (`struct.error`, `IndexError`, `OverflowError`
+instead of an error message); the command line did not catch `ElfError`;
+`ExtractError` left `build` as a traceback; a REX byte followed by a
+legacy prefix was decoded as the instruction's REX (no compiler emits
+that; a whole kernel still decodes like llvm-objdump);
+`b10-workaround.sh apply` reported success on a `kpatch_init()` whose
+body was not closed. `tests/test_units.py` then took the remaining
+error paths one by one (line coverage of `kpb/` 87% to 99%) and found
+three more: `build` left new timestamps on the sources when it stopped
+between applying the patch and compiling, `make -n` output ending in
+`-o` raised `IndexError`, and global symbols were shown with the name of
+the last source file.
+
+**`kernel/`.** `tests/realkernel/fuzz.vm` on `LIVEPATCH-DEBUG`, 4 CPUs:
+`tools/vmtest/fuzzmod.py` writes 300 damaged copies of each of the two
+test modules (seed 1), `tools/vmtest/fuzz-guest.sh` gives them to
+`kldload` in the guest. A copy stays a well-formed relocatable object
+and only what `kernel/` reads is changed (record fields, counters,
+build-id, the relocations and symbols of the record sections, strings),
+because the stock module linker trusts section headers and relocation
+offsets of any module.
+
+| | `hostname_tag` | `nanosleep_edom` |
+|---|---|---|
+| mutants | 300 | 300 |
+| refused by `kldload` | 231 | 235 |
+| loaded, sysctls read, unloaded | 69 | 65 |
+| of those: differ only in ignored fields, enabled and checked | 44 of 44 | 43 of 43 |
+| must be refused (replacement or hook not at a function), and were | 17 | 9 |
+| panics, failed checks, failed unloads | 0 | 0 |
+
+Afterwards nothing is loaded, malloc type `livepatch` has 0 in use
+after 1877 requests, no report of the debug kernel names
+`kern_livepatch.c`, and the undamaged modules load and work. The whole
+run takes 8 minutes, the 600 mutants 80 seconds of it.
+
+Two things the first runs showed in `kernel/`, both fixed:
+
+- A replacement or a hook only had to lie inside the module. Thirteen
+  mutants loaded whose replacement pointed into the middle of the new
+  function, at the record sections or at a string; enabling one would
+  have run that. It must now be the address of a function symbol of the
+  module (`livepatch_func_ok()`), and the fuzzer has a class of mutants
+  that must be refused for it.
+- Names in the records only had to be terminated; a damaged one went to
+  the console as raw bytes in the "no function ..." message. Names must
+  now be printable ASCII without spaces.
+
+The mutants the kernel still accepts without being asked to enable them
+are equivalent to the module for what it reads: another size or binding
+of the `kpatch_info` symbol, an equivalent relocation type, a build-id
+length of 19 instead of 20 bytes.
+
+One observation outside this project, about the stock module linker
+(not sent anywhere): the first run used every relocation type that
+stores an address, and a relocatable `.ko` with an `R_X86_64_RELATIVE`
+relocation panics an `INVARIANTS` kernel in `elf_relocaddr()`
+(`sys/kern/link_elf.c`, "unexpected linker file"): the amd64
+relocation code calls it for a file of the other linker class. Only
+root can load a module, so it is a robustness matter; the fuzzer no
+longer emits that type.

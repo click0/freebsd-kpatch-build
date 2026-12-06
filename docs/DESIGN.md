@@ -96,13 +96,16 @@ linker, all under `#ifdef LIVEPATCH`:
 
 | Hook | When | Does |
 |---|---|---|
-| `livepatch_link_prepare()` | after the module's local relocations, before its dependencies and external relocations (load and preload paths) | finds `kpatch_info`; checks version, build-id, every pointer and string (must lie in the module), set names (unique, `[A-Za-z0-9_]`), limits; resolves every reloc and old function; checks the old functions |
+| `livepatch_link_prepare()` | after the module's local relocations, before its dependencies and external relocations (load and preload paths) | finds `kpatch_info`; checks version, build-id, every pointer and string (must lie in the module; names are printable ASCII without spaces), set names (unique, `[A-Za-z0-9_]`), limits; resolves every reloc and old function; checks the old functions |
 | `livepatch_link_lookup()` | from `elf_obj_lookup()` for `SHN_FREEBSD_KPATCH` symbols | returns the address resolved in prepare |
-| `livepatch_link_finish()` | after all relocations, before constructors and SYSINITs | checks that new functions and hooks lie in the module, builds the `jmp` for each function (range check) |
+| `livepatch_link_finish()` | after all relocations, before constructors and SYSINITs | checks that every new function and hook is the start of a function of the module (a function symbol with that address), builds the `jmp` for each function (range check) |
 | `livepatch_link_unload()` | start of `link_elf_unload_file()` | removes the sysctls and frees the state |
 
 Errors in prepare and finish fail `kldload` before any module code runs
-(finding D2). `link_elf_lookup_symbol1()` also skips `SHN_FREEBSD_KPATCH`
+(finding D2). The checks are there for damaged or mis-built records: with
+a module that passes them, this code reads nothing outside the module
+and redirects or calls nothing but functions of the module. They are not a defence
+against a hostile module, which is kernel code like any other. `link_elf_lookup_symbol1()` also skips `SHN_FREEBSD_KPATCH`
 symbols, so a name lookup never returns a reloc index as an address. A
 kernel without `options LIVEPATCH` refuses such symbols instead of using
 their index as an address.
@@ -273,7 +276,11 @@ safe trap handling first (A1, B1, B2); see the roadmap.
 
 - `python3 -m unittest discover -s tests`: the tool, the module format
   (also against the upstream `buildpatch(8)`), the x86 decoder against
-  llvm-objdump.
+  llvm-objdump; `tests/test_units.py` takes the error paths one by one
+  (99% of the lines of `kpb/` run in the suite), `tests/test_fuzz.py`
+  feeds damaged objects, kernel images, modules and diffs to every
+  reader and to the command line: each must end in one of the tool's
+  own one-line errors.
 - `tools/vmtest/run-cycle.sh --overlay`: applies `kernel/` to a stock
   tree, builds `LIVEPATCH-MINI`, a patch, and runs a script in QEMU:
   - `tests/realkernel/hostname.vm`: enable, observe, disable, unload;
@@ -286,7 +293,18 @@ safe trap handling first (A1, B1, B2); see the roadmap.
     patched sysctl, then 30 load-enable-disable-unload cycles; no report
     of the debug kernel may name `kern_livepatch.c`;
   - `--suite` (`tests/realkernel/suite.vm`): all three in one boot; also
-    on `LIVEPATCH-GENERIC` (`GENERIC`: every driver, DTrace hooks).
+    on `LIVEPATCH-GENERIC` (`GENERIC`: every driver, DTrace hooks);
+  - `tests/realkernel/fuzz.vm` on `LIVEPATCH-DEBUG`: 300 damaged copies
+    of each of the two modules (`tools/vmtest/fuzzmod.py`: record fields,
+    counters, build-id, the relocations and symbols of the records,
+    strings; the file stays a well-formed object, so the checks of
+    `kernel/` are tested and not the stock linker's trust in section
+    headers). Each is given to `kldload`. One that differs only in
+    ignored fields must work when enabled; one whose replacement or hook
+    no longer points to the start of a function must be refused; any
+    other may load, has its sysctls read and is unloaded. No panic, no
+    report naming `kern_livepatch.c`, nothing left loaded, malloc type
+    `livepatch` back to 0, and the undamaged modules still work.
 
 Results are logged in `UPSTREAM.md`.
 

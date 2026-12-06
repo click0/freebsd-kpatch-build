@@ -210,6 +210,11 @@ The suite:
   linker-set changes;
 * runs the full `build` pipeline on a fake source tree (patch, `make -n`,
   compile twice, revert, restore timestamps);
+* takes the error paths one by one (`tests/test_units.py`; the suite runs
+  99% of the lines of `kpb/`) and feeds damaged objects, kernel images,
+  modules and diffs to every reader (`tests/test_fuzz.py`, seeded:
+  `KPB_FUZZ_SEED`, `KPB_FUZZ_N`): each must end in a one-line error;
+  the x86 length decoder is compared with llvm-objdump on random bytes;
 * fetches `buildpatch` from the author's branch (pinned commit, nothing
   vendored), compiles it, post-processes the generated module with it, and
   emulates the kernel's symbol resolution on the result. Needs network access
@@ -230,6 +235,9 @@ static at the right address; `tests/realkernel/stress.vm` switches a set
 `LIVEPATCH-DEBUG` kernel (`WITNESS`, `INVARIANTS`) with `SMP=4`.
 `run-cycle.sh --suite` runs all of them in one boot of the VM; they also
 pass on `LIVEPATCH-GENERIC` (`GENERIC` with `options LIVEPATCH`).
+`tests/realkernel/fuzz.vm` gives 600 damaged copies of the test modules
+to `kldload` on the debug kernel: none may panic it, stay loaded or leak,
+and those that must be refused are.
 
 ## Author and license
 

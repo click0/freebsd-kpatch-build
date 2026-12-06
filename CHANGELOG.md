@@ -2,6 +2,45 @@
 
 ## Unreleased
 
+- `kernel/`: a replacement function or a hook must be the start of a
+  function of the module (a function symbol with that address); before,
+  any address inside the module passed, so a damaged record could send
+  a patched function into the middle of code or into data. Names in the
+  records must be printable ASCII without spaces; before, a damaged one
+  was printed to the console as it was. Both found by `fuzz.vm`.
+- `tests/realkernel/fuzz.vm`: damaged modules against `kernel/` in the
+  VM. `tools/vmtest/fuzzmod.py` writes seeded mutants of a patch module
+  that stay well-formed objects (record fields, counters, build-id,
+  relocations and symbols of the records, strings) and sorts them: to
+  enable (only ignored fields differ), to be refused (a replacement or
+  hook not at a function), to load and unload;
+  `tools/vmtest/fuzz-guest.sh` runs them in the guest. `vm.py` scripts
+  get `@fuzz NAME COUNT [SEED]` and `@timeout SECONDS`. 600 mutants on
+  `LIVEPATCH-DEBUG`: no panic, nothing left behind (docs/UPSTREAM.md).
+- `tests/test_fuzz.py`: damaged objects, kernel images, modules, diffs
+  and scripts for every reader and the command line (`KPB_FUZZ_SEED`,
+  `KPB_FUZZ_N`). What it found is fixed: the ELF reader validates
+  offsets, sizes and indexes and raises `ElfError` (before:
+  `struct.error`, `IndexError`, `OverflowError`); the command line
+  prints `ElfError` as one line; `ExtractError` is one of the errors of
+  the report of `build`, `diff` and `extract` instead of a traceback.
+- `kpb/x86.py`: a REX byte counts only right before the opcode (found by
+  comparing with llvm-objdump on random encodings; compilers do not
+  emit the other order).
+- `tools/b10-workaround.sh apply` refuses a `kpatch_init()` whose body
+  is not closed, and checks its result before replacing the file.
+- `tests/test_units.py` and `tests/test_line_only.py`: the error paths
+  one by one, with `tests/stubs/fakemake.py` standing in for
+  `bsd.kmod.mk`, so the whole `build` command runs in the suite; 99% of
+  the lines of `kpb/` are run (before 87%). Fixed on the way: `build`
+  restores the timestamps of the sources also when it stops between
+  applying the patch and compiling; `make -n` output ending in `-o` no
+  longer raises `IndexError`; global symbols are no longer shown with
+  the name of the last source file.
+- `tests/realkernel/KPATCH-DEBUG` (`WITNESS`, `INVARIANTS`) for the two
+  upstream trees. Both pass the suite on it with 4 CPUs; no report of
+  the debug kernel names the live-patching code (finding A4,
+  docs/UPSTREAM.md).
 - `kernel-info --functions [--side SIDE]`: how many of a kernel's
   functions each kernel side accepts as targets, why the others are
   refused, and which first bytes stand where the `gsoc-livepatch` branch
