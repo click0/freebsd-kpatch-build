@@ -31,11 +31,16 @@
 
 #include <machine/cpufunc.h>
 #include <machine/pcb.h>
+#include <machine/psl.h>
+#include <machine/segments.h>
 #include <machine/specialreg.h>
 
 #define	LIVEPATCH_JMP		0xe9
 #define	LIVEPATCH_JMP_LEN	5
 #define	LIVEPATCH_INT3		0xcc
+#define	LIVEPATCH_CALL		0xe8	/* call rel32 */
+#define	LIVEPATCH_CALL_LEN	5
+#define	LIVEPATCH_GRP5		0xff	/* call *r/m is ff /2 */
 
 int
 livepatch_md_check(uintptr_t addr, size_t size, const char **why)
@@ -133,4 +138,67 @@ livepatch_md_stack(struct thread *td, uintptr_t running_sp, uintptr_t *lo,
 		sp = base;
 	*lo = sp;
 	*hi = top;
+}
+
+/*
+ * Whether v is a return address: the bytes before it are a call, 'call
+ * rel32' (e8) or 'call *r/m' (ff /2, 2 to 7 bytes, with or without a
+ * prefix), and the call lies in [lo, v).  Only bytes of that range are
+ * read.
+ */
+bool
+livepatch_md_retaddr(uintptr_t v, uintptr_t lo)
+{
+	const uint8_t *p;
+	u_int k, len, mod, rm;
+
+	if (v >= lo + LIVEPATCH_CALL_LEN &&
+	    *(const uint8_t *)(v - LIVEPATCH_CALL_LEN) == LIVEPATCH_CALL)
+		return (true);
+	for (k = 2; k <= 7 && v >= lo + k; k++) {
+		p = (const uint8_t *)(v - k);
+		if (p[0] != LIVEPATCH_GRP5 || ((p[1] >> 3) & 7) != 2)
+			continue;
+		mod = p[1] >> 6;
+		rm = p[1] & 7;
+		len = 2;
+		if (mod != 3 && rm == 4) {		/* SIB byte */
+			if (k < 3)
+				continue;
+			len++;
+			if (mod == 0 && (p[2] & 7) == 5)
+				len += 4;		/* no base: disp32 */
+		}
+		if (mod == 0 && rm == 5)		/* %rip-relative */
+			len += 4;
+		else if (mod == 1)
+			len += 1;
+		else if (mod == 2)
+			len += 4;
+		if (len == k)
+			return (true);
+	}
+	return (false);
+}
+
+/*
+ * Whether the word at w is the %rip of a context interrupted in the
+ * kernel: the hardware part of a trap frame follows it (%cs with the
+ * kernel code selector, then %rflags with bit 1 set and nothing above the
+ * ID bit).  An interrupt, an exception or the rendezvous IPI leaves such a
+ * frame on the stack of the thread it stopped.  top is the end of the
+ * stack; nothing at or above it is read.
+ */
+bool
+livepatch_md_trappc(const uintptr_t *w, uintptr_t top)
+{
+	uintptr_t cs, rflags;
+
+	if ((uintptr_t)(w + 3) > top)
+		return (false);
+	cs = w[1] & 0xffff;		/* FRED keeps event data above it */
+	rflags = w[2];
+	return (cs == GSEL(GCODE_SEL, SEL_KPL) &&
+	    (rflags & PSL_RESERVED_DEFAULT) != 0 &&
+	    (rflags & ~(uintptr_t)(PSL_ID | (PSL_ID - 1))) == 0);
 }

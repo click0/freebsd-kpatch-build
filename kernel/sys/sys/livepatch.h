@@ -127,6 +127,14 @@ uintptr_t livepatch_md_sp(void);
  */
 void	livepatch_md_stack(struct thread *td, uintptr_t running_sp,
 	    uintptr_t *lo, uintptr_t *hi);
+/*
+ * Does a word found on a stack place the thread in code?  v (> lo) is a
+ * return address after a call that lies in [lo, v); the word at w, on a
+ * stack ending at top, is the program counter of an interrupted kernel
+ * context.  Other values (stale data, function pointers) are neither.
+ */
+bool	livepatch_md_retaddr(uintptr_t v, uintptr_t lo);
+bool	livepatch_md_trappc(const uintptr_t *w, uintptr_t top);
 
 #endif /* _KERNEL */
 

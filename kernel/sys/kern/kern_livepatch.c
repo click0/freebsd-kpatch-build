@@ -21,12 +21,12 @@
  *
  * Consistency: a set is switched only when no thread is inside a function
  * the switch affects.  Every CPU is stopped in smp_rendezvous(); one CPU
- * then scans the live part of every kernel stack for an address inside
- * those functions (the old functions when enabling, the whole module when
- * disabling) and writes the text only if none is found.  Otherwise the
- * attempt is retried a few times (kern.patch.transition_tries) and fails
- * with EBUSY, naming the thread.  A module cannot be unloaded while one of
- * its sets is enabled.
+ * then scans the live part of every kernel stack for a return address or
+ * an interrupted program counter inside those functions (the old functions
+ * when enabling, every function of the module when disabling) and writes
+ * the text only if none is found.  Otherwise the attempt is retried a few
+ * times (kern.patch.transition_tries) and fails with EBUSY, naming the
+ * thread.  A module cannot be unloaded while one of its sets is enabled.
  *
  * Not covered: NMI and other IST stacks are not scanned (do not patch
  * functions called from NMI or machine-check handlers); a DTrace FBT
@@ -106,6 +106,8 @@ struct livepatch_file {
 	linker_file_t		lf;
 	struct livepatch_md	*md;
 	uintptr_t		*reloc_addr;	/* resolved relocs */
+	uintptr_t		code_lo;	/* the module's functions, */
+	uintptr_t		code_hi;	/* [code_lo, code_hi) */
 	struct livepatch_set	*sets;
 	size_t			nsets;
 	bool			linked;		/* livepatch_link_finish() passed */
@@ -131,8 +133,8 @@ SYSCTL_INT(_kern_patch, OID_AUTO, transition_tries, CTLFLAG_RWTUN,
  * Rendezvous state.  Arrays are indexed by CPU id.
  */
 struct livepatch_range {
-	uintptr_t	lo;		/* exclusive: a pointer to the entry */
-	uintptr_t	hi;		/* inclusive: a return address at the end */
+	uintptr_t	lo;		/* code, [lo, hi) */
+	uintptr_t	hi;
 	const char	*name;
 };
 
@@ -530,6 +532,53 @@ livepatch_link_lookup(linker_file_t lf, Elf_Size index, Elf_Addr *res)
 	return (error);
 }
 
+/*
+ * The module's code: from its first to the end of its last function.
+ * Without function symbols (or with a replacement outside them), the
+ * whole module.
+ */
+static void
+livepatch_code_range(struct livepatch_file *f)
+{
+	linker_file_t lf;
+	const Elf_Sym *symtab, *es;
+	uintptr_t lo, hi, a;
+	long nsyms, i;
+	size_t j, k;
+
+	lf = f->lf;
+	lo = UINTPTR_MAX;
+	hi = 0;
+	nsyms = LINKER_SYMTAB_GET(lf, &symtab);
+	for (i = 0; i < nsyms; i++) {
+		es = &symtab[i];
+		/* Not undefined, absolute or a live-patch reference. */
+		if (ELF_ST_TYPE(es->st_info) != STT_FUNC || es->st_size == 0 ||
+		    es->st_shndx == SHN_UNDEF || es->st_shndx >= SHN_LORESERVE)
+			continue;
+		a = es->st_value;
+		if (!livepatch_in_file(lf, (const void *)a, es->st_size))
+			continue;
+		lo = MIN(lo, a);
+		hi = MAX(hi, a + es->st_size);
+	}
+	for (j = 0; j < f->nsets && lo < hi; j++) {
+		for (k = 0; k < f->sets[j].nfuncs; k++) {
+			a = f->sets[j].funcs[k].new_addr;
+			if (a < lo || a >= hi) {
+				lo = hi;
+				break;
+			}
+		}
+	}
+	if (lo >= hi) {
+		lo = (uintptr_t)lf->address;
+		hi = lo + lf->size;
+	}
+	f->code_lo = lo;
+	f->code_hi = hi;
+}
+
 int
 livepatch_link_finish(linker_file_t lf)
 {
@@ -579,27 +628,52 @@ livepatch_link_finish(linker_file_t lf)
 			}
 		}
 	}
-	if (f != NULL && error == 0)
+	if (f != NULL && error == 0) {
+		livepatch_code_range(f);
 		f->linked = true;
+	}
 	sx_xunlock(&livepatch_lock);
 	return (error);
 }
 
 /*
  * Transitions.
+ *
+ * Does the word at w, on a stack ending at top, place its thread in one of
+ * the ranges?  Only a return address after a call in the range, or the
+ * program counter of a context interrupted in it, does: stale data and
+ * function pointers on a stack are not a thread inside the code, and an
+ * idle kernel thread keeps them for good.  A stale return address still
+ * counts.
  */
 static bool
-livepatch_hit(const struct livepatch_rv *rv, uintptr_t v, const char **what)
+livepatch_hit(const struct livepatch_rv *rv, const uintptr_t *w, uintptr_t top,
+    const char **what)
 {
+	const struct livepatch_range *r;
+	uintptr_t v;
 	size_t i;
 
+	v = *w;
 	for (i = 0; i < rv->nranges; i++) {
-		if (v > rv->ranges[i].lo && v <= rv->ranges[i].hi) {
-			*what = rv->ranges[i].name;
-			return (true);
-		}
+		r = &rv->ranges[i];
+		if (v < r->lo || v > r->hi)
+			continue;
+		/* A call at the end of the range returns to hi. */
+		if (v > r->lo && livepatch_md_retaddr(v, r->lo))
+			goto hit;
+		/*
+		 * Interrupted in the range.  When enabling, a thread stopped
+		 * at the entry of an old function runs the jump on return.
+		 */
+		if (v < r->hi && (v > r->lo || !rv->enable) &&
+		    livepatch_md_trappc(w, top))
+			goto hit;
 	}
 	return (false);
+hit:
+	*what = r->name;
+	return (true);
 }
 
 static int
@@ -612,7 +686,7 @@ livepatch_scan(struct livepatch_rv *rv, struct thread *td, uintptr_t sp)
 	lo = roundup2(lo, sizeof(uintptr_t));
 	for (w = lo; w + sizeof(uintptr_t) <= hi; w += sizeof(uintptr_t)) {
 		v = *(const uintptr_t *)w;
-		if (livepatch_hit(rv, v, &what)) {
+		if (livepatch_hit(rv, (const uintptr_t *)w, hi, &what)) {
 			rv->busy_tid = td->td_tid;
 			rv->busy_pid = td->td_proc->p_pid;
 			strlcpy(rv->busy_comm, td->td_name,
@@ -731,9 +805,9 @@ livepatch_rv_action(void *arg)
 	while (atomic_load_acq_int(&rv->arrived) < rv->ncpus - 1)
 		cpu_spinwait();
 	/*
-	 * Disabling checks the whole module, and our own frames hold
-	 * pointers into its records: scan the requesting thread only from
-	 * the frame of the sysctl handler up.
+	 * Disabling checks the module's code, and our own frames hold
+	 * pointers to its hooks: scan the requesting thread only from the
+	 * frame of the sysctl handler up.
 	 */
 	if (!rv->enable)
 		rv->cpu_sp[cpu] = rv->self_sp;
@@ -770,8 +844,8 @@ livepatch_transition(struct livepatch_set *s, bool enable, uintptr_t self_sp)
 		rv->nranges = 1;
 		rv->ranges = malloc(sizeof(*rv->ranges), M_LIVEPATCH,
 		    M_WAITOK);
-		rv->ranges[0].lo = (uintptr_t)lf->address;
-		rv->ranges[0].hi = (uintptr_t)lf->address + lf->size;
+		rv->ranges[0].lo = s->file->code_lo;
+		rv->ranges[0].hi = s->file->code_hi;
 		rv->ranges[0].name = lf->filename;
 	}
 
