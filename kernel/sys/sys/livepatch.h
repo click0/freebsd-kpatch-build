@@ -90,8 +90,8 @@ struct livepatch_md {
  *	are resolved.  Reads and checks the records; 0 for modules without
  *	them.
  * livepatch_link_lookup(): resolves a SHN_FREEBSD_KPATCH symbol.
- * livepatch_link_finish(): every relocation is applied; checks the
- *	addresses of the replacement functions and hooks.
+ * livepatch_link_finish(): every relocation is applied; checks that the
+ *	replacement functions and hooks are functions of the module.
  * livepatch_link_unload(): the module is going away (or failed to load).
  *
  * The sets become visible under kern.patch once the module is fully

@@ -174,22 +174,51 @@ livepatch_in_file(linker_file_t lf, const void *p, size_t len)
 	return (a >= lo && a < hi && len <= hi - a);
 }
 
+/*
+ * Is addr the start of a function of the module?  A replacement or a hook
+ * that points anywhere else in the module (into a function, at data) is a
+ * damaged record: enabling it would run whatever is there.
+ */
 static bool
-livepatch_code_ok(linker_file_t lf, uintptr_t addr)
+livepatch_func_ok(linker_file_t lf, uintptr_t addr)
 {
-	return (livepatch_in_file(lf, (const void *)addr, 1));
+	const Elf_Sym *symtab, *es;
+	long nsyms, i;
+
+	if (!livepatch_in_file(lf, (const void *)addr, 1))
+		return (false);
+	nsyms = LINKER_SYMTAB_GET(lf, &symtab);
+	for (i = 0; i < nsyms; i++) {
+		es = &symtab[i];
+		if (ELF_ST_TYPE(es->st_info) == STT_FUNC &&
+		    es->st_shndx != SHN_UNDEF &&
+		    es->st_shndx < SHN_LORESERVE && es->st_value == addr)
+			return (true);
+	}
+	return (false);
 }
 
+/*
+ * A name in the records (a symbol, an object, a set): inside the module,
+ * not empty, at most max bytes, and printable ASCII without spaces, as
+ * it is looked up in a symbol table and goes into messages.
+ */
 static bool
 livepatch_str_ok(linker_file_t lf, const char *s, size_t max)
 {
-	size_t room, n;
+	size_t room, n, i;
 
 	if (s == NULL || !livepatch_in_file(lf, s, 1))
 		return (false);
 	room = (uintptr_t)lf->address + lf->size - (uintptr_t)s;
 	n = strnlen(s, MIN(room, max + 1));
-	return (n > 0 && n <= max && n < room);
+	if (n == 0 || n > max || n >= room)
+		return (false);
+	for (i = 0; i < n; i++) {
+		if (s[i] <= ' ' || s[i] > '~')
+			return (false);
+	}
+	return (true);
 }
 
 static bool
@@ -534,8 +563,8 @@ livepatch_link_lookup(linker_file_t lf, Elf_Size index, Elf_Addr *res)
 
 /*
  * The module's code: from its first to the end of its last function.
- * Without function symbols (or with a replacement outside them), the
- * whole module.
+ * With a replacement outside them (a function symbol without a size),
+ * the whole module.
  */
 static void
 livepatch_code_range(struct livepatch_file *f)
@@ -596,24 +625,24 @@ livepatch_link_finish(linker_file_t lf)
 		s = &f->sets[i];
 		ms = s->md;
 		if ((ms->pre_patch != NULL &&
-		    !livepatch_code_ok(lf, (uintptr_t)ms->pre_patch)) ||
+		    !livepatch_func_ok(lf, (uintptr_t)ms->pre_patch)) ||
 		    (ms->post_patch != NULL &&
-		    !livepatch_code_ok(lf, (uintptr_t)ms->post_patch)) ||
+		    !livepatch_func_ok(lf, (uintptr_t)ms->post_patch)) ||
 		    (ms->pre_unpatch != NULL &&
-		    !livepatch_code_ok(lf, (uintptr_t)ms->pre_unpatch)) ||
+		    !livepatch_func_ok(lf, (uintptr_t)ms->pre_unpatch)) ||
 		    (ms->post_unpatch != NULL &&
-		    !livepatch_code_ok(lf, (uintptr_t)ms->post_unpatch))) {
-			printf("livepatch: %s: set %s: hook outside the "
-			    "module\n", lf->filename, s->name);
+		    !livepatch_func_ok(lf, (uintptr_t)ms->post_unpatch))) {
+			printf("livepatch: %s: set %s: hook is not a function "
+			    "of the module\n", lf->filename, s->name);
 			error = EINVAL;
 			break;
 		}
 		for (j = 0; j < s->nfuncs; j++) {
 			fn = &s->funcs[j];
 			fn->new_addr = (uintptr_t)ms->funcs[j].new_addr;
-			if (!livepatch_code_ok(lf, fn->new_addr)) {
+			if (!livepatch_func_ok(lf, fn->new_addr)) {
 				printf("livepatch: %s: set %s: replacement of "
-				    "%s is outside the module\n",
+				    "%s is not a function of the module\n",
 				    lf->filename, s->name, fn->name);
 				error = EINVAL;
 				break;
