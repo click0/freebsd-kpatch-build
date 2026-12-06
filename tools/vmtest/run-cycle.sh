@@ -15,8 +15,9 @@
 # tree with the kernel side of this repository (kernel/); --overlay applies
 # kernel/apply.sh to SRC first.  --buildpatch packs the module with
 # buildpatch(8) of the upstream branch (built for Linux on first use)
-# instead of kpatch-build's own writer.  Defaults: LIVEPATCH-MINI for a tree
-# with kernel/, else KPATCH-MINI; hostname_tag,
+# instead of kpatch-build's own writer.  On an upstream checkout it applies
+# tools/b10-workaround.sh (boot panic B10) first.  Defaults: LIVEPATCH-MINI
+# for a tree with kernel/, else KPATCH-MINI; hostname_tag,
 # tests/realkernel/hostname.patch, tests/realkernel/hostname.vm.
 # Environment: WORK (default ~/kpb-work), SRC ($WORK/src), SMP (VM CPUs,
 # default 2), MAKEOBJDIRPREFIX
@@ -74,6 +75,8 @@ if [ -f "$SRC/sys/kern/kern_livepatch.c" ]; then
 	: "${KERNCONF:=LIVEPATCH-MINI}"
 elif [ -f "$SRC/sys/kern/kern_kpatch.c" ]; then
 	: "${KERNCONF:=KPATCH-MINI}"
+	# The branch tip does not boot without it (docs/ANALYSIS.md, B10).
+	"$KPB/tools/b10-workaround.sh" apply "$SRC" || fail "b10-workaround.sh"
 else
 	fail "$SRC has no live-patching kernel side: use --overlay," \
 	    "or a checkout of the upstream branch (docs/CLOUD-TEST.md, step 2)"
