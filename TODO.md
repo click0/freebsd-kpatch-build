@@ -17,8 +17,8 @@ on the kernel side and are tracked, not implemented, here.
       2026-12-06, also the branch: no report names the code;
       docs/UPSTREAM.md).
 - [x] Fuzz tests: damaged input for every reader of the tool
-      (`tests/test_fuzz.py`), damaged modules against `kernel/` in the VM
-      (`tests/realkernel/fuzz.vm`), unit tests for the error paths
+      and damaged modules against `kernel/` in the VM (`tests/fuzz/`),
+      unit tests for the error paths
       (`tests/test_units.py`) (2026-12-06; docs/UPSTREAM.md).
 - [x] Upstream branch: stress run, `kern.hostname` read in a loop while
       enabling and disabling (B2, B5), and 64+ enable/disable cycles (B5)
@@ -44,8 +44,13 @@ on the kernel side and are tracked, not implemented, here.
       docs/UPSTREAM.md).
 - [ ] Send findings C1–C5 of `docs/ANALYSIS.md` upstream with patches;
       offer A1/B3 (`-fpatchable-function-entry=5`) as a design proposal.
-- [ ] Read compile commands from META_MODE `.meta` files when present
-      (exact commands, no dependence on file timestamps).
+- [x] Read compile commands from META_MODE `.meta` files when present
+      (exact commands, no dependence on file timestamps): `kpb/bmeta.py`,
+      `build --commands` (2026-12-06; checked on a kernel built in meta
+      mode without filemon; the filemon records only on hand-written
+      files so far, see below).
+- [ ] Run `build` on a FreeBSD host with a kernel built in meta mode
+      with filemon(4): the cross-build on Linux has no filemon.
 - [x] Detect `__LINE__`-only differences (kernels with `WITNESS` or
       `INVARIANTS`) and report them separately (`kpb/patchmap.py`; left
       out of the patch unless `--keep-line-only`).

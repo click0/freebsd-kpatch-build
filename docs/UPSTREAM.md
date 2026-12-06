@@ -286,7 +286,7 @@ measured.
 
 ### 2026-12-06: fuzzing the tool and kernel/
 
-**The tool.** `tests/test_fuzz.py` damages the objects, the kernel
+**The tool.** `tests/fuzz/` (then `tests/test_fuzz.py`) damages the objects, the kernel
 image and the module of the pipeline test (bit flips, truncation,
 fields set to boundary values) and gives them to every reader and to
 the command line; it also compares the x86 length decoder with
@@ -306,9 +306,9 @@ between applying the patch and compiling, `make -n` output ending in
 `-o` raised `IndexError`, and global symbols were shown with the name of
 the last source file.
 
-**`kernel/`.** `tests/realkernel/fuzz.vm` on `LIVEPATCH-DEBUG`, 4 CPUs:
-`tools/vmtest/fuzzmod.py` writes 300 damaged copies of each of the two
-test modules (seed 1), `tools/vmtest/fuzz-guest.sh` gives them to
+**`kernel/`.** `tests/fuzz/fuzz.vm` on `LIVEPATCH-DEBUG`, 4 CPUs:
+`tests/fuzz/fuzzmod.py` writes 300 damaged copies of each of the two
+test modules (seed 1), `tests/fuzz/fuzz-guest.sh` gives them to
 `kldload` in the guest. A copy stays a well-formed relocatable object
 and only what `kernel/` reads is changed (record fields, counters,
 build-id, the relocations and symbols of the record sections, strings),
@@ -354,3 +354,25 @@ relocation panics an `INVARIANTS` kernel in `elf_relocaddr()`
 relocation code calls it for a file of the other linker class. Only
 root can load a module, so it is a robustness matter; the fuzzer no
 longer emits that type.
+
+### 2026-12-06: compile commands from meta files
+
+`LIVEPATCH-MINI` built once more as `LIVEPATCH-META` with
+`WITH_META_MODE=yes -DNO_FILEMON` (stock tree with `kernel/`; the
+cross-build on Linux has no filemon(4)): 1157 `.meta` files in the build
+directory, 1078 of them for objects, and a `.depend.*` file for every
+compiled object but `vers.o`.
+
+| Check | Result |
+|---|---|
+| `build --commands meta` against `--commands make`, both test patches | the same modules, byte for byte |
+| choosing the objects | 1.6 seconds for the whole directory |
+| a header instead of a source | `sys/jail.h` 80 objects, `machine/pcpu.h` (through the `machine` link) 1027, `sys/param.h` 1046: the sets a search of the `.depend` files gives |
+| `kern/vnode_if.src`, `conf/ldscript.amd64` | refused: `vnode_if.c` and `vnode_if.h`, or `kernel.full`, are generated from them |
+| `run-cycle.sh -k LIVEPATCH-META --suite` with the modules built from the meta files | passes in the VM (23 checks) |
+
+The filemon records (`R`, `E`, `C`, `F`) are read as
+`sys/dev/filemon` writes them and are tested on hand-written files
+only: a run on a FreeBSD host with filemon is still to do (TODO.md).
+Found on the way: `build` did not put back the timestamp of a file a
+patch deletes.

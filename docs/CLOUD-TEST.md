@@ -50,14 +50,27 @@ SRC=$WORK/src-lp SMP=4 tools/vmtest/run-cycle.sh --overlay \
 SRC=$WORK/src-lp SMP=4 tools/vmtest/run-cycle.sh --overlay \
     -k LIVEPATCH-GENERIC --suite                         # the same on GENERIC
 SRC=$WORK/src-lp SMP=4 tools/vmtest/run-cycle.sh --overlay \
-    -k LIVEPATCH-DEBUG -s tests/realkernel/fuzz.vm       # damaged modules
+    -k LIVEPATCH-DEBUG -s tests/fuzz/fuzz.vm             # damaged modules
 ```
 
 `fuzz.vm` gives 300 damaged copies of each test module to `kldload`
 (8 minutes on the debug kernel). `KPB_FUZZ_N` and `KPB_FUZZ_SEED` in the
 environment change the count and the seed (default 1); the copies and
 an `index` that says what was changed in each stay in `$WORK/xfer/fuzz/`.
-Run it after a change to what `kernel/` reads from a module.
+Run it after a change to what `kernel/` reads from a module
+(`tests/fuzz/README.md`).
+
+A kernel in meta mode, to check that `kpatch-build` takes the compile
+commands from its `.meta` files (a config of its own keeps the other
+build directories as they are; the cross-build has no filemon(4)):
+
+```sh
+sed 's/^ident.*/ident\t\tLIVEPATCH-META/' tests/realkernel/LIVEPATCH-MINI \
+    > $WORK/src-lp/sys/amd64/conf/LIVEPATCH-META
+SRC=$WORK/src-lp KERNEL_MAKE_ARGS="WITH_META_MODE=yes -DNO_FILEMON" \
+    KPB_BUILD_ARGS="--commands meta" \
+    tools/vmtest/run-cycle.sh --overlay -k LIVEPATCH-META --suite
+```
 
 The code of D59491 (branch `kpatch-backup`) has its own base, so it is
 a third tree; the same scripts apply:

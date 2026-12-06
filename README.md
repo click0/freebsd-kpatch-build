@@ -49,8 +49,11 @@ The tool is tested against a synthetic kernel image and against the real
 ## What it does
 
 ```
-fix.patch ──► apply to /usr/src ──► make -n in the kernel build dir
-                                      │ (which objects rebuild, and how)
+fix.patch ──► which objects do its files go into, and how are they
+              compiled?  The meta files of a kernel built in meta mode
+              tell; else apply to /usr/src and ask make -n in the
+              kernel build dir
+                                      │
                                       ▼
         compile each one twice (patched / original) with the same command
         plus -ffunction-sections -fdata-sections
@@ -72,6 +75,16 @@ fix.patch ──► apply to /usr/src ──► make -n in the kernel build dir
 
 The source tree is reverted and file timestamps restored afterwards, so the
 next `make buildkernel` does not rebuild anything because of the patch.
+
+A kernel built with `WITH_META_MODE` has a `.meta` file next to every
+object: the compile command as bmake ran it and, with filemon(4), every
+file the compiler read (without filemon the headers are in the
+compiler's `.depend.*` files). `build` takes the objects and their
+commands from there when the build directory has them: the exact
+commands, no look at any timestamp, and headers handled like sources.
+It also refuses a patch to something the build generates other files
+from (an interface `.m` file, the linker script), which `make -n` on a
+patched tree would pass over. `--commands make` or `meta` picks one way.
 
 Checks before anything is built:
 
@@ -160,6 +173,7 @@ kldunload fix_foo
 | `--skip-compiler-check` | do not compare compiler versions (not recommended) |
 | `--no-module` | stop after writing the module sources (debugging) |
 | `--make CMD` | make(1) to run; on Linux e.g. `"bmake -m /usr/src/share/mk"` |
+| `--commands auto\|meta\|make` | where the compile commands come from: the `.meta` files of a kernel built in meta mode, or `make -n` on the patched tree (default: the meta files when the build directory has them and they can tell) |
 
 Lower-level subcommands, useful for debugging and on non-FreeBSD hosts:
 
@@ -211,8 +225,11 @@ The suite:
 * runs the full `build` pipeline on a fake source tree (patch, `make -n`,
   compile twice, revert, restore timestamps);
 * takes the error paths one by one (`tests/test_units.py`; the suite runs
-  99% of the lines of `kpb/`) and feeds damaged objects, kernel images,
-  modules and diffs to every reader (`tests/test_fuzz.py`, seeded:
+  99% of the lines of `kpb/`);
+* reads compile commands from meta files written by hand and, where
+  bmake is installed, by a real bmake in meta mode (`tests/test_bmeta.py`);
+* feeds damaged objects, kernel images, modules, diffs and meta files to
+  every reader ([tests/fuzz/](tests/fuzz/README.md), seeded:
   `KPB_FUZZ_SEED`, `KPB_FUZZ_N`): each must end in a one-line error;
   the x86 length decoder is compared with llvm-objdump on random bytes;
 * fetches `buildpatch` from the author's branch (pinned commit, nothing
@@ -235,7 +252,7 @@ static at the right address; `tests/realkernel/stress.vm` switches a set
 `LIVEPATCH-DEBUG` kernel (`WITNESS`, `INVARIANTS`) with `SMP=4`.
 `run-cycle.sh --suite` runs all of them in one boot of the VM; they also
 pass on `LIVEPATCH-GENERIC` (`GENERIC` with `options LIVEPATCH`).
-`tests/realkernel/fuzz.vm` gives 600 damaged copies of the test modules
+`tests/fuzz/fuzz.vm` gives 600 damaged copies of the test modules
 to `kldload` on the debug kernel: none may panic it, stay loaded or leak,
 and those that must be refused are.
 

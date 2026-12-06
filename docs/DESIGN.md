@@ -57,6 +57,21 @@ callee-saved register the compiler hoisted it into), and each old value
 is a line of an untouched function that the patch maps to the new value.
 Anything else counts as a change.
 
+Which objects a patch goes into, and how each is compiled, comes from
+the build itself. A kernel built in meta mode (`WITH_META_MODE`) keeps
+for every target a `.meta` file with the commands bmake ran and, with
+filemon(4), the files they read; without filemon the compiler's
+`.depend.*` files name the headers. `kpb/bmeta.py` reads them and
+`build` picks the objects that read a file of the patch, before the
+tree is touched: the exact commands, no dependence on timestamps. A
+target that is not compiled but reads a patched file (a header
+generated from an interface file, the linked kernel and its linker
+script) makes the patch one the tool cannot build, and it says so.
+When the meta files cannot tell (none, written elsewhere, an object
+newer than its meta file, no dependency data for a header), `make -n`
+on the patched tree is asked, as for a kernel built without meta mode
+(`--commands auto|meta|make`).
+
 `kpatch-build` writes modules for either kernel side: the upstream
 branch or `kernel/`. With `--buildpatch` it can still hand the last step
 to the branch's `buildpatch(8)`; both produce the same records (checked
@@ -277,10 +292,11 @@ safe trap handling first (A1, B1, B2); see the roadmap.
 - `python3 -m unittest discover -s tests`: the tool, the module format
   (also against the upstream `buildpatch(8)`), the x86 decoder against
   llvm-objdump; `tests/test_units.py` takes the error paths one by one
-  (99% of the lines of `kpb/` run in the suite), `tests/test_fuzz.py`
-  feeds damaged objects, kernel images, modules and diffs to every
-  reader and to the command line: each must end in one of the tool's
-  own one-line errors.
+  (99% of the lines of `kpb/` run in the suite), `tests/test_bmeta.py`
+  builds from meta files (hand-written, and those of a real bmake),
+  `tests/fuzz/` feeds damaged objects, kernel images, modules, diffs
+  and meta files to every reader and to the command line: each must
+  end in one of the tool's own one-line errors.
 - `tools/vmtest/run-cycle.sh --overlay`: applies `kernel/` to a stock
   tree, builds `LIVEPATCH-MINI`, a patch, and runs a script in QEMU:
   - `tests/realkernel/hostname.vm`: enable, observe, disable, unload;
@@ -294,8 +310,8 @@ safe trap handling first (A1, B1, B2); see the roadmap.
     of the debug kernel may name `kern_livepatch.c`;
   - `--suite` (`tests/realkernel/suite.vm`): all three in one boot; also
     on `LIVEPATCH-GENERIC` (`GENERIC`: every driver, DTrace hooks);
-  - `tests/realkernel/fuzz.vm` on `LIVEPATCH-DEBUG`: 300 damaged copies
-    of each of the two modules (`tools/vmtest/fuzzmod.py`: record fields,
+  - `tests/fuzz/fuzz.vm` on `LIVEPATCH-DEBUG`: 300 damaged copies
+    of each of the two modules (`tests/fuzz/fuzzmod.py`: record fields,
     counters, build-id, the relocations and symbols of the records,
     strings; the file stays a well-formed object, so the checks of
     `kernel/` are tested and not the stock linker's trust in section

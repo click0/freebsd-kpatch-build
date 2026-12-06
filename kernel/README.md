@@ -72,5 +72,5 @@ The base of `gsoc-livepatch` (FreeBSD main, October 2026) with the
 branch's own kernel changes reverted, `LIVEPATCH-MINI` and the debug
 kernel `LIVEPATCH-DEBUG` (`WITNESS`, `INVARIANTS`; stress run with 4
 CPUs, and 600 damaged modules given to `kldload`:
-`tests/realkernel/fuzz.vm`), both in `tests/realkernel/`, QEMU; see
+`tests/fuzz/fuzz.vm`), both in `tests/realkernel/`, QEMU; see
 `../docs/UPSTREAM.md` for the log.

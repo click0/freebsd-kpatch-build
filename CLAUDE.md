@@ -40,25 +40,28 @@ kpb/patchmap.py       line maps of a patch + function extents (__LINE__-only
 kpb/extract.py        builds the patch object, PATCH_RELOC for statics
 kpb/module.py         module records (kpatch_info), Makefile, finalize, reader
 kpb/meta.py           kpb_meta.c + Makefile for buildpatch.mk (--buildpatch)
-kpb/build.py          FreeBSD pipeline: patch, make -n, compile x2, revert
+kpb/bmeta.py          bmake meta files (META_MODE): commands, files read
+kpb/build.py          FreeBSD pipeline: patch, meta files or make -n,
+                      compile x2, revert
 kpb/cli.py            subcommands: build, diff, extract, finalize, inspect,
                       kernel-info
 kernel/               kernel side: sys/ overlay, link_elf_obj.c.diff, apply.sh
 tests/                unittest suite, fixtures, stubs, fetch_upstream.sh
                       (test_pipeline: the good path; test_units: error
-                      paths one by one; test_fuzz: damaged input for every
-                      reader, x86 decoder against llvm-objdump)
+                      paths one by one; test_bmeta: builds from meta
+                      files)
+tests/fuzz/           fuzz tests (README.md there): test_fuzz_*.py, one
+                      per reader, with fuzzlib.py; and the VM run
+                      against kernel/: fuzz.vm, fuzzmod.py (damaged
+                      copies of a module), fuzz-guest.sh (loads them)
 tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       LIVEPATCH-DEBUG, LIVEPATCH-GENERIC configs; patches
                       (hostname, nanosleep) + .vm scripts
                       (stress.vm: switching and load cycles under load;
                       stress-upstream.vm: the same for the upstream branch;
-                      boot.vm, included by all; suite*.vm: all in one boot;
-                      fuzz.vm: damaged modules against kernel/)
+                      boot.vm, included by all; suite*.vm: all in one boot)
 tools/vmtest/vm.py    drives a FreeBSD VM in QEMU over the serial console
 tools/vmtest/run-cycle.sh  kernel + live patch + VM test in one command
-tools/vmtest/fuzzmod.py    damaged copies of a patch module (for fuzz.vm)
-tools/vmtest/fuzz-guest.sh loads them in the guest
 tools/cloud-setup.sh  setup script for cloud sessions (Ubuntu 24.04)
 tools/b10-workaround.sh  boot panic B10 of the upstream branch: check a
                       kern_kpatch.c, or work around it in a local checkout
@@ -76,7 +79,7 @@ docs/drafts/          texts for the owner to send upstream (Status line)
 python3 -m unittest discover -s tests -v   # needs clang, ld.lld; libelf-dev
                                            # + network for the compat test
 KPB_KEEP=1 python3 -m unittest ...         # keep /tmp/kpb-test.* for debugging
-KPB_FUZZ_N=3000 KPB_FUZZ_SEED=7 python3 -m unittest tests.test_fuzz
+KPB_FUZZ_N=3000 KPB_FUZZ_SEED=7 python3 -m unittest discover -s tests/fuzz
                                            # longer fuzz run (default 300, 1)
 ./kpatch-build --help
 sh tools/check-upstream.sh                 # 0 = no change, 10 = changed
@@ -170,7 +173,7 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   `run-cycle.sh --overlay -k LIVEPATCH-DEBUG --suite` (`SMP=4`): hostname,
   nanosleep and stress in one boot. After a change to what it reads from
   a module (`livepatch_read()`, the link hooks), also run
-  `-s tests/realkernel/fuzz.vm`: 600 damaged modules, none may panic,
+  `-s tests/fuzz/fuzz.vm`: 600 damaged modules, none may panic,
   stay loaded or leak, and one whose replacement or hook is not the
   start of a function must be refused. Its checks guard against
   malformed records, not against a hostile module (a module is kernel
@@ -184,8 +187,16 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
 - Everything the tool reads comes from outside. A damaged file must end
   in one of the tool's own errors (`ElfError`, `KernelError`,
   `ModuleError`, `DiffError`, `ExtractError`, `BuildError`, `ValueError`),
-  which `cli.main` prints as one line; `tests/test_fuzz.py` holds it to
-  that. A new reader gets a fuzz target there.
+  which `cli.main` prints as one line; `tests/fuzz/` holds it to that.
+  A new reader gets a fuzz target there (`bmeta.MetaError` stays
+  inside `build`: it means "ask make instead").
+- Compile commands: from the `.meta` files of a kernel built in meta
+  mode when the build directory has them (`build.discover_meta()`,
+  before the tree is patched), else from `make -n` on the patched tree.
+  Both must give the same module (`tests/test_bmeta.py`; on a real tree
+  `KERNEL_MAKE_ARGS="WITH_META_MODE=yes -DNO_FILEMON"` with a KERNCONF
+  of its own, docs/CLOUD-TEST.md). Filemon records are tested on
+  hand-written files only; the Linux cross-build has no filemon.
 - `build` leaves the source tree as it found it, timestamps included,
   however it ends (`tests/test_units.py` checks sources, objects and
   `make -n` after every build).

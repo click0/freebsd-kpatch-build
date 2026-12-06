@@ -2,22 +2,40 @@
 
 ## Unreleased
 
+- `build` reads the compile commands from the `.meta` files of a kernel
+  built in meta mode (`WITH_META_MODE`), when the build directory has
+  them: the commands as bmake ran them, the objects chosen by what they
+  read (filemon data, or the compiler's `.depend.*` files without
+  filemon), no dependence on the timestamps of a patched tree, and
+  before the tree is touched. New `kpb/bmeta.py`; `--commands
+  auto|meta|make`. A patch to an input of a generated file (an
+  interface `.m` file, the linker script) is refused with a message.
+  When the meta files cannot tell, `make -n` is asked as before.
+- `build` puts back the timestamp of a file that a patch deletes.
+- The fuzz tests have a directory of their own, `tests/fuzz/` (with a
+  README): one file per target instead of `tests/test_fuzz.py`, a new
+  target for meta files, and the VM run of the kernel side (`fuzz.vm`,
+  `fuzzmod.py`, `fuzz-guest.sh`, before in `tests/realkernel/` and
+  `tools/vmtest/`). Run alone with
+  `python3 -m unittest discover -s tests/fuzz`.
+- `run-cycle.sh`: `KERNEL_MAKE_ARGS` and `KPB_BUILD_ARGS` in the
+  environment (e.g. a kernel in meta mode, `--commands make`).
 - `kernel/`: a replacement function or a hook must be the start of a
   function of the module (a function symbol with that address); before,
   any address inside the module passed, so a damaged record could send
   a patched function into the middle of code or into data. Names in the
   records must be printable ASCII without spaces; before, a damaged one
   was printed to the console as it was. Both found by `fuzz.vm`.
-- `tests/realkernel/fuzz.vm`: damaged modules against `kernel/` in the
-  VM. `tools/vmtest/fuzzmod.py` writes seeded mutants of a patch module
+- `tests/fuzz/fuzz.vm`: damaged modules against `kernel/` in the
+  VM. `tests/fuzz/fuzzmod.py` writes seeded mutants of a patch module
   that stay well-formed objects (record fields, counters, build-id,
   relocations and symbols of the records, strings) and sorts them: to
   enable (only ignored fields differ), to be refused (a replacement or
   hook not at a function), to load and unload;
-  `tools/vmtest/fuzz-guest.sh` runs them in the guest. `vm.py` scripts
+  `tests/fuzz/fuzz-guest.sh` runs them in the guest. `vm.py` scripts
   get `@fuzz NAME COUNT [SEED]` and `@timeout SECONDS`. 600 mutants on
   `LIVEPATCH-DEBUG`: no panic, nothing left behind (docs/UPSTREAM.md).
-- `tests/test_fuzz.py`: damaged objects, kernel images, modules, diffs
+- `tests/fuzz/`: damaged objects, kernel images, modules, diffs
   and scripts for every reader and the command line (`KPB_FUZZ_SEED`,
   `KPB_FUZZ_N`). What it found is fixed: the ELF reader validates
   offsets, sizes and indexes and raises `ElfError` (before:
