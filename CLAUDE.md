@@ -13,12 +13,13 @@ ordinary source diffs: the FreeBSD counterpart of Linux `kpatch-build` /
   Phabricator https://reviews.freebsd.org/D59491, code in
   https://github.com/fedang/freebsd-src branch `gsoc-livepatch`).
   Keep this credit in README.md, README.uk.md, docs and file headers.
-- This repository is an independent companion tool by Vladyslav V. Prodan
-  (github.com/click0). It is not affiliated with FreeBSD, dynup/kpatch or
-  the author of the kernel work.
+- This repository is an independent companion project by Vladyslav V.
+  Prodan (github.com/click0): the build tool and `kernel/`, an independent
+  kernel side for the same module format (docs/DESIGN.md). It is not
+  affiliated with FreeBSD, dynup/kpatch or the author of the kernel work.
 - Status: experimental, amd64 only, verified on a synthetic kernel and
-  against the real upstream `buildpatch(8)`; **not yet run on a real
-  FreeBSD kernel**.
+  against the real upstream `buildpatch(8)`; first real-kernel run in
+  QEMU passed on 2026-12-05 (one small patch; see docs/UPSTREAM.md).
 
 ## Talking to the owner
 
@@ -31,19 +32,36 @@ README.uk.md is the Ukrainian README.
 ```
 kpatch-build          launcher script (python3)
 kpb/elf.py            ELF64 reader/writer, stdlib only
+kpb/x86.py            x86-64 instruction length decoder (PC-relative bias)
 kpb/kernel.py         kernel.full: build-id, compiler, sympos (kernel rules)
 kpb/diff.py           per-function object comparison, normalized relocations
+kpb/patchmap.py       line maps of a patch + function extents (__LINE__-only
+                      differences of debug kernels)
 kpb/extract.py        builds the patch object, PATCH_RELOC for statics
-kpb/meta.py           kpb_meta.c + Makefile for buildpatch.mk
+kpb/module.py         module records (kpatch_info), Makefile, finalize, reader
+kpb/meta.py           kpb_meta.c + Makefile for buildpatch.mk (--buildpatch)
 kpb/build.py          FreeBSD pipeline: patch, make -n, compile x2, revert
-kpb/cli.py            subcommands: build, diff, extract, kernel-info
+kpb/cli.py            subcommands: build, diff, extract, finalize, inspect,
+                      kernel-info
+kernel/               kernel side: sys/ overlay, link_elf_obj.c.diff, apply.sh
 tests/                unittest suite, fixtures, stubs, fetch_upstream.sh
-tests/realkernel/     KPATCH kernel config + smoke-test patch for real kernels
+tests/realkernel/     KPATCH, KPATCH-MINI, LIVEPATCH-MINI, LIVEPATCH-DEBUG,
+                      LIVEPATCH-GENERIC configs; patches (hostname,
+                      nanosleep) + .vm scripts
+                      (stress.vm: switching and load cycles under load;
+                      stress-upstream.vm: the same for the upstream branch;
+                      boot.vm, included by all; suite*.vm: all in one boot)
+tools/vmtest/vm.py    drives a FreeBSD VM in QEMU over the serial console
+tools/vmtest/run-cycle.sh  kernel + live patch + VM test in one command
 tools/cloud-setup.sh  setup script for cloud sessions (Ubuntu 24.04)
+tools/b10-workaround.sh  boot panic B10 of the upstream branch: check a
+                      kern_kpatch.c, or work around it in a local checkout
 docs/CLOUD-TEST.md    real-kernel test plan: cross-build + QEMU
 tools/check-upstream.sh  compares docs/upstream.lock with upstream
 docs/ANALYSIS.md      review of D59491 / gsoc-livepatch (findings A1-D2)
+docs/DESIGN.md        design of the tool + kernel/, limits, roadmap
 docs/UPSTREAM.md      tracked upstream state and log
+docs/drafts/          texts for the owner to send upstream (Status line)
 ```
 
 ## Commands
@@ -80,9 +98,26 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
 
   Shell and C files carry the same fields as comments. **Do not add a phone
   number**: the repository is public.
+- Files in `kernel/` (meant for the FreeBSD tree) start with the FreeBSD
+  license template, then the header above as a separate comment:
+
+  ```
+  /*
+   * Copyright (c) 2026 Vladyslav V. Prodan
+   *
+   * SPDX-License-Identifier: BSD-2-Clause
+   */
+  ```
+
+  `BSD-2-Clause`, never `BSD-2-Clause-FreeBSD`; no "All rights reserved";
+  no e-mail address. Changes to existing FreeBSD files (`kernel/patches/`)
+  get no copyright line.
 - Version lives in `kpb/__init__.py`; bump it together with the headers,
   README "Author and license" sections and CHANGELOG.md.
-- License: BSD 3-Clause (LICENSE).
+- License: BSD 3-Clause (LICENSE); `kernel/` is BSD 2-Clause
+  (kernel/LICENSE), as FreeBSD asks for new contributions. The owner
+  decided (2026-12-06) to keep the rest of the repository BSD 3-Clause;
+  do not propose relicensing it.
 - Keep README.md and README.uk.md in sync.
 
 ## Upstream code: rules
@@ -90,12 +125,18 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
 - **Do not copy or vendor code from fedang/freebsd-src.** Its new files have
   no license headers (finding C6). Talk to the interface; the tests fetch
   upstream files at a pinned commit (`tests/fetch_upstream.sh`, `REF`).
+  `kernel/` is written independently; keep it that way (stock FreeBSD
+  context lines in `kernel/patches/` are fine).
 - When the interface changes (`buildpatch.h`, `sys/kpatch.h`,
   `SHN_FREEBSD_KPATCH`, `kpatch_resolve()` counting rules), update
   `kpb/meta.py` / `kpb/kernel.py`, bump the pin in `tests/fetch_upstream.sh`
   and `docs/upstream.lock`, and add a log entry in `docs/UPSTREAM.md`.
 - Never post to Phabricator, mailing lists or the author's repository on the
-  owner's behalf. Draft text for the owner instead.
+  owner's behalf. Draft text for the owner instead, when asked; the owner
+  decides what is sent and when. Drafts live in `docs/drafts/`, each with
+  a Status line: keep their facts current (e.g. when check-upstream
+  reports a finding gone), never send them, and leave the status to the
+  owner.
 - A weekly scheduled task updates docs/ANALYSIS.md and docs/UPSTREAM.md and
   opens PRs (branch `upstream-sync-<date>`) for code changes. Check open PRs
   before starting similar work.
@@ -106,10 +147,21 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   symbol with the same name and `st_value != 0`, any type, in symbol table
   order. Upstream `buildpatch` counts only `STT_FUNC` (C1); we always pass
   `PATCH_USING_SYMPOS`.
-- The kernel side accepts only functions larger than 5 bytes whose first
-  byte is `push %rbp` (0x55). clang shrink-wrapping breaks this; kernels to
-  be patched should use
+- Target rules depend on the kernel side (`KernelImage.live_patch_side`,
+  `kpb/kernel.py` `SIDES`): `livepatch` (`kernel/`) takes any `STT_FUNC`
+  of 5+ bytes; `kpatch-jmp` (D59491, branch `kpatch-backup`, no
+  `kpatch_trap_handler`) functions larger than 5 bytes; `kpatch` (branch
+  `gsoc-livepatch`) only those whose first byte is also `push %rbp`
+  (0x55). clang shrink-wrapping breaks the latter; such kernels should use
   `makeoptions CONF_CFLAGS="-mllvm -enable-shrink-wrap=false"`.
+  `kernel-info --functions` counts what each rule accepts.
+- `kernel/` (docs/DESIGN.md): hooks only in `link_elf_obj.c`; transitions
+  stop every CPU with `smp_rendezvous()` and scan every kernel stack for
+  return addresses (call-preceded) and trap-frame PCs in the affected
+  code; disable checks the module's functions. Test changes there with
+  `run-cycle.sh --overlay -k LIVEPATCH-DEBUG --suite` (`SMP=4`): hostname,
+  nanosleep and stress in one boot. Keep its sysctl names compatible with the upstream branch
+  (`kern.patch.<set>.enable`, `kern.patch.trampolines`).
 - Patches must be compiled with the same compiler as the kernel (checked
   against `.comment`); run `build` inside `make buildenv` of the same tree.
 - Only the `kernel` object is a valid target; modules are not supported by
@@ -118,10 +170,12 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
 
 ## Next step (see TODO.md)
 
-Run the tool on a real FreeBSD amd64 kernel. In a cloud session (Ubuntu VM,
-no FreeBSD host) follow **docs/CLOUD-TEST.md** step by step: cross-build the
-kernel with `tools/build/make.py`, boot it in QEMU, test the patch in
-`tests/realkernel/`. On a FreeBSD host the short version is:
+The first real-kernel run passed on 2026-12-05 (docs/UPSTREAM.md), after
+a local fix for the boot panic B10 (now `tools/b10-workaround.sh`, which
+`run-cycle.sh` applies to an upstream checkout). In a cloud session, set
+up once with **docs/CLOUD-TEST.md** (steps 1-2 and 6), then iterate with
+`tools/vmtest/run-cycle.sh` (kernel, patch and VM test in one command).
+Open items are in TODO.md. On a FreeBSD host the short version is:
 
 1. Check out FreeBSD src at the base of `gsoc-livepatch`, apply the branch,
    build and install a kernel with the shrink-wrap option above, keep the

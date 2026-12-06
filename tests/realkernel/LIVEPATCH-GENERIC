@@ -1,0 +1,21 @@
+#
+# LIVEPATCH-GENERIC — GENERIC with the kernel side of kernel/ (kpatch-build)
+#
+# The configuration most -CURRENT systems run: every driver of GENERIC,
+# std.debug (INVARIANTS, WITNESS), DTrace hooks (KDTRACE_HOOKS: fbt may
+# patch the same function entries), plus options LIVEPATCH.  Built with
+# NO_MODULES by run-cycle.sh like the other configs; without ctfconvert.
+# Test with run-cycle.sh --overlay -k LIVEPATCH-GENERIC --suite (SMP=4).
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.1.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+#
+
+include		GENERIC
+ident		LIVEPATCH-GENERIC
+
+nomakeoptions	WITH_CTF		# no ctfconvert pass: faster builds
+
+options 	LIVEPATCH		# kernel live patching (kernel/)

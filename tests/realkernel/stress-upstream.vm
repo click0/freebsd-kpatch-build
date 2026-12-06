@@ -1,0 +1,50 @@
+# stress-upstream.vm — hostname.patch under load on the upstream branch (kpatch-build)
+#
+# Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh on a
+# checkout of the upstream branch (KPATCH-MINI; SMP=4 helps).  It tries two
+# findings of docs/ANALYSIS.md on a real kernel: B5 (a set id is never
+# released, so after 64 enables every enable fails until reboot) and B2
+# (the #BP handler looks up the tree that enable and disable change,
+# without a lock).  While two loops read kern.hostname, it switches the set
+# 70 times, then reloads the module and tries once more.  Passes if the
+# kernel survives and every value read is the old or the new hostname; the
+# counts are printed, not checked (a fixed B5 changes them).
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.1.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+
+@module hostname_tag hostname.patch
+@include boot.vm
+kldload /mnt/hostname_tag.ko
+@expect-rc 0
+
+# Two readers, as in stress.vm.  The image is not reset between runs.
+rm -f /tmp/r1.out /tmp/r2.out /tmp/r1.pid /tmp/r2.pid
+@expect-rc 0
+daemon -f -p /tmp/r1.pid sh -c 'while :; do sysctl -n $(jot -b kern.hostname 200) >> /tmp/r1.out; done'
+@expect-rc 0
+daemon -f -p /tmp/r2.pid sh -c 'while :; do sysctl -n $(jot -b kern.hostname 200) >> /tmp/r2.out; done'
+@expect-rc 0
+sleep 1
+
+# 70 switches; the first failed enable is shown with its error (B5:
+# EBUSY from the 65th on).
+sh -c 'p=kern.patch.hostname_tag.enable; e=0; f=0; for i in $(jot 70); do if sysctl $p=1 >/dev/null 2>/tmp/en.err; then e=$((e+1)); else f=$((f+1)); [ $f = 1 ] && echo "first failure at $i: $(cat /tmp/en.err)"; fi; sysctl $p=0 >/dev/null 2>&1; done; echo "enabled=$e failed=$f"'
+@expect enabled=\d+ failed=\d+
+sysctl -n kern.patch.hostname_tag.enable
+sh -c 'kill $(cat /tmp/r1.pid) $(cat /tmp/r2.pid) && while pgrep -x sysctl > /dev/null; do sleep 0.2; done'
+@expect-rc 0
+sort /tmp/r1.out /tmp/r2.out | uniq -c
+@expect (?m)^\s*\d+ kpatched-freebsd\s*$
+sort -u /tmp/r1.out /tmp/r2.out | grep -c -v -x -e freebsd -e kpatched-freebsd
+@expect (?m)^0\s*$
+
+# A new load of the module does not get an id back either (B5).
+sh -c 'kldunload hostname_tag; echo "unload rc=$?"'
+sh -c 'kldload /mnt/hostname_tag.ko && sysctl kern.patch.hostname_tag.enable=1; echo "reload+enable rc=$?"'
+sysctl -n kern.hostname
+sh -c 'sysctl kern.patch.hostname_tag.enable=0; kldunload hostname_tag; echo "rc=$?"'
+kldstat
+dmesg | grep -i kpatch | sort | uniq -c | head -20

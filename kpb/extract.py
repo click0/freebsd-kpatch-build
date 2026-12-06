@@ -25,7 +25,6 @@ Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 import re
 
 from . import elf
-from .diff import _target_bias
 from .kernel import KernelError
 
 
@@ -58,12 +57,56 @@ class Extraction:
         self.funcs = []      # PatchedFunc
         self.relocs = []     # LocalReloc
         self.copied = []     # unchanged locals copied into the patch
+        self.relaxed = 0     # GOT references rewritten as direct ones
         self.warnings = []
         self.errors = []
 
 
 def _ident(s):
     return re.sub(r"[^A-Za-z0-9_]", "_", s)
+
+
+def relax_gotpcrel(data, off, rtype):
+    """Turn a GOT-relative instruction into a direct reference, in place.
+
+    The FreeBSD module linker (sys/amd64/amd64/elf_machdep.c) has no GOT and
+    rejects GOT relocations.  Compilers emit them for some symbols anyway:
+    clang up to 18 does it for __stack_chk_guard on FreeBSD targets; in the
+    kernel itself ld.lld rewrites them while linking.  This does the same
+    rewrites as a static linker, which are valid because a module and the
+    kernel lie within 2 GB of each other (-mcmodel=kernel):
+
+      mov foo@GOTPCREL(%rip), %r64   ->  lea foo(%rip), %r64
+      call *foo@GOTPCREL(%rip)       ->  addr32 call foo
+      jmp *foo@GOTPCREL(%rip)        ->  jmp foo; nop
+
+    data is a bytearray of the section, off the offset of the 4-byte field.
+    Returns (new relocation type, new field offset); raises ExtractError for
+    any other instruction.
+    """
+    if rtype not in elf.RELAXABLE_GOT_RELOCS:
+        raise ExtractError("relocation type %d cannot be rewritten" % rtype)
+    if off < 2 or off + 4 > len(data):
+        raise ExtractError("GOT relocation at %#x outside the code" % off)
+    op, modrm = data[off - 2], data[off - 1]
+    if modrm & 0xC7 != 0x05:
+        raise ExtractError("GOT relocation at %#x is not RIP-relative" % off)
+    if op == 0x8B:
+        if (rtype != elf.R_X86_64_REX_GOTPCRELX or off < 3 or
+                data[off - 3] & 0xF8 != 0x48):
+            raise ExtractError("GOT load at %#x is not a 64-bit mov" % off)
+        data[off - 2] = 0x8D
+        return elf.R_X86_64_PC32, off
+    if op == 0xFF and modrm == 0x15:
+        data[off - 2:off] = b"\x67\xe8"
+        return elf.R_X86_64_PC32, off
+    if op == 0xFF and modrm == 0x25:
+        data[off - 2] = 0xE9
+        data[off - 1:off + 3] = b"\0\0\0\0"
+        data[off + 3] = 0x90
+        return elf.R_X86_64_PC32, off - 1
+    raise ExtractError("GOT relocation at %#x in an instruction that cannot "
+                       "be rewritten (opcode %#04x)" % (off, op))
 
 
 class _Extractor:
@@ -209,7 +252,7 @@ class _Extractor:
         if sym.type != elf.STT_SECTION:
             return self.resolve(sym), rela.addend
         tsec = self.obj.sec(sym.shndx)
-        owner = self.obj.symbol_at(tsec.index, rela.addend + _target_bias(rela))
+        _, owner = self.obj.section_target(rela)
         if owner is not None:
             return self.resolve(owner), rela.addend - owner.value
         if tsec.flags & elf.SHF_WRITE and self.obj.owner.get(tsec.index):
@@ -219,12 +262,25 @@ class _Extractor:
 
     def process(self, idx):
         wsec = self.secmap[idx]
+        name = self.obj.sec(idx).name
+        data = None
         for r in self.obj.elf.relas_for(idx):
-            if r.type not in elf.SUPPORTED_RELOCS:
+            rtype, offset = r.type, r.offset
+            if rtype in elf.RELAXABLE_GOT_RELOCS:
+                if data is None:
+                    data = bytearray(wsec.data)
+                try:
+                    rtype, offset = relax_gotpcrel(data, offset, rtype)
+                except ExtractError as e:
+                    raise ExtractError("%s: %s" % (name, e))
+                self.res.relaxed += 1
+            elif rtype not in elf.SUPPORTED_RELOCS:
                 raise ExtractError("%s: unsupported relocation type %d" %
-                                   (self.obj.sec(idx).name, r.type))
+                                   (name, rtype))
             wsym, addend = self.target_of(r)
-            self.w.add_rela(wsec, r.offset, wsym, r.type, addend)
+            self.w.add_rela(wsec, offset, wsym, rtype, addend)
+        if data is not None:
+            wsec.data = bytes(data)
 
     # -- driver --------------------------------------------------------------
 

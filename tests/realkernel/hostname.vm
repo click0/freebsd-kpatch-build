@@ -1,0 +1,39 @@
+# hostname.vm — live-patch cycle for hostname.patch in a FreeBSD VM (kpatch-build)
+#
+# Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh (the
+# default script, also part of --suite).  boot.vm boots the kernel under
+# test from the transfer disk; the @module line names the patch.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.1.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+
+@module hostname_tag hostname.patch
+@include boot.vm
+sysctl kern.patch
+@expect-rc 0
+sysctl -n kern.hostname
+@expect (?m)^freebsd\s*$
+
+kldload /mnt/hostname_tag.ko
+@expect-rc 0
+sysctl kern.patch
+@expect hostname_tag
+sysctl kern.patch.hostname_tag.enable=1
+@expect-rc 0
+sysctl kern.patch.trampolines
+@expect sysctl_hostname
+sysctl -n kern.hostname
+@expect (?m)^kpatched-freebsd\s*$
+
+sysctl kern.patch.hostname_tag.enable=0
+@expect-rc 0
+sysctl -n kern.hostname
+@expect (?m)^freebsd\s*$
+kldunload hostname_tag
+@expect-rc 0
+kldstat
+sysctl -n kern.hostname
+@expect (?m)^freebsd\s*$
+dmesg | tail -30

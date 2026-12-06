@@ -1,7 +1,8 @@
 """kernel.py — kernel image inspection: build-id, compiler, symbol positions (kpatch-build)
 
 Mirrors the symbol resolution rules of the kernel side of the live-patching
-subsystem (sys/kern/kern_kpatch.c, kpatch_resolve()):
+subsystem (sys/kern/kern_kpatch.c, kpatch_resolve(), in the upstream branch;
+kernel/sys/kern/kern_livepatch.c here uses the same rules):
 
   * the kernel walks its full symbol table (as loaded by loader(8)) in order;
   * every symbol with a matching name and st_value != 0 counts, whatever its
@@ -24,6 +25,13 @@ from . import elf
 
 AMD64_JMP_LEN = 5
 AMD64_PUSH_RBP = 0x55
+# Kernel sides and their rules for a target function:
+#   kpatch      gsoc-livepatch branch: int3 first, then 'push %rbp' is
+#               emulated, so more than 5 bytes and 'push %rbp' first;
+#   kpatch-jmp  D59491 (branch kpatch-backup): a jmp written while every
+#               CPU waits, so more than 5 bytes;
+#   livepatch   kernel/ of this repository: at least 5 bytes.
+SIDES = ("kpatch", "kpatch-jmp", "livepatch")
 
 
 class KernelError(Exception):
@@ -123,27 +131,98 @@ class KernelImage:
     def is_ambiguous(self, name):
         return len(self.matches(name)) > 1
 
-    def check_patchable(self, sym):
+    @property
+    def live_patch_side(self):
+        """Which kernel side the image contains.
+
+        'livepatch': kernel/ of this repository (options LIVEPATCH);
+        'kpatch': the upstream branch gsoc-livepatch (int3 handler);
+        'kpatch-jmp': the code of D59491 (no int3 handler); None: neither.
+        """
+        if self.matches("livepatch_link_lookup"):
+            return "livepatch"
+        if self.matches("kpatch_register"):
+            if self.matches("kpatch_trap_handler"):
+                return "kpatch"
+            return "kpatch-jmp"
+        return None
+
+    def check_patchable(self, sym, side=None):
         """Return a list of problems that the kernel would reject.
 
-        Mirrors kpatch_func_validate() on amd64 (gsoc-livepatch branch):
-        the function must be larger than a 5-byte jmp and start with
-        'push %rbp' (0x55), which the int3-based path emulates.
+        kernel/ of this repository (options LIVEPATCH) needs room for a
+        5-byte jmp and refuses its own livepatch_* functions.  The upstream
+        code (kpatch_func_validate() on amd64) wants the function larger
+        than 5 bytes and refuses kpatch_* functions; the gsoc-livepatch
+        branch also wants 'push %rbp' (0x55) first, which its int3 handler
+        emulates.  That strictest rule applies unless the image shows
+        another side.  side (one of SIDES) overrides what the image
+        carries.
         """
+        return [msg for _code, msg in self.problems(sym, side)]
+
+    def problems(self, sym, side=None):
+        """check_patchable() as (code, message) pairs.
+
+        Codes: 'type', 'small', 'push-rbp', 'no-code', 'protected'.
+        """
+        if side is None:
+            side = self.live_patch_side or "kpatch"
+        if side not in SIDES:
+            raise ValueError("unknown kernel side %r" % side)
         problems = []
         if sym.type != elf.STT_FUNC:
-            problems.append("not a function (type %d)" % sym.type)
+            problems.append(("type", "not a function (type %d)" % sym.type))
+            return problems
+        if side == "livepatch":
+            if sym.size < AMD64_JMP_LEN:
+                problems.append(("small", "too small (%d bytes, need %d)" %
+                                 (sym.size, AMD64_JMP_LEN)))
+            if sym.name.startswith("livepatch_"):
+                problems.append(("protected", "livepatch_* functions are "
+                                 "protected by the kernel"))
             return problems
         if sym.size <= AMD64_JMP_LEN:
-            problems.append("too small (%d bytes, need > %d)" %
-                            (sym.size, AMD64_JMP_LEN))
-        head = self.elf.read_vaddr(sym.value, 1)
-        if head is None:
-            problems.append("code bytes not found in image")
-        elif head[0] != AMD64_PUSH_RBP:
-            problems.append("does not start with 'push %%rbp' (first byte "
-                            "%#04x); the kernel side refuses such functions"
-                            % head[0])
+            problems.append(("small", "too small (%d bytes, need > %d)" %
+                             (sym.size, AMD64_JMP_LEN)))
+        if side == "kpatch":
+            head = self.elf.read_vaddr(sym.value, 1)
+            if head is None:
+                problems.append(("no-code", "code bytes not found in image"))
+            elif head[0] != AMD64_PUSH_RBP:
+                problems.append(("push-rbp", "does not start with 'push "
+                                 "%%rbp' (first byte %#04x); the kernel side "
+                                 "refuses such functions" % head[0]))
         if sym.name.startswith("kpatch_"):
-            problems.append("kpatch_* functions are protected by the kernel")
+            problems.append(("protected", "kpatch_* functions are protected "
+                             "by the kernel"))
         return problems
+
+    def functions(self):
+        """STT_FUNC symbols with an address, in symbol table order."""
+        return [s for s in self.elf.symbols
+                if s.type == elf.STT_FUNC and s.value != 0 and s.name]
+
+    def function_stats(self, side):
+        """How many functions the rules of a kernel side accept.
+
+        Returns a dict: 'functions' (symbols), 'addresses' (distinct),
+        'patchable', 'problems' ({code: count}; a function can have more
+        than one) and 'first_bytes' ({byte: count} of the functions that
+        fail only the 'push %rbp' rule: what the compiler put there
+        instead).
+        """
+        funcs = self.functions()
+        stats = {"side": side, "functions": len(funcs),
+                 "addresses": len({s.value for s in funcs}),
+                 "patchable": 0, "problems": {}, "first_bytes": {}}
+        for sym in funcs:
+            probs = self.problems(sym, side)
+            if not probs:
+                stats["patchable"] += 1
+            for code, _msg in probs:
+                stats["problems"][code] = stats["problems"].get(code, 0) + 1
+            if [c for c, _m in probs] == ["push-rbp"]:
+                b = self.elf.read_vaddr(sym.value, 1)[0]
+                stats["first_bytes"][b] = stats["first_bytes"].get(b, 0) + 1
+        return stats

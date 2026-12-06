@@ -7,6 +7,14 @@ relocations are compared by what they point to (symbol name, string literal
 contents, constant bytes), not by section offsets, so adding a string or a
 function elsewhere in the file does not mark unrelated functions as changed.
 
+Given the patch's LineContext of the source file (kpb/patchmap.py), a
+function whose code differs only in line numbers passed to calls
+(__LINE__ of lock and assertion macros, kernels with WITNESS or
+INVARIANTS) is reported as line_only instead of changed, as Linux
+kpatch-build does for its line macros.  The patch must touch no line of
+the function, and each differing instruction must load an imm32 that goes
+to a call, with old a line of an untouched function and map(old) == new.
+
 Author: Vladyslav V. Prodan
 Contact: github.com/click0
 Version: 0.1.0
@@ -15,7 +23,7 @@ Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 
 import hashlib
 
-from . import elf
+from . import elf, x86
 
 # Sections that never matter for code comparison.
 IGNORED_PREFIXES = (".debug", ".comment", ".note", ".llvm_addrsig",
@@ -25,6 +33,14 @@ IGNORED_PREFIXES = (".debug", ".comment", ".note", ".llvm_addrsig",
 
 # FreeBSD linker sets: SYSINIT, SYSCTL, MODULE metadata, DPCPU, VNET, ...
 LINKER_SET_PREFIX = "set_"
+
+# Possible distances from a 4-byte PC-relative field to the end of its
+# instruction: no immediate, imm8, imm16, imm32.
+POSSIBLE_BIASES = (4, 5, 6, 8)
+
+# A line number is loaded at most this many instructions before the call
+# that takes it.
+LINE_ARG_WINDOW = 12
 
 
 class DiffError(Exception):
@@ -66,6 +82,67 @@ class ObjInfo:
                                              self.elf.sections[sym.shndx].name,
                                              ", ".join(p.name for p in peers
                                                        if p is not sym)))
+        self.decode_errors = {}  # section index -> why biases are unknown
+        self._set_biases()
+
+    def _set_biases(self):
+        """Set Rela.bias from the instruction that holds each field."""
+        for sec in self.elf.sections:
+            relas = self.elf.relas_for(sec.index)
+            if not relas:
+                continue
+            if not sec.flags & elf.SHF_EXECINSTR:
+                # Data: a PC-relative value is relative to the field itself.
+                for r in relas:
+                    r.bias = 0
+                continue
+            try:
+                insns = x86.decode(sec.data)
+            except x86.DecodeError as e:
+                self.decode_errors[sec.index] = str(e)
+                insns = None
+            for r in relas:
+                if r.type not in elf.PC_RELATIVE_RELOCS:
+                    r.bias = 0
+                    continue
+                if insns is None:
+                    continue
+                ins = x86.containing(insns, r.offset)
+                width = 8 if r.type == elf.R_X86_64_PC64 else 4
+                if ins is None or r.offset == ins.start or \
+                        r.offset + width > ins.end:
+                    self.decode_errors[sec.index] = (
+                        "relocation at %#x does not fall inside an "
+                        "instruction" % r.offset)
+                    continue
+                r.bias = ins.end - r.offset
+
+    def section_target(self, rela):
+        """(offset, owner) that a section-relative relocation points to.
+
+        owner is the named function or object covering the offset, or None.
+        When the instruction could not be decoded, every possible
+        instruction end must lead to the same owner; otherwise DiffError.
+        """
+        sym = self.elf.symbols[rela.sym]
+        tsec = self.sec(sym.shndx)
+        if rela.bias is not None:
+            off = rela.addend + rela.bias
+            return off, self.symbol_at(tsec.index, off)
+        owners = [self.symbol_at(tsec.index, rela.addend + b)
+                  for b in POSSIBLE_BIASES]
+        if any(o is not owners[0] for o in owners):
+            src = [s for s, rl in self.elf.relas.items() if rela in rl]
+            where = self.sec(src[0]).name if src else "?"
+            raise DiffError(
+                "%s: cannot tell which object the reference at %s+%#x "
+                "points to (%s); candidates: %s" % (
+                    self.path, where, rela.offset,
+                    self.decode_errors.get(src[0] if src else -1,
+                                           "instruction not decoded"),
+                    ", ".join(sorted(set(o.name if o else "-"
+                                         for o in owners)))))
+        return rela.addend + POSSIBLE_BIASES[0], owners[0]
 
     def sec(self, idx):
         return self.elf.sections[idx]
@@ -89,22 +166,12 @@ class ObjInfo:
                 if start <= r.offset < end]
 
 
-def _target_bias(rela):
-    # PC-relative fields on x86-64 are encoded relative to the end of the
-    # 4-byte field; assume no trailing immediate (true for call/jmp/lea).
-    if rela.type in (elf.R_X86_64_PC32, elf.R_X86_64_PLT32):
-        return 4
-    if rela.type == elf.R_X86_64_PC64:
-        return 8
-    return 0
-
-
 def describe_target(obj, rela, seen=None):
     """Normalized, comparable description of a relocation target."""
     sym = obj.elf.symbols[rela.sym]
     if sym.type == elf.STT_SECTION:
         tsec = obj.sec(sym.shndx)
-        off = rela.addend + _target_bias(rela)
+        off, owner = obj.section_target(rela)
         if tsec.flags & elf.SHF_MERGE and tsec.flags & elf.SHF_STRINGS:
             s = elf.cstring_at(tsec.data, off)
             if s is not None:
@@ -113,7 +180,6 @@ def describe_target(obj, rela, seen=None):
             start = off - off % tsec.entsize
             return ("const", bytes(tsec.data[start:start + tsec.entsize]),
                     off - start)
-        owner = obj.symbol_at(tsec.index, off)
         if owner is not None:
             return ("sym", owner.name, rela.addend - owner.value)
         return ("sec", tsec.name, rela.addend,
@@ -156,6 +222,81 @@ def data_signature(obj, sym):
                    for r in relas])
 
 
+def line_only_change(orig, osym, patched, psym, ctx):
+    """True if the two versions of a function differ only in line numbers
+    (see the module comment)."""
+    if ctx is None or osym.size != psym.size or \
+            not ctx.function_untouched(psym.name.split(".")[0]):
+        return False
+    obytes, orelas = code_signature(orig, osym)
+    pbytes, prelas = code_signature(patched, psym)
+    if orelas != prelas or obytes == pbytes:
+        return False
+    try:
+        oins = x86.decode(obytes)
+        pins = x86.decode(pbytes)
+    except x86.DecodeError:
+        return False
+    if [(i.start, i.length) for i in oins] != \
+            [(i.start, i.length) for i in pins]:
+        return False
+    for k, ins in enumerate(pins):
+        a, b = ins.start, ins.end
+        if obytes[a:b] == pbytes[a:b]:
+            continue
+        mi = x86.mov_imm32(pbytes, ins)
+        if mi is None or obytes[a:mi[0]] != pbytes[a:mi[0]]:
+            return False
+        off, reg = mi
+        old = int.from_bytes(obytes[off:off + 4], "little")
+        new = int.from_bytes(pbytes[off:off + 4], "little")
+        if not ctx.in_untouched_function(old) or ctx.map(old) != new:
+            return False
+        if not line_arg(pbytes, pins, k, reg, {r[0] for r in prelas}):
+            return False
+    return True
+
+
+def line_arg(code, insns, k, reg, reloc_offsets):
+    """The value loaded by insns[k] into reg (None: memory) goes to a call:
+    a call follows, or reg is preserved across calls and some call takes
+    it from there (the compiler hoists line numbers of a loop or of a
+    shared unlock path into rbx or r12-r15)."""
+    if call_follows(code, insns, k, reloc_offsets):
+        return True
+    if reg not in x86.SAVED_REGS:
+        return False
+    for n, ins in enumerate(insns):
+        mv = x86.mov_reg(code, ins)
+        if mv and mv[0] == reg and mv[1] in x86.ARG_REGS and \
+                call_follows(code, insns, n, reloc_offsets):
+            return True
+    return False
+
+
+def call_follows(code, insns, k, reloc_offsets):
+    """A call (or tail jump) to another function is reached from insns[k]
+    within LINE_ARG_WINDOW instructions, following jumps inside the
+    function (the compiler merges the calls of several lock macros)."""
+    index = {ins.start: n for n, ins in enumerate(insns)}
+    n = k + 1
+    for _ in range(LINE_ARG_WINDOW):
+        if n >= len(insns):
+            return False
+        ins = insns[n]
+        br = x86.branch(code, ins)
+        if br is not None:
+            external = ins.start + 1 in reloc_offsets
+            if br[0] == "call" or external:
+                return True
+            if br[1] not in index:
+                return False
+            n = index[br[1]]
+            continue
+        n += 1
+    return False
+
+
 def linker_set_signature(obj, sec):
     return (bytes(sec.data),
             [(r.offset, r.type, describe_target(obj, r))
@@ -170,6 +311,7 @@ class TUDiff:
         self.orig_path = orig_path
         self.patched_path = patched_path
         self.changed = []        # function names (exist in both)
+        self.line_only = []      # differ only in __LINE__ values
         self.new_funcs = []      # only in patched
         self.removed_funcs = []  # only in orig
         self.new_objects = []    # only in patched
@@ -183,6 +325,7 @@ class TUDiff:
     def as_dict(self):
         return {"file": self.srcfile, "orig": self.orig_path,
                 "patched": self.patched_path, "changed": self.changed,
+                "line_only": self.line_only,
                 "new_functions": self.new_funcs,
                 "removed_functions": self.removed_funcs,
                 "new_objects": self.new_objects, "errors": self.errors,
@@ -208,8 +351,10 @@ def sysinit_targets(obj):
     return result
 
 
-def diff_objects(orig, patched):
-    """Compare two ObjInfo instances of the same TU."""
+def diff_objects(orig, patched, line_ctx=None):
+    """Compare two ObjInfo instances of the same TU.  line_ctx: the
+    patch's LineContext of the TU's source file (kpb/patchmap.py), or None
+    to report every difference as a change."""
     if orig.srcfile != patched.srcfile:
         raise DiffError("source file mismatch: %s vs %s" %
                         (orig.srcfile, patched.srcfile))
@@ -221,7 +366,11 @@ def diff_objects(orig, patched):
             continue
         if code_signature(orig, orig.funcs[name]) != \
                 code_signature(patched, patched.funcs[name]):
-            res.changed.append(name)
+            if line_only_change(orig, orig.funcs[name], patched,
+                                patched.funcs[name], line_ctx):
+                res.line_only.append(name)
+            else:
+                res.changed.append(name)
     res.removed_funcs = sorted(set(orig.funcs) - set(patched.funcs))
 
     for name in sorted(patched.objects):
@@ -260,7 +409,8 @@ def diff_objects(orig, patched):
     for name in res.changed + res.new_funcs:
         sec = patched.sec(patched.funcs[name].shndx)
         for r in patched.elf.relas_for(sec.index):
-            if r.type not in elf.SUPPORTED_RELOCS:
+            if r.type not in elf.SUPPORTED_RELOCS and \
+                    r.type not in elf.RELAXABLE_GOT_RELOCS:
                 res.errors.append("'%s': unsupported relocation type %d"
                                   % (name, r.type))
                 break

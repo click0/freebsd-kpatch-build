@@ -5,18 +5,44 @@ on the kernel side and are tracked, not implemented, here.
 
 ## Next
 
-- [ ] Run on a real FreeBSD amd64 kernel (bhyve VM) built from the
-      `gsoc-livepatch` branch: build, load, enable, disable, unload; record
-      the result in this file.
-- [ ] Measure how many kernel functions fail the `push %rbp` rule with and
-      without `-enable-shrink-wrap=false` (`kpatch-build kernel-info` over
-      all `STT_FUNC` symbols).
+- [x] Run on a real FreeBSD amd64 kernel built from the `gsoc-livepatch`
+      branch: build, load, enable, disable, unload (2026-12-05, QEMU,
+      `KPATCH-MINI`; needed a local fix for the boot panic B10; see
+      docs/UPSTREAM.md). `tools/vmtest/run-cycle.sh` repeats it.
+- [x] Same cycle with the `KPATCH` (GENERIC-NODEBUG) config and with
+      `kpatch-backup` (the code of D59491, `jmp` instead of `int3`)
+      (2026-12-06, `--suite`, 4 CPUs; docs/UPSTREAM.md).
+- [ ] D59491 on a debug kernel (`WITNESS`, `INVARIANTS`): its stack walk
+      sets `scheduler_stopped` (A4).
+- [x] Upstream branch: stress run, `kern.hostname` read in a loop while
+      enabling and disabling (B2, B5), and 64+ enable/disable cycles (B5)
+      (`tests/realkernel/stress-upstream.vm` with `KPATCH-MINI`,
+      2026-12-06: B5 confirmed, B2 not hit; docs/UPSTREAM.md).
+- [x] Relocations into static data from instructions with an immediate
+      operand (`movb $1, flag(%rip)`: addend -5, not -4): the tool decodes
+      instruction ends (`kpb/x86.py`).
+- [x] Write modules without buildpatch(8) (`kpb/module.py`).
+- [x] Independent kernel side `kernel/` (`options LIVEPATCH`,
+      docs/DESIGN.md).
+- [x] `kernel/` under load on a debug kernel: `stress.vm` on
+      `LIVEPATCH-DEBUG` (`WITNESS`, `INVARIANTS`), 4 CPUs (2026-12-06;
+      found and fixed a disable blocked for good by a stale word on an
+      idle thread's stack; docs/UPSTREAM.md).
+- [x] VM: `nanosleep.vm` and `stress.vm` in every cycle
+      (`run-cycle.sh --suite`, one boot).
+- [x] VM: `GENERIC` + `LIVEPATCH` (`tests/realkernel/LIVEPATCH-GENERIC`,
+      `--suite`, 4 CPUs, 2026-12-06; docs/UPSTREAM.md).
+- [x] Measure how many kernel functions fail the `push %rbp` rule with and
+      without `-enable-shrink-wrap=false` (`kernel-info --functions`;
+      `GENERIC-NODEBUG`: 2952 of 39345 without the flag, 220 with it;
+      docs/UPSTREAM.md).
 - [ ] Send findings C1–C5 of `docs/ANALYSIS.md` upstream with patches;
       offer A1/B3 (`-fpatchable-function-entry=5`) as a design proposal.
 - [ ] Read compile commands from META_MODE `.meta` files when present
       (exact commands, no dependence on file timestamps).
-- [ ] Detect `__LINE__`-only differences (kernels with `WITNESS` or
-      `INVARIANTS`) and report them separately.
+- [x] Detect `__LINE__`-only differences (kernels with `WITNESS` or
+      `INVARIANTS`) and report them separately (`kpb/patchmap.py`; left
+      out of the patch unless `--keep-line-only`).
 
 ## Later
 
@@ -30,7 +56,19 @@ on the kernel side and are tracked, not implemented, here.
       every published kernel, publish patches as release assets next to it.
 - [ ] FreeBSD port (`sysutils/kpatch-build`).
 
-## Kernel-side items worth tracking
+## Kernel side (`kernel/`)
+
+- [ ] `-fpatchable-function-entry` NOPs and the `int3`-first protocol:
+      patch without stopping every CPU.
+- [ ] Per-task consistency model with asynchronous transitions, for
+      functions that are always on some stack.
+- [ ] Text ownership shared with DTrace FBT and kinst (A3).
+- [ ] Scan NMI/IST stacks, or refuse functions reachable from them.
+- [ ] Unwind frame pointers where the chain is intact, so that a stale
+      return address left in an unused slot does not block a switch.
+- [ ] Atomic replace, shadow variables, module targets, arm64.
+
+## Upstream items worth tracking
 
 From `docs/ANALYSIS.md`, in priority order: single-instruction patch site
 (A1, B3), FRED entry and lock-free lookup (B1, B2), unload safety (A2, B7),

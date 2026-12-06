@@ -1,0 +1,132 @@
+# link_elf_obj.c.diff — module linker hooks for options LIVEPATCH (kpatch-build)
+#
+# Applied by kernel/apply.sh to sys/kern/link_elf_obj.c of a FreeBSD
+# source tree (made against main, 2026).  Calls the live-patching code
+# after a module's local relocations, for SHN_FREEBSD_KPATCH symbols, after
+# all relocations and at unload; everything is under #ifdef LIVEPATCH
+# except that a SHN_FREEBSD_KPATCH symbol never resolves to its index.
+#
+# License: the changed file is BSD-2-Clause (Doug Rabson et al.); these
+# changes are contributed under the same terms, as the FreeBSD license
+# guide expects for changes to an existing file, without a copyright line
+# of their own.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.1.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+#
+diff --git a/sys/kern/link_elf_obj.c b/sys/kern/link_elf_obj.c
+index 511a44006..75feee2dd 100644
+--- a/sys/kern/link_elf_obj.c
++++ b/sys/kern/link_elf_obj.c
+@@ -28,6 +28,7 @@
+  */
+ 
+ #include "opt_ddb.h"
++#include "opt_livepatch.h"
+ 
+ #include <sys/param.h>
+ #include <sys/systm.h>
+@@ -36,6 +37,9 @@
+ #include <sys/lock.h>
+ #include <sys/malloc.h>
+ #include <sys/linker.h>
++#ifdef LIVEPATCH
++#include <sys/livepatch.h>
++#endif
+ #include <sys/mutex.h>
+ #include <sys/mount.h>
+ #include <sys/namei.h>
+@@ -688,6 +692,12 @@ link_elf_link_preload_finish(linker_file_t lf)
+ 	int error;
+ 
+ 	ef = (elf_file_t)lf;
++#ifdef LIVEPATCH
++	/* Live patch records; local relocations are done. */
++	error = livepatch_link_prepare(lf);
++	if (error != 0)
++		return (error);
++#endif
+ 	error = relocate_file(ef);
+ 	if (error)
+ 		return (error);
+@@ -703,6 +713,11 @@ link_elf_link_preload_finish(linker_file_t lf)
+ 	if (error != 0)
+ 		return (error);
+ #endif
++#ifdef LIVEPATCH
++	error = livepatch_link_finish(lf);
++	if (error != 0)
++		return (error);
++#endif
+ 
+ 	/* Apply protections now that relocation processing is complete. */
+ 	link_elf_protect(ef);
+@@ -1241,6 +1256,13 @@ link_elf_load_file(linker_class_t cls, const char *filename,
+ 	if (error != 0)
+ 		goto out;
+ 
++#ifdef LIVEPATCH
++	/* Live patch records; they only need the local relocations. */
++	error = livepatch_link_prepare(lf);
++	if (error != 0)
++		goto out;
++#endif
++
+ 	/* Pull in dependencies */
+ 	VOP_UNLOCK(nd->ni_vp);
+ 	error = linker_load_dependencies(lf);
+@@ -1264,6 +1286,11 @@ link_elf_load_file(linker_class_t cls, const char *filename,
+ 	if (error != 0)
+ 		goto out;
+ #endif
++#ifdef LIVEPATCH
++	error = livepatch_link_finish(lf);
++	if (error != 0)
++		goto out;
++#endif
+ 
+ 	link_elf_protect(ef);
+ 	link_elf_invoke_ctors(lf);
+@@ -1286,6 +1313,9 @@ link_elf_unload_file(linker_file_t file)
+ 	elf_file_t ef = (elf_file_t) file;
+ 	u_int i;
+ 
++#ifdef LIVEPATCH
++	livepatch_link_unload(file);
++#endif
+ 	link_elf_invoke_dtors(file);
+ 
+ 	/* Notify MD code that a module is being unloaded. */
+@@ -1494,7 +1524,9 @@ link_elf_lookup_symbol1(linker_file_t lf, const char *name, c_linker_sym_t *sym,
+ 
+ 	for (i = 0, symp = ef->ddbsymtab; i < ef->ddbsymcnt; i++, symp++) {
+ 		strp = ef->ddbstrtab + symp->st_name;
+-		if (symp->st_shndx != SHN_UNDEF && strcmp(name, strp) == 0) {
++		if (symp->st_shndx != SHN_UNDEF &&
++		    symp->st_shndx != SHN_FREEBSD_KPATCH &&
++		    strcmp(name, strp) == 0) {
+ 			if (see_local ||
+ 			    ELF_ST_BIND(symp->st_info) == STB_GLOBAL) {
+ 				*sym = (c_linker_sym_t) symp;
+@@ -1746,6 +1778,19 @@ elf_obj_lookup(linker_file_t lf, Elf_Size symidx, int deps, Elf_Addr *res)
+ 
+ 	sym = ef->ddbsymtab + symidx;
+ 
++	/*
++	 * A reference of a live patch to a symbol of the running kernel,
++	 * by position (st_value indexes the patch's reloc records).
++	 */
++	if (sym->st_shndx == SHN_FREEBSD_KPATCH) {
++#ifdef LIVEPATCH
++		return (livepatch_link_lookup(lf, sym->st_value, res));
++#else
++		*res = 0;
++		return (ENOENT);
++#endif
++	}
++
+ 	/* Quick answer if there is a definition included. */
+ 	if (sym->st_shndx != SHN_UNDEF) {
+ 		res1 = (Elf_Addr)sym->st_value;

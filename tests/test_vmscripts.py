@@ -1,0 +1,98 @@
+"""test_vmscripts.py — the VM scripts of tests/realkernel and their parser (kpatch-build)
+
+tools/vmtest/vm.py expands @include (each file once per run) and collects
+@module lines; run-cycle.sh builds the modules a script declares.  Checks
+the parser and that every script in tests/realkernel is consistent: one
+boot per suite, every declared patch exists, every module a script loads
+is declared.
+
+Author: Vladyslav V. Prodan
+Contact: github.com/click0
+Version: 0.1.0
+Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+"""
+
+import os
+import re
+import shutil
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+RK = os.path.join(HERE, "realkernel")
+sys.path.insert(0, os.path.join(ROOT, "tools", "vmtest"))
+
+import vm  # noqa: E402
+
+
+def scripts():
+    return sorted(f for f in os.listdir(RK) if f.endswith(".vm"))
+
+
+class VmScriptsTest(unittest.TestCase):
+
+    def test_include_once_and_modules(self):
+        tmp = tempfile.mkdtemp(prefix="kpb-vm.")
+        try:
+            files = {
+                "boot.vm": "echo boot\n@reboot\n",
+                "a.vm": "@module a_tag a.patch\n@include boot.vm\necho a\n",
+                "b.vm": "# comment\n@module a_tag a.patch\n"
+                        "@module b_tag sub/b.patch\n@include boot.vm\n"
+                        "echo b\n",
+                "all.vm": "@include a.vm\n@include b.vm\n@include a.vm\n",
+            }
+            for name, text in files.items():
+                with open(os.path.join(tmp, name), "w") as f:
+                    f.write(text)
+            items, mods = vm.parse_script(os.path.join(tmp, "all.vm"))
+            self.assertEqual(items, [("boot.vm:1", "echo boot"),
+                                     ("boot.vm:2", "@reboot"),
+                                     ("a.vm:3", "echo a"),
+                                     ("b.vm:5", "echo b")])
+            self.assertEqual(mods, [("a_tag", os.path.join(tmp, "a.patch")),
+                                    ("b_tag",
+                                     os.path.join(tmp, "sub", "b.patch"))])
+        finally:
+            shutil.rmtree(tmp)
+
+    def test_every_script(self):
+        for name in scripts():
+            path = os.path.join(RK, name)
+            with open(path) as f:
+                head = f.read(1500)
+            self.assertTrue(head.startswith("# %s — " % name), name)
+            for field in ("Author: Vladyslav V. Prodan",
+                          "Contact: github.com/click0", "Version: ",
+                          "Idea: Federico Angelilli"):
+                self.assertIn(field, head, name)
+            items, mods = vm.parse_script(path)
+            reboots = [i for i in items if i[1].strip().startswith("@reboot")]
+            self.assertEqual(len(reboots), 1, name)     # boots exactly once
+            if name == "boot.vm":
+                continue
+            self.assertTrue(mods, name)
+            declared = {m for m, p in mods}
+            for m, p in mods:
+                self.assertTrue(os.path.isfile(p), (name, p))
+            loaded = set()
+            for _, line in items:
+                loaded.update(re.findall(r"/mnt/(\w+)\.ko", line))
+            self.assertTrue(loaded, name)
+            self.assertLessEqual(loaded, declared, name)
+
+    def test_suites(self):
+        _, mods = vm.parse_script(os.path.join(RK, "suite.vm"))
+        self.assertEqual([m for m, _ in mods],
+                         ["hostname_tag", "nanosleep_edom"])
+        items, mods = vm.parse_script(os.path.join(RK, "suite-upstream.vm"))
+        self.assertEqual([m for m, _ in mods], ["hostname_tag"])
+        files = {label.split(":")[0] for label, _ in items}
+        self.assertEqual(files, {"boot.vm", "hostname.vm",
+                                 "stress-upstream.vm"})
+
+
+if __name__ == "__main__":
+    unittest.main()

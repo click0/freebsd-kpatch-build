@@ -1,0 +1,25 @@
+#
+# KPATCH-MINI — small kernel for fast live-patching test cycles (kpatch-build)
+#
+# MINIMAL-NODEBUG with the options the KPATCH config needs, for quick
+# builds and quick boots under QEMU without KVM.  MINIMAL relies on loader(8)
+# loading modules such as ufs.ko; this config is built with NO_MODULES, so
+# everything needed to boot the BASIC-CI image and read the transfer disk is
+# compiled in.  NODEBUG keeps lock macros from embedding __LINE__, and
+# disabling clang shrink-wrapping makes every function start with
+# 'push %rbp' as the kernel side requires (docs/ANALYSIS.md, B3).
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.1.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+#
+
+include		MINIMAL-NODEBUG
+ident		KPATCH-MINI
+
+makeoptions	CONF_CFLAGS="-mllvm -enable-shrink-wrap=false"
+nomakeoptions	WITH_CTF		# no ctfconvert pass: faster builds
+
+options 	FFS			# root of the BASIC-CI image (ufs.ko in MINIMAL)
+options 	MSDOSFS			# transfer disk with the kernel and patches

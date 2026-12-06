@@ -1,0 +1,24 @@
+#
+# LIVEPATCH-DEBUG — LIVEPATCH-MINI with the -CURRENT debug options (kpatch-build)
+#
+# MINIMAL includes std.debug: INVARIANTS, WITNESS (lock order and sleeping
+# with locks held), QUEUE_MACRO_DEBUG_TRASH (removed list entries are
+# trashed), DDB.  Used to check the kernel side of kernel/ under load
+# (tests/realkernel/stress.vm).  Built with NO_MODULES like LIVEPATCH-MINI.
+# Debug kernels embed __LINE__ in lock calls, so a patch that shifts lines
+# changes more functions than it seems.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.1.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+#
+
+include		MINIMAL
+ident		LIVEPATCH-DEBUG
+
+nomakeoptions	WITH_CTF		# no ctfconvert pass: faster builds
+
+options 	LIVEPATCH		# kernel live patching (kernel/)
+options 	FFS			# root of the BASIC-CI image (ufs.ko in MINIMAL)
+options 	MSDOSFS			# transfer disk with the kernel and patches

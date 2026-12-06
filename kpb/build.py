@@ -27,7 +27,7 @@ import shutil
 import subprocess
 import sys
 
-from . import diff, extract, meta
+from . import diff, extract, meta, module, patchmap
 from .kernel import KernelImage
 
 COMPILERS = re.compile(r"(^|/)(cc|c\+\+|clang(\+\+)?(-\d+)?|gcc\d*|"
@@ -266,8 +266,66 @@ def compile_all(cmds, outdir, objdir, env, jobs):
         return dict(zip([c.obj for c in cmds], ex.map(one, cmds)))
 
 
+def finalize_command():
+    """Command line that runs 'kpatch-build finalize' with this Python."""
+    tool = os.path.join(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__))), "kpatch-build")
+    return "%s %s finalize" % (shlex.quote(sys.executable), shlex.quote(tool))
+
+
+def write_module_sources(kmoddir, name, extractions, kimg, hooks, sources,
+                         srcdir, objdir, kpath, extra, buildpatch=None):
+    """kpb_meta.c and Makefile; the kernel's record format unless
+    buildpatch names buildpatch(8) (then buildpatch.h records)."""
+    objs = [x.out_path for x in extractions]
+    if buildpatch:
+        with open(os.path.join(kmoddir, "kpb_meta.c"), "w") as fh:
+            fh.write(meta.render_meta_c(name, extractions, hooks, sources))
+        with open(os.path.join(kmoddir, "Makefile"), "w") as fh:
+            fh.write(meta.render_makefile(
+                name, objs, srcdir, objdir, kpath,
+                "buildpatch" if buildpatch == "auto" else buildpatch, extra))
+        return
+    with open(os.path.join(kmoddir, "kpb_meta.c"), "w") as fh:
+        fh.write(module.render_meta_c(name, extractions, kimg.build_id,
+                                      hooks, sources))
+    with open(os.path.join(kmoddir, module.RELOCS_LIST), "w") as fh:
+        fh.write(module.render_relocs_list(extractions))
+    with open(os.path.join(kmoddir, "Makefile"), "w") as fh:
+        fh.write(module.render_makefile(name, objs, srcdir,
+                                        finalize_command(), extra))
+
+
+def check_module(ko, name, extractions, kimg):
+    """Read the finished module back and compare it with what was meant."""
+    try:
+        pm = module.PatchModule(ko)
+    except module.ModuleError as e:
+        raise BuildError("module check: %s" % e)
+    funcs = [f for x in extractions for f in x.funcs]
+    relocs = module.reloc_order(extractions)
+    problems = []
+    if pm.build_id != kimg.build_id:
+        problems.append("build-id differs from the kernel's")
+    if [st["name"] for st in pm.sets] != [name]:
+        problems.append("unexpected sets %r" % [st["name"] for st in pm.sets])
+    else:
+        got = [(f["old_sym"], f["sympos"]) for f in pm.sets[0]["funcs"]]
+        if got != [(f.name, f.sympos) for f in funcs]:
+            problems.append("function records %r" % got)
+    if [(r["sym"], r["sympos"]) for r in pm.relocs] != \
+            [(r.real_name, r.sympos) for r in relocs]:
+        problems.append("relocation records differ")
+    want = {r.local_name: i for i, r in enumerate(relocs)}
+    if pm.marked != want:
+        problems.append("marked symbols %r, expected %r" % (pm.marked, want))
+    if problems:
+        raise BuildError("module check of %s failed: %s" %
+                         (ko, "; ".join(problems)))
+
+
 def find_buildpatch(args, workdir, env):
-    if args.buildpatch:
+    if args.buildpatch and args.buildpatch != "auto":
         return os.path.abspath(args.buildpatch)
     found = shutil.which("buildpatch")
     if found:
@@ -296,15 +354,19 @@ def kernel_image_path(objdir):
                      "first" % objdir)
 
 
-def analyze(pairs, kimg, kmoddir):
-    """pairs: list of (srcfile, orig_obj, patched_obj). Returns report."""
+def analyze(pairs, kimg, kmoddir, line_ctx=None, keep_line_only=False):
+    """pairs: list of (srcfile, orig_obj, patched_obj); line_ctx:
+    {patched_obj: patchmap.LineContext}. Returns report."""
     diffs, extractions = [], []
     os.makedirs(kmoddir, exist_ok=True)
     tu = 0
     for srcfile, o, p in pairs:
         oi = diff.ObjInfo(o, srcfile)
         pi = diff.ObjInfo(p, srcfile)
-        d = diff.diff_objects(oi, pi)
+        d = diff.diff_objects(oi, pi, (line_ctx or {}).get(p))
+        if keep_line_only and d.line_only:
+            d.changed = sorted(d.changed + d.line_only)
+            d.kept_line_only = True
         diffs.append(d)
         if not d.has_changes or d.errors:
             continue
@@ -320,8 +382,14 @@ def print_report(diffs, extractions, fh=sys.stderr):
         if not (d.has_changes or d.errors or d.warnings):
             continue
         print("  %s:" % d.srcfile, file=fh)
+        kept = getattr(d, "kept_line_only", False)
         for n in d.changed:
-            print("    changed  %s" % n, file=fh)
+            if not (kept and n in d.line_only):
+                print("    changed  %s" % n, file=fh)
+        for n in d.line_only:
+            print("    line     %s (only __LINE__ values differ; %s)" %
+                  (n, "patched anyway, --keep-line-only" if kept else
+                   "left out"), file=fh)
         for n in d.new_funcs:
             print("    new      %s" % n, file=fh)
         for n in d.new_objects:
@@ -331,6 +399,9 @@ def print_report(diffs, extractions, fh=sys.stderr):
         for e in d.errors:
             print("    ERROR: %s" % e, file=fh)
     for ex in extractions:
+        if ex.relaxed:
+            print("    note: %d GOT reference(s) rewritten as direct ones" %
+                  ex.relaxed, file=fh)
         for r in ex.relocs:
             print("    static ref %s (%s, sympos %d)" %
                   (r.real_name, r.srcfile, r.sympos), file=fh)
@@ -402,8 +473,16 @@ def build(args):
 
     pairs = [(os.path.basename(c.src), orig[c.obj], patched[c.obj])
              for c in clist]
+    # The tree is back to the original: read the sources as they were.
+    pmaps = patchmap.parse_files(args.patches, args.strip)
+    rsrc = os.path.realpath(srcdir)
+    line_ctx = {
+        patched[c.obj]: patchmap.context_for(
+            pmaps, os.path.relpath(os.path.realpath(c.src), rsrc), c.src)
+        for c in clist}
     kmoddir = os.path.join(workdir, "kmod")
-    diffs, extractions = analyze(pairs, kimg, kmoddir)
+    diffs, extractions = analyze(pairs, kimg, kmoddir, line_ctx,
+                                 getattr(args, "keep_line_only", False))
     log("results:")
     print_report(diffs, extractions)
     with open(os.path.join(workdir, "report.json"), "w") as fh:
@@ -421,28 +500,28 @@ def build(args):
     if args.hooks:
         extra.append(args.hooks)
         shutil.copy(args.hooks, kmoddir)
-    with open(os.path.join(kmoddir, "kpb_meta.c"), "w") as fh:
-        fh.write(meta.render_meta_c(args.name, extractions, hooks,
-                                    args.patches))
+    objs = [x.out_path for x in extractions]
+    native = not args.buildpatch
+    write_module_sources(kmoddir, args.name, extractions, kimg, hooks,
+                         args.patches, srcdir, objdir, kpath, extra,
+                         None if native else args.buildpatch)
     if args.no_module:
-        with open(os.path.join(kmoddir, "Makefile"), "w") as fh:
-            fh.write(meta.render_makefile(
-                args.name, [x.out_path for x in extractions], srcdir, objdir,
-                kpath, args.buildpatch or "buildpatch", extra))
         log("module sources left in %s (--no-module)" % kmoddir)
         return kmoddir
-    bp = find_buildpatch(args, workdir, env)
-    with open(os.path.join(kmoddir, "Makefile"), "w") as fh:
-        fh.write(meta.render_makefile(args.name,
-                                      [x.out_path for x in extractions],
-                                      srcdir, objdir, kpath, bp, extra))
-    log("building module")
+    if not native:
+        bp = find_buildpatch(args, workdir, env)
+        with open(os.path.join(kmoddir, "Makefile"), "w") as fh:
+            fh.write(meta.render_makefile(args.name, objs, srcdir, objdir,
+                                          kpath, bp, extra))
+    log("building module (%s)" % ("kernel format, no buildpatch(8)"
+                                  if native else "buildpatch(8)"))
     menv = dict(env, MAKEOBJDIR=kmoddir)
     run(make_argv(args) + ["-m", os.path.join(srcdir, "share", "mk"),
                            "-C", kmoddir], env=menv, capture=True)
     ko = os.path.join(kmoddir, args.name + ".ko")
     if not os.path.exists(ko):
         raise BuildError("module build did not produce %s" % ko)
+    check_module(ko, args.name, extractions, kimg)
     os.makedirs(args.output_dir, exist_ok=True)
     dest = os.path.join(args.output_dir, args.name + ".ko")
     shutil.copy(ko, dest)

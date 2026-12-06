@@ -1,0 +1,27 @@
+# boot.vm — boot the kernel under test from the transfer disk (kpatch-build)
+#
+# Included by the other scripts (@include boot.vm); tools/vmtest/vm.py runs
+# an included file once per VM run, so a suite of scripts boots once.  The
+# transfer disk (vtbd1, FAT) holds the kernel under test and the patch
+# modules; KPB_BUILD_ID is set by run-cycle.sh.  Leaves the transfer disk
+# mounted on /mnt.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.1.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+
+mount -t msdosfs /dev/vtbd1 /mnt
+@expect-rc 0
+mkdir -p /boot/kernel.kpatch && cp /mnt/kernel /boot/kernel.kpatch/kernel
+@expect-rc 0
+nextboot -k kernel.kpatch
+@expect-rc 0
+@reboot
+
+uname -a
+sysctl -n kern.build_id
+@expect ${KPB_BUILD_ID}
+sysctl -n hw.ncpu
+mount -t msdosfs /dev/vtbd1 /mnt
+@expect-rc 0

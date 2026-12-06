@@ -2,6 +2,120 @@
 
 ## Unreleased
 
+- `kernel-info --functions [--side SIDE]`: how many of a kernel's
+  functions each kernel side accepts as targets, why the others are
+  refused, and which first bytes stand where the `gsoc-livepatch` branch
+  wants `push %rbp`.
+- Target rules for the code of D59491 (branch `kpatch-backup`, side
+  `kpatch-jmp`): functions larger than 5 bytes, without the `push %rbp`
+  rule of `gsoc-livepatch`. The side is told by the missing
+  `kpatch_trap_handler`; before, such a kernel got the stricter rule.
+- `tests/realkernel/LIVEPATCH-GENERIC`: `GENERIC` (every driver,
+  `WITNESS`, `INVARIANTS`, DTrace hooks) with `options LIVEPATCH`. The
+  whole suite passes on it with 4 CPUs.
+- VM scripts share one boot: `@include` (each file once per run) and
+  `@module NAME PATCH` in `tools/vmtest/vm.py`, `tests/realkernel/boot.vm`,
+  and `suite.vm` / `suite-upstream.vm`. `run-cycle.sh` builds every module
+  the script declares, and `--suite` runs all scripts that apply to the
+  tree.
+- Functions whose code differs only in `__LINE__` values (lock and
+  assertion macros of `WITNESS`/`INVARIANTS` kernels, when a patch moves
+  lines) are reported as `line` and left out of the patch, as Linux
+  kpatch-build does; `--keep-line-only` keeps them. New `kpb/patchmap.py`
+  maps old to new lines and finds function extents in the original source;
+  the patch must touch none of the function's lines, and every differing
+  value must go to a call and match the map. `diff` and `extract` take
+  `--patch` (and `diff` `--srcdir`). On `LIVEPATCH-DEBUG`,
+  `hostname.patch` now changes 1 function instead of 5, `nanosleep.patch`
+  1 instead of 16.
+- `tests/realkernel/stress-upstream.vm`: switching under load on the
+  upstream branch. It confirms finding B5 on a real kernel (the 65th
+  enable fails with `EBUSY` until reboot); B2 was not hit in 64 switches.
+- `tools/b10-workaround.sh`: the local fix for the boot panic B10 of the
+  upstream branch, kept as a script instead of a manual step. `check` tells
+  whether a `kern_kpatch.c` has the problem, `apply` moves the call to
+  `kthread_add()` in a local checkout (no upstream code in this
+  repository). `run-cycle.sh` applies it to an upstream checkout, and
+  `check-upstream.sh` reports when the branch tip no longer has B10
+  (`finding:B10` in `docs/upstream.lock`).
+- `docs/drafts/`: texts for the owner to send upstream, each with a status
+  line; `B10-note.md` (not sent).
+- `kernel/`: the stack scan of a transition counts a word only if it is a
+  return address (a call in the same code precedes it) or the program
+  counter of an interrupted kernel context (a trap frame follows it), and
+  disabling checks the module's functions instead of the whole module.
+  Before, a stale pointer into the module's data on the stack of an idle
+  kernel thread blocked every disable for good (found by the stress run).
+- `tests/realkernel/LIVEPATCH-DEBUG` (`WITNESS`, `INVARIANTS`) and
+  `stress.vm`: 200 switches while two processes read the patched sysctl,
+  then 30 load-to-unload cycles; passes on the debug kernel with 4 CPUs.
+  `run-cycle.sh` takes the VM's CPU count from `SMP`.
+- `kernel/` is now BSD 2-Clause (`kernel/LICENSE`), the license the
+  FreeBSD license guide asks for in new contributions; the files use its
+  template (copyright line, `SPDX-License-Identifier: BSD-2-Clause`, no
+  "All rights reserved"). The rest of the repository stays BSD 3-Clause.
+- `kernel/`: an independent kernel side for the same module format, as an
+  overlay for a stock source tree (`kernel/apply.sh`, `options LIVEPATCH`).
+  Four hooks in the module linker check every record before any module code
+  runs; sets appear as `kern.patch.<set>.{enable,syms,file}`. Enabling
+  writes `jmp rel32` at the entry of each old function (any function of 5+
+  bytes, no compiler options) after a rendezvous in which every kernel
+  stack is scanned for addresses in the affected code: the old functions
+  on enable, the whole module on disable, so a module is never unloaded
+  under a thread (findings A1, A2, A4, A5, B3, B9, B10, D2). Busy
+  transitions are retried (`kern.patch.transition_tries`) and fail with
+  `EBUSY`, naming the thread. Design and limits: `docs/DESIGN.md`.
+- `tests/realkernel/LIVEPATCH-MINI` and `nanosleep.patch` / `nanosleep.vm`:
+  VM test of the consistency check (enable refused while a thread sleeps in
+  the old function) and of a write to a kernel static through a patch
+  relocation. `run-cycle.sh --overlay` applies `kernel/` first and picks
+  the config from the tree.
+- `kpb/kernel.py` applies the target rules of the kernel side found in
+  `kernel.full` (`kernel/`: at least 5 bytes; upstream branch: larger than
+  5 bytes and `push %rbp`).
+- Patch modules are now written in the kernel's record format by
+  kpatch-build itself (`kpb/module.py`): the C compiler lays out
+  `kpatch_info` and the `.kpatch.*` arrays (layout pinned with
+  `_Static_assert`), `bsd.kmod.mk` links the module, and the new
+  `kpatch-build finalize` step marks static references with
+  `SHN_FREEBSD_KPATCH`. buildpatch(8) and buildpatch.mk are no longer
+  needed; `--buildpatch PATH|auto` keeps the old path. Every built module
+  is read back and checked. The records match those of buildpatch(8)
+  (test), and a module built this way passed the VM cycle on the
+  upstream kernel.
+- `kpatch-build inspect MODULE.ko [--kernel kernel.full]`: show a patch
+  module's records and resolve them like the kernel does.
+- Fix: references to static data from instructions with an immediate
+  operand (`movb $1, flag(%rip)`: `section + off - 5`) were mapped with a
+  fixed 4-byte bias and could resolve to the neighbouring variable when
+  several statics share a section (`__read_mostly` and similar), so the
+  patch would write the wrong variable. The tool now decodes instruction
+  boundaries (`kpb/x86.py`, checked against llvm-objdump on a whole amd64
+  kernel) and uses the real end of each instruction; if a function cannot
+  be decoded, an ambiguous reference stops the build.
+- First real-kernel run (2026-12-05): build, load, enable, disable and
+  unload of `tests/realkernel/hostname.patch` on a `gsoc-livepatch` kernel
+  in QEMU. It also found that the branch tip panics at boot (B10 in
+  `docs/ANALYSIS.md`).
+- `tools/vmtest/run-cycle.sh`: one command for the edit-build-test loop
+  (incremental kernel build, live patch in `make buildenv`, transfer disk,
+  VM run with `tests/realkernel/hostname.vm`).
+- GOT-relative references (`R_X86_64_GOTPCRELX`, `R_X86_64_REX_GOTPCRELX`)
+  in patched code are rewritten as direct ones, as a static linker does
+  (`mov` → `lea`, `call`/`jmp` through the GOT → direct). clang up to 18
+  loads `__stack_chk_guard` through the GOT on FreeBSD targets, and the
+  kernel's module linker has no GOT: without this, any patched function
+  with a stack protector failed to build. Found on the first real-kernel
+  build.
+- `tests/realkernel/KPATCH-MINI`: small kernel config (MINIMAL-NODEBUG
+  without modules) for fast build and boot cycles under QEMU without KVM.
+- `tools/vmtest/vm.py`: drives a FreeBSD BASIC-CI VM over the serial
+  console (login, command scripts with `@expect`/`@expect-rc`/`@reboot`,
+  ddb backtrace on panic).
+- `tools/cloud-setup.sh`: install `time` and `flex`, which the FreeBSD
+  cross-build on Ubuntu needs.
+- `docs/CLOUD-TEST.md`: 15.2-STABLE CI image (no 16.0-CURRENT images on
+  the mirror), `KPATCH-MINI`, `vm.py`, measured boot time.
 - `docs/CLOUD-TEST.md`: step-by-step real-kernel test for a cloud session
   (cross-build with `make.py`, QEMU, BASIC-CI image); `tools/cloud-setup.sh`;
   `tests/realkernel/` with the `KPATCH` kernel config and a smoke-test patch.
