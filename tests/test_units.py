@@ -613,9 +613,10 @@ class BuildCase(unittest.TestCase):
                 return build.build(self.args(**kw)), err.getvalue()
             finally:
                 self.assertEqual(self.tree_state(), before)
-                self.assertEqual(
-                    tp.sh(["make", "-n", "kernel.full"], cwd=self.objdir)
-                    .count("\n"), 1)              # 'kernel.full' is up to date
+                out = tp.sh(["make", "-n", "kernel.full"], cwd=self.objdir,
+                            env=dict(os.environ, LC_ALL="C"))
+                self.assertEqual(out.count("\n"), 1, out)
+                self.assertIn("is up to date", out)
 
     def write_patch(self, name, rel, old, new):
         import difflib

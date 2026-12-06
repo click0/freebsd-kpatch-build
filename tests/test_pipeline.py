@@ -50,8 +50,8 @@ SPLIT = ["-ffunction-sections", "-fdata-sections"]
 SHN_FREEBSD_KPATCH = 0xFF20 + 1      # SHN_LOOS + 1, see sys/elf_common.h
 
 
-def sh(argv, cwd=None):
-    p = subprocess.run(argv, cwd=cwd, stdout=subprocess.PIPE,
+def sh(argv, cwd=None, env=None):
+    p = subprocess.run(argv, cwd=cwd, env=env, stdout=subprocess.PIPE,
                        stderr=subprocess.STDOUT, universal_newlines=True)
     if p.returncode != 0:
         raise AssertionError("failed: %s\n%s" % (" ".join(argv), p.stdout))

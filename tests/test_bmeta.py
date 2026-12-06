@@ -545,11 +545,15 @@ class FilemonBuildTest(MetaBuildTests, tu.BuildCase):
                           if n.startswith(".depend")], [])
 
     def test_object_newer_than_its_meta_file(self):
+        # The meta file is made older, not the object newer: an object
+        # newer than kernel.full, or one from the future, would give
+        # make something to do or to say.
         obj = os.path.join(self.objdir, "kern_demo.o")
-        st = os.stat(obj)
-        self.addCleanup(os.utime, obj, ns=(st.st_atime_ns, st.st_mtime_ns))
-        os.utime(obj, ns=(st.st_atime_ns,
-                          os.stat(obj + ".meta").st_mtime_ns + 10 ** 9))
+        meta = obj + ".meta"
+        st = os.stat(meta)
+        self.addCleanup(os.utime, meta, ns=(st.st_atime_ns, st.st_mtime_ns))
+        os.utime(meta, ns=(st.st_atime_ns,
+                           os.stat(obj).st_mtime_ns - 10 ** 9))
         with self.assertRaisesRegex(build.BuildError,
                                     "--commands meta: .*kern_demo.o is "
                                     "newer than its meta file"):
