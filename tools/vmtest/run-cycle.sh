@@ -8,17 +8,20 @@
 # builds buildpatch(8).
 #
 #   tools/vmtest/run-cycle.sh [-k KERNCONF] [-n NAME] [-p PATCH] [-s SCRIPT]
-#                             [--overlay] [--buildpatch] [--no-kernel]
-#                             [--no-vm]
+#                             [--suite] [--overlay] [--buildpatch]
+#                             [--no-kernel] [--no-vm]
 #
 # SRC is either a checkout of the upstream live-patching branch or a stock
 # tree with the kernel side of this repository (kernel/); --overlay applies
 # kernel/apply.sh to SRC first.  --buildpatch packs the module with
 # buildpatch(8) of the upstream branch (built for Linux on first use)
 # instead of kpatch-build's own writer.  On an upstream checkout it applies
-# tools/b10-workaround.sh (boot panic B10) first.  Defaults: LIVEPATCH-MINI
-# for a tree with kernel/, else KPATCH-MINI; hostname_tag,
-# tests/realkernel/hostname.patch, tests/realkernel/hostname.vm.
+# tools/b10-workaround.sh (boot panic B10) first.  The modules to build
+# come from the script's @module lines (tools/vmtest/vm.py), or from -p
+# PATCH (named -n NAME, default <patch>_tag).  --suite runs every script
+# that applies to the tree in one boot (tests/realkernel/suite.vm, or
+# suite-upstream.vm).  Defaults: LIVEPATCH-MINI for a tree with kernel/,
+# else KPATCH-MINI; tests/realkernel/hostname.vm.
 # Environment: WORK (default ~/kpb-work), SRC ($WORK/src), SMP (VM CPUs,
 # default 2), MAKEOBJDIRPREFIX
 # ($WORK/obj), IMAGE ($WORK/vm.raw, a BASIC-CI image), LLVM_BIN
@@ -41,9 +44,10 @@ IMAGE=${IMAGE:-$WORK/vm.raw}
 LLVM_BIN=${LLVM_BIN:-/usr/lib/llvm-18/bin}
 
 KERNCONF=
-NAME=hostname_tag
-PATCH=$KPB/tests/realkernel/hostname.patch
+NAME=
+PATCH=
 SCRIPT=$KPB/tests/realkernel/hostname.vm
+SUITE=0
 DO_KERNEL=1
 DO_VM=1
 USE_BP=0
@@ -54,12 +58,13 @@ while [ $# -gt 0 ]; do
 	-n) NAME=$2; shift 2 ;;
 	-p) PATCH=$(realpath "$2"); shift 2 ;;
 	-s) SCRIPT=$(realpath "$2"); shift 2 ;;
+	--suite) SUITE=1; shift ;;
 	--overlay) OVERLAY=1; shift ;;
 	--buildpatch) USE_BP=1; shift ;;
 	--no-kernel) DO_KERNEL=0; shift ;;
 	--no-vm) DO_VM=0; shift ;;
 	*) echo "usage: $0 [-k KERNCONF] [-n NAME] [-p PATCH] [-s SCRIPT]" \
-	       "[--overlay] [--buildpatch] [--no-kernel] [--no-vm]" >&2
+	       "[--suite] [--overlay] [--buildpatch] [--no-kernel] [--no-vm]" >&2
 	   exit 2 ;;
 	esac
 done
@@ -73,8 +78,10 @@ if [ "$OVERLAY" = 1 ]; then
 fi
 if [ -f "$SRC/sys/kern/kern_livepatch.c" ]; then
 	: "${KERNCONF:=LIVEPATCH-MINI}"
+	[ "$SUITE" = 1 ] && SCRIPT=$KPB/tests/realkernel/suite.vm
 elif [ -f "$SRC/sys/kern/kern_kpatch.c" ]; then
 	: "${KERNCONF:=KPATCH-MINI}"
+	[ "$SUITE" = 1 ] && SCRIPT=$KPB/tests/realkernel/suite-upstream.vm
 	# The branch tip does not boot without it (docs/ANALYSIS.md, B10).
 	"$KPB/tools/b10-workaround.sh" apply "$SRC" || fail "b10-workaround.sh"
 else
@@ -82,6 +89,17 @@ else
 	    "or a checkout of the upstream branch (docs/CLOUD-TEST.md, step 2)"
 fi
 mkdir -p "$WORK" "$MAKEOBJDIRPREFIX" "$WORK/bin"
+
+# NAME PATCH per line: -p, or the script's @module lines.
+if [ -n "$PATCH" ]; then
+	[ -n "$NAME" ] || NAME=$(basename "$PATCH" .patch)_tag
+	echo "$NAME $PATCH" > "$WORK/modules.txt"
+else
+	python3 "$KPB/tools/vmtest/vm.py" --modules "$SCRIPT" \
+	    > "$WORK/modules.txt" || fail "vm.py --modules $SCRIPT"
+	[ -s "$WORK/modules.txt" ] ||
+	    fail "$(basename "$SCRIPT") declares no @module; use -p PATCH"
+fi
 
 # With full paths for all binutils, Makefile.inc1 does not build LLVM's
 # binutils and libllvm from source in the cross-tools stage.
@@ -147,27 +165,32 @@ set -eu
 PATH=\$PATH:/usr/local/bin:/usr/bin:/bin
 export PATH
 rm -rf '$WORK/kpb' '$WORK/out'
-python3 '$KPB/kpatch-build' build \\
-    --make '$MAKEOBJDIRPREFIX/bmake-install/bin/bmake -m $SRC/share/mk' \\
-    -s '$SRC' -d '$KOBJ' -n '$NAME' -O '$WORK/out' -w '$WORK/kpb' \\
-    $BPARG '$PATCH'
-python3 '$KPB/kpatch-build' inspect --kernel '$KOBJ/kernel.full' \\
-    '$WORK/out/$NAME.ko'
+while read -r name patch; do
+	echo "== \$name (\$(basename "\$patch"))"
+	python3 '$KPB/kpatch-build' build \\
+	    --make '$MAKEOBJDIRPREFIX/bmake-install/bin/bmake -m $SRC/share/mk' \\
+	    -s '$SRC' -d '$KOBJ' -n "\$name" -O '$WORK/out' \\
+	    -w "$WORK/kpb/\$name" $BPARG "\$patch"
+	python3 '$KPB/kpatch-build' inspect --kernel '$KOBJ/kernel.full' \\
+	    "$WORK/out/\$name.ko"
+done < '$WORK/modules.txt'
 EOF
 chmod +x "$INNER"
-log "building live patch $NAME from $(basename "$PATCH")"
+log "building live patches: $(awk '{printf "%s%s", s, $1; s=", "}' \
+    "$WORK/modules.txt")"
 mk KERNCONF="$KERNCONF" buildenv BUILDENV_SHELL="$INNER" \
     > "$WORK/patch.log" 2>&1 || {
 	grep -E '^(kpatch-build|  |    )' "$WORK/patch.log" >&2 || true
 	fail "kpatch-build, see $WORK/patch.log"
 }
-grep -E '^(  |    )|^(module|build-id|set|problem):' "$WORK/patch.log" >&2 || true
+grep -E '^(== |  |    )|^(module|build-id|set|problem):' "$WORK/patch.log" >&2 ||
+    true
 
 log "preparing transfer disk"
 rm -rf "$WORK/xfer" "$WORK/xfer.img"
 mkdir "$WORK/xfer"
 cp "$KOBJ/kernel" "$WORK/xfer/kernel"
-cp "$WORK/out/$NAME.ko" "$WORK/xfer/"
+cp "$WORK"/out/*.ko "$WORK/xfer/"
 truncate -s 64M "$WORK/xfer.img"
 mkfs.vfat -n KPBXFER "$WORK/xfer.img" > /dev/null
 mcopy -i "$WORK/xfer.img" "$WORK"/xfer/* ::/

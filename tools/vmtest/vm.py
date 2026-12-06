@@ -12,6 +12,12 @@ Script format (one item per line):
     @expect REGEX       the output of the previous command must match;
                         ${VAR} is replaced with the host environment's VAR
     @expect-rc N        the previous command must have exited with N
+    @include FILE       the items of FILE (relative to this script); a file
+                        included again in the same run is skipped, so
+                        several scripts can share one boot (boot.vm)
+    @module NAME PATCH  the script loads NAME.ko built from PATCH (relative
+                        to the script); read by run-cycle.sh (--modules),
+                        skipped when running
     # comment           ignored
 
 The run stops at the first failed @expect or @expect-rc (exit status 1).
@@ -36,7 +42,7 @@ import time
 try:
     import pexpect
 except ImportError:
-    sys.exit("vm.py: python3-pexpect is required (tools/cloud-setup.sh)")
+    pexpect = None
 
 PROMPT = "KPB> "
 # The command that sets the prompt is typed as KPB''>, so its echo never
@@ -147,20 +153,44 @@ class VM:
             self.child.terminate(force=True)
 
 
-def parse_script(path):
+def parse_script(path, seen=None, modules=None):
+    """([(label, line), ...], [(name, patch path), ...]) of a script, with
+    @include expanded (each file once) and @module collected."""
+    seen = set() if seen is None else seen
+    modules = [] if modules is None else modules
+    path = os.path.realpath(path)
+    if path in seen:
+        return [], modules
+    seen.add(path)
+    base, name = os.path.dirname(path), os.path.basename(path)
     items = []
     with open(path) as fh:
         for n, line in enumerate(fh, 1):
             line = line.rstrip("\n")
-            if not line.strip() or line.lstrip().startswith("#"):
+            s = line.strip()
+            if not s or s.startswith("#"):
                 continue
-            items.append((n, line))
-    return items
+            if s.startswith("@include"):
+                sub, _ = parse_script(os.path.join(base, s[8:].strip()),
+                                      seen, modules)
+                items.extend(sub)
+                continue
+            if s.startswith("@module"):
+                parts = s.split()
+                if len(parts) != 3:
+                    sys.exit("vm.py: %s:%d: expected @module NAME PATCH" %
+                             (name, n))
+                mod = (parts[1], os.path.join(base, parts[2]))
+                if mod not in modules:
+                    modules.append(mod)
+                continue
+            items.append(("%s:%d" % (name, n), line))
+    return items, modules
 
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    p.add_argument("--image", required=True, help="boot disk (raw)")
+    p.add_argument("--image", help="boot disk (raw)")
     p.add_argument("--xfer", action="append",
                    help="extra raw disk(s), e.g. a FAT transfer disk")
     p.add_argument("--log", default="vm.log", help="console log file")
@@ -174,10 +204,21 @@ def main(argv=None):
     p.add_argument("--cmd-timeout", type=int, default=600)
     p.add_argument("--no-reboot", action="store_true",
                    help="pass -no-reboot to QEMU (a reboot ends the run)")
+    p.add_argument("--modules", action="store_true",
+                   help="print the script's @module lines (NAME PATCH) and "
+                        "exit")
     p.add_argument("script", help="commands to run, see the module doc")
     a = p.parse_args(argv)
 
-    items = parse_script(a.script)
+    items, modules = parse_script(a.script)
+    if a.modules:
+        for name, patch in modules:
+            print(name, patch)
+        return 0
+    if not a.image:
+        p.error("--image is required")
+    if pexpect is None:
+        sys.exit("vm.py: python3-pexpect is required (tools/cloud-setup.sh)")
     with open(a.log, "a") as logfh:
         vm = VM(a, logfh)
         status = 0
@@ -189,14 +230,14 @@ def main(argv=None):
                 s = line.strip()
                 if s.startswith("@reboot"):
                     cmd = s[len("@reboot"):].strip() or "reboot"
-                    vm.note("line %d: %s, then waiting for login" % (n, cmd))
+                    vm.note("%s: %s, then waiting for login" % (n, cmd))
                     vm.child.sendline(cmd)
                     vm.login()
                     continue
                 if s.startswith("@expect-rc"):
                     want = int(s.split()[1])
                     if last_rc != want:
-                        vm.note("line %d: FAILED: exit status %s, expected %d"
+                        vm.note("%s: FAILED: exit status %s, expected %d"
                                 % (n, last_rc, want))
                         status = 1
                         break
@@ -206,15 +247,15 @@ def main(argv=None):
                                 lambda m: os.environ.get(m.group(1), ""),
                                 s[len("@expect"):].strip())
                     if not re.search(rx, last_out):
-                        vm.note("line %d: FAILED: output does not match %r"
+                        vm.note("%s: FAILED: output does not match %r"
                                 % (n, rx))
                         status = 1
                         break
-                    vm.note("line %d: ok, matches %r" % (n, rx))
+                    vm.note("%s: ok, matches %r" % (n, rx))
                     continue
-                vm.note("line %d: %s" % (n, s))
+                vm.note("%s: %s" % (n, s))
                 last_rc, last_out = vm.run(s, a.cmd_timeout)
-                vm.note("line %d: exit status %d" % (n, last_rc))
+                vm.note("%s: exit status %d" % (n, last_rc))
         except Panic as e:
             vm.note("KERNEL PANIC: %s" % e)
             vm.ddb()

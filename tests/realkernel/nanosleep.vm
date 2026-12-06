@@ -1,7 +1,7 @@
 # nanosleep.vm — consistency and static-data test for nanosleep.patch in a FreeBSD VM (kpatch-build)
 #
 # Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh
-# (-n nanosleep_edom -p tests/realkernel/nanosleep.patch -s this file).
+# (-s this file, or --suite; the @module line names the patch).
 # While a thread sleeps in nanosleep(2) the set cannot be enabled (the old
 # kern_clock_nanosleep() is on its stack); once it is gone, it can.  The
 # patched function then fails 4242 s requests with EDOM, and 4243 s
@@ -13,19 +13,8 @@
 # Version: 0.1.0
 # Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 
-mount -t msdosfs /dev/vtbd1 /mnt
-@expect-rc 0
-mkdir -p /boot/kernel.kpatch && cp /mnt/kernel /boot/kernel.kpatch/kernel
-@expect-rc 0
-nextboot -k kernel.kpatch
-@expect-rc 0
-@reboot
-
-uname -a
-sysctl -n kern.build_id
-@expect ${KPB_BUILD_ID}
-mount -t msdosfs /dev/vtbd1 /mnt
-@expect-rc 0
+@module nanosleep_edom nanosleep.patch
+@include boot.vm
 # cron sleeps in nanosleep(2) between its minutes.
 service cron onestop
 pkill -x sleep; true

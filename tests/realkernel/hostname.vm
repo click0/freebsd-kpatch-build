@@ -1,29 +1,17 @@
 # hostname.vm — live-patch cycle for hostname.patch in a FreeBSD VM (kpatch-build)
 #
-# Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh.  The VM
-# boots its own kernel first; the transfer disk (vtbd1, FAT) holds the
-# kernel under test and the patch module.  KPB_BUILD_ID is set by
-# run-cycle.sh.
+# Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh (the
+# default script, also part of --suite).  boot.vm boots the kernel under
+# test from the transfer disk; the @module line names the patch.
 #
 # Author: Vladyslav V. Prodan
 # Contact: github.com/click0
 # Version: 0.1.0
 # Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 
-mount -t msdosfs /dev/vtbd1 /mnt
-@expect-rc 0
-mkdir -p /boot/kernel.kpatch && cp /mnt/kernel /boot/kernel.kpatch/kernel
-@expect-rc 0
-nextboot -k kernel.kpatch
-@expect-rc 0
-@reboot
-
-uname -a
-sysctl -n kern.build_id
-@expect ${KPB_BUILD_ID}
+@module hostname_tag hostname.patch
+@include boot.vm
 sysctl kern.patch
-@expect-rc 0
-mount -t msdosfs /dev/vtbd1 /mnt
 @expect-rc 0
 sysctl -n kern.hostname
 @expect (?m)^freebsd\s*$
