@@ -1,0 +1,26 @@
+#
+# KPATCH-DEBUG — KPATCH-MINI with the -CURRENT debug options (kpatch-build)
+#
+# For the upstream kernel sides (branch gsoc-livepatch, or the code of
+# D59491 in branch kpatch-backup).  MINIMAL includes std.debug:
+# INVARIANTS, WITNESS (lock order and sleeping with locks held), DDB.
+# Their stack walks and lock handling during a switch (docs/ANALYSIS.md,
+# A4) are what this config is for.  Built with NO_MODULES like
+# KPATCH-MINI.  Debug kernels embed __LINE__ in lock calls; kpatch-build
+# leaves functions that differ only there out of the patch.
+# Test with run-cycle.sh -k KPATCH-DEBUG --suite (SMP=4).
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.1.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+#
+
+include		MINIMAL
+ident		KPATCH-DEBUG
+
+makeoptions	CONF_CFLAGS="-mllvm -enable-shrink-wrap=false"
+nomakeoptions	WITH_CTF		# no ctfconvert pass: faster builds
+
+options 	FFS			# root of the BASIC-CI image (ufs.ko in MINIMAL)
+options 	MSDOSFS			# transfer disk with the kernel and patches
