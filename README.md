@@ -26,13 +26,17 @@ the FreeBSD counterpart of Linux
 [docs/ANALYSIS.md](docs/ANALYSIS.md) and [docs/DESIGN.md](docs/DESIGN.md)
 before loading any patch on a machine you care about. amd64 only.
 
-Two kernel sides can load the modules this tool writes:
+Three kernel sides can load the modules this tool writes:
 
 * the author's branch `gsoc-livepatch` (work in progress; its tip needs a
   local fix to boot, B10 in docs/ANALYSIS.md, applied by
   `tools/b10-workaround.sh`). On 2026-12-05 one small
   patch went through the whole cycle on it in QEMU: build, load, enable,
   disable, unload ([docs/UPSTREAM.md](docs/UPSTREAM.md));
+* the code under review in D59491 (branch `kpatch-backup`): a `jmp` at
+  the entry of functions larger than 5 bytes, written while every CPU
+  waits. On 2026-12-06 the same cycle and 70 switches under load passed
+  on it in QEMU;
 * [`kernel/`](kernel/README.md) of this repository: an overlay for a stock
   source tree (`options LIVEPATCH`), written from the same interface and the
   review's findings: a `jmp` at the entry of any function of 5+ bytes, a

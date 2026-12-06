@@ -51,6 +51,15 @@ SRC=$WORK/src-lp SMP=4 tools/vmtest/run-cycle.sh --overlay \
     -k LIVEPATCH-GENERIC --suite                         # the same on GENERIC
 ```
 
+The code of D59491 (branch `kpatch-backup`) has its own base, so it is
+a third tree; the same scripts apply:
+
+```sh
+git clone --depth 1 --branch kpatch-backup \
+    https://github.com/fedang/freebsd-src $WORK/src-kb
+SRC=$WORK/src-kb SMP=4 tools/vmtest/run-cycle.sh --suite
+```
+
 The VM image is not reset between runs; scripts that leave files behind
 should remove them first (`stress.vm` does).
 
@@ -117,7 +126,8 @@ checkout; do not commit or push it anywhere.
 `KPATCH` is `GENERIC-NODEBUG` plus `CONF_CFLAGS="-mllvm
 -enable-shrink-wrap=false"`. NODEBUG keeps lock macros from embedding
 `__LINE__`; disabling shrink-wrapping makes every function start with
-`push %rbp`, which the kernel side requires (ANALYSIS.md, B3).
+`push %rbp`, which the branch's kernel side requires (ANALYSIS.md, B3;
+without the flag 7.5% of the functions of `GENERIC-NODEBUG` do not).
 
 For fast iterations use `KPATCH-MINI` instead (copy it the same way and
 pass `KERNCONF=KPATCH-MINI` below): `MINIMAL-NODEBUG` with the same

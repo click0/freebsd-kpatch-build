@@ -210,7 +210,7 @@ and nothing else: no `push %rbp` at the entry, no compiler options
 | Branch / D59491 | Here | Reason |
 |---|---|---|
 | `int3` at the entry, a trap handler and an RB tree per call (per-task model, WIP) | direct `jmp`, one stop-the-world switch | no trap path to keep consistent (B1, B2, B6); a finished, testable state |
-| entry must be `push %rbp`; needs `-enable-shrink-wrap=false` | any function of 5+ bytes | B3 |
+| entry must be `push %rbp` (branch); needs `-enable-shrink-wrap=false`, without which 7.5% of the functions of `GENERIC-NODEBUG` are refused | any function of 5+ bytes | B3 |
 | stack check by frame-pointer walk (`stack_save_td()`) | scan of the whole live stack for return addresses and trap-frame PCs | sees interrupted PCs (A1) |
 | disable checks old functions only | disable checks the module's code | A2 |
 | `scheduler_stopped = true` during the walk | process-lock check and retry | A4 |

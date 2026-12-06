@@ -167,7 +167,10 @@ in `tests/fixtures/orig/kern_demo.c` starts with `incl` and is rejected.
 Security fixes often land in exactly such functions, and FBT entry probes
 have the same blind spot. *Suggestion:* `-fpatchable-function-entry=5`
 (see A1). Until then, building with `-mllvm -enable-shrink-wrap=false` makes
-every function eligible, at some cost in speed.
+every function eligible, at some cost in speed. Measured on
+`GENERIC-NODEBUG` from the branch (2026-12-06, `UPSTREAM.md`): 2952 of
+39345 functions (7.5%) do not start with `push %rbp`; with the flag 220
+(ifunc resolvers and assembly), for 4 KB more text.
 
 **B4. Medium: threads migrate only on syscall return.** `td_kpatch_mask`
 is refreshed in `amd64_syscall()` (`trap.c:1317`, marked `XXX`) and
@@ -304,7 +307,7 @@ then fails, module code has already run.
 | Finding | Handling in kpatch-build |
 |---|---|
 | C1 | computes `sympos` with the kernel's rules and always passes it explicitly (`PATCH_USING_SYMPOS`); errors out at build time on missing or ambiguous symbols |
-| B3 | checks every target in `kernel.full` (size > 5, first byte `0x55`) before building; documents the shrink-wrapping issue |
+| B3 | checks every target in `kernel.full` (size > 5, first byte `0x55`) before building; documents the shrink-wrapping issue; `kernel-info --functions` counts the functions each kernel side accepts. D59491 has no `push %rbp` rule: the tool tells it apart by the missing `kpatch_trap_handler` |
 | B9 | only `STT_FUNC` targets are accepted |
 | C3, C4 | always generates exactly one set with at least one function |
 | A1, A2, A3, B1, B2, B4-B7, B10 | kernel side; documented in README, nothing a build tool can fix |
@@ -332,6 +335,18 @@ two processes reading `kern.hostname` in a loop):
 | B5 | **confirmed**: 64 enables succeed; the 65th and every later one fail with `EBUSY`, also after `kldunload` and a new `kldload` of the module, until reboot |
 | B2 | not hit: 64 enable/disable pairs under load, no panic; the readers saw only the old and the new hostname (25667 and 5733 times) |
 | A2 | not hit: `kldunload` right after the last disable succeeded and the system kept running (a thread inside the module would be needed) |
+
+The same with the `KPATCH` config (`GENERIC-NODEBUG`, no shrink-wrapping):
+B5 again (the 64th enable of the boot fails), nothing else.
+
+D59491 (`kpatch-backup@ff759c7`), 2026-12-06, `KPATCH-MINI`, 4 CPUs,
+`suite-upstream.vm`:
+
+| Finding | Result |
+|---|---|
+| A6 | in a mild form: 2 of 70 enables under load returned `EBUSY` (a reader was inside `sysctl_hostname`); the next ones succeeded |
+| A1 | not hit in 68 switches under load |
+| B4, B5, B10 | do not apply to this code: no kernel thread, no set ids; the kernel boots, a reloaded module enables again |
 
 Toolchain note: clang 18 references `__stack_chk_guard` through the GOT
 (`R_X86_64_REX_GOTPCRELX`) for FreeBSD targets; newer LLVM in the FreeBSD

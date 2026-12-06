@@ -191,3 +191,73 @@ the static write; 200 of 200 switches under load (readers: 40778 old,
 32017 new values, nothing else), 30 load-to-unload cycles, malloc type
 `livepatch` back to 0, and no lock order reversal or other `WITNESS`
 report at all. 9 minutes 25 seconds in all, kernel build included.
+
+### 2026-12-06: upstream branch with the KPATCH (GENERIC-NODEBUG) config
+
+`run-cycle.sh -k KPATCH --suite` with `SMP=4` on `gsoc-livepatch@4754573`
+with the B10 workaround: `GENERIC-NODEBUG` with
+`-mllvm -enable-shrink-wrap=false` (and CTF), built in 220 seconds. The
+patch changes `sysctl_hostname` only (no debug options, so no
+`__LINE__`-only functions). `suite-upstream.vm` passed: `hostname.vm`,
+then 70 switches under load. B5 again: the 64th enable of the boot (63 in
+the loop, after one in `hostname.vm`) and every later one failed with
+`EBUSY`, also after reloading the module; the readers saw 23035 old and
+4365 new values and nothing else; unload left only the kernel. B4's
+`Kernel thread "[kpatch]" (pid 0) exited prematurely` is still printed at
+boot. 10 minutes 26 seconds in all.
+
+`kernel-info --functions` on this kernel: 39345 functions; the branch's
+rule (more than 5 bytes, `push %rbp` first) accepts 39097 (99.4%). Of the
+220 without `push %rbp`, 81 are ifunc resolvers (`*_resolver`, run while
+the kernel relocates itself at boot) and 139 are assembly (`cpu_switch`,
+trap entry points, `_key_expansion_*`); 113 functions are 5 bytes or
+smaller and 26 are `kpatch_*`.
+
+### 2026-12-06: shrink-wrapping measured (B3)
+
+`GENERIC-NODEBUG` and `KPATCH` (the same plus
+`-mllvm -enable-shrink-wrap=false`), built from the same tree
+(`gsoc-livepatch@4754573`), compared with
+`kpatch-build kernel-info --functions`:
+
+| | `GENERIC-NODEBUG` | `KPATCH` |
+|---|---|---|
+| functions | 39345 | 39345 |
+| no `push %rbp` first | 2952 (7.5%) | 220 (0.6%) |
+| accepted, `gsoc-livepatch` rule | 36369 (92.4%) | 39097 (99.4%) |
+| accepted, D59491 rule (more than 5 bytes) | 39207 (99.6%) | 39207 (99.6%) |
+| accepted, `kernel/` rule (5 bytes or more) | 39232 (99.7%) | 39232 (99.7%) |
+| `.text` | 15642716 bytes | 15646860 bytes (+4144, +0.03%) |
+
+The flag makes 2732 functions valid targets for the branch and adds none
+to the refused ones. They are ordinary C code that checks something
+before it builds its frame: 29 `vm_*` and 19 `tcp_*` functions, 5
+syscall handlers (`sys_mprotect`, `sys_unlinkat`, ...), drivers, ZSTD,
+ACPI, GEOM (e.g. `vm_reserv_alloc_contig`, `sig_sleepq_abort`,
+`module_release`). The size cost is small; the speed cost (a frame on
+early-exit paths) was not measured. The 220 left are ifunc resolvers and
+assembly (previous entry). The rules of D59491 and of `kernel/` do not
+depend on the flag.
+
+### 2026-12-06: D59491 (branch kpatch-backup) in the VM
+
+A shallow clone of `kpatch-backup@ff759c7` (FreeBSD main of 2026-07-09
+plus the four commits of D59491) as a third tree;
+`run-cycle.sh --suite` with `SMP=4` and its default `KPATCH-MINI` needed
+no change. B10 is not in this code (it starts no kernel thread;
+`b10-workaround.sh` leaves the file alone), and the module format is the
+same: `buildpatch.h` is identical, and `sys/kpatch.h` differs only in the
+kernel's internal `struct kpatch_set`. The kernel has no
+`kpatch_trap_handler`, so `kpatch-build` now applies the D59491 rule
+(more than 5 bytes, side `kpatch-jmp`) instead of the branch's
+`push %rbp` rule. Toolchain bootstrap 2.5 minutes, kernel 70 seconds,
+10 minutes in all.
+
+| Check | Result |
+|---|---|
+| `hostname.vm` | passes: load, enable (the `jmp` is written), new hostname, disable, unload |
+| switching under load | 68 of 70 enables succeeded; 2 (the first at the 17th) returned `EBUSY` because the stop-the-world check found a reader inside `sysctl_hostname`, as designed; the next ones succeeded |
+| readers | 18116 old and 12882 new values, nothing else |
+| B5 | does not apply: after `kldunload` and a new `kldload` the set enables again |
+| B4 | does not apply: no kernel thread, nothing printed at boot |
+| A1 | not hit (a thread would have to stop inside the first 5 bytes of `sysctl_hostname` at a switch) |

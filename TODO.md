@@ -9,8 +9,11 @@ on the kernel side and are tracked, not implemented, here.
       branch: build, load, enable, disable, unload (2026-12-05, QEMU,
       `KPATCH-MINI`; needed a local fix for the boot panic B10; see
       docs/UPSTREAM.md). `tools/vmtest/run-cycle.sh` repeats it.
-- [ ] Same cycle with the `KPATCH` (GENERIC-NODEBUG) config and with
-      `kpatch-backup` (the code of D59491, `jmp` instead of `int3`).
+- [x] Same cycle with the `KPATCH` (GENERIC-NODEBUG) config and with
+      `kpatch-backup` (the code of D59491, `jmp` instead of `int3`)
+      (2026-12-06, `--suite`, 4 CPUs; docs/UPSTREAM.md).
+- [ ] D59491 on a debug kernel (`WITNESS`, `INVARIANTS`): its stack walk
+      sets `scheduler_stopped` (A4).
 - [x] Upstream branch: stress run, `kern.hostname` read in a loop while
       enabling and disabling (B2, B5), and 64+ enable/disable cycles (B5)
       (`tests/realkernel/stress-upstream.vm` with `KPATCH-MINI`,
@@ -29,9 +32,10 @@ on the kernel side and are tracked, not implemented, here.
       (`run-cycle.sh --suite`, one boot).
 - [x] VM: `GENERIC` + `LIVEPATCH` (`tests/realkernel/LIVEPATCH-GENERIC`,
       `--suite`, 4 CPUs, 2026-12-06; docs/UPSTREAM.md).
-- [ ] Measure how many kernel functions fail the `push %rbp` rule with and
-      without `-enable-shrink-wrap=false` (`kpatch-build kernel-info` over
-      all `STT_FUNC` symbols).
+- [x] Measure how many kernel functions fail the `push %rbp` rule with and
+      without `-enable-shrink-wrap=false` (`kernel-info --functions`;
+      `GENERIC-NODEBUG`: 2952 of 39345 without the flag, 220 with it;
+      docs/UPSTREAM.md).
 - [ ] Send findings C1–C5 of `docs/ANALYSIS.md` upstream with patches;
       offer A1/B3 (`-fpatchable-function-entry=5`) as a design proposal.
 - [ ] Read compile commands from META_MODE `.meta` files when present
