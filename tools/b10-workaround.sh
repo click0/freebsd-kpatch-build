@@ -35,7 +35,7 @@ END { exit !(call && early) }
 
 # Moves the one-line call into kpatch_b10_td(), registered right after the
 # SYSINIT of kpatch_init().  Fails on anything else (call on several lines,
-# more than one call, SYSINIT before the function).
+# more than one call, SYSINIT before the function or inside its body).
 APPLY='
 /^kpatch_init[ \t]*\(/ { inf = 1 }
 inf && /^}/ { inf = 0 }
@@ -47,7 +47,7 @@ inf && /kthread_add[ \t]*\(/ {
 }
 { print }
 /^SYSINIT\(.*SI_SUB_KLD.*[ \t,]kpatch_init[ \t]*,/ {
-	if (call == "" || done)
+	if (call == "" || done || inf)
 		bad = 1
 	print ""
 	print "/* kpatch-build, docs/ANALYSIS.md B10: kthread_add() needs proc0. */"
@@ -90,7 +90,8 @@ apply)
 	fi
 	tmp=$(mktemp)
 	trap 'rm -f "$tmp"' EXIT
-	if ! awk "$APPLY" "$f" > "$tmp"; then
+	# The result must no longer have the problem.
+	if ! awk "$APPLY" "$f" > "$tmp" || awk "$CHECK" "$tmp"; then
 		echo "b10-workaround: $f has B10 but not in the expected" \
 		    "shape; see docs/ANALYSIS.md, B10" >&2
 		exit 2
