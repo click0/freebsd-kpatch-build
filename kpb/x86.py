@@ -269,3 +269,63 @@ def containing(insns, offset):
         else:
             return ins
     return None
+
+
+# Registers that pass the first integer arguments (SysV amd64 ABI) and
+# those a callee preserves.
+ARG_REGS = frozenset((7, 6, 2, 1, 8, 9))          # rdi rsi rdx rcx r8 r9
+SAVED_REGS = frozenset((3, 5, 12, 13, 14, 15))    # rbx rbp r12-r15
+
+
+def mov_imm32(code, ins):
+    """(offset of the imm32, destination register or None) of
+    'mov $imm32, %r32' (B8+r) or 'mov $imm32, r/m' (C7 /0) at ins, else
+    None.  Line numbers that lock and assertion macros pass to functions
+    are loaded this way."""
+    pos = ins.start
+    rex = 0
+    if 0x40 <= code[pos] <= 0x4F:
+        rex = code[pos]
+        pos += 1
+    op = code[pos]
+    if 0xB8 <= op <= 0xBF and not rex & 8 and ins.end - pos == 5:
+        return ins.end - 4, (op & 7) | (rex & 1) << 3
+    if op == 0xC7 and (code[pos + 1] >> 3) & 7 == 0:
+        modrm = code[pos + 1]
+        reg = (modrm & 7) | (rex & 1) << 3 if modrm >> 6 == 3 else None
+        return ins.end - 4, reg
+    return None
+
+
+def mov_reg(code, ins):
+    """(source, destination) of a register-to-register mov (89 or 8B with
+    a register operand) at ins, else None."""
+    pos = ins.start
+    rex = 0
+    if 0x40 <= code[pos] <= 0x4F:
+        rex = code[pos]
+        pos += 1
+    if ins.end - pos != 2 or code[pos] not in (0x89, 0x8B):
+        return None
+    modrm = code[pos + 1]
+    if modrm >> 6 != 3:
+        return None
+    reg = (modrm >> 3) & 7 | (rex & 4) << 1
+    rm = modrm & 7 | (rex & 1) << 3
+    return (reg, rm) if code[pos] == 0x89 else (rm, reg)
+
+
+def branch(code, ins):
+    """('call', target) for call rel32, ('jmp', target) for jmp rel8 or
+    rel32, else None.  target is the offset the field encodes (meaningful
+    only when no relocation applies to it)."""
+    op = code[ins.start]
+    if ins.length == 5 and op in _REL32:
+        rel = int.from_bytes(code[ins.start + 1:ins.end], "little",
+                             signed=True)
+        return ("call" if op == 0xE8 else "jmp", ins.end + rel)
+    if ins.length == 2 and op == 0xEB:
+        rel = int.from_bytes(code[ins.start + 1:ins.end], "little",
+                             signed=True)
+        return ("jmp", ins.end + rel)
+    return None

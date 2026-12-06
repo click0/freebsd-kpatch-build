@@ -19,7 +19,7 @@ import re
 import sys
 import tempfile
 
-from . import __version__, build, diff, meta, module
+from . import __version__, build, diff, meta, module, patchmap
 from .kernel import KernelError, KernelImage
 
 
@@ -50,6 +50,17 @@ def add_hook_args(p):
     for h in meta.HOOK_NAMES:
         p.add_argument("--" + h.replace("_", "-"), dest=h, metavar="FUNC",
                        help="name of the %s callback in --hooks" % h)
+
+
+def add_patch_args(p):
+    p.add_argument("--patch", action="append", metavar="PATCH",
+                   help="the patch the objects come from (repeatable); "
+                        "with --srcdir, functions whose code differs only "
+                        "in __LINE__ values are reported apart")
+    p.add_argument("-p", "--strip", type=int, default=1,
+                   help="path components to strip from --patch (default 1)")
+    p.add_argument("--keep-line-only", action="store_true",
+                   help="treat __LINE__-only differences as changes")
 
 
 def parse_pair(spec):
@@ -101,12 +112,18 @@ def main(argv=None):
     b.add_argument("--check-running", action="store_true",
                    help="require the running kernel to have the same "
                         "build-id")
+    b.add_argument("--keep-line-only", action="store_true",
+                   help="also patch functions whose code differs only in "
+                        "__LINE__ values (left out by default)")
     add_hook_args(b)
 
     d = sub.add_parser("diff", help="compare original/patched objects")
     d.add_argument("pairs", nargs="+", type=parse_pair,
                    metavar="[SRC:]ORIG.o:PATCHED.o")
     d.add_argument("--json", action="store_true")
+    d.add_argument("--srcdir", help="source tree before the patch (with "
+                   "--patch: __LINE__-only differences)")
+    add_patch_args(d)
 
     x = sub.add_parser("extract", help="diff and write patch objects")
     x.add_argument("pairs", nargs="+", type=parse_pair,
@@ -120,6 +137,7 @@ def main(argv=None):
                    help="write buildpatch.h records for buildpatch(8) "
                         "instead of the kernel's format")
     add_hook_args(x)
+    add_patch_args(x)
 
     f = sub.add_parser("finalize", help="mark the static-symbol references "
                        "of a linked patch module (run by the generated "
@@ -165,11 +183,31 @@ def cmd_build(args):
     return 0
 
 
+def pair_line_maps(args):
+    """{patched object: LineContext} from --patch and the original sources
+    in --srcdir, for diff and extract."""
+    if not args.patch or not args.srcdir:
+        return {}
+    pmaps = patchmap.parse_files(args.patch, args.strip)
+    out = {}
+    for src, o, p in args.pairs:
+        src = src or diff.ObjInfo(p).srcfile or ""
+        for path in pmaps:
+            if path == src or path.endswith("/" + src) or \
+                    src.endswith("/" + path):
+                out[p] = patchmap.context_for(
+                    pmaps, path, os.path.join(args.srcdir, path))
+                break
+    return out
+
+
 def cmd_diff(args):
     results = []
+    maps = pair_line_maps(args)
     for src, o, p in args.pairs:
         results.append(diff.diff_objects(diff.ObjInfo(o, src),
-                                         diff.ObjInfo(p, src)))
+                                         diff.ObjInfo(p, src),
+                                         maps.get(p)))
     if args.json:
         json.dump([r.as_dict() for r in results], sys.stdout, indent=2)
         print()
@@ -182,7 +220,8 @@ def cmd_extract(args):
     kimg = KernelImage(args.kernel)
     diffs, exs = build.analyze(args.pairs and
                                [(s, o, p) for s, o, p in args.pairs],
-                               kimg, args.out)
+                               kimg, args.out, pair_line_maps(args),
+                               args.keep_line_only)
     build.print_report(diffs, exs, fh=sys.stdout)
     hooks = {h: getattr(args, h) for h in meta.HOOK_NAMES}
     objdir = args.objdir or os.path.dirname(os.path.abspath(args.kernel))

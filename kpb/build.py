@@ -27,7 +27,7 @@ import shutil
 import subprocess
 import sys
 
-from . import diff, extract, meta, module
+from . import diff, extract, meta, module, patchmap
 from .kernel import KernelImage
 
 COMPILERS = re.compile(r"(^|/)(cc|c\+\+|clang(\+\+)?(-\d+)?|gcc\d*|"
@@ -354,15 +354,19 @@ def kernel_image_path(objdir):
                      "first" % objdir)
 
 
-def analyze(pairs, kimg, kmoddir):
-    """pairs: list of (srcfile, orig_obj, patched_obj). Returns report."""
+def analyze(pairs, kimg, kmoddir, line_ctx=None, keep_line_only=False):
+    """pairs: list of (srcfile, orig_obj, patched_obj); line_ctx:
+    {patched_obj: patchmap.LineContext}. Returns report."""
     diffs, extractions = [], []
     os.makedirs(kmoddir, exist_ok=True)
     tu = 0
     for srcfile, o, p in pairs:
         oi = diff.ObjInfo(o, srcfile)
         pi = diff.ObjInfo(p, srcfile)
-        d = diff.diff_objects(oi, pi)
+        d = diff.diff_objects(oi, pi, (line_ctx or {}).get(p))
+        if keep_line_only and d.line_only:
+            d.changed = sorted(d.changed + d.line_only)
+            d.kept_line_only = True
         diffs.append(d)
         if not d.has_changes or d.errors:
             continue
@@ -378,8 +382,14 @@ def print_report(diffs, extractions, fh=sys.stderr):
         if not (d.has_changes or d.errors or d.warnings):
             continue
         print("  %s:" % d.srcfile, file=fh)
+        kept = getattr(d, "kept_line_only", False)
         for n in d.changed:
-            print("    changed  %s" % n, file=fh)
+            if not (kept and n in d.line_only):
+                print("    changed  %s" % n, file=fh)
+        for n in d.line_only:
+            print("    line     %s (only __LINE__ values differ; %s)" %
+                  (n, "patched anyway, --keep-line-only" if kept else
+                   "left out"), file=fh)
         for n in d.new_funcs:
             print("    new      %s" % n, file=fh)
         for n in d.new_objects:
@@ -463,8 +473,16 @@ def build(args):
 
     pairs = [(os.path.basename(c.src), orig[c.obj], patched[c.obj])
              for c in clist]
+    # The tree is back to the original: read the sources as they were.
+    pmaps = patchmap.parse_files(args.patches, args.strip)
+    rsrc = os.path.realpath(srcdir)
+    line_ctx = {
+        patched[c.obj]: patchmap.context_for(
+            pmaps, os.path.relpath(os.path.realpath(c.src), rsrc), c.src)
+        for c in clist}
     kmoddir = os.path.join(workdir, "kmod")
-    diffs, extractions = analyze(pairs, kimg, kmoddir)
+    diffs, extractions = analyze(pairs, kimg, kmoddir, line_ctx,
+                                 getattr(args, "keep_line_only", False))
     log("results:")
     print_report(diffs, extractions)
     with open(os.path.join(workdir, "report.json"), "w") as fh:
