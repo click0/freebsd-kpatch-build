@@ -132,17 +132,23 @@ writes the sysctl:
 2. `smp_rendezvous()`: every CPU records its current thread and stack
    pointer; all but one then spin with interrupts disabled until released.
 3. The remaining CPU scans the live part of every kernel stack, from the
-   saved (or recorded) stack pointer to the top, word by word, for an
-   address inside the affected code:
-   - enabling: inside an old function, `(start, end]`;
-   - disabling: inside the module, so that after a later `kldunload` no
-     thread can return into freed memory (finding A2).
-   The scan is conservative: it sees return addresses and the program
-   counters saved by interrupts and preemption alike, so a thread stopped
-   between the first and the fifth byte of a function is found too
-   (finding A1). A word equal to a function's entry is ignored: that is a
-   function pointer, and a thread stopped exactly there would just run
-   the jump.
+   saved (or recorded) stack pointer to the top, word by word, for a
+   thread inside the affected code:
+   - enabling: inside an old function;
+   - disabling: inside any function of the module (from its first to the
+     end of its last function symbol), so that after a later `kldunload`
+     no thread can return into freed memory (finding A2).
+   A word counts only if it is a **return address** (the bytes before it
+   are a `call`, `e8 rel32` or `ff /2`, lying in the same code) or the
+   **interrupted program counter** of a trap frame (the next words are a
+   kernel `%cs` and a plausible `%rflags`, as every interrupt, exception
+   and the rendezvous IPI leave them). So the scan sees return addresses
+   and the program counters saved by interrupts and preemption alike, and
+   a thread stopped between the first and the fifth byte of a function is
+   found too (finding A1); but stale data and function pointers, which an
+   idle kernel thread can keep on its stack for good, do not block a
+   switch. When enabling, a thread interrupted exactly at an old entry
+   does not count: it runs the jump when it resumes.
 4. If nothing is found, it checks the text (enabling: no `int3` at the
    entry, see 4.5; disabling: the entry still holds our `jmp`), saves the
    original bytes and writes `jmp rel32`, then releases the others. Every
@@ -163,7 +169,7 @@ Details that keep the scan honest without changing lock semantics
   pointer, whatever its process state.
 - The requesting thread is scanned from the frame of the sysctl handler
   up when disabling, because the transition's own frames hold pointers
-  into the module's records. Functions on the sysctl path itself
+  to the module's hooks. Functions on the sysctl path itself
   (`sysctl_root()` and its callers) therefore cannot be enabled: they are
   always on the requester's stack.
 
@@ -195,8 +201,8 @@ and nothing else: no `push %rbp` at the entry, no compiler options
 |---|---|---|
 | `int3` at the entry, a trap handler and an RB tree per call (per-task model, WIP) | direct `jmp`, one stop-the-world switch | no trap path to keep consistent (B1, B2, B6); a finished, testable state |
 | entry must be `push %rbp`; needs `-enable-shrink-wrap=false` | any function of 5+ bytes | B3 |
-| stack check by frame-pointer walk (`stack_save_td()`) | conservative scan of the whole live stack | sees interrupted PCs (A1) |
-| disable checks old functions only | disable checks the module | A2 |
+| stack check by frame-pointer walk (`stack_save_td()`) | scan of the whole live stack for return addresses and trap-frame PCs | sees interrupted PCs (A1) |
+| disable checks old functions only | disable checks the module's code | A2 |
 | `scheduler_stopped = true` during the walk | process-lock check and retry | A4 |
 | `wbinvd` | `cpuid` | A5 |
 | fields in `struct linker_file`, code in `kern_linker.c` | four hooks in `link_elf_obj.c`, events, a private list | smaller footprint in the base system, easier to review |
@@ -219,14 +225,17 @@ safe trap handling first (A1, B1, B2); see the roadmap.
 - **Always-busy functions** (the scheduler, sleep queues, idle loops,
   long-lived kernel threads, the sysctl path) cannot be patched with a
   stop-the-world check (A6).
-- **Conservative scan.** A stale word on a stack that happens to point into
-  the affected code makes an attempt fail; the retries usually get past
-  it.
+- **Conservative scan.** A stale return address (left by a call that has
+  returned, in a slot the current frames do not overwrite) still counts
+  and makes an attempt fail; the retries get past it unless an idle
+  thread keeps it. Before the filter of 4.3, a stale pointer into the
+  module's data on the stack of the idle `acpi_task_2` thread blocked
+  every disable (stress run, `UPSTREAM.md`).
 - **Interrupts are off on every CPU during the scan.** The time grows
   with the number of threads.
-- **One module, one set in practice.** Disabling a set checks the whole
-  module, so with several sets in one module, disabling one waits for
-  threads in the others.
+- **One module, one set in practice.** Disabling a set checks all of the
+  module's code, so with several sets in one module, disabling one waits
+  for threads in the others.
 - **Only the kernel.** Functions of loaded modules are not targets yet.
 - **A vetoed unload.** If an unload is refused after the `kld_unload_try`
   event (a module in the file vetoes it), the sets stay unusable until the
@@ -236,15 +245,19 @@ safe trap handling first (A1, B1, B2); see the roadmap.
 ## 7. Roadmap
 
 1. VM tests of the consistency check and of static data (done for the
-   first cases: `tests/realkernel/nanosleep.vm`).
-2. `-fpatchable-function-entry` NOPs and the `int3`-first protocol
+   first cases: `tests/realkernel/nanosleep.vm`; under load on a debug
+   kernel: `stress.vm`).
+2. Walk the frame-pointer chain where it is intact (from each trap frame
+   up), so that a stale return address in an unused slot no longer blocks
+   a switch; keep the filtered scan for the parts the walk cannot see.
+3. `-fpatchable-function-entry` NOPs and the `int3`-first protocol
    (`text_poke_bp` in Linux): patch without stopping every CPU.
-3. Per-task consistency model, asynchronous transitions (kthread),
+4. Per-task consistency model, asynchronous transitions (kthread),
    unloading by reference count instead of a stack check.
-4. Text ownership shared with DTrace FBT and kinst.
-5. Atomic replace (a cumulative patch replaces all earlier ones), shadow
+5. Text ownership shared with DTrace FBT and kinst.
+6. Atomic replace (a cumulative patch replaces all earlier ones), shadow
    variables for new data.
-6. Functions of modules as targets; arm64.
+7. Functions of modules as targets; arm64.
 
 ## 8. How it is tested
 
@@ -258,7 +271,11 @@ safe trap handling first (A1, B1, B2); see the roadmap.
     tests/realkernel/nanosleep.patch`): enabling fails with `EBUSY` while
     a thread sleeps in the old function and succeeds once it is gone;
     the new code returns `EDOM` and writes a kernel static with an
-    immediate store; unloading is refused while enabled.
+    immediate store; unloading is refused while enabled;
+  - `tests/realkernel/stress.vm` on `LIVEPATCH-DEBUG` (`WITNESS`,
+    `INVARIANTS`) with `SMP=4`: 200 switches while two processes read the
+    patched sysctl, then 30 load-enable-disable-unload cycles; no report
+    of the debug kernel may name `kern_livepatch.c`.
 
 Results are logged in `UPSTREAM.md`.
 

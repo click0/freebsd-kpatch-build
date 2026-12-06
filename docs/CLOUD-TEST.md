@@ -37,7 +37,12 @@ main (each source path gets its own object directory and toolchain):
 SRC=$WORK/src-lp tools/vmtest/run-cycle.sh --overlay      # hostname.patch
 SRC=$WORK/src-lp tools/vmtest/run-cycle.sh --no-kernel -n nanosleep_edom \
     -p tests/realkernel/nanosleep.patch -s tests/realkernel/nanosleep.vm
+SRC=$WORK/src-lp SMP=4 tools/vmtest/run-cycle.sh --overlay \
+    -k LIVEPATCH-DEBUG -s tests/realkernel/stress.vm     # WITNESS, load
 ```
+
+The VM image is not reset between runs; scripts that leave files behind
+should remove them first (`stress.vm` does).
 
 ## 0. Environment (set up once in claude.ai/code → Cloud environments)
 
@@ -288,9 +293,10 @@ dmesg | tail -30
 
 A panic is a result, not a blocker: at the `db>` prompt run `bt`, save the
 console output, note which finding of ANALYSIS.md it matches, and stop the
-VM. Only after the main path works, optional stress: a loop of
-`sysctl -n kern.hostname` in the background while enabling and disabling
-(probes B2/B5; may panic).
+VM. Only after the main path works, optional stress:
+`tests/realkernel/stress.vm` reads `kern.hostname` in a loop while
+enabling and disabling, then loads and unloads the module 30 times
+(probes B2/B5 on the upstream branch; may panic there).
 
 ## 8. Record the results
 

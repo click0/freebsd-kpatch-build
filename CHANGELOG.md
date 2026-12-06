@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- `kernel/`: the stack scan of a transition counts a word only if it is a
+  return address (a call in the same code precedes it) or the program
+  counter of an interrupted kernel context (a trap frame follows it), and
+  disabling checks the module's functions instead of the whole module.
+  Before, a stale pointer into the module's data on the stack of an idle
+  kernel thread blocked every disable for good (found by the stress run).
+- `tests/realkernel/LIVEPATCH-DEBUG` (`WITNESS`, `INVARIANTS`) and
+  `stress.vm`: 200 switches while two processes read the patched sysctl,
+  then 30 load-to-unload cycles; passes on the debug kernel with 4 CPUs.
+  `run-cycle.sh` takes the VM's CPU count from `SMP`.
 - `kernel/` is now BSD 2-Clause (`kernel/LICENSE`), the license the
   FreeBSD license guide asks for in new contributions; the files use its
   template (copyright line, `SPDX-License-Identifier: BSD-2-Clause`, no

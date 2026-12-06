@@ -141,10 +141,12 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   clang shrink-wrapping breaks the latter; such kernels should use
   `makeoptions CONF_CFLAGS="-mllvm -enable-shrink-wrap=false"`.
 - `kernel/` (docs/DESIGN.md): hooks only in `link_elf_obj.c`; transitions
-  stop every CPU with `smp_rendezvous()` and scan every kernel stack
-  conservatively; disable checks the whole module range. Keep its sysctl
-  names compatible with the upstream branch (`kern.patch.<set>.enable`,
-  `kern.patch.trampolines`).
+  stop every CPU with `smp_rendezvous()` and scan every kernel stack for
+  return addresses (call-preceded) and trap-frame PCs in the affected
+  code; disable checks the module's functions. Test changes there with
+  `stress.vm` on `LIVEPATCH-DEBUG` (`SMP=4`) as well as the two short
+  scripts. Keep its sysctl names compatible with the upstream branch
+  (`kern.patch.<set>.enable`, `kern.patch.trampolines`).
 - Patches must be compiled with the same compiler as the kernel (checked
   against `.comment`); run `build` inside `make buildenv` of the same tree.
 - Only the `kernel` object is a valid target; modules are not supported by

@@ -212,7 +212,9 @@ rebuilds the kernel and the patch and runs the checks in a VM in about
 4 minutes; `--overlay` applies `kernel/` to a stock tree first.
 `tests/realkernel/nanosleep.vm` checks that a set cannot be enabled while
 a thread sleeps in the old function, and that the patch writes a kernel
-static at the right address.
+static at the right address; `tests/realkernel/stress.vm` switches a set
+200 times under load and loads and unloads it 30 times, best on the
+`LIVEPATCH-DEBUG` kernel (`WITNESS`, `INVARIANTS`) with `SMP=4`.
 
 ## Author and license
 

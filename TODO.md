@@ -11,16 +11,21 @@ on the kernel side and are tracked, not implemented, here.
       docs/UPSTREAM.md). `tools/vmtest/run-cycle.sh` repeats it.
 - [ ] Same cycle with the `KPATCH` (GENERIC-NODEBUG) config and with
       `kpatch-backup` (the code of D59491, `jmp` instead of `int3`).
-- [ ] Stress run: read `kern.hostname` in a loop while enabling and
-      disabling (B2, B5), and 64+ enable/disable cycles (B5).
+- [ ] Upstream branch: stress run, `kern.hostname` read in a loop while
+      enabling and disabling (B2, B5), and 64+ enable/disable cycles (B5)
+      (`tests/realkernel/stress.vm` with `KPATCH-MINI`).
 - [x] Relocations into static data from instructions with an immediate
       operand (`movb $1, flag(%rip)`: addend -5, not -4): the tool decodes
       instruction ends (`kpb/x86.py`).
 - [x] Write modules without buildpatch(8) (`kpb/module.py`).
 - [x] Independent kernel side `kernel/` (`options LIVEPATCH`,
       docs/DESIGN.md).
-- [ ] VM: `nanosleep.vm` on `LIVEPATCH-MINI` in every cycle; stress run
-      (enable/disable under load, many cycles); `GENERIC` + `LIVEPATCH`.
+- [x] `kernel/` under load on a debug kernel: `stress.vm` on
+      `LIVEPATCH-DEBUG` (`WITNESS`, `INVARIANTS`), 4 CPUs (2026-12-06;
+      found and fixed a disable blocked for good by a stale word on an
+      idle thread's stack; docs/UPSTREAM.md).
+- [ ] VM: `nanosleep.vm` and `stress.vm` in every cycle; `GENERIC` +
+      `LIVEPATCH`.
 - [ ] Draft a note for the author about B10 (boot panic) for the owner to
       send (drafted 2026-12-05; the owner sends it).
 - [ ] Measure how many kernel functions fail the `push %rbp` rule with and
@@ -53,6 +58,8 @@ on the kernel side and are tracked, not implemented, here.
       functions that are always on some stack.
 - [ ] Text ownership shared with DTrace FBT and kinst (A3).
 - [ ] Scan NMI/IST stacks, or refuse functions reachable from them.
+- [ ] Unwind frame pointers where the chain is intact, so that a stale
+      return address left in an unused slot does not block a switch.
 - [ ] Atomic replace, shadow variables, module targets, arm64.
 
 ## Upstream items worth tracking

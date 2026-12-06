@@ -92,3 +92,34 @@ QEMU and image as above. `patches/link_elf_obj.c.diff` also applies
 
 Each cycle took about 4 minutes, as with the upstream branch. The B10
 panic does not apply: `kernel/` creates no kernel thread.
+
+### 2026-12-06: kernel/ under load on a debug kernel
+
+Same tree and image as above. Config `tests/realkernel/LIVEPATCH-DEBUG`
+(`MINIMAL`, whose `std.debug` brings `INVARIANTS`, `WITNESS`,
+`QUEUE_MACRO_DEBUG_TRASH`, `DDB`), QEMU with 4 CPUs (`SMP=4`), new script
+`tests/realkernel/stress.vm`. On this kernel `hostname.patch` changes five
+functions of `kern_mib.c` and `nanosleep.patch` sixteen of `kern_time.c`:
+lock and assertion macros embed `__LINE__`, so every function below the
+inserted lines differs.
+
+The first run found a bug. Enabling worked, but a disable never succeeded:
+`thread 100048 (pid 0, acpi_task_2) is in hostname_tag.ko
+(0xffffffff81a19868)`, 217 times until the VM timed out. The address lies
+in the module's `.rodata`, in the middle of a string: a stale word on the
+stack of an idle kernel thread, not a thread in the module. It probably
+dates from before the module was loaded there (the addresses after the
+kernel first hold the loader's preloaded files, such as `/boot/entropy`). Retries cannot get past a thread that never runs. Fixed in
+`kernel/` (docs/DESIGN.md 4.3): a word counts only as a return address
+after a call in the range or as the program counter of a trap frame, and
+disabling checks the module's functions, not its data.
+
+| Test | Result |
+|---|---|
+| build | `LIVEPATCH-DEBUG` from scratch in 52 seconds (toolchain present), no warnings |
+| `stress.vm` (`LIVEPATCH-DEBUG`, 4 CPUs) | pass: 200 enable/disable pairs while two processes read `kern.hostname` in a loop: every switch succeeded (none failed after the retries), the readers got `freebsd` 41849 times and `kpatched-freebsd` 35746 times and nothing else; 30 load-enable-check-disable-unload cycles; afterwards `kldstat` shows only the kernel, `kern.patch.trampolines` is empty, malloc type `livepatch` has 0 in use after 1044 requests; no `WITNESS` or `INVARIANTS` report names `kern_livepatch.c` (the only reports are the `vtnet0` warnings at boot: `vtnet_init_locked()` creates sysctls with its lock held) |
+| `nanosleep.vm` (`LIVEPATCH-DEBUG`, 4 CPUs) | pass, as on `LIVEPATCH-MINI`: blocked by `thread 100072 (pid 1467, sleep) is in kern_clock_nanosleep (0xffffffff8058d3c2)`, which is `kern_clock_nanosleep+0x252`, right after `callq _sleep` (`procstat -kk` agrees) |
+| `stress.vm` (`LIVEPATCH-MINI`, 2 CPUs, after the fix) | pass: 200 of 200 switches, readers got `freebsd` 51158 and `kpatched-freebsd` 42239 times and nothing else, 30 cycles |
+
+A whole cycle took 5.5 to 7 minutes with the debug kernel, 3.5 minutes
+with `LIVEPATCH-MINI`.

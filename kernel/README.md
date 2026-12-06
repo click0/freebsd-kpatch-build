@@ -69,5 +69,7 @@ BSD-2-Clause terms.
 ## Tested on
 
 The base of `gsoc-livepatch` (FreeBSD main, October 2026) with the
-branch's own kernel changes reverted, `LIVEPATCH-MINI`
-(`tests/realkernel/`), QEMU; see `../docs/UPSTREAM.md` for the log.
+branch's own kernel changes reverted, `LIVEPATCH-MINI` and the debug
+kernel `LIVEPATCH-DEBUG` (`WITNESS`, `INVARIANTS`; stress run with 4
+CPUs), both in `tests/realkernel/`, QEMU; see `../docs/UPSTREAM.md` for
+the log.
