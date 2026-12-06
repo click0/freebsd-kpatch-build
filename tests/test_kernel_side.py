@@ -107,9 +107,11 @@ class KernelSideTest(unittest.TestCase):
         self.assertIn("SHN_FREEBSD_KPATCH\t(SHN_LOOS + 1)", read(APPLY))
 
     def test_file_headers(self):
+        rk = os.path.join(ROOT, "tests", "realkernel")
         for path in (HEADER, MI, MD, DIFF, APPLY,
-                     os.path.join(ROOT, "tests", "realkernel",
-                                  "LIVEPATCH-MINI")):
+                     os.path.join(rk, "LIVEPATCH-MINI"),
+                     os.path.join(rk, "LIVEPATCH-DEBUG"),
+                     os.path.join(rk, "stress.vm")):
             text = read(path)[:1500]
             for field in ("Author: Vladyslav V. Prodan",
                           "Contact: github.com/click0", "Version: ",

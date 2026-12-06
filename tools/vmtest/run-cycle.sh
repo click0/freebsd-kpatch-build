@@ -18,7 +18,8 @@
 # instead of kpatch-build's own writer.  Defaults: LIVEPATCH-MINI for a tree
 # with kernel/, else KPATCH-MINI; hostname_tag,
 # tests/realkernel/hostname.patch, tests/realkernel/hostname.vm.
-# Environment: WORK (default ~/kpb-work), SRC ($WORK/src), MAKEOBJDIRPREFIX
+# Environment: WORK (default ~/kpb-work), SRC ($WORK/src), SMP (VM CPUs,
+# default 2), MAKEOBJDIRPREFIX
 # ($WORK/obj), IMAGE ($WORK/vm.raw, a BASIC-CI image), LLVM_BIN
 # (/usr/lib/llvm-18/bin).  Logs: $WORK/{toolchain,kernel,patch,vm}.log.
 # Exit status: that of vm.py (0 passed, 1 check failed, 2 VM error,
@@ -173,6 +174,7 @@ mcopy -i "$WORK/xfer.img" "$WORK"/xfer/* ::/
 log "running $(basename "$SCRIPT") in the VM (log: $WORK/vm.log)"
 rc=0
 KPB_BUILD_ID=$BUILD_ID python3 "$KPB/tools/vmtest/vm.py" --image "$IMAGE" \
-    --xfer "$WORK/xfer.img" --log "$WORK/vm.log" "$SCRIPT" || rc=$?
+    --xfer "$WORK/xfer.img" --log "$WORK/vm.log" --smp "${SMP:-2}" \
+    "$SCRIPT" || rc=$?
 log "vm.py exit status $rc"
 exit $rc
