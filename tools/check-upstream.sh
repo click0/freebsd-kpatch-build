@@ -1,8 +1,10 @@
 #!/bin/sh
 # check-upstream.sh — report changes in the upstream live-patching work (kpatch-build)
 #
-# Compares docs/upstream.lock with the current state of the author's branches
-# and of Phabricator review D59491.  Prints a Markdown report.
+# Compares docs/upstream.lock with the current state of the author's branches,
+# of Phabricator review D59491 and of tracked findings in the branch tip
+# (finding:B10, present or absent: tools/b10-workaround.sh).  Prints a
+# Markdown report.
 #
 #   tools/check-upstream.sh            report only
 #   tools/check-upstream.sh --update   also rewrite docs/upstream.lock
@@ -36,9 +38,32 @@ phab_diff() {
 	    grep -oE 'Diff [0-9]+' | awk '{print $2}' | sort -n | tail -1
 }
 
+# present or absent at the head of gsoc-livepatch; empty if it cannot be
+# checked.
+finding_state() {
+	case "$1" in
+	B10)	path=sys/kern/kern_kpatch.c ;;
+	*)	return 0 ;;
+	esac
+	sha=$(printf '%s\n' "$heads" |
+	    awk '$2 == "refs/heads/gsoc-livepatch" {print $1}')
+	[ -n "$sha" ] || return 0
+	git -C "$gitdir" fetch -q --depth=1 --filter=blob:none origin "$sha" \
+	    2>/dev/null || return 0
+	git -C "$gitdir" show "$sha:$path" > "$gitdir/file" 2>/dev/null ||
+	    return 0
+	if sh "$ROOT/tools/b10-workaround.sh" check "$gitdir/file"; then
+		echo present
+	else
+		echo absent
+	fi
+}
+
 changed=0
 tmp=$(mktemp)
-trap 'rm -f "$tmp"' EXIT
+gitdir=$(mktemp -d)
+trap 'rm -rf "$tmp" "$gitdir"' EXIT
+git -C "$gitdir" init -q && git -C "$gitdir" remote add origin "$REPO"
 out=""
 known=""
 
@@ -62,6 +87,9 @@ while read -r key val; do
 	phab)
 		cur=$(phab_diff "$name")
 		;;
+	finding)
+		cur=$(finding_state "$name")
+		;;
 	esac
 	if [ -z "$cur" ]; then
 		out="$out
@@ -77,6 +105,10 @@ while read -r key val; do
 		phab)
 			out="$out
 - \`$key\`: Diff $val -> Diff $cur ($PHAB/$name)"
+			;;
+		finding)
+			out="$out
+- \`$key\`: $val -> $cur at the head of \`gsoc-livepatch\` (docs/ANALYSIS.md)"
 			;;
 		esac
 	fi
