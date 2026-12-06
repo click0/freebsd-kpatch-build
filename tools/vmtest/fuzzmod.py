@@ -1,0 +1,507 @@
+#!/usr/bin/env python3
+"""fuzzmod.py — damaged copies of a live-patch module for the kernel side (kpatch-build)
+
+Writes mutants of a finished patch module (.ko) for a fuzz run of the
+kernel side (kernel/ of this repository) in a VM: tests/realkernel/fuzz.vm
+with tools/vmtest/fuzz-guest.sh, set up by run-cycle.sh from the script's
+@fuzz lines.
+
+    fuzzmod.py [--seed N] [--count N] MODULE.ko OUTDIR
+
+A mutant stays a well-formed relocatable object: only what the kernel side
+itself reads is changed, so the run tests its checks and not those of the
+stock module linker (which trusts section sizes and relocation offsets).
+One or two changes per mutant, of these kinds:
+
+    field    a 4- or 8-byte field of a record (.kpatch.* sections)
+    count    one of the counters (sets, functions, relocs)
+    flags    a flags or padding field (the kernel side ignores all but
+             USING_SYMPOS)
+    buildid  the build-id or its length
+    addend, symbol, offset, type
+             a relocation of a record section: another addend, another
+             symbol, another (aligned) place in the same section, another
+             type (of those the stock linker applies to such a module)
+    marked   a symbol marked SHN_FREEBSD_KPATCH: another reloc index, or
+             the mark removed
+    mark     the mark put on an undefined symbol
+    info     the kpatch_info symbol: value, size, section, binding
+    string   a byte of a string the records point to, or its terminator
+
+OUTDIR gets the mutants and an 'index' file, one line per mutant:
+
+    FILE KIND DESCRIPTION
+
+KIND is 'e' when the mutant differs from the module only in fields the
+kernel side ignores: if it loads, it must also work, so the guest enables
+it.  It is 'r' when only relocations changed and a replacement function
+or a hook no longer points to the start of a function of the module: the
+kernel side must refuse it.  Every other mutant is 'l': load (when the
+kernel takes it), read the sysctls, unload.  Enabling those would run
+whatever the damaged records point to, which no check can make safe.
+
+The same seed gives the same mutants for the same module.
+
+Author: Vladyslav V. Prodan
+Contact: github.com/click0
+Version: 0.1.0
+Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+"""
+
+import argparse
+import os
+import random
+import struct
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__)))))
+
+from kpb import elf, module  # noqa: E402
+
+RECORD_SECTIONS = (".kpatch.info", ".kpatch.sets", ".kpatch.funcs",
+                   ".kpatch.relocs")
+SYM_SIZE = 24                   # Elf64_Sym: name, info, other, shndx, value,
+SYM_INFO, SYM_SHNDX, SYM_VALUE, SYM_SIZE_OFF = 4, 6, 8, 16      # size
+RELA_SIZE = 24                  # Elf64_Rela: offset, info, addend
+# Types the amd64 kernel applies to a module by storing 4 or 8 bytes at
+# the place (sys/amd64/amd64/elf_machdep.c): NONE, 64, PC32, PLT32,
+# GLOB_DAT, JMP_SLOT, 32S.  Not RELATIVE: for a relocatable module the
+# stock linker panics on it (elf_relocaddr() expects another kind of
+# file; found by the first run of this fuzzer), and not IRELATIVE, which
+# calls into the module.
+RELA_TYPES = (0, 1, 2, 4, 6, 7, 11)
+R_64, R_GLOB_DAT, R_JMP_SLOT = 1, 6, 7
+HOOKS = ("pre_patch", "post_patch", "pre_unpatch", "post_unpatch")
+# (kind, field) ignored by the kernel side; (kind, offset, size) of padding.
+IGNORED_FIELDS = (("set", "flags"), ("func", "flags"), ("reloc", "flags"))
+PADDING = (("info", 4, 4), ("set", 28, 4))
+COUNTS = (("info", "sets_count"), ("info", "relocs_count"),
+          ("set", "funcs_count"))
+INTERESTING = (0, 1, 2, 3, 4, 5, 6, 8, 16, 19, 20, 21, 24, 31, 32, 33, 63,
+               64, 65, 80, 255, 256, 257, 4095, 4096, 4097, 0x7FFF, 0x8000,
+               0xFFFF, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF, 1 << 32,
+               (1 << 58) + 1, (1 << 59) + 1, (1 << 61) + 1,
+               0x7FFFFFFFFFFFFFFF, 1 << 63, 0xFFFFFFFF80000000,
+               0xFFFFFFFFFFFFFFF8, 0xFFFFFFFFFFFFFFFF)
+STRING_BYTES = (0, 0x20, 0x25, 0x2E, 0x2F, 0x41, 0x5F, 0x7F, 0x80, 0xFF)
+
+
+class Seed:
+    """What can be changed in a module, as file offsets."""
+
+    def __init__(self, path):
+        with open(path, "rb") as fh:
+            self.data = fh.read()
+        ef = elf.ElfFile(path)
+        pm = module.PatchModule(path)
+        try:
+            self._scan(ef, pm)
+        finally:
+            ef.close()
+            pm.elf.close()
+
+    def _scan(self, ef, pm):
+        self.nsections = len(ef.sections)
+        self.records = [(s.name, s.offset, s.size) for s in ef.sections
+                        if s.name in RECORD_SECTIONS and
+                        s.type == elf.SHT_PROGBITS and s.size]
+        # Relocations of the record sections: (file offset of the entry,
+        # (offset, size) of the section it applies to).
+        self.relas = []
+        covered = set()
+        for s in ef.sections:
+            if s.type != elf.SHT_RELA:
+                continue
+            target = ef.sec(s.info)
+            if target.name not in RECORD_SECTIONS:
+                continue
+            for i in range(s.size // RELA_SIZE):
+                off = s.offset + i * RELA_SIZE
+                self.relas.append((off, (target.offset, target.size)))
+                r_off, = struct.unpack_from("<Q", self.data, off)
+                covered.add(target.offset + r_off)
+        self.covered = covered          # fields a relocation overwrites
+        self.rela_bytes = set()         # file offsets of those entries
+        for off, _target in self.relas:
+            self.rela_bytes.update(range(off, off + RELA_SIZE))
+        # For the 'r' kind: the symbols as (section, value), the sizes of
+        # the sections, where the functions start, and the pointers that
+        # must lead there as (file offset, may be NULL).
+        self.symbols = [(s.shndx, s.value) for s in ef.symbols]
+        self.sizes = [s.size for s in ef.sections]
+        self.starts = {(s.shndx, s.value) for s in ef.symbols
+                       if s.type == elf.STT_FUNC and
+                       0 < s.shndx < len(ef.sections)}
+        self.code = []
+        for kind, sec, off in pm.spans:
+            f = module.LAYOUT[kind][1]
+            if kind == "func":
+                self.code.append((sec.offset + off + f["new_addr"], False))
+            elif kind == "set":
+                self.code += [(sec.offset + off + f[h], True) for h in HOOKS]
+        self.symoff = ef.symtab.offset
+        self.nsyms = ef.symtab.size // SYM_SIZE
+        self.marked = [s.index for s in ef.symbols
+                       if s.shndx == module.SHN_FREEBSD_KPATCH]
+        self.undefined = [s.index for s in ef.symbols
+                          if s.index and s.shndx == elf.SHN_UNDEF]
+        self.info_sym = [s.index for s in ef.symbols
+                         if s.name == module.METADATA_SYMBOL][0]
+        # The records themselves: fields by name.
+        self.fields = {}                # (kind, field) -> [file offset]
+        self.ignored = []               # (file offset, size)
+        self.build_id = None            # (offset of the length, of the id)
+        for kind, sec, off in pm.spans:
+            base = sec.offset + off
+            for name, foff in module.LAYOUT[kind][1].items():
+                self.fields.setdefault((kind, name), []).append(base + foff)
+            for k, name in IGNORED_FIELDS:
+                if k == kind:
+                    self.ignored.append(
+                        (base + module.LAYOUT[kind][1][name], 4))
+            for k, poff, psize in PADDING:
+                if k == kind:
+                    self.ignored.append((base + poff, psize))
+            if kind == "info":
+                f = module.LAYOUT["info"][1]
+                self.build_id = (base + f["build_id_len"],
+                                 base + f["build_id"])
+                # The bytes after the build-id are not compared.
+                used = len(pm.build_id)
+                self.ignored.append((base + f["build_id"] + used,
+                                     module.BUILD_ID_MAX - used))
+        # Strings the records point to: (file offset, length without NUL).
+        self.strings = []
+        for kind, sec, off in pm.spans:
+            for name in ("name", "old_sym", "old_obj", "sym", "obj"):
+                foff = module.LAYOUT[kind][1].get(name)
+                if foff is None or pm._rela(sec, off + foff) is None:
+                    continue
+                tsec, toff = pm._ptr(sec, off + foff)
+                s = elf.cstring_at(tsec.data, toff)
+                if s is not None and tsec.type == elf.SHT_PROGBITS:
+                    span = (tsec.offset + toff, len(s))
+                    if span not in self.strings:
+                        self.strings.append(span)
+        self.nrelocs = len(pm.relocs)
+
+    def sym(self, index, field):
+        return self.symoff + index * SYM_SIZE + field
+
+
+def _value(rng, old, bits):
+    mask = (1 << bits) - 1
+    pick = rng.randrange(6)
+    if pick == 0:
+        v = old + rng.choice((-1, 1))
+    elif pick == 1:
+        v = old ^ (1 << rng.randrange(bits))
+    elif pick == 2:
+        v = rng.getrandbits(bits)
+    else:
+        v = rng.choice(INTERESTING)
+    v &= mask
+    return v if v != old else (old + 1) & mask
+
+
+def _put(buf, off, bits, value):
+    fmt = {8: "<B", 16: "<H", 32: "<I", 64: "<Q"}[bits]
+    struct.pack_into(fmt, buf, off, value)
+
+
+def _get(buf, off, bits):
+    fmt = {8: "<B", 16: "<H", 32: "<I", 64: "<Q"}[bits]
+    return struct.unpack_from(fmt, buf, off)[0]
+
+
+def _set(buf, off, bits, rng, what):
+    old = _get(buf, off, bits)
+    new = _value(rng, old, bits)
+    _put(buf, off, bits, new)
+    return "%s %#x -> %#x" % (what, old, new)
+
+
+# Each mutation changes buf and returns a description, or None when the
+# module has nothing of that kind.
+
+def m_field(seed, buf, rng):
+    name, soff, size = rng.choice(seed.records)
+    bits = rng.choice((32, 64))
+    step = bits // 8
+    places = [o for o in range(soff, soff + size - step + 1, step)]
+    free = [o for o in places if o & ~7 not in seed.covered]
+    off = rng.choice(free if free and rng.randrange(4) else places)
+    return _set(buf, off, bits, rng, "%s+%#x (%d bits)" % (name, off - soff,
+                                                           bits))
+
+
+def m_count(seed, buf, rng):
+    kind, name = rng.choice(COUNTS)
+    offs = seed.fields.get((kind, name))
+    if not offs:
+        return None
+    return _set(buf, rng.choice(offs), 64, rng, name)
+
+
+def m_flags(seed, buf, rng):
+    off, size = rng.choice(seed.ignored)
+    if size not in (1, 2, 4, 8):
+        off, size = off + rng.randrange(size), 1
+    return _set(buf, off, size * 8, rng, "ignored field at %#x" % off)
+
+
+def m_buildid(seed, buf, rng):
+    len_off, id_off = seed.build_id
+    if rng.randrange(2):
+        return _set(buf, len_off, 64, rng, "build-id length")
+    off = id_off + rng.randrange(module.BUILD_ID_MAX)
+    return _set(buf, off, 8, rng, "build-id byte %d" % (off - id_off))
+
+
+def m_addend(seed, buf, rng):
+    if not seed.relas:
+        return None
+    off, _target = rng.choice(seed.relas)
+    old, = struct.unpack_from("<q", buf, off + 16)
+    pick = rng.randrange(4)
+    if pick == 0:
+        new = old + rng.choice((-64, -32, -24, -8, -1, 1, 8, 24, 32, 64))
+    elif pick == 1:
+        new = rng.randrange(-0x4000, 0x4000)
+    else:
+        new = rng.choice(INTERESTING)
+        if new >= 1 << 63:
+            new -= 1 << 64
+    if new == old:
+        new += 1
+    struct.pack_into("<q", buf, off + 16, new)
+    return "relocation at %#x: addend %d -> %d" % (off, old, new)
+
+
+def m_symbol(seed, buf, rng):
+    if not seed.relas or seed.nsyms < 2:
+        return None
+    off, _target = rng.choice(seed.relas)
+    info, = struct.unpack_from("<Q", buf, off + 8)
+    old = info >> 32
+    new = rng.randrange(seed.nsyms)
+    if new == old:
+        new = (new + 1) % seed.nsyms
+    struct.pack_into("<Q", buf, off + 8, new << 32 | info & 0xFFFFFFFF)
+    return "relocation at %#x: symbol %d -> %d" % (off, old, new)
+
+
+def m_offset(seed, buf, rng):
+    if not seed.relas:
+        return None
+    off, (_toff, tsize) = rng.choice(seed.relas)
+    old, = struct.unpack_from("<Q", buf, off)
+    new = rng.randrange(tsize // 8) * 8
+    if new == old:
+        new = (new + 8) % (tsize // 8 * 8)
+    struct.pack_into("<Q", buf, off, new)
+    return "relocation at %#x: offset %#x -> %#x" % (off, old, new)
+
+
+def m_type(seed, buf, rng):
+    if not seed.relas:
+        return None
+    off, _target = rng.choice(seed.relas)
+    info, = struct.unpack_from("<Q", buf, off + 8)
+    old = info & 0xFFFFFFFF
+    new = rng.choice([t for t in RELA_TYPES if t != old])
+    struct.pack_into("<Q", buf, off + 8, info & ~0xFFFFFFFF | new)
+    return "relocation at %#x: type %d -> %d" % (off, old, new)
+
+
+def m_marked(seed, buf, rng):
+    if not seed.marked:
+        return None
+    index = rng.choice(seed.marked)
+    if rng.randrange(4) == 0:
+        _put(buf, seed.sym(index, SYM_SHNDX), 16, elf.SHN_UNDEF)
+        return "symbol %d: mark removed" % index
+    off = seed.sym(index, SYM_VALUE)
+    old = _get(buf, off, 64)
+    new = rng.choice((0, 1, seed.nrelocs - 1, seed.nrelocs,
+                      seed.nrelocs + 1, 4096, 4097, 1 << 32, 1 << 63,
+                      (1 << 64) - 1, rng.getrandbits(64)))
+    if new == old:
+        new = old + 1
+    _put(buf, off, 64, new)
+    return "symbol %d: reloc index %d -> %d" % (index, old, new)
+
+
+def m_mark(seed, buf, rng):
+    if not seed.undefined:
+        return None
+    index = rng.choice(seed.undefined)
+    new = rng.choice((0, 1, seed.nrelocs, 4096, (1 << 64) - 1))
+    _put(buf, seed.sym(index, SYM_SHNDX), 16, module.SHN_FREEBSD_KPATCH)
+    _put(buf, seed.sym(index, SYM_VALUE), 64, new)
+    return "symbol %d: marked, reloc index %d" % (index, new)
+
+
+def m_info(seed, buf, rng):
+    index = seed.info_sym
+    pick = rng.randrange(4)
+    if pick == 0:
+        off = seed.sym(index, SYM_VALUE)
+        old = _get(buf, off, 64)
+        new = rng.choice((1, 4, 8, 16, 48, 72, 79, 80, 81, 4096, 1 << 32,
+                          1 << 47, 1 << 63, 0xFFFFFFFF80000000,
+                          (1 << 64) - 80, (1 << 64) - 8, (1 << 64) - 1,
+                          rng.getrandbits(64), rng.randrange(1, 256)))
+        _put(buf, off, 64, new)
+        return "%s: value %#x -> %#x" % (module.METADATA_SYMBOL, old, new)
+    if pick == 1:
+        return _set(buf, seed.sym(index, SYM_SIZE_OFF), 64, rng,
+                    "%s: size" % module.METADATA_SYMBOL)
+    if pick == 2:
+        off = seed.sym(index, SYM_SHNDX)
+        old = _get(buf, off, 16)
+        new = rng.randrange(1, seed.nsections)
+        if new == old:
+            new = new % (seed.nsections - 1) + 1
+        _put(buf, off, 16, new)
+        return "%s: section %d -> %d" % (module.METADATA_SYMBOL, old, new)
+    off = seed.sym(index, SYM_INFO)
+    old = _get(buf, off, 8)
+    new = rng.choice([v for v in (0x00, 0x01, 0x02, 0x10, 0x11, 0x12, 0x21)
+                      if v != old])
+    _put(buf, off, 8, new)
+    return "%s: st_info %#x -> %#x" % (module.METADATA_SYMBOL, old, new)
+
+
+def m_string(seed, buf, rng):
+    if not seed.strings:
+        return None
+    off, length = rng.choice(seed.strings)
+    pos = rng.choice((0, length - 1, length, rng.randrange(length + 1)))
+    old = buf[off + pos]
+    new = rng.choice([b for b in STRING_BYTES + (old ^ 0x20, old ^ 1)
+                      if b != old])
+    buf[off + pos] = new
+    return "string at %#x: byte %d %#x -> %#x" % (off, pos, old, new)
+
+
+# Mutations and their weights.
+MUTATIONS = ((m_field, 5), (m_count, 3), (m_flags, 5), (m_buildid, 1),
+             (m_addend, 4), (m_symbol, 3), (m_offset, 2), (m_type, 2),
+             (m_marked, 2), (m_mark, 1), (m_info, 3), (m_string, 4))
+
+
+def _not_a_function(seed, buf):
+    """With only relocations changed: does a replacement or a hook of buf
+    point to something else than the start of a function?  True only when
+    that is certain: a place written by one whole 64-bit relocation, or by
+    none, and a target inside its section."""
+    relas = []                          # (file offset of the place, ...)
+    for off, (toff, _tsize) in seed.relas:
+        r_off, info, addend = struct.unpack_from("<QQq", buf, off)
+        relas.append((toff + r_off, info >> 32, info & 0xFFFFFFFF, addend))
+    for place, hook in seed.code:
+        near = [r for r in relas if abs(r[0] - place) < 8]
+        if not near:
+            # NULL (or whatever the file holds): fine for a hook only.
+            if not hook or any(buf[place:place + 8]):
+                return True
+            continue
+        at, sym, rtype, addend = near[0]
+        if len(near) > 1 or at != place or \
+                rtype not in (R_64, R_GLOB_DAT, R_JMP_SLOT):
+            continue
+        shndx, value = seed.symbols[sym]
+        if shndx == elf.SHN_UNDEF or shndx >= len(seed.sizes):
+            return True                 # a kernel address, or none at all
+        if rtype == R_64:
+            value += addend
+        if 0 <= value < seed.sizes[shndx] and \
+                (shndx, value) not in seed.starts:
+            return True
+    return False
+
+
+def classify(seed, buf):
+    """'e' when buf differs from the module in ignored fields only, 'r'
+    when it must be refused (see _not_a_function), 'l' otherwise."""
+    ignored = set()
+    for off, size in seed.ignored:
+        ignored.update(range(off, off + size))
+    orig = seed.data
+    diff = [i for i in range(len(orig)) if buf[i] != orig[i]]
+    if all(i in ignored for i in diff):
+        return "e"
+    if all(i in seed.rela_bytes for i in diff) and \
+            _not_a_function(seed, buf):
+        return "r"
+    return "l"
+
+
+def mutants(seed, count, rng):
+    """Yield (kind, description, bytes): count distinct mutants."""
+    funcs = [m for m, w in MUTATIONS for _ in range(w)]
+    seen = {seed.data}
+    made = tries = 0
+    while made < count:
+        tries += 1
+        if tries > count * 50 + 1000:
+            raise RuntimeError("cannot make %d distinct mutants" % count)
+        buf = bytearray(seed.data)
+        what = []
+        first = rng.choice(funcs)
+        # A second change usually of the same kind: two different ones
+        # mostly fail at the first check.
+        todo = [first]
+        if rng.randrange(4) == 0:
+            todo.append(first if rng.randrange(3) else rng.choice(funcs))
+        for m in todo:
+            d = m(seed, buf, rng)
+            if d is not None:
+                what.append(d)
+        out = bytes(buf)
+        if not what or out in seen:
+            continue
+        seen.add(out)
+        made += 1
+        yield classify(seed, out), "; ".join(what), out
+
+
+def write_mutants(path, outdir, count, seed_value):
+    """Write count mutants of path and the index; returns its lines."""
+    seed = Seed(path)
+    rng = random.Random(seed_value)
+    os.makedirs(outdir, exist_ok=True)
+    lines = []
+    for n, (kind, what, data) in enumerate(mutants(seed, count, rng), 1):
+        name = "%s%04d.ko" % (kind, n)
+        with open(os.path.join(outdir, name), "wb") as fh:
+            fh.write(data)
+        lines.append("%s %s %s" % (name, kind, what))
+    with open(os.path.join(outdir, "index"), "w") as fh:
+        fh.write("".join(line + "\n" for line in lines))
+    return lines
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    p.add_argument("--seed", type=int, default=1)
+    p.add_argument("--count", type=int, default=200)
+    p.add_argument("module", help="a finished patch module (.ko)")
+    p.add_argument("outdir")
+    a = p.parse_args(argv)
+    try:
+        lines = write_mutants(a.module, a.outdir, a.count, a.seed)
+    except (OSError, elf.ElfError, module.ModuleError) as e:
+        sys.exit("fuzzmod.py: %s" % e)
+    kinds = [line.split()[1] for line in lines]
+    print("fuzzmod.py: %s: %d mutants in %s (seed %d), %d of them to enable,"
+          " %d to be refused" % (os.path.basename(a.module), len(lines),
+                                 a.outdir, a.seed, kinds.count("e"),
+                                 kinds.count("r")))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -18,6 +18,12 @@ Script format (one item per line):
     @module NAME PATCH  the script loads NAME.ko built from PATCH (relative
                         to the script); read by run-cycle.sh (--modules),
                         skipped when running
+    @fuzz NAME COUNT [SEED]
+                        the script wants COUNT damaged copies of NAME.ko
+                        (fuzzmod.py, seed SEED or 1) on the transfer disk;
+                        read by run-cycle.sh (--fuzz), skipped when running
+    @timeout SECONDS    time limit of the next command (default
+                        --cmd-timeout)
     # comment           ignored
 
 The run stops at the first failed @expect or @expect-rc (exit status 1).
@@ -153,11 +159,13 @@ class VM:
             self.child.terminate(force=True)
 
 
-def parse_script(path, seen=None, modules=None):
+def parse_script(path, seen=None, modules=None, fuzz=None):
     """([(label, line), ...], [(name, patch path), ...]) of a script, with
-    @include expanded (each file once) and @module collected."""
+    @include expanded (each file once) and @module collected; @fuzz lines
+    go to the list fuzz as (name, count, seed)."""
     seen = set() if seen is None else seen
     modules = [] if modules is None else modules
+    fuzz = [] if fuzz is None else fuzz
     path = os.path.realpath(path)
     if path in seen:
         return [], modules
@@ -172,7 +180,7 @@ def parse_script(path, seen=None, modules=None):
                 continue
             if s.startswith("@include"):
                 sub, _ = parse_script(os.path.join(base, s[8:].strip()),
-                                      seen, modules)
+                                      seen, modules, fuzz)
                 items.extend(sub)
                 continue
             if s.startswith("@module"):
@@ -184,6 +192,18 @@ def parse_script(path, seen=None, modules=None):
                 if mod not in modules:
                     modules.append(mod)
                 continue
+            if s.startswith("@fuzz"):
+                parts = s.split()
+                if len(parts) not in (3, 4) or \
+                        not all(x.isdigit() for x in parts[2:]):
+                    sys.exit("vm.py: %s:%d: expected @fuzz NAME COUNT [SEED]"
+                             % (name, n))
+                fuzz.append((parts[1], int(parts[2]),
+                             int(parts[3]) if len(parts) == 4 else 1))
+                continue
+            if s.startswith("@timeout") and not s[8:].strip().isdigit():
+                sys.exit("vm.py: %s:%d: expected @timeout SECONDS" %
+                         (name, n))
             items.append(("%s:%d" % (name, n), line))
     return items, modules
 
@@ -207,13 +227,21 @@ def main(argv=None):
     p.add_argument("--modules", action="store_true",
                    help="print the script's @module lines (NAME PATCH) and "
                         "exit")
+    p.add_argument("--fuzz", action="store_true",
+                   help="print the script's @fuzz lines (NAME COUNT SEED) "
+                        "and exit")
     p.add_argument("script", help="commands to run, see the module doc")
     a = p.parse_args(argv)
 
-    items, modules = parse_script(a.script)
+    fuzz = []
+    items, modules = parse_script(a.script, fuzz=fuzz)
     if a.modules:
         for name, patch in modules:
             print(name, patch)
+        return 0
+    if a.fuzz:
+        for entry in fuzz:
+            print(*entry)
         return 0
     if not a.image:
         p.error("--image is required")
@@ -223,6 +251,7 @@ def main(argv=None):
         vm = VM(a, logfh)
         status = 0
         last_rc, last_out = None, ""
+        timeout = a.cmd_timeout
         try:
             vm.start()
             vm.login()
@@ -253,8 +282,12 @@ def main(argv=None):
                         break
                     vm.note("%s: ok, matches %r" % (n, rx))
                     continue
+                if s.startswith("@timeout"):
+                    timeout = int(s.split()[1])
+                    continue
                 vm.note("%s: %s" % (n, s))
-                last_rc, last_out = vm.run(s, a.cmd_timeout)
+                last_rc, last_out = vm.run(s, timeout)
+                timeout = a.cmd_timeout
                 vm.note("%s: exit status %d" % (n, last_rc))
         except Panic as e:
             vm.note("KERNEL PANIC: %s" % e)

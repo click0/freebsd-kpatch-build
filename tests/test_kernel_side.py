@@ -112,9 +112,13 @@ class KernelSideTest(unittest.TestCase):
                      os.path.join(rk, "LIVEPATCH-MINI"),
                      os.path.join(rk, "LIVEPATCH-DEBUG"),
                      os.path.join(rk, "LIVEPATCH-GENERIC"),
+                     os.path.join(rk, "KPATCH-DEBUG"),
+                     os.path.join(ROOT, "tools", "vmtest", "fuzz-guest.sh"),
+                     os.path.join(ROOT, "tools", "vmtest", "fuzzmod.py"),
+                     os.path.join(ROOT, "tests", "stubs", "fakemake.py"),
                      os.path.join(rk, "stress.vm"),
                      os.path.join(rk, "stress-upstream.vm")):
-            text = read(path)[:1500]
+            text = read(path)[:3000]
             for field in ("Author: Vladyslav V. Prodan",
                           "Contact: github.com/click0", "Version: ",
                           "Idea: Federico Angelilli"):
