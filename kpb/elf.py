@@ -111,7 +111,7 @@ class Symbol:
         self.shndx = shndx
         self.value = value
         self.size = size
-        self.file = file  # name of the closest preceding STT_FILE symbol
+        self.file = file  # of a local symbol: the STT_FILE before it
 
     @property
     def defined(self):
@@ -229,8 +229,9 @@ class ElfFile:
             name = _cstr(strtab, st_name) if st_name else ""
             if info & 0xF == STT_FILE:
                 curfile = name
+            # Only local symbols belong to the file named before them.
             syms.append(Symbol(i, name, info, other, shndx, value, size,
-                               curfile))
+                               curfile if info >> 4 == STB_LOCAL else ""))
         return syms
 
     def section(self, name):

@@ -292,6 +292,8 @@ class PatchModule:
         info = syms[0]
         self._info_sec = self.elf.sec(info.shndx)
         base = info.value
+        # Where each record lies: (kind of LAYOUT, section, offset).
+        self.spans = [("info", self._info_sec, base)]
         f = LAYOUT["info"][1]
         if base + LAYOUT["info"][0] > len(self._info_sec.data):
             raise ModuleError("%s: '%s' does not fit in section %s" % (
@@ -308,6 +310,7 @@ class PatchModule:
         if nsets:
             ssec, soff = self._ptr(self._info_sec, base + f["sets"])
             for i in range(nsets):
+                self.spans.append(("set", ssec, soff + i * LAYOUT["set"][0]))
                 self.sets.append(self._set(ssec, soff + i *
                                            LAYOUT["set"][0]))
         self.relocs = []
@@ -317,6 +320,7 @@ class PatchModule:
                 o = roff + i * LAYOUT["reloc"][0]
                 fr = LAYOUT["reloc"][1]
                 sympos, flags = rsec.unpack(_I32X2, o + fr["sympos"])
+                self.spans.append(("reloc", rsec, o))
                 self.relocs.append({
                     "sym": self._str(rsec, o + fr["sym"]),
                     "obj": self._str(rsec, o + fr["obj"]),
@@ -361,6 +365,7 @@ class PatchModule:
             for i in range(nfuncs):
                 o = foff + i * LAYOUT["func"][0]
                 sympos, fl = fsec.unpack(_I32X2, o + ff["sympos"])
+                self.spans.append(("func", fsec, o))
                 new = self._sym(fsec, o + ff["new_addr"])
                 funcs.append({"old_sym": self._str(fsec, o + ff["old_sym"]),
                               "old_obj": self._str(fsec, o + ff["old_obj"]),

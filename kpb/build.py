@@ -184,7 +184,7 @@ def parse_make_n(output, objdir):
             if not os.path.isabs(src):
                 src = os.path.normpath(os.path.join(objdir, src))
             obj = None
-            if "-o" in argv:
+            if "-o" in argv[:-1]:
                 obj = argv[argv.index("-o") + 1]
             if not obj:
                 obj = os.path.splitext(os.path.basename(src))[0] + ".o"
@@ -444,27 +444,30 @@ def build(args):
 
     sp = SourcePatch(srcdir, args.patches, args.strip)
     sp.check()
+    # Whatever happens, the tree gets its sources and their timestamps
+    # back, so the next make(1) there rebuilds nothing because of us.
     try:
-        sp.apply()
-        cmds = discover(objdir, target, env, make_argv(args))
-        cmds = {k: v for k, v in cmds.items()
-                if os.path.basename(v.src) not in ALWAYS_REBUILT}
-        asm = [c.src for c in cmds.values() if not c.src.endswith(".c")]
-        if asm:
-            raise BuildError("assembly sources changed, not supported: %s" %
-                             ", ".join(asm))
-        if not cmds:
-            raise BuildError("make -n reports nothing to rebuild; is %s the "
-                             "build directory of this tree?" % objdir)
-        clist = sorted(cmds.values(), key=lambda c: c.obj)
-        if not args.skip_compiler_check:
-            check_compiler(kimg, clist[0], env)
-        log("%d object(s) affected; compiling patched sources" % len(clist))
-        patched = compile_all(clist, os.path.join(workdir, "patched"),
-                              objdir, env, args.jobs)
-    finally:
-        sp.revert()
-    try:
+        try:
+            sp.apply()
+            cmds = discover(objdir, target, env, make_argv(args))
+            cmds = {k: v for k, v in cmds.items()
+                    if os.path.basename(v.src) not in ALWAYS_REBUILT}
+            asm = [c.src for c in cmds.values() if not c.src.endswith(".c")]
+            if asm:
+                raise BuildError("assembly sources changed, not supported: "
+                                 "%s" % ", ".join(asm))
+            if not cmds:
+                raise BuildError("make -n reports nothing to rebuild; is %s "
+                                 "the build directory of this tree?" % objdir)
+            clist = sorted(cmds.values(), key=lambda c: c.obj)
+            if not args.skip_compiler_check:
+                check_compiler(kimg, clist[0], env)
+            log("%d object(s) affected; compiling patched sources" %
+                len(clist))
+            patched = compile_all(clist, os.path.join(workdir, "patched"),
+                                  objdir, env, args.jobs)
+        finally:
+            sp.revert()
         log("compiling original sources")
         orig = compile_all(clist, os.path.join(workdir, "orig"), objdir,
                            env, args.jobs)

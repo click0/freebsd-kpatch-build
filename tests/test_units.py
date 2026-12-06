@@ -1,0 +1,1203 @@
+"""test_units.py — error paths and corners of the tool, one at a time (kpatch-build)
+
+The pipeline test follows the good path and the fuzz test throws damaged
+input at the readers; this file names the remaining branches one by one:
+
+  * kernel.py on small hand-made images: which kernel side an image
+    carries, how a symbol is picked or refused, what each side's rules say;
+  * module.py and meta.py: what finalize and the record writers refuse;
+  * diff.py and extract.py: objects they cannot work with, symbols the
+    kernel does not have;
+  * build.py: commands that fail, the compiler check, buildpatch(8)
+    lookup, and the whole 'build' command on a fake tree, the module
+    stage included (tests/stubs/fakemake.py stands in for bsd.kmod.mk);
+  * the command line: defaults, exit statuses, 'inspect' problems.
+
+Author: Vladyslav V. Prodan
+Contact: github.com/click0
+Version: 0.1.0
+Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+"""
+
+import argparse
+import contextlib
+import io
+import json
+import os
+import shutil
+import struct
+import sys
+import tempfile
+import types
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, ROOT)
+sys.path.insert(0, HERE)
+
+import test_pipeline as tp  # noqa: E402
+from kpb import (build, cli, diff, elf, extract, meta, module,  # noqa: E402
+                 patchmap, x86)
+from kpb.kernel import KernelError, KernelImage  # noqa: E402
+
+FAKEMAKE = "%s %s" % (sys.executable, os.path.join(HERE, "stubs",
+                                                   "fakemake.py"))
+FUNC, OBJECT = elf.STT_FUNC, elf.STT_OBJECT
+LOCAL, GLOBAL = elf.STB_LOCAL, elf.STB_GLOBAL
+
+
+def image(path, syms, etype=elf.ET_EXEC, comment=None,
+          machine=elf.EM_X86_64, code=None):
+    """A small ELF file: one .text and the symbols (name, value, size,
+    type, binding[, 'undef']); e_type as asked."""
+    w = elf.ElfWriter(machine)
+    text = w.add_section(".text", elf.SHT_PROGBITS,
+                         elf.SHF_ALLOC | elf.SHF_EXECINSTR,
+                         code if code is not None else b"\x55" + bytes(63),
+                         16)
+    if comment is not None:
+        w.add_section(".comment", elf.SHT_PROGBITS, 0, comment)
+    for s in syms:
+        name, value, size, stype, bind = s[:5]
+        if len(s) > 5:
+            w.add_symbol(name, value, size, bind, stype)
+        else:
+            w.add_symbol(name, value, size, bind, stype, section=text)
+    w.write(path)
+    with open(path, "r+b") as fh:
+        fh.seek(16)
+        fh.write(struct.pack("<H", etype))
+    return path
+
+
+def main(*argv):
+    """(exit status, stdout, stderr) of the command line."""
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            rc = cli.main(list(argv))
+        except SystemExit as e:
+            rc = e.code
+    return rc, out.getvalue(), err.getvalue()
+
+
+class TmpCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="kpb-unit.")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def path(self, name):
+        return os.path.join(self.tmp, name)
+
+
+class KernelImageTest(TmpCase):
+
+    def test_not_a_kernel(self):
+        with self.assertRaisesRegex(KernelError, "not a linked kernel"):
+            KernelImage(image(self.path("rel"), [], etype=elf.ET_REL))
+
+    def test_stripped_kernel(self):
+        p = image(self.path("k"), [("f", 16, 8, FUNC, GLOBAL)])
+        ef = elf.ElfFile(p)
+        index = ef.symtab.index
+        ef.close()
+        with open(p, "r+b") as fh:
+            data = bytearray(fh.read())
+            shoff, = struct.unpack_from("<Q", data, 0x28)
+            struct.pack_into("<I", data, shoff + index * 64 + 4,
+                             elf.SHT_NULL)
+            fh.seek(0)
+            fh.write(data)
+        with self.assertRaisesRegex(KernelError, "no .symtab"):
+            KernelImage(p)
+
+    def test_identity_without_notes(self):
+        k = KernelImage(image(self.path("k"), [("f", 16, 8, FUNC, GLOBAL)]))
+        self.assertIsNone(k.build_id)
+        self.assertIsNone(k.build_id_hex)
+        self.assertEqual(k.compiler_ids, [])
+        self.assertEqual(k.compiler_versions(), set())
+
+    def test_compiler_strings(self):
+        k = KernelImage(image(
+            self.path("k"), [("f", 16, 8, FUNC, GLOBAL)],
+            comment=b"GCC: (FreeBSD Ports Collection) 13.2.0\0"
+                    b"FreeBSD clang version 19.1.7 (x)\0"
+                    b"GCC: (FreeBSD Ports Collection) 13.2.0\0"))
+        self.assertEqual(len(k.compiler_ids), 2)
+        self.assertEqual(k.compiler_versions(),
+                         {("gcc", "13.2.0"), ("clang", "19.1.7")})
+
+    def test_find(self):
+        w = elf.ElfWriter()
+        text = w.add_section(".text", elf.SHT_PROGBITS,
+                             elf.SHF_ALLOC | elf.SHF_EXECINSTR, bytes(64))
+        w.add_symbol("a.c", stype=elf.STT_FILE, shndx=elf.SHN_ABS)
+        w.add_symbol("twin", 8, 8, LOCAL, FUNC, section=text)
+        w.add_symbol("twin", 16, 8, LOCAL, FUNC, section=text)
+        w.add_symbol("solo", 24, 8, LOCAL, FUNC, section=text)
+        w.add_symbol("pub", 32, 8, GLOBAL, FUNC, section=text)
+        w.add_symbol("zero", 0, 8, GLOBAL, FUNC, section=text)
+        p = self.path("k")
+        w.write(p)
+        with open(p, "r+b") as fh:
+            fh.seek(16)
+            fh.write(struct.pack("<H", elf.ET_EXEC))
+        k = KernelImage(p)
+        self.assertEqual(k.find("solo", "a.c")[0], 0)
+        self.assertEqual(k.find("pub")[1].value, 32)
+        self.assertTrue(k.is_ambiguous("twin"))
+        self.assertFalse(k.is_ambiguous("solo"))
+        # A symbol at address 0 does not count, as in the kernel.
+        with self.assertRaisesRegex(KernelError, "'zero' not found"):
+            k.find("zero")
+        with self.assertRaisesRegex(KernelError, "ambiguous: #0 a.c, #1"):
+            k.find("twin", "a.c")
+        with self.assertRaisesRegex(KernelError,
+                                    r"\(file b.c\) not found; candidates: "
+                                    "a.c:local"):
+            k.find("solo", "b.c")
+        with self.assertRaisesRegex(KernelError, "candidates: a.c:local"):
+            k.find("solo", want_local=False)
+        # The file of a global symbol is not known (nor needed).
+        with self.assertRaisesRegex(KernelError, r"candidates: \?:global"):
+            k.find("pub", want_local=True)
+        self.assertEqual(k.find("pub", "b.c")[0], 0)
+
+    def test_sides(self):
+        f = ("f", 16, 8, FUNC, GLOBAL)
+        cases = (([], None),
+                 ([("livepatch_link_lookup", 32, 8, FUNC, GLOBAL)],
+                  "livepatch"),
+                 ([("kpatch_register", 32, 8, FUNC, GLOBAL),
+                   ("kpatch_trap_handler", 40, 8, FUNC, GLOBAL)], "kpatch"),
+                 ([("kpatch_register", 32, 8, FUNC, GLOBAL)], "kpatch-jmp"))
+        for n, (syms, side) in enumerate(cases):
+            k = KernelImage(image(self.path("k%d" % n), [f] + syms))
+            self.assertEqual(k.live_patch_side, side)
+
+    def test_rules_per_side(self):
+        code = b"\x90" * 16 + b"\x55" + bytes(47)
+        k = KernelImage(image(self.path("k"), [
+            ("data", 16, 8, OBJECT, GLOBAL),
+            ("good", 16, 8, FUNC, GLOBAL),
+            ("five", 16, 5, FUNC, GLOBAL),
+            ("four", 16, 4, FUNC, GLOBAL),
+            ("nopush", 8, 8, FUNC, GLOBAL),
+            ("far", 0x1000, 8, FUNC, GLOBAL),
+            ("kpatch_enable", 16, 8, FUNC, GLOBAL),
+            ("livepatch_enable", 16, 8, FUNC, GLOBAL)], code=code))
+
+        def codes(name, side):
+            return [c for c, _m in k.problems(k.find(name)[1], side)]
+        for side in ("kpatch", "kpatch-jmp", "livepatch"):
+            self.assertEqual(codes("data", side), ["type"])
+            self.assertEqual(codes("good", side), [])
+            self.assertEqual(codes("four", side), ["small"])
+        self.assertEqual(codes("five", "kpatch"), ["small"])
+        self.assertEqual(codes("five", "kpatch-jmp"), ["small"])
+        self.assertEqual(codes("five", "livepatch"), [])
+        self.assertEqual(codes("nopush", "kpatch"), ["push-rbp"])
+        self.assertEqual(codes("nopush", "kpatch-jmp"), [])
+        self.assertEqual(codes("far", "kpatch"), ["no-code"])
+        self.assertEqual(codes("far", "livepatch"), [])
+        self.assertEqual(codes("kpatch_enable", "kpatch"), ["protected"])
+        self.assertEqual(codes("kpatch_enable", "kpatch-jmp"), ["protected"])
+        self.assertEqual(codes("kpatch_enable", "livepatch"), [])
+        self.assertEqual(codes("livepatch_enable", "livepatch"),
+                         ["protected"])
+        self.assertEqual(codes("livepatch_enable", "kpatch"), [])
+        # No side in the image: the strictest rules.
+        self.assertIsNone(k.live_patch_side)
+        self.assertEqual(codes("nopush", None), ["push-rbp"])
+        self.assertTrue(k.check_patchable(k.find("data")[1])[0]
+                        .startswith("not a function"))
+        with self.assertRaises(ValueError):
+            k.problems(k.find("good")[1], "ksplice")
+        stats = k.function_stats("kpatch")
+        self.assertEqual(stats["functions"], 7)
+        self.assertEqual(stats["first_bytes"], {0x90: 1})
+
+
+def fake_extraction(funcs=(("f", 0),), relocs=()):
+    return types.SimpleNamespace(
+        srcfile="x.c", out_path="/w/kpb_tu0.o",
+        funcs=[types.SimpleNamespace(name=n, sympos=p, srcfile="x.c",
+                                     new_name="__kpb_new_0_" + n)
+               for n, p in funcs],
+        relocs=[types.SimpleNamespace(real_name=n, sympos=p, srcfile="x.c",
+                                      local_name="__kpb_0_" + n)
+                for n, p in relocs])
+
+
+class ModuleWriterTest(TmpCase):
+
+    def test_render_refuses(self):
+        ex = fake_extraction()
+        for bid in (b"", None, bytes(33)):
+            with self.assertRaisesRegex(module.ModuleError, "build-id"):
+                module.render_meta_c("p", [ex], bid)
+        with self.assertRaisesRegex(module.ModuleError, "no functions"):
+            module.render_meta_c("p", [fake_extraction(funcs=())],
+                                 bytes(20))
+
+    def test_render_hooks_and_sources(self):
+        text = module.render_meta_c(
+            "p", [fake_extraction(relocs=(("st", 2),))], bytes(range(20)),
+            {"pre_patch": "my_pre", "post_unpatch": "my_post"},
+            ["/x/y/fix.patch"])
+        self.assertIn("int my_pre(void);", text)
+        self.assertIn("void my_post(int);", text)
+        self.assertIn("Source patch: fix.patch", text)
+        self.assertIn('{ "p", kpb_funcs, 1, 0, my_pre, 0, 0, my_post },',
+                      text)
+        self.assertIn('{ "st", "kernel", 2, 1 },', text)
+        self.assertIn("kpb_relocs, 1,", text)
+        self.assertIn("0x00, 0x01, 0x02", text)
+        self.assertEqual(module.render_relocs_list(
+            [fake_extraction(relocs=(("a", 0), ("b", 1)))]),
+            "__kpb_0_a\n__kpb_0_b\n")
+        mk = module.render_makefile("p", ["/w/kpb_tu0.o"], "/usr/src",
+                                    "py tool finalize", ["/h/hooks.c"])
+        self.assertIn("SRCS=\tkpb_meta.c hooks.c\n", mk)
+        self.assertIn("OBJS+=\tkpb_tu0.o\n", mk)
+        self.assertIn("SYSDIR=\t/usr/src/sys\n", mk)
+        self.assertIn("\t${KPB_FINALIZE} ${KMOD}.ko kpb_relocs.txt\n", mk)
+
+    def ko(self, name, syms, etype=elf.ET_REL):
+        return image(self.path(name), syms, etype=etype)
+
+    def test_finalize_refuses(self):
+        info = ("kpatch_info", 0, 80, OBJECT, GLOBAL)
+        undef = ("__kpb_0_a", 0, 0, elf.STT_NOTYPE, GLOBAL, "undef")
+        cases = (
+            (self.ko("exec", [info, undef], elf.ET_EXEC), ["__kpb_0_a"],
+             "not a relocatable kernel module"),
+            (self.ko("noinfo", [undef]), ["__kpb_0_a"],
+             "no global 'kpatch_info'"),
+            (self.ko("localinfo", [("kpatch_info", 0, 80, OBJECT, LOCAL),
+                                   undef]), ["__kpb_0_a"],
+             "no global 'kpatch_info'"),
+            (self.ko("twice", [info, undef]), ["__kpb_0_a", "__kpb_0_a"],
+             "listed twice"),
+            (self.ko("dup", [info, undef, undef]), ["__kpb_0_a"],
+             "is not unique"),
+            (self.ko("defined", [info, ("__kpb_0_a", 8, 8, OBJECT, GLOBAL)]),
+             ["__kpb_0_a"], "should be undefined"),
+            (self.ko("local", [info, ("__kpb_0_a", 0, 0, elf.STT_NOTYPE,
+                                      LOCAL, "undef")]),
+             ["__kpb_0_a"], "is not global"),
+            (self.ko("missing", [info]), ["__kpb_0_a"],
+             "symbols not found: __kpb_0_a"),
+        )
+        for path, names, why in cases:
+            with open(path, "rb") as fh:
+                before = fh.read()
+            with self.assertRaisesRegex(module.ModuleError, why):
+                module.finalize(path, names)
+            with open(path, "rb") as fh:
+                self.assertEqual(fh.read(), before, why)
+        ok = self.ko("ok", [info, undef,
+                            ("__kpb_0_b", 0, 0, elf.STT_NOTYPE, GLOBAL,
+                             "undef")])
+        self.assertEqual(module.finalize(ok, ["__kpb_0_b", "__kpb_0_a"]), 2)
+        marked = {s.name: s.value for s in elf.ElfFile(ok).symbols
+                  if s.shndx == module.SHN_FREEBSD_KPATCH}
+        self.assertEqual(marked, {"__kpb_0_b": 0, "__kpb_0_a": 1})
+        # A marked symbol with another index is no longer undefined.
+        with self.assertRaisesRegex(module.ModuleError,
+                                    "should be undefined"):
+            module.finalize(ok, ["__kpb_0_a", "__kpb_0_b"])
+
+    def test_read_list(self):
+        p = self.path("list")
+        with open(p, "w") as fh:
+            fh.write("a\n\n  b  \n\n")
+        self.assertEqual(module.read_list(p), ["a", "b"])
+
+    def test_reader_refuses(self):
+        with self.assertRaisesRegex(module.ModuleError, "no 'kpatch_info'"):
+            module.PatchModule(self.ko("none", [("f", 0, 8, FUNC, GLOBAL)]))
+        with self.assertRaisesRegex(module.ModuleError, "no 'kpatch_info'"):
+            module.PatchModule(self.ko("undef", [
+                ("kpatch_info", 0, 0, OBJECT, GLOBAL, "undef")]))
+        with self.assertRaisesRegex(module.ModuleError, "does not fit"):
+            module.PatchModule(self.ko("short", [
+                ("kpatch_info", 0, 80, OBJECT, GLOBAL)]))
+        w = elf.ElfWriter()
+        rec = bytearray(80)
+        struct.pack_into("<Q", rec, 8, 33)
+        sec = w.add_section(".kpatch.info", elf.SHT_PROGBITS, elf.SHF_ALLOC,
+                            rec, 8)
+        w.add_symbol("kpatch_info", 0, 80, GLOBAL, OBJECT, section=sec)
+        w.write(self.path("longid"))
+        with self.assertRaisesRegex(module.ModuleError,
+                                    "bad build-id length 33"):
+            module.PatchModule(self.path("longid"))
+        # Counts without pointers.
+        struct.pack_into("<Q", rec, 8, 20)
+        struct.pack_into("<Q", rec, 56, 1)
+        sec.data = bytes(rec)
+        w.write(self.path("noptr"))
+        with self.assertRaisesRegex(module.ModuleError, "no pointer at"):
+            module.PatchModule(self.path("noptr"))
+
+
+class MetaWriterTest(unittest.TestCase):
+
+    def test_render(self):
+        with self.assertRaisesRegex(ValueError, "C identifier"):
+            meta.render_meta_c("bad-name", [fake_extraction()])
+        text = meta.render_meta_c(
+            "p", [fake_extraction()], {"pre_patch": "my_pre"},
+            ["/x/fix.patch", "/x/more.patch"])
+        self.assertIn("Source patch: fix.patch", text)
+        self.assertIn("Source patch: more.patch", text)
+        self.assertIn("my_pre", text)
+        self.assertIn("PATCH_DECLARE_FULL(p, 0, my_pre, NULL, NULL, NULL);",
+                      text)
+
+    def test_makefile(self):
+        mk = meta.render_makefile("p", ["/w/kpb_tu0.o"], "/usr/src",
+                                  "/usr/obj/k", "/usr/obj/k/kernel.full",
+                                  "/bin/buildpatch", ["/h/hooks.c"])
+        for line in ("KMOD=\tp", "SRCS=\tkpb_meta.c hooks.c",
+                     "OBJS+=\tkpb_tu0.o", "SYSDIR=\t/usr/src/sys",
+                     "KERNBUILDDIR=\t/usr/obj/k",
+                     "KERNFILE=\t/usr/obj/k/kernel.full",
+                     "BUILDPATCH=\t/bin/buildpatch",
+                     ".include <buildpatch.mk>"):
+            self.assertIn(line + "\n", mk)
+        self.assertIn("SRCS=\tkpb_meta.c\n",
+                      meta.render_makefile("p", [], "/s", "/o", "/k", "bp"))
+
+
+class ReaderCornersTest(TmpCase):
+
+    def test_elf_kinds_not_supported(self):
+        p = image(self.path("o"), [("f", 0, 8, FUNC, GLOBAL)],
+                  etype=elf.ET_REL)
+        ef = elf.ElfFile(p)
+        index = ef.section(".comment") or ef.section(".text")
+        ef.close()
+        with open(p, "rb") as fh:
+            data = bytearray(fh.read())
+        shoff, = struct.unpack_from("<Q", data, 0x28)
+        for stype, why in ((elf.SHT_SYMTAB_SHNDX, "SHT_SYMTAB_SHNDX"),
+                           (elf.SHT_REL, "SHT_REL sections")):
+            bad = bytearray(data)
+            struct.pack_into("<I", bad, shoff + index.index * 64 + 4, stype)
+            q = self.path("bad")
+            with open(q, "wb") as fh:
+                fh.write(bad)
+            with self.assertRaisesRegex(elf.ElfError, why):
+                elf.ElfFile(q).relas
+
+    def test_objects_diff_cannot_use(self):
+        with self.assertRaisesRegex(diff.DiffError, "not a relocatable"):
+            diff.ObjInfo(image(self.path("exec"), []))
+        with self.assertRaisesRegex(diff.DiffError, "only x86-64"):
+            diff.ObjInfo(image(self.path("arm"), [], etype=elf.ET_REL,
+                               machine=183))
+        with self.assertRaisesRegex(diff.DiffError,
+                                    "function (a|b) shares section .text "
+                                    "with (a|b); compile with "
+                                    "-ffunction-sections"):
+            diff.ObjInfo(image(self.path("shared"),
+                               [("a", 0, 8, FUNC, GLOBAL),
+                                ("b", 8, 8, FUNC, GLOBAL)],
+                               etype=elf.ET_REL))
+
+    def test_x86_truncated(self):
+        for code in (b"\xc5", b"\xc4\x01", b"\x0f\x38", b"\x0f\x3a",
+                     b"\x66" * 15 + b"\x90", b"\xe8\x00"):
+            with self.assertRaises(x86.DecodeError, msg=code.hex()):
+                x86.decode(code)
+        ins = x86.decode(b"\x90\xc3")
+        self.assertEqual(len(ins), 2)
+        self.assertRegex(repr(ins[1]), r"^<Insn 0x1\+1>$")
+
+    def test_patchmap_missing_source(self):
+        pmaps = patchmap.parse("--- a/sys/x.c\n+++ b/sys/x.c\n"
+                               "@@ -1,2 +1,3 @@\n a\n+b\n c\n")
+        self.assertIn("sys/x.c", pmaps)
+        self.assertIsNone(patchmap.context_for(pmaps, "sys/x.c",
+                                               self.path("missing.c")))
+        self.assertIsNone(patchmap.context_for(pmaps, "sys/other.c",
+                                               self.path("missing.c")))
+
+
+class BuildPiecesTest(TmpCase):
+    """build.py without a compiler."""
+
+    def test_patched_files(self):
+        p = self.path("x.patch")
+        with open(p, "w") as fh:
+            fh.write("--- a/sys/kern/a.c\n+++ b/sys/kern/a.c\t2026-01-01\n"
+                     "@@ -1 +1 @@\n-a\n+b\n"
+                     "--- a/sys/kern/gone.c\n+++ /dev/null\n"
+                     "@@ -1 +0,0 @@\n-a\n"
+                     "--- /dev/null\n+++ b/sys/kern/new.c\n"
+                     "@@ -0,0 +1 @@\n+a\n")
+        self.assertEqual(build.patched_files(p, 1),
+                         ["sys/kern/a.c", "sys/kern/new.c"])
+        self.assertEqual(build.patched_files(p, 2),
+                         ["kern/a.c", "kern/new.c"])
+        self.assertEqual(build.patched_files(p, 0),
+                         ["b/sys/kern/a.c", "b/sys/kern/new.c"])
+
+    def test_make_n_lines(self):
+        out = "\n".join([
+            "cc -c -O2 'unbalanced.c",                  # not a shell line
+            "echo building ; cc -c -O2 one.c && cc -c two.c || true",
+            "cc -O2 -o prog link.c",                    # no -c: a link
+            "cc -c a.c b.c",                            # two sources
+            "ld -r -o x.o y.o",
+            "ccache",                                   # nothing after it
+            "x86_64-unknown-freebsd15.0-clang -c /abs/four.S -o four.o",
+            "clang-18 -c five.c -o",                    # -o, no name: default
+            "",
+        ])
+        cmds = build.parse_make_n(out, "/obj")
+        self.assertEqual(sorted(cmds), ["five.o", "four.o", "one.o",
+                                        "two.o"])
+        self.assertEqual(cmds["one.o"].src, "/obj/one.c")
+        self.assertEqual(cmds["four.o"].src, "/abs/four.S")
+        self.assertEqual(build.split_commands("a ; ; b && c"),
+                         [["a"], ["b"], ["c"]])
+        self.assertEqual(build.split_commands("a 'b"), [])
+        self.assertEqual(build.make_argv(types.SimpleNamespace(
+            make="bmake -m /usr/src/share/mk")),
+            ["bmake", "-m", "/usr/src/share/mk"])
+        self.assertEqual(build.make_argv(types.SimpleNamespace()), ["make"])
+
+    def test_report(self):
+        d = diff.TUDiff("x.c", "o.o", "p.o")
+        d.changed = ["f", "g"]
+        d.line_only = ["g", "h"]
+        d.new_funcs = ["n"]
+        d.new_objects = ["data"]
+        d.warnings = ["careful"]
+        d.errors = ["broken"]
+        quiet = diff.TUDiff("quiet.c", "o.o", "p.o")
+        ex = extract.Extraction(0, "x.c", "/w/kpb_tu0.o")
+        ex.relaxed = 2
+        ex.relocs = fake_extraction(relocs=(("st", 1),)).relocs
+        ex.warnings = ["a copy"]
+        ex.errors = ["no room"]
+        fh = io.StringIO()
+        build.print_report([d, quiet], [ex], fh=fh)
+        self.assertEqual(fh.getvalue().splitlines(), [
+            "  x.c:",
+            "    changed  f",
+            "    changed  g",
+            "    line     g (only __LINE__ values differ; left out)",
+            "    line     h (only __LINE__ values differ; left out)",
+            "    new      n",
+            "    new data data",
+            "    warning: careful",
+            "    ERROR: broken",
+            "    note: 2 GOT reference(s) rewritten as direct ones",
+            "    static ref st (x.c, sympos 1)",
+            "    warning: a copy",
+            "    ERROR: no room"])
+        d.kept_line_only = True
+        fh = io.StringIO()
+        build.print_report([d], [], fh=fh)
+        self.assertIn("    changed  f\n    line     g (only __LINE__ values "
+                      "differ; patched anyway, --keep-line-only)\n",
+                      fh.getvalue())
+        self.assertNotIn("changed  g", fh.getvalue())
+        self.assertEqual(d.as_dict()["line_only"], ["g", "h"])
+
+
+GHOST_ORIG = """
+int printf(const char *, ...);
+extern int ghost_extern(int);
+static int ghost_state;
+static const int ghost_table[] = { 3, 5, 7, 11 };
+static int __attribute__((noinline)) ghost_helper(int v)
+{ printf("ghost %d\\n", v); return v * 7; }
+int __attribute__((noinline)) ghost_public(int v) { return v * 9; }
+int __attribute__((noinline)) demo_unchanged(int v) { return v * 11; }
+int __attribute__((noinline)) demo_handler(int v) { return v + 1; }
+int __attribute__((noinline)) ghost_entry(int v)
+{ return ghost_helper(v) + ghost_table[v & 3] + ghost_state++ + 2; }
+int __attribute__((noinline)) kpatch_fake(int v) { return v + 3; }
+"""
+# demo_handler() and demo_unchanged() are in the kernel; the statics that
+# demo_handler() now uses are not (the kernel was built from another
+# file), nor are the other functions.  fresh_counter is new.
+GHOST_PATCHED = GHOST_ORIG.replace(
+    "{ return v + 1; }",
+    "{ return ghost_helper(v) + ghost_table[v & 3] + ghost_extern(v) + "
+    "ghost_state++ + ghost_public(v) + demo_unchanged(v) + "
+    "fresh_counter++; }").replace(
+    "+ 2;", "+ 20;").replace("v + 3", "v + 30").replace(
+    "static int ghost_state;", "static int ghost_state, fresh_counter;")
+
+
+@unittest.skipUnless(tp.have(tp.CC) and tp.have(tp.LD),
+                     "needs clang and ld.lld")
+class BuildTest(unittest.TestCase):
+    """Needs the compiler: the fake tree of the pipeline test."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="kpb-unit.")
+        cls.tree = os.path.join(cls.tmp, "tree")
+        cls.src, cls.objdir, cls.patch, cls.before = tp.fake_tree(cls.tree)
+        cls.srcdir = os.path.join(cls.tree, "src")
+        cls.kernel = os.path.join(cls.objdir, "kernel.full")
+        cls.kimg = KernelImage(cls.kernel)
+        cls.env = mock.patch.dict(os.environ, {
+            "KPB_TEST_CFLAGS": " ".join(
+                tp.KFLAGS + ["-I", os.path.join(HERE, "stubs")])})
+        cls.env.start()
+        cls.count = 0
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.env.stop()
+        if not os.environ.get("KPB_KEEP"):
+            shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def work(self):
+        type(self).count += 1
+        return os.path.join(self.tmp, "w%d" % self.count)
+
+    def args(self, **kw):
+        w = self.work()
+        a = dict(srcdir=self.srcdir, objdir=self.objdir,
+                 workdir=os.path.join(w, "work"), patches=[self.patch],
+                 strip=1, jobs=2, name="fix_demo", make_target=None,
+                 make=FAKEMAKE, skip_compiler_check=False,
+                 check_running=False, no_module=False, hooks=None,
+                 buildpatch=None, output_dir=os.path.join(w, "out"),
+                 keep_line_only=False, pre_patch=None, post_patch=None,
+                 pre_unpatch=None, post_unpatch=None)
+        a.update(kw)
+        return argparse.Namespace(**a)
+
+    def tree_state(self):
+        kern = os.path.join(self.srcdir, "sys", "kern")
+        state = {}
+        for d in (kern, self.objdir):
+            for name in sorted(os.listdir(d)):
+                p = os.path.join(d, name)
+                with open(p, "rb") as fh:
+                    state[p] = (os.stat(p).st_mtime_ns, fh.read())
+        return state
+
+    def build(self, **kw):
+        # However the build ends, the tree is as it was: sources, objects
+        # and their timestamps, so make(1) has nothing to redo there.
+        before = self.tree_state()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            try:
+                return build.build(self.args(**kw)), err.getvalue()
+            finally:
+                self.assertEqual(self.tree_state(), before)
+                self.assertEqual(
+                    tp.sh(["make", "-n", "kernel.full"], cwd=self.objdir)
+                    .count("\n"), 1)              # 'kernel.full' is up to date
+
+    def write_patch(self, name, rel, old, new):
+        import difflib
+        p = os.path.join(self.tmp, name)
+        with open(p, "w") as fh:
+            fh.writelines(difflib.unified_diff(
+                old.splitlines(True), new.splitlines(True),
+                "a/" + rel, "b/" + rel))
+        return p
+
+    # -- the whole command ---------------------------------------------------
+
+    def test_build_module(self):
+        ko, log = self.build()
+        self.assertTrue(ko.endswith("/out/fix_demo.ko"))
+        self.assertIn("building module (kernel format, no buildpatch(8))",
+                      log)
+        self.assertIn("enable: sysctl kern.patch.fix_demo.enable=1", log)
+        pm = module.PatchModule(ko)
+        self.assertEqual(pm.build_id, self.kimg.build_id)
+        self.assertEqual([s["name"] for s in pm.sets], ["fix_demo"])
+        self.assertEqual(sorted(pm.marked.values()),
+                         list(range(len(pm.relocs))))
+        rc, out, _err = main("inspect", "--kernel", self.kernel, ko)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("problem:", out)
+
+    def test_build_with_hooks(self):
+        hooks = os.path.join(self.tmp, "hooks.c")
+        with open(hooks, "w") as fh:
+            fh.write("int my_pre(void) { return 0; }\n"
+                     "void my_post(int e) { (void)e; }\n")
+        ko, _log = self.build(hooks=hooks, pre_patch="my_pre",
+                              post_unpatch="my_post", name="hooked")
+        pm = module.PatchModule(ko)
+        self.assertEqual(pm.sets[0]["hooks"], {"pre_patch": "my_pre",
+                                               "post_unpatch": "my_post"})
+        rc, out, _err = main("inspect", ko)
+        self.assertEqual(rc, 0)
+        self.assertIn("set hooked: post_unpatch=my_post pre_patch=my_pre",
+                      out)
+
+    def test_command_line_build_defaults(self):
+        w = self.work()
+        with mock.patch.dict(os.environ, {"KERNBUILDDIR": self.objdir}), \
+                mock.patch.object(tempfile, "tempdir", self.tmp):
+            rc, _out, err = main("build", "-s", self.srcdir, "-O", w,
+                                 "--make", FAKEMAKE, self.patch)
+        self.assertEqual(rc, 0, err)
+        # Name from the patch file, work directory made on the spot.
+        self.assertTrue(os.path.exists(os.path.join(w, "fix_demo.ko")))
+        self.assertRegex(err, r"kernel image %s" % self.kernel)
+        rc, _out, err = main("build", "-s", self.srcdir, "-d", self.objdir,
+                             "-n", "bad-name", self.patch)
+        self.assertEqual(rc, 1)
+        self.assertIn("invalid --name 'bad-name'", err)
+
+    def test_module_stage_failures(self):
+        with mock.patch.dict(os.environ, {"KPB_FAKEMAKE": "no-ko"}):
+            with self.assertRaisesRegex(build.BuildError,
+                                        "did not produce .*fix_demo.ko"):
+                self.build()
+        with mock.patch.dict(os.environ, {"KPB_FAKEMAKE": "no-finalize"}):
+            with self.assertRaisesRegex(build.BuildError,
+                                        "module check of .* failed: marked "
+                                        "symbols {}, expected"):
+                self.build()
+        # buildpatch(8) format: the stand-in for make has none.
+        bp = os.path.join(self.tmp, "buildpatch")
+        with self.assertRaisesRegex(build.BuildError,
+                                    r"command failed \(1\)(.|\n)*no "
+                                    r"buildpatch\(8\) here"):
+            self.build(buildpatch=bp)
+        _dir, log = self.build(buildpatch=bp, no_module=True)
+        with open(os.path.join(_dir, "Makefile")) as fh:
+            self.assertIn("BUILDPATCH=\t%s\n" % bp, fh.read())
+        self.assertIn("--no-module", log)
+
+    def test_check_module(self):
+        ko, _log = self.build()
+        w = os.path.dirname(os.path.dirname(ko))
+        with open(os.path.join(w, "work", "report.json")) as fh:
+            rep = json.load(fh)
+        ex = fake_extraction(
+            funcs=[(f["name"], f["sympos"])
+                   for f in rep["patched_functions"]],
+            relocs=[(r["name"], r["sympos"])
+                    for r in rep["static_references"]])
+        for r, rr in zip(ex.relocs, rep["static_references"]):
+            r.local_name = rr["symbol"]
+        build.check_module(ko, "fix_demo", [ex], self.kimg)
+        with self.assertRaisesRegex(build.BuildError, "unexpected sets"):
+            build.check_module(ko, "other", [ex], self.kimg)
+        ex.funcs.reverse()
+        ex.relocs.pop()
+        with self.assertRaisesRegex(
+                build.BuildError, "function records .*; relocation records "
+                "differ; marked symbols"):
+            build.check_module(ko, "fix_demo", [ex], self.kimg)
+        other = types.SimpleNamespace(build_id=b"x" * 20)
+        ex2 = fake_extraction(funcs=[(f["name"], f["sympos"])
+                                     for f in rep["patched_functions"]])
+        with self.assertRaisesRegex(build.BuildError,
+                                    "build-id differs from the kernel's"):
+            build.check_module(ko, "fix_demo", [ex2], other)
+        with self.assertRaisesRegex(build.BuildError, "module check: "):
+            build.check_module(self.kernel, "fix_demo", [ex], self.kimg)
+
+    # -- what stops a build ---------------------------------------------------
+
+    def test_nothing_to_patch(self):
+        comment = self.write_patch(
+            "comment.patch", "sys/kern/kern_demo.c", self.before,
+            self.before.replace("the \"kernel\" version",
+                                "a comment changed"))
+        with self.assertRaisesRegex(build.BuildError,
+                                    "no function changes found"):
+            self.build(patches=[comment])
+
+    def test_refused_changes(self):
+        bad = os.path.join(self.srcdir, "sys", "kern", "kern_bad.c")
+        with open(bad) as fh:
+            old = fh.read()
+        with open(os.path.join(tp.FIX, "bad_patched", "kern_bad.c")) as fh:
+            new = fh.read()
+        p = self.write_patch("bad.patch", "sys/kern/kern_bad.c", old, new)
+        try:
+            self.build(patches=[p])
+        except build.BuildError as e:
+            self.assertRegex(str(e), r"\d+ problem\(s\) found")
+        else:
+            self.fail("data changes accepted")
+        with open(bad) as fh:
+            self.assertEqual(fh.read(), old)
+
+    def test_file_outside_the_kernel(self):
+        extra = os.path.join(self.srcdir, "sys", "kern", "kern_unused.c")
+        with open(extra, "w") as fh:
+            fh.write("int unused(void) { return 1; }\n")
+        self.addCleanup(os.unlink, extra)
+        p = self.write_patch("unused.patch", "sys/kern/kern_unused.c",
+                             "int unused(void) { return 1; }\n",
+                             "int unused(void) { return 2; }\n")
+        with self.assertRaisesRegex(build.BuildError,
+                                    "make -n reports nothing to rebuild"):
+            self.build(patches=[p])
+        with open(extra) as fh:
+            self.assertIn("return 1", fh.read())
+
+    def test_assembly_is_refused(self):
+        asm = build.CompileCmd("/s/sys/amd64/amd64/locore.S", "locore.o",
+                               ["cc", "-c", "locore.S"])
+        with mock.patch.object(build, "discover",
+                               return_value={"locore.o": asm}):
+            with self.assertRaisesRegex(build.BuildError,
+                                        "assembly sources changed, not "
+                                        "supported: .*locore.S"):
+                self.build()
+
+    def test_patch_that_does_not_apply(self):
+        p = self.write_patch("stale.patch", "sys/kern/kern_demo.c",
+                             "int nothing_like_it;\n", "int at_all;\n")
+        with self.assertRaisesRegex(build.BuildError, "command failed"):
+            self.build(patches=[p])
+
+    def test_running_kernel_check(self):
+        with mock.patch.object(build, "running_build_id",
+                               return_value=None):
+            with self.assertRaisesRegex(build.BuildError,
+                                        "running kernel build-id None "
+                                        "differs"):
+                self.build(check_running=True)
+        with mock.patch.object(build, "running_build_id",
+                               return_value=self.kimg.build_id_hex):
+            self.build(check_running=True, no_module=True)
+        rid = build.running_build_id()      # no such sysctl on Linux
+        self.assertTrue(rid is None or int(rid, 16) >= 0)
+        with mock.patch.object(build.subprocess, "run",
+                               return_value=types.SimpleNamespace(
+                                   stdout="ABCDEF0123\n")):
+            self.assertEqual(build.running_build_id(), "abcdef0123")
+        with mock.patch.object(build.subprocess, "run",
+                               return_value=types.SimpleNamespace(
+                                   stdout="\n")):
+            self.assertIsNone(build.running_build_id())
+        with mock.patch.object(build.subprocess, "run",
+                               side_effect=OSError("no sysctl")):
+            self.assertIsNone(build.running_build_id())
+
+    def test_no_kernel_in_build_directory(self):
+        empty = os.path.join(self.tmp, "empty")
+        os.makedirs(empty, exist_ok=True)
+        with self.assertRaisesRegex(build.BuildError,
+                                    "no kernel.full or kernel in"):
+            self.build(objdir=empty)
+
+    # -- pieces ----------------------------------------------------------------
+
+    def test_run(self):
+        with self.assertRaisesRegex(build.BuildError, "no-such-tool-kpb: "):
+            build.run(["no-such-tool-kpb"])
+        with self.assertRaisesRegex(build.BuildError,
+                                    r"command failed \(3\): sh -c "
+                                    r"'echo oops >&2; exit 3'\noops"):
+            build.run(["sh", "-c", "echo oops >&2; exit 3"], capture=True)
+        with self.assertRaisesRegex(build.BuildError,
+                                    r"command failed \(1\): false\n$"):
+            build.run(["false"])
+        self.assertEqual(build.run(["echo", "hi"], capture=True), "hi\n")
+        self.assertIsNone(build.run(["true"]))
+
+    def test_compiler_check(self):
+        gcc = os.path.join(self.tmp, "fake-gcc")
+        with open(gcc, "w") as fh:
+            fh.write("#!/bin/sh\necho 'gcc (GCC) 13.2.0'\n")
+        os.chmod(gcc, 0o755)
+        odd = os.path.join(self.tmp, "fake-odd")
+        with open(odd, "w") as fh:
+            fh.write("#!/bin/sh\necho 'some compiler'\n")
+        os.chmod(odd, 0o755)
+        self.assertEqual(build.compiler_version([gcc], None),
+                         (("gcc", "13.2.0"), "gcc (GCC) 13.2.0"))
+        self.assertEqual(build.compiler_version([odd], None),
+                         (None, "some compiler"))
+        cmd = build.CompileCmd("x.c", "x.o", [
+            "/usr/bin/ccache", gcc, "-target", "x86_64-unknown-freebsd15.0",
+            "--sysroot=/x", "-B/y", "-c", "-O2", "x.c"])
+        self.assertEqual(build.compiler_argv(cmd),
+                         [gcc, "-target", "--sysroot=/x", "-B/y"])
+        with self.assertRaisesRegex(
+                build.BuildError, "compiler mismatch: kernel built with "
+                r"clang \d+\.\d+\.\d+, current compiler is "
+                r"'gcc \(GCC\) 13.2.0'"):
+            build.check_compiler(self.kimg,
+                                 build.CompileCmd("x.c", "x.o", [gcc]), None)
+        bare = KernelImage(image(os.path.join(self.tmp, "bare"),
+                                 [("f", 16, 8, FUNC, GLOBAL)]))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            build.check_compiler(bare, build.CompileCmd("x.c", "x.o", [gcc]),
+                                 None)
+        self.assertIn("compiler not verified", err.getvalue())
+
+    def test_find_buildpatch(self):
+        w = self.work()
+        os.makedirs(w)
+        a = self.args(buildpatch="rel/buildpatch")
+        self.assertEqual(build.find_buildpatch(a, w, {}),
+                         os.path.abspath("rel/buildpatch"))
+        a = self.args(buildpatch="auto")
+        with mock.patch.object(shutil, "which", return_value="/x/buildpatch"):
+            self.assertEqual(build.find_buildpatch(a, w, {}),
+                             "/x/buildpatch")
+        with mock.patch.object(shutil, "which", return_value=None):
+            with self.assertRaisesRegex(build.BuildError,
+                                        "buildpatch not found and .* does "
+                                        "not exist"):
+                build.find_buildpatch(a, w, {})
+            # The tool's directory is there: it is built with make.
+            tooldir = os.path.join(self.srcdir, "tools", "tools",
+                                   "buildpatch")
+            os.makedirs(tooldir)
+            self.addCleanup(shutil.rmtree,
+                            os.path.join(self.srcdir, "tools"))
+            with open(os.path.join(tooldir, "Makefile"), "w") as fh:
+                fh.write("all:\n\ttouch $(MAKEOBJDIR)/buildpatch\n")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                got = build.find_buildpatch(self.args(buildpatch="auto",
+                                                      make="make"), w,
+                                            dict(os.environ))
+            self.assertEqual(got, os.path.join(w, "buildpatch-obj",
+                                               "buildpatch"))
+            with open(os.path.join(tooldir, "Makefile"), "w") as fh:
+                fh.write("all:\n\ttrue\n")
+            os.unlink(got)
+            with contextlib.redirect_stderr(err):
+                with self.assertRaisesRegex(build.BuildError,
+                                            "did not produce"):
+                    build.find_buildpatch(self.args(buildpatch="auto",
+                                                    make="make"), w,
+                                          dict(os.environ))
+
+    # -- symbols the kernel does not have -------------------------------------
+
+    def compile_pair(self, name, orig, patched):
+        out = []
+        for tag, text in (("orig", orig), ("patched", patched)):
+            d = os.path.join(self.tmp, name + "-" + tag)
+            os.makedirs(d, exist_ok=True)
+            src = os.path.join(d, name + ".c")
+            with open(src, "w") as fh:
+                fh.write(text)
+            obj = src[:-2] + ".o"
+            tp.sh([tp.CC, "-c"] + tp.KFLAGS + tp.SPLIT + [src, "-o", obj])
+            out.append(obj)
+        return out
+
+    def test_symbols_the_kernel_lacks(self):
+        o, p = self.compile_pair("ghost", GHOST_ORIG, GHOST_PATCHED)
+        oi, pi = diff.ObjInfo(o), diff.ObjInfo(p)
+        d = diff.diff_objects(oi, pi)
+        self.assertEqual(d.changed, ["demo_handler", "ghost_entry",
+                                     "kpatch_fake"])
+        self.assertTrue(any("kpatch_* functions cannot be patched" in e
+                            for e in d.errors), d.errors)
+        d.errors = []
+        out = os.path.join(self.tmp, "ghost.o")
+        ex = extract.extract(d, pi, self.kimg, 0, out)
+        errors, warnings = "\n".join(ex.errors), "\n".join(ex.warnings)
+        self.assertIn("changed function 'ghost_entry' not found in the "
+                      "kernel", errors)
+        self.assertIn("writable static 'ghost_state' is not in the kernel "
+                      "symbol table", errors)
+        self.assertIn("duplicating it would split its state", errors)
+        self.assertIn("static 'ghost_helper' is not in the kernel symbol "
+                      "table", warnings)
+        self.assertIn("a copy is linked into the patch", warnings)
+        self.assertIn("external 'ghost_extern' is not in the kernel symbol "
+                      "table", warnings)
+        self.assertIn("ghost_helper", ex.copied)
+        self.assertIn("ghost_table", ex.copied)
+        self.assertEqual([f.name for f in ex.funcs], ["demo_handler"])
+        # A global of the object that the kernel has is the kernel's;
+        # one it lacks cannot be reached.
+        self.assertIn("reference to global 'ghost_public' cannot be "
+                      "satisfied", errors)
+        self.assertNotIn("demo_unchanged", errors + warnings)
+        self.assertEqual(d.new_objects, ["fresh_counter"])
+        new = elf.ElfFile(out)
+        self.addCleanup(new.close)
+        syms = {s.name: s for s in new.symbols if s.name}
+        self.assertEqual(new.sec(syms["fresh_counter"].shndx).type,
+                         elf.SHT_NOBITS)
+        self.assertEqual(syms["demo_unchanged"].shndx, elf.SHN_UNDEF)
+        self.assertEqual(syms["ghost_public"].shndx, elf.SHN_UNDEF)
+        self.assertEqual(syms["ghost_helper"].bind, elf.STB_LOCAL)
+
+    def crafted_pair(self, name, add):
+        """Two hand-made objects with demo_handler(): the patched one
+        calls something; add(writer, text section) says what."""
+        out = []
+        for tag in ("orig", "patched"):
+            w = elf.ElfWriter()
+            code = bytes.fromhex("554889e5" + ("b801000000" if tag == "orig"
+                                               else "e800000000") + "5dc3")
+            text = w.add_section(".text.demo_handler", elf.SHT_PROGBITS,
+                                 elf.SHF_ALLOC | elf.SHF_EXECINSTR, code, 16)
+            w.add_symbol("demo_handler", 0, len(code), GLOBAL, FUNC,
+                         section=text)
+            if tag == "patched":
+                add(w, text)
+            path = os.path.join(self.tmp, "%s-%s.o" % (name, tag))
+            w.write(path)
+            out.append(diff.ObjInfo(path))
+        return out
+
+    def test_what_a_patch_object_cannot_hold(self):
+        def absolute(w, text):
+            sym = w.add_symbol("abs_thing", 0x1000, 0, GLOBAL, OBJECT,
+                               shndx=elf.SHN_ABS)
+            w.add_rela(text, 5, sym, elf.R_X86_64_PLT32, -4)
+
+        def note(w, text):
+            sec = w.add_section(".note.blob", elf.SHT_NOTE, elf.SHF_ALLOC,
+                                bytes(16), 4)
+            sym = w.add_symbol("blob", 0, 16, LOCAL, OBJECT, section=sec)
+            w.add_rela(text, 5, sym, elf.R_X86_64_PC32, -4)
+
+        def got(w, text):
+            sym = w.add_symbol("printf", bind=GLOBAL)
+            w.add_rela(text, 5, sym, elf.R_X86_64_GOTPCRELX, -4)
+
+        for name, add, why in (
+                ("abs", absolute,
+                 "symbol abs_thing has special section index 0xfff1"),
+                ("note", note, r"cannot include section \.note\.blob "
+                 r"\(type 7\)"),
+                ("got", got, r"\.text\.demo_handler: GOT relocation at "
+                 "0x5 is not RIP-relative")):
+            o, p = self.crafted_pair(name, add)
+            d = diff.diff_objects(o, p)
+            self.assertEqual((d.changed, d.errors), (["demo_handler"], []))
+            out = os.path.join(self.tmp, name + "-out.o")
+            ex = extract.extract(d, p, self.kimg, 0, out)
+            self.assertEqual(len(ex.errors), 1, ex.errors)
+            self.assertRegex(ex.errors[0],
+                             "^cannot build the patch object: " + why)
+            self.assertFalse(os.path.exists(out))
+
+    def test_got_rewrites_refused(self):
+        relax = extract.relax_gotpcrel
+        x, rex = elf.R_X86_64_GOTPCRELX, elf.R_X86_64_REX_GOTPCRELX
+        for data, off, rtype, why in (
+                ("488b0500000000", 3, elf.R_X86_64_PC32,
+                 "relocation type 2 cannot be rewritten"),
+                ("0500000000", 1, x, "outside the code"),
+                ("488b05000000", 3, rex, "outside the code"),
+                ("488b0000000000", 3, rex, "is not RIP-relative"),
+                ("8b0500000000", 2, x, "is not a 64-bit mov"),
+                ("8b0500000000", 2, rex, "is not a 64-bit mov"),
+                ("908b0500000000", 3, rex, "is not a 64-bit mov"),
+                ("48030500000000", 3, rex, r"cannot be rewritten \(opcode "
+                 "0x03")):
+            with self.assertRaisesRegex(extract.ExtractError, why,
+                                        msg=data):
+                relax(bytearray.fromhex(data), off, rtype)
+        data = bytearray.fromhex("4c8b3d00000000")       # mov foo@GOT,%r15
+        self.assertEqual(relax(data, 3, rex), (elf.R_X86_64_PC32, 3))
+        self.assertEqual(data.hex(), "4c8d3d00000000")   # lea foo(%rip)
+
+    def test_command_line_on_objects(self):
+        o, p = self.compile_pair("ghost", GHOST_ORIG, GHOST_PATCHED)
+        rc, out, _err = main("diff", "--json", "ghost.c:%s:%s" % (o, p))
+        self.assertEqual(rc, 1)
+        self.assertEqual(json.loads(out)[0]["changed"],
+                         ["demo_handler", "ghost_entry", "kpatch_fake"])
+        rc, out, _err = main("diff", "%s:%s" % (o, o))
+        self.assertEqual(rc, 0)
+        rc, _out, err = main("diff", "a:b:c:d")
+        self.assertEqual(rc, 2)
+        self.assertIn("expected ORIG.o:PATCHED.o or SRCFILE:ORIG.o:"
+                      "PATCHED.o", err)
+
+
+@unittest.skipUnless(tp.have(tp.CC) and tp.have(tp.LD),
+                     "needs clang and ld.lld")
+class CommandLineTest(unittest.TestCase):
+    """The subcommands on the objects of the pipeline test."""
+
+    @classmethod
+    def setUpClass(cls):
+        tp.PipelineTest.setUpClass()
+        cls.tmp = tp.PipelineTest.tmp
+        cls.kernel = tp.PipelineTest.kernel
+        helper = tp.PipelineTest("test_native_module")
+        cls.ex, cls.raw = helper.build_native_module("unit")
+        cls.names = [r.local_name for r in module.reloc_order([cls.ex])]
+        cls.ko = os.path.join(cls.tmp, "unit", "final.ko")
+        shutil.copy(cls.raw, cls.ko)
+        cls.list = os.path.join(cls.tmp, "unit", "relocs.txt")
+        with open(cls.list, "w") as fh:
+            fh.write("".join(n + "\n" for n in cls.names))
+
+    @classmethod
+    def tearDownClass(cls):
+        tp.PipelineTest.tearDownClass()
+
+    def test_no_command(self):
+        rc, out, _err = main()
+        self.assertEqual(rc, 2)
+        self.assertIn("usage: kpatch-build", out)
+        rc, out, _err = main("--version")
+        self.assertEqual(rc, 0)
+        self.assertRegex(out, r"^kpatch-build \d+\.\d+\.\d+\n$")
+
+    def test_defaults(self):
+        self.assertEqual(cli.default_name(["/x/0001-fix-bug.patch"]),
+                         "p_0001_fix_bug")
+        self.assertEqual(cli.default_name(["hostname.diff", "b.patch"]),
+                         "hostname")
+        self.assertEqual(cli.default_name(["---.patch"]), "livepatch")
+        self.assertEqual(len(cli.default_name(["a" * 100 + ".patch"])), 64)
+        with mock.patch.dict(os.environ, {"KERNBUILDDIR": "/k/build"}):
+            self.assertEqual(cli.default_objdir("/usr/src", "GENERIC"),
+                             "/k/build")
+        env = {k: v for k, v in os.environ.items() if k != "KERNBUILDDIR"}
+        env["MAKEOBJDIRPREFIX"] = "/obj"
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(os, "uname", return_value=types.
+                                  SimpleNamespace(machine="x86_64")):
+            self.assertEqual(cli.default_objdir("/usr/src", "MINI"),
+                             "/obj/usr/src/amd64.amd64/sys/MINI")
+        del env["MAKEOBJDIRPREFIX"]
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(os, "uname", return_value=types.
+                                  SimpleNamespace(machine="arm64")):
+            self.assertEqual(cli.default_objdir("/usr/src", "GENERIC"),
+                             "/usr/obj/usr/src/arm64.arm64/sys/GENERIC")
+
+    def test_finalize_and_inspect(self):
+        # Not finalized yet: the reloc records have no users.
+        rc, out, _err = main("inspect", self.ko)
+        self.assertEqual(rc, 0)
+        self.assertIn("<- unused", out)
+        rc, out, _err = main("finalize", self.ko, self.list)
+        self.assertEqual(rc, 0)
+        self.assertRegex(out, r"final.ko: %d static reference\(s\) marked"
+                         % len(self.names))
+        rc, out, _err = main("inspect", "--kernel", self.kernel, self.ko)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("unused", out)
+        self.assertRegex(out, r"func  demo_helper #1 = 0xffffffff80\w+ "
+                         r"\(kern_demo.c, \d+ bytes\)")
+        rc, out, _err = main("inspect", "--json", "--kernel", self.kernel,
+                             self.ko)
+        self.assertEqual(rc, 0)
+        res = json.loads(out)
+        self.assertEqual(res["problems"], [])
+        self.assertEqual(len(res["resolved"]),
+                         len(self.names) + len(res["sets"][0]["funcs"]))
+        rc, _out, err = main("finalize", self.ko, self.list + ".missing")
+        self.assertEqual(rc, 1)
+        self.assertRegex(err, r"^kpatch-build: error: .*No such file")
+
+    def test_inspect_problems(self):
+        other = image(os.path.join(self.tmp, "unit", "other-kernel"),
+                      [("demo_handler", 16, 3, FUNC, GLOBAL)])
+        rc, out, _err = main("inspect", "--kernel", other, self.raw)
+        self.assertEqual(rc, 1)
+        self.assertRegex(out, r"problem: build-id \w{40}, kernel has None")
+        self.assertIn("problem: demo_handler: too small", out)
+        self.assertRegex(out, r"problem: func demo_helper: sympos 1 out of "
+                         r"range \(0 candidates\)")
+        self.assertRegex(out, r"problem: reloc \w+: sympos \d+ out of range")
+        rc, out, _err = main("inspect", "--json", "--kernel", other,
+                             self.raw)
+        self.assertEqual(rc, 1)
+        self.assertGreater(len(json.loads(out)["problems"]), 3)
+        # A position below zero is out of range as well.
+        pm = module.PatchModule(self.raw)
+        kind, sec, off = [s for s in pm.spans if s[0] == "func"][0]
+        with open(self.raw, "rb") as fh:
+            data = bytearray(fh.read())
+        struct.pack_into("<i", data, sec.offset + off +
+                         module.LAYOUT["func"][1]["sympos"], -1)
+        neg = os.path.join(self.tmp, "unit", "neg.ko")
+        with open(neg, "wb") as fh:
+            fh.write(data)
+        rc, out, _err = main("inspect", "--kernel", self.kernel, neg)
+        self.assertEqual(rc, 1)
+        self.assertRegex(out, r"sympos -1 out of range \(\d candidates\)")
+
+    def test_kernel_info_symbol(self):
+        rc, out, _err = main("kernel-info", self.kernel, "--symbol",
+                             "demo_helper")
+        self.assertEqual(rc, 0)
+        self.assertRegex(out, r"#0 local  object file=kern_aaa.c")
+        self.assertRegex(out, r"#1 local  func file=kern_demo.c")
+        self.assertNotIn("selected:", out)          # ambiguous without --file
+        rc, out, _err = main("kernel-info", self.kernel, "--symbol",
+                             "demo_helper", "--file", "kern_demo.c")
+        self.assertEqual(rc, 0)
+        self.assertRegex(out, r"selected:  sympos 1\n")
+        rc, out, _err = main("kernel-info", self.kernel, "--symbol",
+                             "bad_leaf")
+        self.assertRegex(out, r"selected:  sympos 0 \(does not start with "
+                         "'push %rbp'")
+        rc, out, _err = main("kernel-info", self.kernel, "--symbol",
+                             "bad_leaf", "--side", "livepatch")
+        self.assertRegex(out, r"selected:  sympos 0\n")
+        rc, _out, err = main("kernel-info", self.kernel, "--symbol",
+                             "demo_helper", "--file", "nowhere.c")
+        self.assertEqual(rc, 1)
+        self.assertIn("kpatch-build: error: symbol 'demo_helper' (file "
+                      "nowhere.c) not found; candidates:", err)
+        rc, _out, err = main("kernel-info", self.kernel, "--symbol", "nope")
+        self.assertEqual(rc, 1)
+        self.assertIn("symbol 'nope' not found", err)
+
+    def test_extract_command(self):
+        o = os.path.join(self.tmp, "orig", "kern_demo.o")
+        p = os.path.join(self.tmp, "patched", "kern_demo.o")
+        out_dir = os.path.join(self.tmp, "unit", "extract-out")
+        os.makedirs(out_dir, exist_ok=True)
+        hooks = os.path.join(self.tmp, "unit", "hooks.c")
+        with open(hooks, "w") as fh:
+            fh.write("int my_pre(void) { return 0; }\n")
+        rc, out, _err = main("extract", "--kernel", self.kernel, "-n",
+                             "demo", "-o", out_dir, "--hooks", hooks,
+                             "--pre-patch", "my_pre",
+                             "kern_demo.c:%s:%s" % (o, p))
+        self.assertEqual(rc, 0, out)
+        with open(os.path.join(out_dir, "Makefile")) as fh:
+            self.assertIn("SRCS=\tkpb_meta.c hooks.c\n", fh.read())
+        with open(os.path.join(out_dir, "kpb_meta.c")) as fh:
+            self.assertIn("int my_pre(void);", fh.read())
+        with open(os.path.join(out_dir, "report.json")) as fh:
+            self.assertEqual(len(json.load(fh)["patched_functions"]), 2)
+        # buildpatch.h records instead.
+        rc, out, _err = main("extract", "--kernel", self.kernel, "-n",
+                             "demo", "-o", out_dir, "--buildpatch", "auto",
+                             "%s:%s" % (o, p))
+        self.assertEqual(rc, 0, out)
+        with open(os.path.join(out_dir, "Makefile")) as fh:
+            self.assertIn("BUILDPATCH=\tbuildpatch\n", fh.read())
+        # Refused changes: exit status 1, the report is still written.
+        bo = os.path.join(self.tmp, "bad_orig", "kern_bad.o")
+        bp = os.path.join(self.tmp, "bad_patched", "kern_bad.o")
+        rc, out, _err = main("extract", "--kernel", self.kernel, "-n",
+                             "bad", "-o", out_dir, "%s:%s" % (bo, bp))
+        self.assertEqual(rc, 1)
+        self.assertIn("static data 'bad_limit' changed", out)
+
+
+if __name__ == "__main__":
+    unittest.main()

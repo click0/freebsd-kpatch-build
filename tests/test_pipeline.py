@@ -62,6 +62,49 @@ def have(tool):
     return shutil.which(tool) is not None
 
 
+def fake_tree(t, patched=("patched", "kern_demo.c")):
+    """A source tree and a kernel build directory in t, built with make,
+    and a patch that turns kern_demo.c into the file 'patched' of the
+    fixtures.  Returns (source file, build directory, patch, old text)."""
+    import difflib
+    kern = os.path.join(t, "src", "sys", "kern")
+    objdir = os.path.join(t, "obj", "sys", "GENERIC")
+    os.makedirs(kern)
+    os.makedirs(objdir)
+    units = [("kernel", "start.c"), ("kernel", "kern_aaa.c"),
+             ("orig", "kern_demo.c"), ("kernel", "kern_other.c"),
+             ("bad_orig", "kern_bad.c")]
+    for d, f in units:
+        shutil.copy(os.path.join(FIX, d, f), kern)
+    objs = " ".join(f[:-2] + ".o" for _d, f in units)
+    mk = ["S=\t%s" % os.path.join(t, "src", "sys"),
+          "CC=\t%s" % CC,
+          "CFLAGS=\t%s" % " ".join(KFLAGS),
+          "",
+          "kernel.full: %s" % objs,
+          "\t%s -o kernel.full --build-id=sha1 -e _start "
+          "-Ttext=0xffffffff80300000 -z norelro %s" % (LD, objs)]
+    for _d, f in units:
+        mk += ["", "%s.o: $(S)/kern/%s" % (f[:-2], f),
+               "\t$(CC) -c $(CFLAGS) -MD -MF.depend.%s.o -Werror "
+               "$(S)/kern/%s" % (f[:-2], f)]
+    with open(os.path.join(objdir, "Makefile"), "w") as fh:
+        fh.write("\n".join(mk) + "\n")
+    sh(["make", "kernel.full"], cwd=objdir)
+
+    src = os.path.join(kern, patched[1])
+    with open(src) as fh:
+        before = fh.read()
+    with open(os.path.join(FIX, *patched)) as fh:
+        after = fh.read()
+    patch = os.path.join(t, "fix-demo.patch")
+    with open(patch, "w") as fh:
+        fh.writelines(difflib.unified_diff(
+            before.splitlines(True), after.splitlines(True),
+            "a/sys/kern/" + patched[1], "b/sys/kern/" + patched[1]))
+    return src, objdir, patch, before
+
+
 @unittest.skipUnless(have(CC) and have(LD), "needs clang and ld.lld")
 class PipelineTest(unittest.TestCase):
 
@@ -623,43 +666,8 @@ class PipelineTest(unittest.TestCase):
     @unittest.skipUnless(have("make") and have("patch"), "needs make, patch")
     def test_build_pipeline_on_fake_tree(self):
         import argparse
-        import difflib
         t = os.path.join(self.tmp, "tree")
-        kern = os.path.join(t, "src", "sys", "kern")
-        objdir = os.path.join(t, "obj", "sys", "GENERIC")
-        os.makedirs(kern)
-        os.makedirs(objdir)
-        units = [("kernel", "start.c"), ("kernel", "kern_aaa.c"),
-                 ("orig", "kern_demo.c"), ("kernel", "kern_other.c"),
-                 ("bad_orig", "kern_bad.c")]
-        for d, f in units:
-            shutil.copy(os.path.join(FIX, d, f), kern)
-        objs = " ".join(f[:-2] + ".o" for _d, f in units)
-        mk = ["S=\t%s" % os.path.join(t, "src", "sys"),
-              "CC=\t%s" % CC,
-              "CFLAGS=\t%s" % " ".join(KFLAGS),
-              "",
-              "kernel.full: %s" % objs,
-              "\t%s -o kernel.full --build-id=sha1 -e _start "
-              "-Ttext=0xffffffff80300000 -z norelro %s" % (LD, objs)]
-        for _d, f in units:
-            mk += ["", "%s.o: $(S)/kern/%s" % (f[:-2], f),
-                   "\t$(CC) -c $(CFLAGS) -MD -MF.depend.%s.o -Werror "
-                   "$(S)/kern/%s" % (f[:-2], f)]
-        with open(os.path.join(objdir, "Makefile"), "w") as fh:
-            fh.write("\n".join(mk) + "\n")
-        sh(["make", "kernel.full"], cwd=objdir)
-
-        src = os.path.join(kern, "kern_demo.c")
-        with open(src) as fh:
-            before = fh.read()
-        with open(os.path.join(FIX, "patched", "kern_demo.c")) as fh:
-            after = fh.read()
-        patch = os.path.join(t, "fix-demo.patch")
-        with open(patch, "w") as fh:
-            fh.writelines(difflib.unified_diff(
-                before.splitlines(True), after.splitlines(True),
-                "a/sys/kern/kern_demo.c", "b/sys/kern/kern_demo.c"))
+        src, objdir, patch, before = fake_tree(t)
         os.utime(src, ns=(10 ** 18, 10 ** 18))   # recognisable timestamp
         obj_mtime = os.stat(os.path.join(objdir, "kern_demo.o")).st_mtime_ns
         dep = os.path.join(objdir, ".depend.kern_demo.o")

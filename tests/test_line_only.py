@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -172,6 +173,151 @@ class X86HelpersTest(unittest.TestCase):
         self.assertEqual(x86.branch(code, ins[7]), ("jmp", ins[7].start))
 
 
+def le32(v):
+    return v.to_bytes(4, "little")
+
+
+class LineOnlyRulesTest(unittest.TestCase):
+    """line_only_change() on hand-written code: what it must not take
+    for a line number.  Leaving a function out is only safe when every
+    difference is an immediate that goes to a call as an argument."""
+
+    PUSH = bytes.fromhex("55" "4889e5")              # push %rbp; mov
+    CALL = bytes.fromhex("e800000000")               # call rel32 (reloc)
+    TAIL = bytes.fromhex("5dc3")                     # pop %rbp; ret
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="kpb-line.")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.n = 0
+        self.ctx = types.SimpleNamespace(
+            function_untouched=lambda name: name == "f",
+            in_untouched_function=lambda line: 100 <= line < 200,
+            map=lambda line: line + 1)
+
+    def obj(self, code, callee="callee"):
+        """An object with the function f; every e8/e9 followed by four
+        zero bytes gets a relocation to callee."""
+        from kpb import elf
+        self.n += 1
+        w = elf.ElfWriter()
+        text = w.add_section(".text.f", elf.SHT_PROGBITS,
+                             elf.SHF_ALLOC | elf.SHF_EXECINSTR, code, 16)
+        w.add_symbol("f", 0, len(code), elf.STB_GLOBAL, elf.STT_FUNC,
+                     section=text)
+        sym = w.add_symbol(callee, bind=elf.STB_GLOBAL)
+        try:
+            insns = x86.decode(code)
+        except x86.DecodeError:
+            insns = []
+        for ins in insns:
+            if ins.length == 5 and code[ins.start] in (0xE8, 0xE9) and \
+                    code[ins.start + 1:ins.end] == bytes(4):
+                w.add_rela(text, ins.start + 1, sym, elf.R_X86_64_PLT32, -4)
+        path = os.path.join(self.tmp, "o%d.o" % self.n)
+        w.write(path)
+        return diff.ObjInfo(path)
+
+    def line_only(self, a, b, ctx="default", callee_b="callee"):
+        o, p = self.obj(a), self.obj(b, callee_b)
+        return diff.line_only_change(
+            o, o.funcs["f"], p, p.funcs["f"],
+            self.ctx if ctx == "default" else ctx)
+
+    def relined(self, code):
+        """code with 121 as the immediate of the load after PUSH."""
+        n = len(self.PUSH) + 1
+        return code[:n] + le32(121) + code[n + 4:]
+
+    def body(self, line, load=b"\xba"):                 # mov $line,%edx
+        return self.PUSH + load + le32(line) + self.CALL + self.TAIL
+
+    def test_a_line_number(self):
+        self.assertTrue(self.line_only(self.body(120), self.body(121)))
+        # into a stack slot
+        store = bytes.fromhex("c7442408")
+        self.assertTrue(self.line_only(self.body(120, store),
+                                       self.body(121, store)))
+
+    def test_not_without_the_patch_or_in_a_touched_function(self):
+        a, b = self.body(120), self.body(121)
+        self.assertFalse(self.line_only(a, b, ctx=None))
+        self.ctx.function_untouched = lambda name: False
+        self.assertFalse(self.line_only(a, b))
+
+    def test_not_when_something_else_differs(self):
+        a = self.body(120)
+        self.assertFalse(self.line_only(a, a))               # no difference
+        self.assertFalse(self.line_only(a, self.body(121) + b"\x90"))
+        self.assertFalse(self.line_only(a, self.body(121),
+                                        callee_b="another"))  # other callee
+        # another instruction changed as well
+        add1 = self.PUSH + bytes.fromhex("83c001") + self.body(120)[3:]
+        add2 = self.PUSH + bytes.fromhex("83c002") + self.body(121)[3:]
+        self.assertFalse(self.line_only(add1, add2))
+        # the same bytes read as other instructions
+        five = self.PUSH + bytes.fromhex("9090909090") + self.CALL + \
+            self.TAIL
+        self.assertFalse(self.line_only(self.body(0x90909090), five))
+        # the opcode of the load changed, not its value
+        self.assertFalse(self.line_only(self.body(120, b"\xba"),
+                                        self.body(120, b"\xbe")))
+        # code that cannot be decoded
+        cut = self.PUSH + b"\xba" + le32(120) + b"\xe8\x00"
+        self.assertFalse(self.line_only(cut, self.relined(cut)))
+
+    def test_not_when_the_value_is_not_the_mapped_line(self):
+        self.assertFalse(self.line_only(self.body(120), self.body(125)))
+        # a number outside every untouched function is not a line of one
+        self.assertFalse(self.line_only(self.body(20), self.body(21)))
+        self.assertFalse(self.line_only(self.body(300), self.body(301)))
+
+    def test_not_when_the_value_does_not_go_to_a_call(self):
+        # loaded and returned
+        def ret(line):
+            return self.PUSH + b"\xb8" + le32(line) + self.TAIL
+        self.assertFalse(self.line_only(ret(120), ret(121)))
+        # loaded into a scratch register that no call takes
+        def far(line, nops):
+            return self.PUSH + b"\xba" + le32(line) + b"\x90" * nops + \
+                self.CALL + self.TAIL
+        self.assertTrue(self.line_only(far(120, diff.LINE_ARG_WINDOW - 1),
+                                       far(121, diff.LINE_ARG_WINDOW - 1)))
+        self.assertFalse(self.line_only(far(120, diff.LINE_ARG_WINDOW),
+                                        far(121, diff.LINE_ARG_WINDOW)))
+
+    def test_hoisted_line_number(self):
+        # mov $line,%ebx ... mov %ebx,%edx; call: kept in a saved register
+        def hoisted(line, load=b"\xbb", move="89da"):
+            return self.PUSH + load + le32(line) + b"\x90" * 20 + \
+                bytes.fromhex(move) + self.CALL + self.TAIL
+        self.assertTrue(self.line_only(hoisted(120), hoisted(121)))
+        # copied to a register that is not an argument
+        self.assertFalse(self.line_only(hoisted(120, move="89d8"),
+                                        hoisted(121, move="89d8")))
+        # the same from a scratch register: its value does not survive
+        self.assertFalse(self.line_only(hoisted(120, b"\xb8", "89c2"),
+                                        hoisted(121, b"\xb8", "89c2")))
+
+    def test_call_reached_through_jumps(self):
+        def code_of(line, jump):
+            return self.PUSH + b"\xba" + le32(line) + jump + \
+                b"\x90" * 16 + self.CALL + self.TAIL
+        # jmp over the padding to the call; then the tail call form
+        self.assertTrue(self.line_only(code_of(120, b"\xeb\x10"),
+                                       code_of(121, b"\xeb\x10")))
+        tail = self.PUSH + b"\xba" + le32(120) + b"\xe9" + bytes(4)
+        self.assertTrue(self.line_only(tail, self.relined(tail)))
+        # a jump into the middle of an instruction, or out of the function
+        self.assertFalse(self.line_only(code_of(120, b"\xeb\x12"),
+                                        code_of(121, b"\xeb\x12")))
+        self.assertFalse(self.line_only(code_of(120, b"\xeb\x7f"),
+                                        code_of(121, b"\xeb\x7f")))
+        # a loop without a call
+        loop = self.PUSH + b"\xba" + le32(120) + b"\xeb\xfe"
+        self.assertFalse(self.line_only(loop, self.relined(loop)))
+
+
 @unittest.skipUnless(shutil.which(CC), "needs clang")
 class LineOnlyDiffTest(unittest.TestCase):
 
@@ -248,6 +394,36 @@ class LineOnlyDiffTest(unittest.TestCase):
         self.assertNotIn("changed  locked", text)
         self.assertIn("locked (only __LINE__ values differ; patched "
                       "anyway", text)
+
+    def test_analyze_keeps_them_when_asked(self):
+        from unittest import mock
+        ctx = patchmap.context_for(patchmap.parse_files([self.patch]),
+                                   "sys/kern/t.c", self.src)
+        pairs = [("t.c", self.objs["orig"], self.objs["patched"])]
+        line_ctx = {self.objs["patched"]: ctx}
+        kmod = os.path.join(self.tmp, "kmod")
+        seen = []
+
+        def fake_extract(d, _obj, _kimg, _tu, _out):
+            seen.append(list(d.changed))
+            return "extraction"
+        with mock.patch.object(build.extract, "extract", fake_extract):
+            diffs, exs = build.analyze(pairs, None, kmod, line_ctx)
+            self.assertEqual(exs, ["extraction"])
+            self.assertEqual(diffs[0].changed, ["constant", "edited"])
+            self.assertFalse(getattr(diffs[0], "kept_line_only", False))
+            diffs, _exs = build.analyze(pairs, None, kmod, line_ctx,
+                                        keep_line_only=True)
+            self.assertEqual(diffs[0].changed, ["constant", "edited",
+                                                "locked", "looped"])
+            self.assertTrue(diffs[0].kept_line_only)
+            # Without the patch nothing is known to be a line number.
+            diffs, _exs = build.analyze(pairs, None, kmod,
+                                        keep_line_only=True)
+            self.assertEqual(diffs[0].line_only, [])
+        self.assertEqual(seen, [["constant", "edited"],
+                                ["constant", "edited", "locked", "looped"],
+                                ["constant", "edited", "locked", "looped"]])
 
 
 if __name__ == "__main__":
