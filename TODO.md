@@ -34,8 +34,9 @@ on the kernel side and are tracked, not implemented, here.
       offer A1/B3 (`-fpatchable-function-entry=5`) as a design proposal.
 - [ ] Read compile commands from META_MODE `.meta` files when present
       (exact commands, no dependence on file timestamps).
-- [ ] Detect `__LINE__`-only differences (kernels with `WITNESS` or
-      `INVARIANTS`) and report them separately.
+- [x] Detect `__LINE__`-only differences (kernels with `WITNESS` or
+      `INVARIANTS`) and report them separately (`kpb/patchmap.py`; left
+      out of the patch unless `--keep-line-only`).
 
 ## Later
 

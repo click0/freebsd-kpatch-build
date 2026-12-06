@@ -179,8 +179,13 @@ kpatch-build inspect --kernel kernel.full fix.ko             # records, checked
 
 A change to an inline function shows up as changes to all its callers, and
 they are all patched, which is what you want. Kernels with `WITNESS` or
-`INVARIANTS` embed `__LINE__` in many functions; a patch that shifts lines
-then touches more functions than it seems.
+`INVARIANTS` pass `__LINE__` to lock and assertion functions, so a patch
+that adds or removes lines changes the code of every function below it.
+The tool recognizes these functions and leaves them out (`line` in the
+report): the patch touches none of their source lines, and their code
+differs only in line numbers that go to a call and match the line shift
+of the patch. `--keep-line-only` patches them anyway. On a debug kernel
+this took `tests/realkernel/nanosleep.patch` from 16 functions to 1.
 
 ## Testing
 

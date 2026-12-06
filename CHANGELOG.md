@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Functions whose code differs only in `__LINE__` values (lock and
+  assertion macros of `WITNESS`/`INVARIANTS` kernels, when a patch moves
+  lines) are reported as `line` and left out of the patch, as Linux
+  kpatch-build does; `--keep-line-only` keeps them. New `kpb/patchmap.py`
+  maps old to new lines and finds function extents in the original source;
+  the patch must touch none of the function's lines, and every differing
+  value must go to a call and match the map. `diff` and `extract` take
+  `--patch` (and `diff` `--srcdir`). On `LIVEPATCH-DEBUG`,
+  `hostname.patch` now changes 1 function instead of 5, `nanosleep.patch`
+  1 instead of 16.
 - `tests/realkernel/stress-upstream.vm`: switching under load on the
   upstream branch. It confirms finding B5 on a real kernel (the 65th
   enable fails with `EBUSY` until reboot); B2 was not hit in 64 switches.

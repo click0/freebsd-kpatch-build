@@ -35,6 +35,8 @@ kpb/elf.py            ELF64 reader/writer, stdlib only
 kpb/x86.py            x86-64 instruction length decoder (PC-relative bias)
 kpb/kernel.py         kernel.full: build-id, compiler, sympos (kernel rules)
 kpb/diff.py           per-function object comparison, normalized relocations
+kpb/patchmap.py       line maps of a patch + function extents (__LINE__-only
+                      differences of debug kernels)
 kpb/extract.py        builds the patch object, PATCH_RELOC for statics
 kpb/module.py         module records (kpatch_info), Makefile, finalize, reader
 kpb/meta.py           kpb_meta.c + Makefile for buildpatch.mk (--buildpatch)

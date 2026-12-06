@@ -47,6 +47,16 @@ fix.patch --kpatch-build--> fix.ko --kldload--> link_elf_obj.c hooks
 | module format | `kernel/sys/sys/livepatch.h`, `kpb/module.py` | records the kernel reads; same layout as the upstream branch |
 | kernel side | `kernel/` | overlay for a stock source tree, `options LIVEPATCH` |
 
+Functions whose code differs only because the patch moved lines
+(`__LINE__` in lock and assertion macros of `WITNESS`/`INVARIANTS`
+kernels) are left out, as Linux kpatch-build does for its line macros
+(`kpb/patchmap.py`, `diff.line_only_change()`): the patch touches no
+line of the function (extents from the original source), every differing
+instruction loads an imm32 that goes to a call (directly, or through a
+callee-saved register the compiler hoisted it into), and each old value
+is a line of an untouched function that the patch maps to the new value.
+Anything else counts as a change.
+
 `kpatch-build` writes modules for either kernel side: the upstream
 branch or `kernel/`. With `--buildpatch` it can still hand the last step
 to the branch's `buildpatch(8)`; both produce the same records (checked
