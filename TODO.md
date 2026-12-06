@@ -11,9 +11,10 @@ on the kernel side and are tracked, not implemented, here.
       docs/UPSTREAM.md). `tools/vmtest/run-cycle.sh` repeats it.
 - [ ] Same cycle with the `KPATCH` (GENERIC-NODEBUG) config and with
       `kpatch-backup` (the code of D59491, `jmp` instead of `int3`).
-- [ ] Upstream branch: stress run, `kern.hostname` read in a loop while
+- [x] Upstream branch: stress run, `kern.hostname` read in a loop while
       enabling and disabling (B2, B5), and 64+ enable/disable cycles (B5)
-      (`tests/realkernel/stress.vm` with `KPATCH-MINI`).
+      (`tests/realkernel/stress-upstream.vm` with `KPATCH-MINI`,
+      2026-12-06: B5 confirmed, B2 not hit; docs/UPSTREAM.md).
 - [x] Relocations into static data from instructions with an immediate
       operand (`movb $1, flag(%rip)`: addend -5, not -4): the tool decodes
       instruction ends (`kpb/x86.py`).

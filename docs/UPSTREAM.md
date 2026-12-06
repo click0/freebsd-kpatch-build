@@ -142,3 +142,21 @@ Test: the pristine `kern_kpatch.c` of `4754573`, `run-cycle.sh` with
 booted (`kpatch: Kernel live-patching available`, then B4's `Kernel
 thread "[kpatch]" (pid 0) exited prematurely`), and the cycle passed, in
 4 minutes 13 seconds.
+
+### 2026-12-06: upstream branch under load
+
+Same tree (`gsoc-livepatch@4754573` with the B10 workaround), config
+`KPATCH-MINI`, QEMU with 4 CPUs, new script
+`tests/realkernel/stress-upstream.vm`: two processes read `kern.hostname`
+in a loop while the set is switched 70 times; then the module is unloaded,
+loaded again and enabled once more. `stress.vm` itself does not fit this
+branch: its 200 switches and 30 cycles need more than 64 enables (B5).
+
+| Check | Result |
+|---|---|
+| B5 | confirmed: 64 enables succeeded, the 65th failed with `Device busy` (`EBUSY`), and so did the 66th to 70th; after `kldunload` and a new `kldload`, enabling still fails |
+| B2 | not hit in 64 enable/disable pairs under load (no panic) |
+| readers | 25667 `freebsd`, 5733 `kpatched-freebsd`, nothing else |
+| unload | `kldunload` after the last disable succeeded; `kldstat` shows only the kernel |
+
+The cycle took 7 minutes (the VM was slowed by a parallel build).

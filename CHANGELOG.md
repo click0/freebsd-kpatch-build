@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `tests/realkernel/stress-upstream.vm`: switching under load on the
+  upstream branch. It confirms finding B5 on a real kernel (the 65th
+  enable fails with `EBUSY` until reboot); B2 was not hit in 64 switches.
 - `tools/b10-workaround.sh`: the local fix for the boot panic B10 of the
   upstream branch, kept as a script instead of a manual step. `check` tells
   whether a `kern_kpatch.c` has the problem, `apply` moves the call to

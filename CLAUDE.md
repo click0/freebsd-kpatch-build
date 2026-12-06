@@ -45,7 +45,8 @@ kernel/               kernel side: sys/ overlay, link_elf_obj.c.diff, apply.sh
 tests/                unittest suite, fixtures, stubs, fetch_upstream.sh
 tests/realkernel/     KPATCH, KPATCH-MINI, LIVEPATCH-MINI, LIVEPATCH-DEBUG
                       configs; patches (hostname, nanosleep) + .vm scripts
-                      (stress.vm: switching and load cycles under load)
+                      (stress.vm: switching and load cycles under load;
+                      stress-upstream.vm: the same for the upstream branch)
 tools/vmtest/vm.py    drives a FreeBSD VM in QEMU over the serial console
 tools/vmtest/run-cycle.sh  kernel + live patch + VM test in one command
 tools/cloud-setup.sh  setup script for cloud sessions (Ubuntu 24.04)

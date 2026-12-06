@@ -111,7 +111,8 @@ class KernelSideTest(unittest.TestCase):
         for path in (HEADER, MI, MD, DIFF, APPLY,
                      os.path.join(rk, "LIVEPATCH-MINI"),
                      os.path.join(rk, "LIVEPATCH-DEBUG"),
-                     os.path.join(rk, "stress.vm")):
+                     os.path.join(rk, "stress.vm"),
+                     os.path.join(rk, "stress-upstream.vm")):
             text = read(path)[:1500]
             for field in ("Author: Vladyslav V. Prodan",
                           "Contact: github.com/click0", "Version: ",

@@ -324,6 +324,15 @@ config `KPATCH-MINI`, Ubuntu clang 18.1.3, QEMU 8.2 (TCG), FreeBSD
 | B3 | not hit: with `-enable-shrink-wrap=false` the target starts with `push %rbp` |
 | A1-A3, B1, B2, B5-B7 | not exercised by this test (no concurrency, FBT or FRED; one enable/disable cycle) |
 
+Stress run, 2026-12-06 (`tests/realkernel/stress-upstream.vm`, 4 CPUs,
+two processes reading `kern.hostname` in a loop):
+
+| Finding | Result |
+|---|---|
+| B5 | **confirmed**: 64 enables succeed; the 65th and every later one fail with `EBUSY`, also after `kldunload` and a new `kldload` of the module, until reboot |
+| B2 | not hit: 64 enable/disable pairs under load, no panic; the readers saw only the old and the new hostname (25667 and 5733 times) |
+| A2 | not hit: `kldunload` right after the last disable succeeded and the system kept running (a thread inside the module would be needed) |
+
 Toolchain note: clang 18 references `__stack_chk_guard` through the GOT
 (`R_X86_64_REX_GOTPCRELX`) for FreeBSD targets; newer LLVM in the FreeBSD
 tree does not. In the kernel, ld.lld rewrites these references while
