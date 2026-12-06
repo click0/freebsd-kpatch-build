@@ -106,7 +106,9 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
 - Version lives in `kpb/__init__.py`; bump it together with the headers,
   README "Author and license" sections and CHANGELOG.md.
 - License: BSD 3-Clause (LICENSE); `kernel/` is BSD 2-Clause
-  (kernel/LICENSE), as FreeBSD asks for new contributions.
+  (kernel/LICENSE), as FreeBSD asks for new contributions. The owner
+  decided (2026-12-06) to keep the rest of the repository BSD 3-Clause;
+  do not propose relicensing it.
 - Keep README.md and README.uk.md in sync.
 
 ## Upstream code: rules
