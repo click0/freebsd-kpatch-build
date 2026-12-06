@@ -19,9 +19,17 @@ incremental kernel build, live patch inside `make buildenv`, transfer
 disk, VM run with checks:
 
 ```sh
-WORK=$HOME/kpb-work tools/vmtest/run-cycle.sh            # KPATCH-MINI, hostname.patch
+WORK=$HOME/kpb-work tools/vmtest/run-cycle.sh            # KPATCH-MINI, hostname.vm
+tools/vmtest/run-cycle.sh --suite                        # every script, one boot
 tools/vmtest/run-cycle.sh -k KPATCH -p my.patch -n my_fix -s my.vm
 ```
+
+A script names the modules it loads (`@module NAME PATCH`) and starts
+with `@include boot.vm`, which boots the kernel under test; `vm.py` runs
+an included file once per run, so `tests/realkernel/suite.vm` (kernel/)
+and `suite-upstream.vm` (upstream branch) run several scripts in one boot,
+and `run-cycle.sh` builds every module they declare. `-p` builds one patch
+instead.
 
 It also bootstraps the toolchain on the first run (and `buildpatch(8)`
 with `--buildpatch`). After a kernel-side change only the changed files
@@ -34,11 +42,11 @@ checkout with the branch's kernel changes reversed, or a clone of FreeBSD
 main (each source path gets its own object directory and toolchain):
 
 ```sh
-SRC=$WORK/src-lp tools/vmtest/run-cycle.sh --overlay      # hostname.patch
-SRC=$WORK/src-lp tools/vmtest/run-cycle.sh --no-kernel -n nanosleep_edom \
-    -p tests/realkernel/nanosleep.patch -s tests/realkernel/nanosleep.vm
+SRC=$WORK/src-lp tools/vmtest/run-cycle.sh --overlay      # hostname.vm
+SRC=$WORK/src-lp tools/vmtest/run-cycle.sh --no-kernel \
+    -s tests/realkernel/nanosleep.vm
 SRC=$WORK/src-lp SMP=4 tools/vmtest/run-cycle.sh --overlay \
-    -k LIVEPATCH-DEBUG -s tests/realkernel/stress.vm     # WITNESS, load
+    -k LIVEPATCH-DEBUG --suite                           # all, WITNESS, load
 ```
 
 The VM image is not reset between runs; scripts that leave files behind

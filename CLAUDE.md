@@ -48,7 +48,8 @@ tests/                unittest suite, fixtures, stubs, fetch_upstream.sh
 tests/realkernel/     KPATCH, KPATCH-MINI, LIVEPATCH-MINI, LIVEPATCH-DEBUG
                       configs; patches (hostname, nanosleep) + .vm scripts
                       (stress.vm: switching and load cycles under load;
-                      stress-upstream.vm: the same for the upstream branch)
+                      stress-upstream.vm: the same for the upstream branch;
+                      boot.vm, included by all; suite*.vm: all in one boot)
 tools/vmtest/vm.py    drives a FreeBSD VM in QEMU over the serial console
 tools/vmtest/run-cycle.sh  kernel + live patch + VM test in one command
 tools/cloud-setup.sh  setup script for cloud sessions (Ubuntu 24.04)
@@ -154,8 +155,8 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   stop every CPU with `smp_rendezvous()` and scan every kernel stack for
   return addresses (call-preceded) and trap-frame PCs in the affected
   code; disable checks the module's functions. Test changes there with
-  `stress.vm` on `LIVEPATCH-DEBUG` (`SMP=4`) as well as the two short
-  scripts. Keep its sysctl names compatible with the upstream branch
+  `run-cycle.sh --overlay -k LIVEPATCH-DEBUG --suite` (`SMP=4`): hostname,
+  nanosleep and stress in one boot. Keep its sysctl names compatible with the upstream branch
   (`kern.patch.<set>.enable`, `kern.patch.trampolines`).
 - Patches must be compiled with the same compiler as the kernel (checked
   against `.comment`); run `build` inside `make buildenv` of the same tree.

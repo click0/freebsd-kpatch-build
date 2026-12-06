@@ -147,7 +147,8 @@ python3 -m unittest discover -s tests -v
 статичну змінну ядра за правильною адресою; `tests/realkernel/stress.vm`
 перемикає набір 200 разів під навантаженням і 30 разів завантажує та
 вивантажує модуль, найкраще на ядрі `LIVEPATCH-DEBUG` (`WITNESS`,
-`INVARIANTS`) з `SMP=4`.
+`INVARIANTS`) з `SMP=4`. `run-cycle.sh --suite` проганяє їх усі за одне
+завантаження віртуальної машини.
 
 ## Автор і ліцензія
 

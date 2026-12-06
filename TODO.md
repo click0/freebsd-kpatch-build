@@ -25,8 +25,9 @@ on the kernel side and are tracked, not implemented, here.
       `LIVEPATCH-DEBUG` (`WITNESS`, `INVARIANTS`), 4 CPUs (2026-12-06;
       found and fixed a disable blocked for good by a stale word on an
       idle thread's stack; docs/UPSTREAM.md).
-- [ ] VM: `nanosleep.vm` and `stress.vm` in every cycle; `GENERIC` +
-      `LIVEPATCH`.
+- [x] VM: `nanosleep.vm` and `stress.vm` in every cycle
+      (`run-cycle.sh --suite`, one boot).
+- [ ] VM: `GENERIC` + `LIVEPATCH`.
 - [ ] Measure how many kernel functions fail the `push %rbp` rule with and
       without `-enable-shrink-wrap=false` (`kpatch-build kernel-info` over
       all `STT_FUNC` symbols).

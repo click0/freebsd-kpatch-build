@@ -160,3 +160,18 @@ branch: its 200 switches and 30 cycles need more than 64 enables (B5).
 | unload | `kldunload` after the last disable succeeded; `kldstat` shows only the kernel |
 
 The cycle took 7 minutes (the VM was slowed by a parallel build).
+
+### 2026-12-06: one boot for all scripts; patches without __LINE__-only functions
+
+`run-cycle.sh --overlay -k LIVEPATCH-DEBUG --suite` with `SMP=4` on the
+stock tree: both modules the scripts declare were built in one buildenv
+call, now without the functions that differ only in `__LINE__`
+(`hostname_tag`: `sysctl_hostname` only, 4 functions left out;
+`nanosleep_edom`: `kern_clock_nanosleep` only, 15 left out), and
+`suite.vm` ran `hostname.vm`, `nanosleep.vm` and `stress.vm` after a
+single boot. Every check passed (23 `@expect`): `EBUSY` naming
+`kern_clock_nanosleep+0x252` while `sleep 300` runs, then `EDOM` and the
+static write; 200 of 200 switches under load (readers: 43786 old, 34210
+new values, nothing else), 30 load-to-unload cycles, no `WITNESS` report
+about `kern_livepatch.c`. 6 minutes 22 seconds in all, about a third of
+three separate runs.

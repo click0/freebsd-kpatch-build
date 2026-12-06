@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- VM scripts share one boot: `@include` (each file once per run) and
+  `@module NAME PATCH` in `tools/vmtest/vm.py`, `tests/realkernel/boot.vm`,
+  and `suite.vm` / `suite-upstream.vm`. `run-cycle.sh` builds every module
+  the script declares, and `--suite` runs all scripts that apply to the
+  tree.
 - Functions whose code differs only in `__LINE__` values (lock and
   assertion macros of `WITNESS`/`INVARIANTS` kernels, when a patch moves
   lines) are reported as `line` and left out of the patch, as Linux

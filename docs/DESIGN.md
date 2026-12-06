@@ -277,15 +277,15 @@ safe trap handling first (A1, B1, B2); see the roadmap.
 - `tools/vmtest/run-cycle.sh --overlay`: applies `kernel/` to a stock
   tree, builds `LIVEPATCH-MINI`, a patch, and runs a script in QEMU:
   - `tests/realkernel/hostname.vm`: enable, observe, disable, unload;
-  - `tests/realkernel/nanosleep.vm` (`-n nanosleep_edom -p
-    tests/realkernel/nanosleep.patch`): enabling fails with `EBUSY` while
+  - `tests/realkernel/nanosleep.vm`: enabling fails with `EBUSY` while
     a thread sleeps in the old function and succeeds once it is gone;
     the new code returns `EDOM` and writes a kernel static with an
     immediate store; unloading is refused while enabled;
   - `tests/realkernel/stress.vm` on `LIVEPATCH-DEBUG` (`WITNESS`,
     `INVARIANTS`) with `SMP=4`: 200 switches while two processes read the
     patched sysctl, then 30 load-enable-disable-unload cycles; no report
-    of the debug kernel may name `kern_livepatch.c`.
+    of the debug kernel may name `kern_livepatch.c`;
+  - `--suite` (`tests/realkernel/suite.vm`): all three in one boot.
 
 Results are logged in `UPSTREAM.md`.
 
