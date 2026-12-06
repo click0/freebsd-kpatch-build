@@ -26,8 +26,6 @@ on the kernel side and are tracked, not implemented, here.
       idle thread's stack; docs/UPSTREAM.md).
 - [ ] VM: `nanosleep.vm` and `stress.vm` in every cycle; `GENERIC` +
       `LIVEPATCH`.
-- [ ] Draft a note for the author about B10 (boot panic) for the owner to
-      send (drafted 2026-12-05; the owner sends it).
 - [ ] Measure how many kernel functions fail the `push %rbp` rule with and
       without `-enable-shrink-wrap=false` (`kpatch-build kernel-info` over
       all `STT_FUNC` symbols).
