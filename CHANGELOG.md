@@ -9,6 +9,8 @@
   repository). `run-cycle.sh` applies it to an upstream checkout, and
   `check-upstream.sh` reports when the branch tip no longer has B10
   (`finding:B10` in `docs/upstream.lock`).
+- `docs/drafts/`: texts for the owner to send upstream, each with a status
+  line; `B10-note.md` (not sent).
 - `kernel/`: the stack scan of a transition counts a word only if it is a
   return address (a call in the same code precedes it) or the program
   counter of an interrupted kernel context (a trap frame follows it), and

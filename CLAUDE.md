@@ -56,6 +56,7 @@ tools/check-upstream.sh  compares docs/upstream.lock with upstream
 docs/ANALYSIS.md      review of D59491 / gsoc-livepatch (findings A1-D2)
 docs/DESIGN.md        design of the tool + kernel/, limits, roadmap
 docs/UPSTREAM.md      tracked upstream state and log
+docs/drafts/          texts for the owner to send upstream (Status line)
 ```
 
 ## Commands
@@ -127,7 +128,10 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   and `docs/upstream.lock`, and add a log entry in `docs/UPSTREAM.md`.
 - Never post to Phabricator, mailing lists or the author's repository on the
   owner's behalf. Draft text for the owner instead, when asked; the owner
-  decides what is sent and when.
+  decides what is sent and when. Drafts live in `docs/drafts/`, each with
+  a Status line: keep their facts current (e.g. when check-upstream
+  reports a finding gone), never send them, and leave the status to the
+  owner.
 - A weekly scheduled task updates docs/ANALYSIS.md and docs/UPSTREAM.md and
   opens PRs (branch `upstream-sync-<date>`) for code changes. Check open PRs
   before starting similar work.

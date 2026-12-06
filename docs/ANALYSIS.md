@@ -226,7 +226,8 @@ walker is first needed.
 still has the problem (`check`) and applies the workaround of the tests
 to a local checkout (`apply`; `run-cycle.sh` does it before each build).
 `tools/check-upstream.sh` runs the check on the branch tip every week
-(`finding:B10` in `upstream.lock`).
+(`finding:B10` in `upstream.lock`). A note for the author is drafted in
+`drafts/B10-note.md` (not sent).
 
 **B9. Low: target type is not checked.** `kpatch_resolve()` accepts any
 symbol type for a function target (`kern_kpatch.c:197-287`). Only the

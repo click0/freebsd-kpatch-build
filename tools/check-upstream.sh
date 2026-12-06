@@ -107,8 +107,11 @@ while read -r key val; do
 - \`$key\`: Diff $val -> Diff $cur ($PHAB/$name)"
 			;;
 		finding)
+			note=
+			[ -f "$ROOT/docs/drafts/$name-note.md" ] &&
+			    note=", draft docs/drafts/$name-note.md"
 			out="$out
-- \`$key\`: $val -> $cur at the head of \`gsoc-livepatch\` (docs/ANALYSIS.md)"
+- \`$key\`: $val -> $cur at the head of \`gsoc-livepatch\` (docs/ANALYSIS.md$note)"
 			;;
 		esac
 	fi
