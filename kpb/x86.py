@@ -144,19 +144,24 @@ def insn_length(code, start, end=None):
     """Length of the instruction at code[start:]."""
     end = len(code) if end is None else end
     pos = start
-    opsize16 = addr32 = False
-    while pos < end and code[pos] in PREFIXES:
-        if code[pos] == 0x66:
-            opsize16 = True
-        elif code[pos] == 0x67:
-            addr32 = True
+    opsize16 = addr32 = rexw = False
+    # Legacy prefixes, then REX.  A REX byte counts only right before the
+    # opcode: one followed by another prefix is ignored by the CPU.
+    while pos < end:
+        b = code[pos]
+        if b in PREFIXES:
+            if b == 0x66:
+                opsize16 = True
+            elif b == 0x67:
+                addr32 = True
+            rexw = False
+        elif 0x40 <= b <= 0x4F:
+            rexw = bool(b & 8)
+        else:
+            break
         pos += 1
         if pos - start > 14:
             raise DecodeError("too many prefixes at %#x" % start)
-    rexw = False
-    if pos < end and 0x40 <= code[pos] <= 0x4F:
-        rexw = bool(code[pos] & 8)
-        pos += 1
     if pos >= end:
         raise DecodeError("truncated instruction at %#x" % start)
     op = code[pos]

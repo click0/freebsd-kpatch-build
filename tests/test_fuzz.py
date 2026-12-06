@@ -31,6 +31,7 @@ import difflib
 import io
 import os
 import random
+import re
 import shutil
 import signal
 import subprocess
@@ -519,6 +520,121 @@ class X86FuzzTest(FuzzCase):
                 self.assertTrue(ins.start <= off < ins.end)
             self.assertIsNone(x86.containing(insns, len(code)))
         self.campaign("x86", generate, run, (x86.DecodeError,), n=N * 10)
+
+
+    @unittest.skipUnless(shutil.which("llvm-objdump"), "needs llvm-objdump")
+    def test_lengths_agree_with_objdump(self):
+        """Where both decode an instruction, the lengths are equal.
+
+        Random prefixes, opcodes and operands, each at the start of a
+        32-byte slot padded with nops (a symbol makes llvm-objdump start
+        there).  Left out: encodings no compiler emits and on which the
+        two disagree by design or llvm-objdump departs from the SDM: a
+        REX byte that is not the last prefix, 0x66 with a rel32 branch
+        (16-bit on AMD, ignored on Intel), SSE4a extrq/insertq, APX.
+        """
+        slot, count = 32, max(200, N * 40)
+        rng = random.Random("%d/x86-objdump" % SEED)
+        legacy = (0x66, 0xF2, 0xF3, 0x67, 0x2E, 0x65, 0x66, 0xF3)
+        cands = []
+        data = bytearray()
+        for _ in range(count):
+            b = bytearray()
+            if rng.random() < 0.25:
+                b += bytes(rng.choice(legacy)
+                           for _ in range(rng.randrange(1, 3)))
+            if rng.random() < 0.4:
+                b.append(rng.randrange(0x40, 0x50))
+            r = rng.random()
+            if r < 0.35:
+                b.append(0x0F)
+                if rng.random() < 0.2:
+                    b.append(rng.choice((0x38, 0x3A)))
+            elif r < 0.45:
+                b.append(rng.choice((0xC4, 0xC5, 0x62)))
+            b += bytes(rng.randrange(256)
+                       for _ in range(rng.randrange(1, 16)))
+            c = bytes(b[:15])
+            cands.append(c)
+            data += c + b"\x90" * (slot - len(c))
+        tmp = tempfile.mkdtemp(prefix="kpb-fuzz.")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        obj = os.path.join(tmp, "x.o")
+        w = elf.ElfWriter()
+        sec = w.add_section(".text", elf.SHT_PROGBITS,
+                            elf.SHF_ALLOC | elf.SHF_EXECINSTR, bytes(data),
+                            16)
+        for i in range(count):
+            w.add_symbol("f%d" % i, i * slot, slot, elf.STB_GLOBAL,
+                         elf.STT_FUNC, section=sec)
+        w.write(obj)
+        out = subprocess.run(["llvm-objdump", "-d", "--no-show-raw-insn",
+                              obj], stdout=subprocess.PIPE,
+                             universal_newlines=True).stdout
+        prefixes = {"lock", "xacquire", "xrelease", "rep", "repne", "repe",
+                    "data16", "data32", "addr32", "cs", "ds", "es", "ss",
+                    "fs", "gs", "notrack"}
+
+        def only_prefixes(text):
+            return all(x in prefixes or x.startswith("rex")
+                       for x in text.split())
+        lines = []              # (address, text): prefix lines joined
+        pending = False
+        for line in out.splitlines():
+            m = re.match(r"^\s*([0-9a-f]+):\s+(.*)$", line)
+            if not m:
+                continue
+            addr, text = int(m.group(1), 16), m.group(2).strip()
+            if pending:
+                lines[-1] = (lines[-1][0], lines[-1][1] + " " + text)
+            else:
+                lines.append((addr, text))
+            pending = only_prefixes(text)
+        self.assertGreater(len(lines), count)
+        ends = [a for a, _t in lines[1:]] + [count * slot]
+        ref = {}
+        for (addr, text), end in zip(lines, ends):
+            if addr % slot == 0:
+                ref[addr // slot] = (end - addr, text)
+        apx = re.compile(r"%[re]?(1[6-9]|2[0-9]|3[01])[dwb]?\b|\{nf\}|"
+                         r"\{evex\}")
+        code = bytes(data)
+        agree = 0
+        for i, c in enumerate(cands):
+            want, text = ref[i]
+            if "<unknown>" in text or "(bad)" in text or \
+                    "xacquire" in text or "xrelease" in text or \
+                    apx.search(text):
+                continue
+            j = 0
+            while j < len(c) and (c[j] in x86.PREFIXES or
+                                  0x40 <= c[j] <= 0x4F):
+                j += 1
+            run, op = c[:j], c[j:j + 2]
+            if any(0x40 <= x <= 0x4F for x in run[:-1]):
+                continue        # a REX that is not the last prefix
+            if 0x66 in run and (op[:1] in (b"\xe8", b"\xe9") or (
+                    op[:1] == b"\x0f" and len(op) > 1 and
+                    0x80 <= op[1] <= 0x8F)):
+                continue
+            if op == b"\x0f\x78" and (0x66 in run or 0xF2 in run):
+                continue
+            try:
+                got = x86.insn_length(code, i * slot, (i + 1) * slot)
+            except x86.DecodeError:
+                continue        # not supported: reported, never guessed
+            self.assertEqual(got, want, "%s: llvm-objdump reads '%s'" % (
+                c[:max(got, want)].hex(), text))
+            agree += 1
+        self.assertGreater(agree, count // 2)
+
+    def test_rex_must_be_the_last_prefix(self):
+        # 66 b8 imm16; a REX.W before the 0x66 is ignored by the CPU.
+        self.assertEqual(x86.insn_length(b"\x48\x66\xb8\x01\x02\x90", 0), 5)
+        self.assertEqual(x86.insn_length(b"\x66\x48\xb8" + b"\x01" * 8, 0),
+                         11)                # movabs: REX.W wins over 0x66
+        self.assertEqual(x86.insn_length(b"\x45\x48\xbc" + b"\x01" * 8, 0),
+                         11)                # the last REX counts
 
 
 WORDS = ("int", "x", "=", "lock(&m);", "unlock(&m);", "return", "(0);",
