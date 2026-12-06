@@ -18,6 +18,7 @@ The machine-readable copy is [`upstream.lock`](upstream.lock).
 | `fedang/freebsd-src` `link-set` | `0c9650ba35a3` (2026-10-29) | `linker_set.9`, cleanup of linker-set macros |
 | `fedang/freebsd-src` `manpages` | `be76e5c2876c` (2026-10-29) | `smp_rendezvous.9` |
 | Phabricator D59491 | Diff 186144, "Needs Review" | review of the subsystem |
+| B10 at the tip of `gsoc-livepatch` | present | boot panic (ANALYSIS.md); `tools/b10-workaround.sh check` |
 
 Tests fetch upstream files at `gsoc-livepatch@4754573dd974`
 (`tests/fetch_upstream.sh`). When the interface changes (`buildpatch.h`,
@@ -109,10 +110,11 @@ The first run found a bug. Enabling worked, but a disable never succeeded:
 in the module's `.rodata`, in the middle of a string: a stale word on the
 stack of an idle kernel thread, not a thread in the module. It probably
 dates from before the module was loaded there (the addresses after the
-kernel first hold the loader's preloaded files, such as `/boot/entropy`). Retries cannot get past a thread that never runs. Fixed in
-`kernel/` (docs/DESIGN.md 4.3): a word counts only as a return address
-after a call in the range or as the program counter of a trap frame, and
-disabling checks the module's functions, not its data.
+kernel first hold the loader's preloaded files, such as `/boot/entropy`).
+Retries cannot get past a thread that never runs. Fixed in `kernel/`
+(docs/DESIGN.md 4.3): a word counts only as a return address after a call
+in the range or as the program counter of a trap frame, and disabling
+checks the module's functions, not its data.
 
 | Test | Result |
 |---|---|
@@ -123,3 +125,20 @@ disabling checks the module's functions, not its data.
 
 A whole cycle took 5.5 to 7 minutes with the debug kernel, 3.5 minutes
 with `LIVEPATCH-MINI`.
+
+### 2026-12-06: B10 workaround as a script
+
+The local fix for B10 was a manual step (CLOUD-TEST.md, step 2) and lived
+only in the checkout. It is now `tools/b10-workaround.sh`: `check` tells
+whether a `kern_kpatch.c` has the problem, `apply` moves the call to
+`kthread_add()`, as it stands in the checkout, into a SYSINIT at
+`SI_SUB_KTHREAD_INIT`, and does nothing when the problem is gone.
+`run-cycle.sh` applies it to an upstream checkout before each build, and
+the weekly `check-upstream.sh` runs `check` on the branch tip
+(`finding:B10` in `upstream.lock`).
+
+Test: the pristine `kern_kpatch.c` of `4754573`, `run-cycle.sh` with
+`KPATCH-MINI` and `hostname.vm`: the script changed the file, the kernel
+booted (`kpatch: Kernel live-patching available`, then B4's `Kernel
+thread "[kpatch]" (pid 0) exited prematurely`), and the cycle passed, in
+4 minutes 13 seconds.

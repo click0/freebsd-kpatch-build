@@ -49,6 +49,8 @@ tests/realkernel/     KPATCH, KPATCH-MINI, LIVEPATCH-MINI, LIVEPATCH-DEBUG
 tools/vmtest/vm.py    drives a FreeBSD VM in QEMU over the serial console
 tools/vmtest/run-cycle.sh  kernel + live patch + VM test in one command
 tools/cloud-setup.sh  setup script for cloud sessions (Ubuntu 24.04)
+tools/b10-workaround.sh  boot panic B10 of the upstream branch: check a
+                      kern_kpatch.c, or work around it in a local checkout
 docs/CLOUD-TEST.md    real-kernel test plan: cross-build + QEMU
 tools/check-upstream.sh  compares docs/upstream.lock with upstream
 docs/ANALYSIS.md      review of D59491 / gsoc-livepatch (findings A1-D2)
@@ -124,7 +126,8 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   `kpb/meta.py` / `kpb/kernel.py`, bump the pin in `tests/fetch_upstream.sh`
   and `docs/upstream.lock`, and add a log entry in `docs/UPSTREAM.md`.
 - Never post to Phabricator, mailing lists or the author's repository on the
-  owner's behalf. Draft text for the owner instead.
+  owner's behalf. Draft text for the owner instead, when asked; the owner
+  decides what is sent and when.
 - A weekly scheduled task updates docs/ANALYSIS.md and docs/UPSTREAM.md and
   opens PRs (branch `upstream-sync-<date>`) for code changes. Check open PRs
   before starting similar work.
@@ -156,8 +159,9 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
 ## Next step (see TODO.md)
 
 The first real-kernel run passed on 2026-12-05 (docs/UPSTREAM.md), after
-a local fix for the boot panic B10. In a cloud session, set up once with
-**docs/CLOUD-TEST.md** (steps 1-2 and 6), then iterate with
+a local fix for the boot panic B10 (now `tools/b10-workaround.sh`, which
+`run-cycle.sh` applies to an upstream checkout). In a cloud session, set
+up once with **docs/CLOUD-TEST.md** (steps 1-2 and 6), then iterate with
 `tools/vmtest/run-cycle.sh` (kernel, patch and VM test in one command).
 Open items are in TODO.md. On a FreeBSD host the short version is:
 

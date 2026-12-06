@@ -29,7 +29,8 @@ before loading any patch on a machine you care about. amd64 only.
 Two kernel sides can load the modules this tool writes:
 
 * the author's branch `gsoc-livepatch` (work in progress; its tip needs a
-  local fix to boot, B10 in docs/ANALYSIS.md). On 2026-12-05 one small
+  local fix to boot, B10 in docs/ANALYSIS.md, applied by
+  `tools/b10-workaround.sh`). On 2026-12-05 one small
   patch went through the whole cycle on it in QEMU: build, load, enable,
   disable, unload ([docs/UPSTREAM.md](docs/UPSTREAM.md));
 * [`kernel/`](kernel/README.md) of this repository: an overlay for a stock

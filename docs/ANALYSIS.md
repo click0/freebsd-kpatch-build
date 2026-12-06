@@ -222,6 +222,12 @@ thread from a separate SYSINIT after `SI_SUB_INTRINSIC` (the test used
 `SI_SUB_KTHREAD_INIT`), or with `kproc_kthread_add()` at the time the
 walker is first needed.
 
+*Tracking:* `tools/b10-workaround.sh` tells whether a `kern_kpatch.c`
+still has the problem (`check`) and applies the workaround of the tests
+to a local checkout (`apply`; `run-cycle.sh` does it before each build).
+`tools/check-upstream.sh` runs the check on the branch tip every week
+(`finding:B10` in `upstream.lock`).
+
 **B9. Low: target type is not checked.** `kpatch_resolve()` accepts any
 symbol type for a function target (`kern_kpatch.c:197-287`). Only the
 first-byte test stands between a wrong match (see C1) and patching data.

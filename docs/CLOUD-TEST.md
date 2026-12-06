@@ -97,10 +97,12 @@ cp $KPB/tests/realkernel/KPATCH $SRC/sys/amd64/conf/KPATCH
 
 At `4754573` the kernel panics at boot (ANALYSIS.md, B10): `kpatch_init()`
 calls `kthread_add()` from a SYSINIT at `SI_SUB_KLD`, before `proc0`
-exists. In the local checkout, move that `kthread_add(...)` call out of
-`kpatch_init()` into a function of its own, registered with
-`SYSINIT(kpatch_td, SI_SUB_KTHREAD_INIT, SI_ORDER_ANY, ...)`. Do not
-commit or push this change anywhere.
+exists. `tools/vmtest/run-cycle.sh` applies `tools/b10-workaround.sh` to
+the checkout before it builds: the script moves that call into a SYSINIT
+of its own at `SI_SUB_KTHREAD_INIT` (by hand:
+`$KPB/tools/b10-workaround.sh apply $SRC`), and leaves the file alone once
+the branch no longer has the problem. The change stays in the local
+checkout; do not commit or push it anywhere.
 
 `KPATCH` is `GENERIC-NODEBUG` plus `CONF_CFLAGS="-mllvm
 -enable-shrink-wrap=false"`. NODEBUG keeps lock macros from embedding

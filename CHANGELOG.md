@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `tools/b10-workaround.sh`: the local fix for the boot panic B10 of the
+  upstream branch, kept as a script instead of a manual step. `check` tells
+  whether a `kern_kpatch.c` has the problem, `apply` moves the call to
+  `kthread_add()` in a local checkout (no upstream code in this
+  repository). `run-cycle.sh` applies it to an upstream checkout, and
+  `check-upstream.sh` reports when the branch tip no longer has B10
+  (`finding:B10` in `docs/upstream.lock`).
 - `kernel/`: the stack scan of a transition counts a word only if it is a
   return address (a call in the same code precedes it) or the program
   counter of an interrupted kernel context (a trap frame follows it), and
