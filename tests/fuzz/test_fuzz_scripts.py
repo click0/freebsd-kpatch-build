@@ -56,8 +56,8 @@ class ScriptFuzzTest(fuzzlib.FuzzCase):
                                                           "@fuzz")))
                 if line.strip().startswith("@timeout"):
                     self.assertRegex(line.strip(), r"^@timeout\s+\d+$")
-            for name, patch in mods:
-                self.assertTrue(name and os.path.isabs(patch))
+            for mod in mods:
+                self.assertTrue(mod[0] and os.path.isabs(mod[1]))
             for name, count, seed in fuzz:
                 self.assertTrue(name and count >= 0 and seed >= 0)
         # A missing include or a malformed @module ends the run with a

@@ -57,6 +57,31 @@ class VmScriptsTest(unittest.TestCase):
             self.assertEqual(mods, [("a_tag", os.path.join(tmp, "a.patch")),
                                     ("b_tag",
                                      os.path.join(tmp, "sub", "b.patch"))])
+            # Further words go to 'kpatch-build build'; one that names a
+            # file next to the script is that file.
+            p = os.path.join(tmp, "c.vm")
+            with open(p, "w") as f:
+                f.write("@module c_all a.vm --replace --hooks boot.vm "
+                        "--pre-patch boot\n@module c_all a.vm --replace "
+                        "--hooks boot.vm --pre-patch boot\necho c\n")
+            _items, mods = vm.parse_script(p)
+            self.assertEqual(mods, [(
+                "c_all", os.path.join(tmp, "a.vm"), "--replace", "--hooks",
+                os.path.join(tmp, "boot.vm"), "--pre-patch", "boot")])
+            res = subprocess.run(
+                [sys.executable, os.path.join(ROOT, "tools", "vmtest",
+                                              "vm.py"), "--modules", p],
+                stdout=subprocess.PIPE, universal_newlines=True)
+            self.assertEqual(res.stdout, " ".join(mods[0]) + "\n")
+            # One name, one way to build it.
+            with open(p, "a") as f:
+                f.write("@module c_all a.vm\n")
+            with self.assertRaisesRegex(SystemExit, "declared differently"):
+                vm.parse_script(p)
+            with open(p, "w") as f:
+                f.write("@module lonely\n")
+            with self.assertRaisesRegex(SystemExit, "expected @module"):
+                vm.parse_script(p)
         finally:
             shutil.rmtree(tmp)
 
@@ -76,9 +101,13 @@ class VmScriptsTest(unittest.TestCase):
             if name == "boot.vm":
                 continue
             self.assertTrue(mods, name)
-            declared = {m for m, p in mods}
-            for m, p in mods:
-                self.assertTrue(os.path.isfile(p), (name, p))
+            declared = {m[0] for m in mods}
+            for m in mods:
+                self.assertTrue(os.path.isfile(m[1]), (name, m[1]))
+                # A file among the build arguments exists as well.
+                for flag, arg in zip(m[2:], m[3:]):
+                    if flag == "--hooks":
+                        self.assertTrue(os.path.isfile(arg), (name, arg))
             loaded = set()
             for _, line in items:
                 loaded.update(re.findall(r"/mnt/(\w+)\.ko", line))
@@ -120,10 +149,11 @@ class VmScriptsTest(unittest.TestCase):
 
     def test_suites(self):
         _, mods = vm.parse_script(os.path.join(RK, "suite.vm"))
-        self.assertEqual([m for m, _ in mods],
-                         ["hostname_tag", "nanosleep_edom"])
+        self.assertEqual([m[0] for m in mods],
+                         ["hostname_tag", "nanosleep_edom", "shadow_reads",
+                          "cumulative"])
         items, mods = vm.parse_script(os.path.join(RK, "suite-upstream.vm"))
-        self.assertEqual([m for m, _ in mods], ["hostname_tag"])
+        self.assertEqual([m[0] for m in mods], ["hostname_tag"])
         files = {label.split(":")[0] for label, _ in items}
         self.assertEqual(files, {"boot.vm", "hostname.vm",
                                  "stress-upstream.vm"})

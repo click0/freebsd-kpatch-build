@@ -101,6 +101,17 @@ class KernelSideTest(unittest.TestCase):
         md = read(MD)
         for name in re.findall(r"\b(livepatch_md_\w+)\(", header):
             self.assertRegex(md, r"(?m)^%s\(" % name)
+        # What a patch can call: declared, defined, and not static.
+        shadow = set(re.findall(r"(?m)^void\t\*?(livepatch_shadow_\w+)\(",
+                                header))
+        self.assertEqual(shadow, {
+            "livepatch_shadow_get", "livepatch_shadow_alloc",
+            "livepatch_shadow_get_or_alloc", "livepatch_shadow_free",
+            "livepatch_shadow_free_all"})
+        for name in shadow:
+            self.assertRegex(mi, r"(?m)^(void|void \*)\n%s\(" % name)
+        self.assertRegex(header, r"#define\tLIVEPATCH_SET_REPLACE\t0x%x\b" %
+                         module.SET_REPLACE)
         self.assertIn("SHN_FREEBSD_KPATCH", diff)
         # SHN_LOOS + 1, as apply.sh defines it when the tree lacks it.
         self.assertEqual(module.SHN_FREEBSD_KPATCH, 0xff20 + 1)
@@ -117,6 +128,9 @@ class KernelSideTest(unittest.TestCase):
                      os.path.join(ROOT, "tests", "fuzz", "fuzzmod.py"),
                      os.path.join(ROOT, "tests", "stubs", "fakemake.py"),
                      os.path.join(rk, "stress.vm"),
+                     os.path.join(rk, "shadow.vm"),
+                     os.path.join(rk, "replace.vm"),
+                     os.path.join(rk, "shadow-hooks.c"),
                      os.path.join(rk, "stress-upstream.vm")):
             text = read(path)[:3000]
             for field in ("Author: Vladyslav V. Prodan",

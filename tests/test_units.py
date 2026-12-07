@@ -38,7 +38,8 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, HERE)
 
 import test_pipeline as tp  # noqa: E402
-from kpb import (build, cli, diff, elf, extract, meta, module,  # noqa: E402
+from kpb import (build, cli, diff, elf, extract, hooks, meta,  # noqa: E402
+                 module,
                  patchmap, x86)
 from kpb.kernel import KernelError, KernelImage  # noqa: E402
 
@@ -254,6 +255,9 @@ class ModuleWriterTest(TmpCase):
         self.assertIn('{ "p", kpb_funcs, 1, 0, my_pre, 0, 0, my_post },',
                       text)
         self.assertIn('{ "st", "kernel", 2, 1 },', text)
+        self.assertIn('{ "p", kpb_funcs, 1, 1, 0, 0, 0, 0 },',
+                      module.render_meta_c("p", [fake_extraction()],
+                                           bytes(20), replace=True))
         self.assertIn("kpb_relocs, 1,", text)
         self.assertIn("0x00, 0x01, 0x02", text)
         self.assertEqual(module.render_relocs_list(
@@ -575,6 +579,92 @@ GHOST_PATCHED = GHOST_ORIG.replace(
     "static int ghost_state;", "static int ghost_state, fresh_counter;")
 
 
+RK = os.path.join(HERE, "realkernel")
+
+
+class HooksTemplateTest(TmpCase):
+    """kpatch-build hooks-template (kpb/hooks.py)."""
+
+    def stubs(self):
+        """Headers the template includes: the test stubs, and the shadow
+        part of the kernel's <sys/livepatch.h>."""
+        inc = self.path("inc")
+        os.makedirs(os.path.join(inc, "sys"))
+        for n in ("kernel.h", "malloc.h"):
+            with open(os.path.join(inc, "sys", n), "w") as fh:
+                fh.write("#define M_NOWAIT 1\n#define M_WAITOK 2\n"
+                         if n == "malloc.h" else "")
+        with open(os.path.join(ROOT, "kernel", "sys", "sys",
+                               "livepatch.h")) as fh:
+            text = fh.read()
+        a = text.index("typedef void livepatch_shadow_dtor_t")
+        b = text.index("/*", a)
+        self.assertIn("livepatch_shadow_free_all(uintptr_t id", text[a:b])
+        with open(os.path.join(inc, "sys", "livepatch.h"), "w") as fh:
+            fh.write("typedef unsigned long uintptr_t, size_t;\n" +
+                     text[a:b])
+        return ["-I", inc, "-I", os.path.join(HERE, "stubs")]
+
+    @unittest.skipUnless(tp.have(tp.CC), "needs clang")
+    def test_template_compiles(self):
+        inc = self.stubs()
+        for name, shadow in (("livepatch", False), ("fix_42", True)):
+            text = hooks.render(name, shadow)
+            for h in meta.HOOK_NAMES:
+                self.assertRegex(text, r"(?m)^%s_%s\((void|int error)\)$" %
+                                 (name, h))
+            self.assertEqual("livepatch_shadow_free_all(" in text, shadow)
+            self.assertEqual("<sys/livepatch.h>" in text, shadow)
+            for line in text.splitlines():
+                self.assertEqual(line, line.rstrip(), "trailing space")
+                self.assertLessEqual(len(line.expandtabs(8)), 79, line)
+            src = self.path(name + ".c")
+            with open(src, "w") as fh:
+                fh.write(text)
+            tp.sh([tp.CC] + tp.TARGET + [
+                "-fsyntax-only", "-ffreestanding", "-nostdinc", "-Wall",
+                "-Wextra", "-Wno-unused-parameter", "-Werror"] + inc + [src])
+
+    def test_names_and_ids(self):
+        self.assertEqual(hooks.shadow_id("kpbtest"), "0x05364f9d")
+        self.assertNotEqual(hooks.shadow_id("a"), hooks.shadow_id("b"))
+        self.assertIn("#define\tFIX_SHADOW_ID\t" + hooks.shadow_id("fix"),
+                      hooks.render("fix", True))
+        for bad in ("", "9lives", "a-b", "a b", "x" * 49):
+            with self.assertRaisesRegex(ValueError, "cannot start the name"):
+                hooks.render(bad)
+
+    def test_command(self):
+        rc, out, _err = main("hooks-template")
+        self.assertEqual((rc, out), (0, hooks.render("livepatch")))
+        f = self.path("h.c")
+        rc, out, _err = main("hooks-template", "--shadow", "-n", "fix",
+                             "-o", f)
+        self.assertEqual((rc, out), (0, ""))
+        with open(f) as fh:
+            self.assertEqual(fh.read(), hooks.render("fix", True))
+        # An existing file is not written over.
+        rc, _out, err = main("hooks-template", "-o", f)
+        self.assertEqual(rc, 1)
+        self.assertIn("File exists", err)
+        rc, _out, err = main("hooks-template", "-n", "a-b")
+        self.assertEqual(rc, 1)
+        self.assertIn("cannot start the name of a C function", err)
+
+    def test_file_of_the_vm_tests(self):
+        # shadow-hooks.c of the real-kernel tests is the template, so the
+        # template is compiled and run there; the patches use its id.
+        with open(os.path.join(RK, "shadow-hooks.c")) as fh:
+            text = fh.read()
+        want = hooks.render("kpbtest", True)
+        self.assertTrue(text.endswith(" */\n\n" + want))
+        sid = hooks.shadow_id("kpbtest")
+        for patch in ("shadow.patch", "cumulative.patch"):
+            with open(os.path.join(RK, patch)) as fh:
+                self.assertIn("livepatch_shadow_get_or_alloc(pr, %s," % sid,
+                              fh.read(), patch)
+
+
 @unittest.skipUnless(tp.have(tp.CC) and tp.have(tp.LD),
                      "needs clang and ld.lld")
 class BuildCase(unittest.TestCase):
@@ -688,6 +778,35 @@ class BuildTest(BuildCase):
         self.assertEqual(rc, 0)
         self.assertIn("set hooked: post_unpatch=my_post pre_patch=my_pre",
                       out)
+
+    def test_cumulative_patch(self):
+        # --replace is a set flag of kernel/: not for a kernel without
+        # it, not through buildpatch(8).
+        with self.assertRaisesRegex(
+                build.BuildError, "--replace needs a kernel with 'options "
+                "LIVEPATCH'.*this one has no live-patching code"):
+            self.build(replace=True)
+        side = mock.patch.object(KernelImage, "live_patch_side",
+                                 new_callable=mock.PropertyMock)
+        with side as prop:
+            prop.return_value = "kpatch"
+            with self.assertRaisesRegex(build.BuildError,
+                                        "has the upstream code"):
+                self.build(replace=True)
+            prop.return_value = "livepatch"
+            with self.assertRaisesRegex(
+                    build.BuildError, "--replace cannot be used with "
+                    "--buildpatch"):
+                self.build(replace=True, buildpatch="auto")
+            ko, _log = self.build(replace=True, name="all_fixes")
+        pm = module.PatchModule(ko)
+        self.assertEqual(pm.sets[0]["flags"], module.SET_REPLACE)
+        rc, out, _err = main("inspect", ko)
+        self.assertEqual(rc, 0)
+        self.assertIn("set all_fixes: replace\n", out)
+        # Without it the flags stay 0, as the upstream side expects.
+        ko, _log = self.build()
+        self.assertEqual(module.PatchModule(ko).sets[0]["flags"], 0)
 
     def test_command_line_build_defaults(self):
         w = self.work()

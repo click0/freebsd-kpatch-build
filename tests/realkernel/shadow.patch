@@ -1,0 +1,36 @@
+--- a/sys/kern/kern_mib.c
++++ b/sys/kern/kern_mib.c
+@@ -45,7 +45,9 @@
+ #include <sys/jail.h>
+ #include <sys/kernel.h>
+ #include <sys/limits.h>
++#include <sys/livepatch.h>
+ #include <sys/lock.h>
++#include <sys/malloc.h>
+ #include <sys/mutex.h>
+ #include <sys/proc.h>
+ #include <sys/random.h>
+@@ -369,6 +371,23 @@
+ 	mtx_lock(&pr->pr_mtx);
+ 	bcopy((char *)pr + pr_offset, tmpname, len);
+ 	mtx_unlock(&pr->pr_mtx);
++
++	/*
++	 * kpatch-build test: count the reads of a jail's host name in a
++	 * shadow variable of its prison (the id of shadow-hooks.c) and
++	 * show the count.
++	 */
++	if (req->oldptr != NULL && req->newptr == NULL &&
++	    pr_offset == offsetof(struct prison, pr_hostname)) {
++		char counted[MAXHOSTNAMELEN];
++		u_int *reads;
++
++		reads = livepatch_shadow_get_or_alloc(pr, 0x05364f9d,
++		    sizeof(*reads), M_WAITOK);
++		snprintf(counted, sizeof(counted), "%s-read%u", tmpname,
++		    atomic_fetchadd_int(reads, 1) + 1);
++		strlcpy(tmpname, counted, sizeof(tmpname));
++	}
+ 
+ 	error = sysctl_handle_string(oidp, tmpname, len, req);
+ 	if (error != 0 || req->newptr == NULL)

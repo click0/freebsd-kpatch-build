@@ -16,7 +16,8 @@ One or two changes per mutant, of these kinds:
     field    a 4- or 8-byte field of a record (.kpatch.* sections)
     count    one of the counters (sets, functions, relocs)
     flags    a flags or padding field (the kernel side ignores all but
-             USING_SYMPOS)
+             USING_SYMPOS and, in the flags of a set, REPLACE, which
+             changes nothing while no other set is enabled)
     buildid  the build-id or its length
     addend, symbol, offset, type
              a relocation of a record section: another addend, another
@@ -74,6 +75,8 @@ RELA_TYPES = (0, 1, 2, 4, 6, 7, 11)
 R_64, R_GLOB_DAT, R_JMP_SLOT = 1, 6, 7
 HOOKS = ("pre_patch", "post_patch", "pre_unpatch", "post_unpatch")
 # (kind, field) ignored by the kernel side; (kind, offset, size) of padding.
+# Bit 0 of a set's flags makes it a cumulative set, which is enabled like
+# any other when it is the only one, as the mutants are.
 IGNORED_FIELDS = (("set", "flags"), ("func", "flags"), ("reloc", "flags"))
 PADDING = (("info", 4, 4), ("set", 28, 4))
 COUNTS = (("info", "sets_count"), ("info", "relocs_count"),

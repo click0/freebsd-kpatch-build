@@ -54,8 +54,10 @@ the stock module linker trusts section headers and relocation offsets of
 any module. Each copy is of one of three kinds, the first letter of its
 file name:
 
-- `e`: differs only in fields the kernel side ignores. If it loads, the
-  set is enabled, checked and disabled.
+- `e`: differs only in fields the kernel side ignores (among them the
+  flags of the set: their one bit with a meaning, a cumulative set,
+  changes nothing while no other set is enabled). If it loads, the set
+  is enabled, checked and disabled.
 - `r`: a replacement function or a hook no longer points to the start of
   a function. It must be refused.
 - `l`: anything else. Loaded when the kernel takes it, its sysctls are

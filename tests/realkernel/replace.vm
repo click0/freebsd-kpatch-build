@@ -1,0 +1,134 @@
+# replace.vm — a cumulative patch replaces the enabled sets (kpatch-build)
+#
+# Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh on a tree
+# with kernel/ (also part of --suite; best on LIVEPATCH-DEBUG with SMP=4).
+# cumulative.patch is built with --replace: enabling it disables the other
+# enabled sets in the same transition.  It changes sysctl_hostname() (which
+# shadow.patch changes too: redirected anew, and the shadow variable is
+# taken over) and sysctl_osreldate() (only here); kern_clock_nanosleep() of
+# nanosleep.patch gets its own code back.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.1.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+
+@module shadow_reads shadow.patch --hooks shadow-hooks.c --post-unpatch kpbtest_post_unpatch
+@module nanosleep_edom nanosleep.patch
+@module hostname_tag hostname.patch
+@module cumulative cumulative.patch --replace --hooks shadow-hooks.c --post-unpatch kpbtest_post_unpatch
+@include boot.vm
+# cron sleeps in nanosleep(2) between its minutes.
+service cron onestop
+pkill -x sleep; true
+kldload /mnt/shadow_reads.ko && kldload /mnt/nanosleep_edom.ko && kldload /mnt/cumulative.ko && kldload /mnt/hostname_tag.ko
+@expect-rc 0
+sysctl -n kern.patch.shadow_reads.replace kern.patch.cumulative.replace
+@expect (?s)0\s+1\s*$
+sysctl kern.patch.shadow_reads.enable=1 kern.patch.nanosleep_edom.enable=1
+@expect-rc 0
+sysctl -n kern.hostname
+@expect (?m)^freebsd-read1\s*$
+sleep 4242
+@expect-rc 1
+sysctl -n kern.osreldate
+@expect (?m)^\d+\s*$
+
+# A plain set cannot take a function that another set has.
+sysctl kern.patch.hostname_tag.enable=1
+@expect-rc 1
+dmesg | grep 'already patched' | tail -1
+@expect livepatch: hostname_tag: sysctl_hostname is already patched by shadow_reads
+
+# The cumulative patch takes the place of both sets in one transition.
+sysctl kern.patch.cumulative.enable=1
+@expect-rc 0
+dmesg | grep 'replaced by' | tail -2
+@expect livepatch: shadow_reads: replaced by cumulative
+@expect livepatch: nanosleep_edom: replaced by cumulative
+sysctl -n kern.patch.shadow_reads.enable kern.patch.nanosleep_edom.enable kern.patch.cumulative.enable
+@expect (?s)0\s+0\s+1\s*$
+sysctl kern.patch.trampolines
+@expect sysctl_hostname:\d+ 0x[0-9a-f]+ -> 0x[0-9a-f]+ \(cumulative\)
+@expect sysctl_osreldate:\d+ 0x[0-9a-f]+ -> 0x[0-9a-f]+ \(cumulative\)
+sysctl -n kern.patch.trampolines | grep -c -e nanosleep -e shadow_reads
+@expect (?m)^0\s*$
+# The new code of sysctl_hostname() goes on with the count of the old one.
+sysctl -n kern.hostname
+@expect (?m)^freebsd-seen2\s*$
+sysctl -n kern.osreldate
+@expect (?m)^-\d+\s*$
+# kern_clock_nanosleep() has its own code back.
+timeout 2 sleep 4242
+@expect-rc 124
+
+# The replaced modules can go.  Their callbacks did not run: the variable
+# is still there.
+kldunload shadow_reads && kldunload nanosleep_edom
+@expect-rc 0
+sysctl -n kern.patch.shadow_count
+@expect (?m)^1\s*$
+sysctl -n kern.hostname
+@expect (?m)^freebsd-seen3\s*$
+sysctl kern.patch.hostname_tag.enable=1
+@expect-rc 1
+dmesg | grep 'already patched' | tail -1
+@expect livepatch: hostname_tag: sysctl_hostname is already patched by cumulative
+
+# Disabled like any set; its callback frees the variable.
+sysctl kern.patch.cumulative.enable=0
+@expect-rc 0
+sysctl -n kern.hostname
+@expect (?m)^freebsd\s*$
+sysctl -n kern.osreldate
+@expect (?m)^\d+\s*$
+sysctl -n kern.patch.shadow_count
+@expect (?m)^0\s*$
+
+# It also replaces a plain set, and is enabled alone like any other.
+sysctl kern.patch.hostname_tag.enable=1
+@expect-rc 0
+sysctl -n kern.hostname
+@expect (?m)^kpatched-freebsd\s*$
+sysctl kern.patch.cumulative.enable=1
+@expect-rc 0
+sysctl -n kern.hostname kern.patch.hostname_tag.enable
+@expect (?s)^freebsd-seen1\s+0\s*$
+sysctl kern.patch.cumulative.enable=0
+@expect-rc 0
+sysctl kern.patch.cumulative.enable=1
+@expect-rc 0
+sysctl kern.patch.cumulative.enable=0
+@expect-rc 0
+
+# Under load: two readers of kern.hostname while the plain set is enabled,
+# replaced and the cumulative one disabled, 60 times.  A busy attempt is
+# retried; every value read must come from one of the three functions.
+rm -f /tmp/r1.out /tmp/r2.out /tmp/r1.pid /tmp/r2.pid
+@expect-rc 0
+daemon -f -p /tmp/r1.pid sh -c 'while :; do sysctl -n $(jot -b kern.hostname 200) >> /tmp/r1.out; done'
+@expect-rc 0
+daemon -f -p /tmp/r2.pid sh -c 'while :; do sysctl -n $(jot -b kern.hostname 200) >> /tmp/r2.out; done'
+@expect-rc 0
+sleep 1
+sh -c 'a=kern.patch.hostname_tag.enable; c=kern.patch.cumulative.enable; n=0; b=0; for i in $(jot 60); do until sysctl $a=1 >/dev/null 2>&1; do b=$((b+1)); done; until sysctl $c=1 >/dev/null 2>&1; do b=$((b+1)); done; [ "$(sysctl -n $a)" = 0 ] && n=$((n+1)); until sysctl $c=0 >/dev/null 2>&1; do b=$((b+1)); done; done; echo "replaced=$n busy=$b"'
+@expect replaced=60 busy=\d+
+sh -c 'kill $(cat /tmp/r1.pid) $(cat /tmp/r2.pid) && while pgrep -x sysctl > /dev/null; do sleep 0.2; done'
+@expect-rc 0
+sort /tmp/r1.out /tmp/r2.out | sed -E 's/-seen[0-9]+$/-seenN/' | uniq -c
+@expect (?m)^\s*\d+ freebsd-seenN\s*$
+sort -u /tmp/r1.out /tmp/r2.out | grep -c -v -x -E 'freebsd|kpatched-freebsd|freebsd-seen[0-9]+'
+@expect (?m)^0\s*$
+dmesg | grep -c 'hostname_tag: replaced by cumulative'
+@expect (?m)^61\s*$
+
+sysctl -n kern.patch.shadow_count kern.hostname
+@expect (?s)^0\s+freebsd\s*$
+kldunload cumulative && kldunload hostname_tag
+@expect-rc 0
+service cron onestart
+vmstat -m | awk '$1 == "livepatch" || $1 == "livepatch_shadow" { print $1 "=" $2 }'
+@expect (?m)^livepatch=0\s*$
+@expect (?m)^livepatch_shadow=0\s*$
+dmesg | grep -c -e 'livepatch_' -e 'kern_livepatch'
+@expect (?m)^0\s*$

@@ -13,4 +13,6 @@
 
 @include hostname.vm
 @include nanosleep.vm
+@include shadow.vm
+@include replace.vm
 @include stress.vm

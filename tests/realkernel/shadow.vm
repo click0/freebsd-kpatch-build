@@ -1,0 +1,64 @@
+# shadow.vm — shadow variables and a callback in a FreeBSD VM (kpatch-build)
+#
+# Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh on a tree
+# with kernel/ (also part of --suite).  shadow.patch counts the reads of a
+# jail's host name in a shadow variable of its prison; the post_unpatch
+# callback of shadow-hooks.c (the text of 'kpatch-build hooks-template
+# --shadow') frees the variables.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.1.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+
+@module shadow_reads shadow.patch --hooks shadow-hooks.c --post-unpatch kpbtest_post_unpatch
+@include boot.vm
+sysctl -n kern.patch.shadow_count
+@expect (?m)^0\s*$
+kldload /mnt/shadow_reads.ko
+@expect-rc 0
+sysctl kern.patch.shadow_reads.enable=1
+@expect-rc 0
+
+# The variable is made at the first read and found at the next ones.
+sysctl -n kern.hostname
+@expect (?m)^freebsd-read1\s*$
+sysctl -n kern.hostname
+@expect (?m)^freebsd-read2\s*$
+sysctl -n kern.patch.shadow_count
+@expect (?m)^1\s*$
+
+# Another object has a variable of its own: a jail's prison.
+jail -c name=kpbtest path=/ host.hostname=jailed persist
+@expect-rc 0
+jexec kpbtest sysctl -n kern.hostname
+@expect (?m)^jailed-read1\s*$
+jexec kpbtest sysctl -n kern.hostname
+@expect (?m)^jailed-read2\s*$
+sysctl -n kern.hostname
+@expect (?m)^freebsd-read3\s*$
+sysctl -n kern.patch.shadow_count
+@expect (?m)^2\s*$
+jail -r kpbtest
+@expect-rc 0
+
+# The callback frees every variable once the old code is back.
+sysctl kern.patch.shadow_reads.enable=0
+@expect-rc 0
+sysctl -n kern.patch.shadow_count
+@expect (?m)^0\s*$
+sysctl -n kern.hostname
+@expect (?m)^freebsd\s*$
+# Enabled again, the patch starts from a new, zeroed variable.
+sysctl kern.patch.shadow_reads.enable=1
+@expect-rc 0
+sysctl -n kern.hostname
+@expect (?m)^freebsd-read1\s*$
+sysctl kern.patch.shadow_reads.enable=0
+@expect-rc 0
+kldunload shadow_reads
+@expect-rc 0
+vmstat -m | awk '$1 == "livepatch_shadow" { print "inuse=" $2 }'
+@expect inuse=0
+dmesg | grep -c -e 'livepatch_' -e 'kern_livepatch'
+@expect (?m)^0\s*$
