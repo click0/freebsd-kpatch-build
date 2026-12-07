@@ -1203,3 +1203,158 @@ livepatch_init(void *arg __unused)
 	linker_file_foreach(livepatch_preloaded, NULL);
 }
 SYSINIT(livepatch, SI_SUB_KLD, SI_ORDER_ANY, livepatch_init, NULL);
+
+/*
+ * Shadow variables (<sys/livepatch.h>).  A hash of the object's address
+ * finds the chain; a spin mutex guards the chains, so that patched code
+ * can look a variable up wherever it runs.  Memory is allocated and freed
+ * outside the mutex.
+ */
+static MALLOC_DEFINE(M_LIVEPATCH_SHADOW, "livepatch_shadow",
+    "Shadow variables of kernel live patches");
+
+#define	LIVEPATCH_SHADOW_HASH	256	/* chains; a power of 2 */
+
+struct livepatch_shadow {
+	LIST_ENTRY(livepatch_shadow) link;
+	const void	*obj;
+	uintptr_t	id;
+	char		data[] __aligned(sizeof(uintmax_t) * 2);
+};
+LIST_HEAD(livepatch_shadow_head, livepatch_shadow);
+
+static struct livepatch_shadow_head livepatch_shadows[LIVEPATCH_SHADOW_HASH];
+static struct mtx livepatch_shadow_mtx;
+MTX_SYSINIT(livepatch_shadow, &livepatch_shadow_mtx, "livepatch shadow",
+    MTX_SPIN);
+static u_int livepatch_shadow_count;
+
+SYSCTL_UINT(_kern_patch, OID_AUTO, shadow_count, CTLFLAG_RD,
+    &livepatch_shadow_count, 0, "Shadow variables in use");
+
+static struct livepatch_shadow_head *
+livepatch_shadow_chain(const void *obj)
+{
+	uintptr_t h;
+
+	/* Objects are aligned: the low bits say little. */
+	h = (uintptr_t)obj >> 4;
+	h ^= h >> 8;
+	h ^= h >> 16;
+	return (&livepatch_shadows[h & (LIVEPATCH_SHADOW_HASH - 1)]);
+}
+
+static struct livepatch_shadow *
+livepatch_shadow_find(const void *obj, uintptr_t id)
+{
+	struct livepatch_shadow *sh;
+
+	mtx_assert(&livepatch_shadow_mtx, MA_OWNED);
+	LIST_FOREACH(sh, livepatch_shadow_chain(obj), link) {
+		if (sh->obj == obj && sh->id == id)
+			return (sh);
+	}
+	return (NULL);
+}
+
+void *
+livepatch_shadow_get(const void *obj, uintptr_t id)
+{
+	struct livepatch_shadow *sh;
+
+	mtx_lock_spin(&livepatch_shadow_mtx);
+	sh = livepatch_shadow_find(obj, id);
+	mtx_unlock_spin(&livepatch_shadow_mtx);
+	return (sh != NULL ? sh->data : NULL);
+}
+
+static void *
+livepatch_shadow_new(const void *obj, uintptr_t id, size_t size, int mflags,
+    bool existing)
+{
+	struct livepatch_shadow *sh, *new;
+
+	if (size > SIZE_MAX - sizeof(*new))
+		return (NULL);
+	new = malloc(sizeof(*new) + size, M_LIVEPATCH_SHADOW, mflags | M_ZERO);
+	if (new == NULL)
+		return (NULL);
+	new->obj = obj;
+	new->id = id;
+	mtx_lock_spin(&livepatch_shadow_mtx);
+	sh = livepatch_shadow_find(obj, id);
+	if (sh == NULL) {
+		LIST_INSERT_HEAD(livepatch_shadow_chain(obj), new, link);
+		livepatch_shadow_count++;
+	}
+	mtx_unlock_spin(&livepatch_shadow_mtx);
+	if (sh == NULL)
+		return (new->data);
+	/* Somebody else was first. */
+	free(new, M_LIVEPATCH_SHADOW);
+	return (existing ? sh->data : NULL);
+}
+
+void *
+livepatch_shadow_alloc(const void *obj, uintptr_t id, size_t size, int mflags)
+{
+	return (livepatch_shadow_new(obj, id, size, mflags, false));
+}
+
+void *
+livepatch_shadow_get_or_alloc(const void *obj, uintptr_t id, size_t size,
+    int mflags)
+{
+	void *data;
+
+	data = livepatch_shadow_get(obj, id);
+	if (data != NULL)
+		return (data);
+	return (livepatch_shadow_new(obj, id, size, mflags, true));
+}
+
+void
+livepatch_shadow_free(const void *obj, uintptr_t id,
+    livepatch_shadow_dtor_t *dtor)
+{
+	struct livepatch_shadow *sh;
+
+	mtx_lock_spin(&livepatch_shadow_mtx);
+	sh = livepatch_shadow_find(obj, id);
+	if (sh != NULL) {
+		LIST_REMOVE(sh, link);
+		livepatch_shadow_count--;
+	}
+	mtx_unlock_spin(&livepatch_shadow_mtx);
+	if (sh == NULL)
+		return;
+	if (dtor != NULL)
+		dtor(__DECONST(void *, sh->obj), sh->data);
+	free(sh, M_LIVEPATCH_SHADOW);
+}
+
+void
+livepatch_shadow_free_all(uintptr_t id, livepatch_shadow_dtor_t *dtor)
+{
+	struct livepatch_shadow_head gone;
+	struct livepatch_shadow *sh, *next;
+	size_t i;
+
+	LIST_INIT(&gone);
+	mtx_lock_spin(&livepatch_shadow_mtx);
+	for (i = 0; i < LIVEPATCH_SHADOW_HASH; i++) {
+		LIST_FOREACH_SAFE(sh, &livepatch_shadows[i], link, next) {
+			if (sh->id != id)
+				continue;
+			LIST_REMOVE(sh, link);
+			LIST_INSERT_HEAD(&gone, sh, link);
+			livepatch_shadow_count--;
+		}
+	}
+	mtx_unlock_spin(&livepatch_shadow_mtx);
+	LIST_FOREACH_SAFE(sh, &gone, link, next) {
+		if (dtor != NULL)
+			dtor(__DECONST(void *, sh->obj), sh->data);
+		free(sh, M_LIVEPATCH_SHADOW);
+	}
+}

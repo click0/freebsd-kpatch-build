@@ -103,6 +103,39 @@ int	livepatch_link_finish(linker_file_t lf);
 void	livepatch_link_unload(linker_file_t lf);
 
 /*
+ * Shadow variables, for the code of a patch: data that a fix has to add
+ * to an object whose structure it cannot change.  A variable is found by
+ * the address of its object and an id that the patches using it agree on
+ * (a cumulative patch takes the variables of the patches it replaces
+ * over by using their ids).
+ *
+ * livepatch_shadow_get(): the variable's data, or NULL.
+ * livepatch_shadow_alloc(): a new variable of size bytes, zeroed; NULL
+ *	if the object already has one with this id, or without memory.
+ *	mflags is M_WAITOK or M_NOWAIT, as for malloc(9).
+ * livepatch_shadow_get_or_alloc(): the existing variable, else a new one.
+ * livepatch_shadow_free(): forget the variable of one object; dtor, if
+ *	not NULL, sees it first.  Call it where the object dies.
+ * livepatch_shadow_free_all(): the same for every object's variable with
+ *	this id, e.g. in a post_unpatch hook.
+ *
+ * The lookups take a spin mutex for a short time and can be called from
+ * any context but an NMI; the allocating calls follow malloc(9).  The
+ * data stays where it is until it is freed: freeing it while another
+ * thread may still use it is the patch's business to prevent.
+ */
+typedef void livepatch_shadow_dtor_t(void *obj, void *data);
+
+void	*livepatch_shadow_get(const void *obj, uintptr_t id);
+void	*livepatch_shadow_alloc(const void *obj, uintptr_t id, size_t size,
+	    int mflags);
+void	*livepatch_shadow_get_or_alloc(const void *obj, uintptr_t id,
+	    size_t size, int mflags);
+void	livepatch_shadow_free(const void *obj, uintptr_t id,
+	    livepatch_shadow_dtor_t *dtor);
+void	livepatch_shadow_free_all(uintptr_t id, livepatch_shadow_dtor_t *dtor);
+
+/*
  * Machine-dependent part (e.g. sys/amd64/amd64/livepatch_machdep.c).
  */
 #define	LIVEPATCH_TEXT_MAX	16
