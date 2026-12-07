@@ -21,7 +21,7 @@ import tempfile
 
 from . import (__version__, build, diff, elf, extract, hooks, meta, module,
                patchmap)
-from .kernel import SIDES, KernelError, KernelImage
+from .kernel import SIDES, KernelError, KernelImage, ModuleImage
 
 
 def default_objdir(srcdir, kernconf):
@@ -118,6 +118,12 @@ def main(argv=None):
                         "(WITH_META_MODE), or 'make -n' on the patched "
                         "tree (default: meta files when the build "
                         "directory has them)")
+    b.add_argument("--only", action="append", metavar="OBJECT",
+                   help="patch only this object of the build: 'kernel', "
+                        "or the file name of a module (cc_dctcp.ko); can "
+                        "be given more than once (default: the kernel "
+                        "and every module built with it that the patch "
+                        "changes; kernel/ only patches modules)")
     b.add_argument("--skip-compiler-check", action="store_true")
     b.add_argument("--no-module", action="store_true",
                    help="stop after generating the module sources")
@@ -141,6 +147,9 @@ def main(argv=None):
     x.add_argument("pairs", nargs="+", type=parse_pair,
                    metavar="[SRC:]ORIG.o:PATCHED.o")
     x.add_argument("--kernel", required=True, help="kernel.full")
+    x.add_argument("--target", metavar="FILE.ko",
+                   help="the objects are part of this module, not of the "
+                        "kernel (kernel/ only)")
     x.add_argument("-n", "--name", required=True)
     x.add_argument("-o", "--out", required=True, help="output directory")
     x.add_argument("--srcdir", default="/usr/src")
@@ -162,6 +171,10 @@ def main(argv=None):
     i.add_argument("module", metavar="MODULE.ko")
     i.add_argument("--kernel", help="kernel.full: also check build-id and "
                    "resolve every record like the kernel does")
+    i.add_argument("--target", action="append", metavar="FILE.ko",
+                   help="a module the patch changes: resolve its records "
+                        "too (default: looked for under 'modules' next to "
+                        "--kernel)")
     i.add_argument("--json", action="store_true")
 
     t = sub.add_parser("hooks-template",
@@ -248,8 +261,12 @@ def cmd_diff(args):
 
 def cmd_extract(args):
     kimg = KernelImage(args.kernel)
+    target = None
+    if args.target:
+        build.check_targets(kimg, args.buildpatch)
+        target = ModuleImage(args.target)
     diffs, exs = build.analyze(args.pairs and
-                               [(s, o, p) for s, o, p in args.pairs],
+                               [(s, o, p, target) for s, o, p in args.pairs],
                                kimg, args.out, pair_line_maps(args),
                                args.keep_line_only)
     build.print_report(diffs, exs, fh=sys.stdout)
@@ -274,42 +291,95 @@ def cmd_finalize(args):
     return 0
 
 
+def find_module(kernel, name):
+    """The module of that file name in the build directory of a kernel
+    (under 'modules', where the kernel's make builds them), or None."""
+    top = os.path.join(os.path.dirname(os.path.abspath(kernel)),
+                       build.MODULES_DIR)
+    found = [os.path.join(d, name) for d, _dirs, files in os.walk(top)
+             if name in files]
+    return found[0] if len(found) == 1 else None
+
+
 def cmd_inspect(args):
     pm = module.PatchModule(args.module)
     res = {"module": args.module, "version": pm.version,
            "build_id": pm.build_id.hex(), "sets": pm.sets,
-           "relocs": pm.relocs, "marked": pm.marked}
-    problems = []
+           "relocs": pm.relocs, "marked": pm.marked, "objs": pm.objs}
+    problems, notes = [], []
+    recs = [("func", f["old_sym"], f["sympos"], f["old_obj"])
+            for st in pm.sets for f in st["funcs"]] + \
+           [("reloc", r["sym"], r["sympos"], r["obj"]) for r in pm.relocs]
+    listed = {o["name"]: o for o in pm.objs}
+    # What stands for each object of the records: the kernel, a module.
+    images = {}
     if args.kernel:
-        kimg = KernelImage(args.kernel)
+        kimg = images[module.KERNEL] = KernelImage(args.kernel)
         if kimg.build_id != pm.build_id:
             problems.append("build-id %s, kernel has %s" %
                             (pm.build_id.hex(), kimg.build_id_hex))
-        recs = [("func", f["old_sym"], f["sympos"]) for st in pm.sets
-                for f in st["funcs"]] + \
-               [("reloc", r["sym"], r["sympos"]) for r in pm.relocs]
+    for path in args.target or ():
+        t = ModuleImage(path)
+        images[t.name] = t
+        if t.name not in listed:
+            problems.append("%s is not a module the patch changes" % t.name)
+    for name in sorted(listed):
+        if name == module.KERNEL:
+            problems.append("the kernel is in the list of modules")
+        elif name not in images and args.kernel:
+            path = find_module(args.kernel, name)
+            if path is not None:
+                images[name] = ModuleImage(path)
+        if name in images and name != module.KERNEL:
+            want = (listed[name]["funcs"], listed[name]["id"])
+            got = images[name].func_id()
+            if got != want:
+                problems.append(
+                    "built for another %s (%d functions, id %08x; %s has "
+                    "%d, %08x)" % ((name,) + want + (images[name].path,) +
+                                   got))
+    if images:
         res["resolved"] = []
-        for kind, name, pos in recs:
-            m = kimg.matches(name)
-            if pos < 0 or pos >= len(m):
-                problems.append("%s %s: sympos %d out of range (%d "
-                                "candidates)" % (kind, name, pos, len(m)))
-                continue
-            sym = m[pos]
-            res["resolved"].append({"kind": kind, "name": name,
-                                    "sympos": pos, "address": sym.value,
-                                    "file": sym.file if sym.local else None,
-                                    "size": sym.size})
-            if kind == "func":
-                problems += ["%s: %s" % (name, p)
-                             for p in kimg.check_patchable(sym)]
+    for kind, name, pos, obj in recs:
+        obj = obj or module.KERNEL
+        if obj != module.KERNEL and obj not in listed:
+            problems.append("%s %s: %s is not in the patch's list of "
+                            "modules" % (kind, name, obj))
+        img = images.get(obj)
+        if img is None:
+            if images and obj != module.KERNEL:
+                note = "records for %s not checked (no --target %s)" % (
+                    obj, obj)
+                if note not in notes:
+                    notes.append(note)
+            continue
+        m = img.matches(name)
+        if pos < 0 or pos >= len(m):
+            problems.append("%s %s: sympos %d out of range (%d "
+                            "candidates%s)" % (
+                                kind, name, pos, len(m),
+                                "" if obj == module.KERNEL else " in " + obj))
+            continue
+        sym = m[pos]
+        res["resolved"].append({"kind": kind, "name": name,
+                                "sympos": pos, "object": obj,
+                                "address": sym.value,
+                                "file": img.file_of(sym),
+                                "size": sym.size})
+        if kind == "func":
+            problems += ["%s: %s" % (name, p)
+                         for p in img.check_patchable(sym)]
     res["problems"] = problems
+    res["notes"] = notes
     if args.json:
         json.dump(res, sys.stdout, indent=2)
         print()
         return 1 if problems else 0
     print("module:    %s (format %d)" % (args.module, pm.version))
     print("build-id:  %s" % pm.build_id.hex())
+    for o in pm.objs:
+        print("changes:   %s (%d functions, id %08x)" % (
+            o["name"], o["funcs"], o["id"]))
     for st in pm.sets:
         print("set %s:%s%s" % (
             st["name"],
@@ -324,9 +394,14 @@ def cmd_inspect(args):
                                                  r["obj"], ", ".join(users)
                                                  or "unused"))
     for r in res.get("resolved", ()):
-        print("  %-5s %s #%d = %#x (%s, %d bytes)" % (
-            r["kind"], r["name"], r["sympos"], r["address"],
-            r["file"] or "global", r["size"]))
+        # A module has no addresses before it is loaded: the place in
+        # its section stands there.
+        print("  %-5s %s #%d = %s%#x (%s, %d bytes)" % (
+            r["kind"], r["name"], r["sympos"],
+            "" if r["object"] == module.KERNEL else r["object"] + "+",
+            r["address"], r["file"] or "global", r["size"]))
+    for n in notes:
+        print("note: %s" % n)
     for p in problems:
         print("problem: %s" % p)
     return 1 if problems else 0

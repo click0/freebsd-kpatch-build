@@ -32,21 +32,26 @@ class ExtractError(Exception):
     pass
 
 
+KERNEL = "kernel"           # the object name of the kernel in a record
+
+
 class PatchedFunc:
-    def __init__(self, name, new_name, sympos, srcfile, local):
+    def __init__(self, name, new_name, sympos, srcfile, local, obj=KERNEL):
         self.name = name
         self.new_name = new_name
         self.sympos = sympos
         self.srcfile = srcfile
         self.local = local
+        self.obj = obj          # KERNEL, or the file name of a module
 
 
 class LocalReloc:
-    def __init__(self, local_name, real_name, sympos, srcfile):
+    def __init__(self, local_name, real_name, sympos, srcfile, obj=KERNEL):
         self.local_name = local_name
         self.real_name = real_name
         self.sympos = sympos
         self.srcfile = srcfile
+        self.obj = obj
 
 
 class Extraction:
@@ -54,6 +59,7 @@ class Extraction:
         self.tu_id = tu_id
         self.srcfile = srcfile
         self.out_path = out_path
+        self.target = None   # kernel.ModuleImage of a module's object
         self.funcs = []      # PatchedFunc
         self.relocs = []     # LocalReloc
         self.copied = []     # unchanged locals copied into the patch
@@ -110,12 +116,19 @@ def relax_gotpcrel(data, off, rtype):
 
 
 class _Extractor:
-    def __init__(self, tudiff, obj, kimg, tu_id, out_path):
+    def __init__(self, tudiff, obj, kimg, tu_id, out_path, target=None):
         self.d = tudiff
         self.obj = obj
         self.k = kimg
+        # The object the code is part of: the kernel, or a module.  Its
+        # own symbols are reached by position (a module's are not in the
+        # reach of the linker of another module); what a module does not
+        # define comes from the kernel by name.
+        self.t = target or kimg
+        self.objname = target.name if target is not None else KERNEL
         self.tu = tu_id
         self.res = Extraction(tu_id, obj.srcfile, out_path)
+        self.res.target = target
         self.w = elf.ElfWriter()
         self.included_funcs = set(tudiff.changed) | set(tudiff.new_funcs)
         self.new_objects = set(tudiff.new_objects)
@@ -178,6 +191,8 @@ class _Extractor:
         """Writer symbol standing for a named symbol of the patched object."""
         name = sym.name
         if not sym.defined:
+            if self.t is not self.k and self.module_has_global(name):
+                return self.module_global(name)
             bind = elf.STB_WEAK if sym.bind == elf.STB_WEAK else elf.STB_GLOBAL
             if (bind != elf.STB_WEAK and ("undef", name) not in self.symmap
                     and not self.k.matches(name)):
@@ -194,6 +209,8 @@ class _Extractor:
         if sym.type == elf.STT_OBJECT and name in self.new_objects:
             return self.define(sym, name, sym.bind)
         if not sym.local:
+            if self.t is not self.k:
+                return self.module_global(name)
             self.require_kernel_global(name)
             return self.undef(name)
         return self.kernel_local(sym)
@@ -211,12 +228,38 @@ class _Extractor:
             self.res.errors.append(
                 "reference to global '%s' cannot be satisfied: %s" % (name, e))
 
+    def module_has_global(self, name):
+        try:
+            self.t.find(name, want_local=False)
+        except KernelError:
+            return False
+        return True
+
+    def module_global(self, name):
+        """A global symbol of the module the object is part of."""
+        key = ("modglobal", name)
+        if key in self.symmap:
+            return self.symmap[key]
+        lname = self.prefix + _ident(name)
+        wsym = self.undef(lname)
+        self.symmap[key] = wsym
+        try:
+            pos, _msym = self.t.find(name, want_local=False)
+        except KernelError as e:
+            self.res.errors.append(
+                "reference to global '%s' cannot be satisfied: %s" %
+                (name, e))
+            return wsym
+        self.res.relocs.append(LocalReloc(lname, name, pos,
+                                          self.obj.srcfile, self.objname))
+        return wsym
+
     def kernel_local(self, sym):
         key = ("local", sym.index)
         if key in self.symmap:
             return self.symmap[key]
         try:
-            pos, _ksym = self.k.find(sym.name, self.obj.srcfile,
+            pos, _ksym = self.t.find(sym.name, self.obj.srcfile,
                                      want_local=True)
         except KernelError as e:
             return self.copy_missing_local(sym, str(e))
@@ -224,7 +267,7 @@ class _Extractor:
         wsym = self.undef(lname)
         self.symmap[key] = wsym
         self.res.relocs.append(LocalReloc(lname, sym.name, pos,
-                                          self.obj.srcfile))
+                                          self.obj.srcfile, self.objname))
         return wsym
 
     def copy_missing_local(self, sym, why):
@@ -302,26 +345,30 @@ class _Extractor:
         for name in self.d.changed:
             sym = fsyms[name]
             try:
-                pos, ksym = self.k.find(name, self.obj.srcfile,
+                pos, ksym = self.t.find(name, self.obj.srcfile,
                                         want_local=sym.local)
             except KernelError as e:
                 self.res.errors.append(
-                    "changed function '%s' not found in the kernel: %s "
+                    "changed function '%s' not found in the %s: %s "
                     "(different compiler or flags? inlined everywhere?)"
-                    % (name, e))
+                    % (name, "kernel" if self.t is self.k else "module",
+                       e))
                 continue
-            for p in self.k.check_patchable(ksym):
+            for p in self.t.check_patchable(ksym):
                 self.res.errors.append("'%s' cannot be patched: %s" %
                                        (name, p))
             wsym = self.define_included_func(sym)
             self.res.funcs.append(PatchedFunc(name, wsym.name, pos,
-                                              self.obj.srcfile, sym.local))
+                                              self.obj.srcfile, sym.local,
+                                              self.objname))
         for name in self.d.new_funcs:
             self.define_included_func(fsyms[name])
         while self.queue:
             self.process(self.queue.pop(0))
 
 
-def extract(tudiff, patched_obj, kimg, tu_id, out_path):
-    """Write the patch object for one TU; return an Extraction."""
-    return _Extractor(tudiff, patched_obj, kimg, tu_id, out_path).run()
+def extract(tudiff, patched_obj, kimg, tu_id, out_path, target=None):
+    """Write the patch object for one TU; return an Extraction.  target:
+    the kernel.ModuleImage of the module the object is part of."""
+    return _Extractor(tudiff, patched_obj, kimg, tu_id, out_path,
+                      target).run()

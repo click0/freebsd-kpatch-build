@@ -40,7 +40,8 @@ CC = os.environ.get("CC", "clang")
 
 # Tool name (kpb/module.py) -> kernel struct.
 STRUCTS = {"info": "livepatch_md", "set": "livepatch_md_set",
-           "func": "livepatch_md_func", "reloc": "livepatch_md_reloc"}
+           "func": "livepatch_md_func", "reloc": "livepatch_md_reloc",
+           "obj": "livepatch_md_obj"}
 
 
 def read(path):
@@ -64,6 +65,8 @@ class KernelSideTest(unittest.TestCase):
                              "\"%s.%s\");" % (t, name, off, t, name))
         lines.append('_Static_assert(sizeof(LIVEPATCH_MD_SYMBOL) == '
                      'sizeof("%s"), "symbol");' % module.METADATA_SYMBOL)
+        lines.append('_Static_assert(sizeof(LIVEPATCH_OBJS_SYMBOL) == '
+                     'sizeof("%s"), "objs");' % module.OBJS_SYMBOL)
         lines.append("_Static_assert(LIVEPATCH_MD_VERSION == %d, \"v\");" %
                      module.FORMAT_VERSION)
         lines.append("_Static_assert(LIVEPATCH_BUILD_ID_MAX == %d, \"id\");"
@@ -84,6 +87,9 @@ class KernelSideTest(unittest.TestCase):
         finally:
             shutil.rmtree(tmp)
         self.assertIn('"%s"' % module.METADATA_SYMBOL, read(HEADER))
+        self.assertIn('"%s"' % module.OBJS_SYMBOL, read(HEADER))
+        self.assertRegex(read(MI), r"#define\tLIVEPATCH_MAX_OBJS\t+%d\s" %
+                         module.MAX_OBJS)
 
     def test_hooks_declared_and_defined(self):
         diff = read(DIFF)

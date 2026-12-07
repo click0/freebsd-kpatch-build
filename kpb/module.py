@@ -41,6 +41,12 @@ PATCH_USING_SYMPOS = 0x1
 # enabling disables every other enabled set in the same transition.
 SET_REPLACE = 0x1
 SHN_FREEBSD_KPATCH = 0xFF21           # SHN_LOOS + 1
+# kernel/ only: the modules a patch changes, with what identifies their
+# build (struct livepatch_md_obj; the list ends with an entry without a
+# name).
+OBJS_SYMBOL = "livepatch_objs"
+MAX_OBJS = 16
+KERNEL = "kernel"
 
 # amd64 layout: (size, {field: offset})
 LAYOUT = {
@@ -53,6 +59,7 @@ LAYOUT = {
     "func": (32, {"new_addr": 0, "old_sym": 8, "old_obj": 16, "sympos": 24,
                   "flags": 28}),
     "reloc": (24, {"sym": 0, "obj": 8, "sympos": 16, "flags": 20}),
+    "obj": (16, {"name": 0, "funcs": 8, "id": 12}),
 }
 RELOCS_LIST = "kpb_relocs.txt"
 
@@ -92,6 +99,12 @@ struct kpb_reloc {			/* struct kpatch_reloc_metadata */
 	int		flags;
 };
 
+struct kpb_obj {			/* struct livepatch_md_obj (kernel/) */
+	const char	*name;
+	unsigned int	funcs;
+	unsigned int	id;
+};
+
 struct kpb_info {			/* struct kpatch_metadata */
 	int		version;
 	unsigned long	build_id_len;
@@ -104,7 +117,7 @@ struct kpb_info {			/* struct kpatch_metadata */
 """
 
 _TYPES = {"info": "kpb_info", "set": "kpb_set", "func": "kpb_func",
-          "reloc": "kpb_reloc"}
+          "reloc": "kpb_reloc", "obj": "kpb_obj"}
 
 
 def _asserts():
@@ -124,11 +137,31 @@ def reloc_order(extractions):
     return [r for ex in extractions for r in ex.relocs]
 
 
+def targets_of(extractions):
+    """[(file name, functions, id)] of the modules the extractions
+    change, as the kernel side checks them (ModuleImage.func_id())."""
+    seen = {}
+    for ex in extractions:
+        t = getattr(ex, "target", None)
+        if t is not None and t.name not in seen:
+            seen[t.name] = (t.name,) + tuple(t.func_id())
+    return [seen[k] for k in sorted(seen)]
+
+
 def render_meta_c(set_name, extractions, build_id, hooks=None, sources=None,
                   replace=False):
     if not build_id or len(build_id) > BUILD_ID_MAX:
         raise ModuleError("kernel build-id missing or longer than %d bytes"
                           % BUILD_ID_MAX)
+    targets = targets_of(extractions)
+    if len(targets) > MAX_OBJS:
+        raise ModuleError("the patch changes %d modules; the kernel side "
+                          "takes %d" % (len(targets), MAX_OBJS))
+    known = {KERNEL} | {t[0] for t in targets}
+    for ex in extractions:
+        for rec in list(ex.funcs) + list(ex.relocs):
+            if rec.obj not in known:
+                raise ModuleError("no module image for %r" % rec.obj)
     hooks = hooks or {}
     sec = '__attribute__((__section__("%s"), __used__))'
     out = ["/*",
@@ -157,8 +190,10 @@ def render_meta_c(set_name, extractions, build_id, hooks=None, sources=None,
     out += ["", "static struct kpb_func kpb_funcs[] %s = {" %
             (sec % ".kpatch.funcs")]
     for f in funcs:
-        out.append("\t{ %s, %s, \"kernel\", %d, %d }," %
-                   (f.new_name, _cstr(f.name), f.sympos, PATCH_USING_SYMPOS))
+        out.append("\t{ %s, %s, %s, %d, %d }," %
+                   (f.new_name, _cstr(f.name),
+                    _cstr(f.obj), f.sympos,
+                    PATCH_USING_SYMPOS))
     out += ["};", ""]
     out.append("static struct kpb_set kpb_sets[] %s = {" %
                (sec % ".kpatch.sets"))
@@ -173,10 +208,17 @@ def render_meta_c(set_name, extractions, build_id, hooks=None, sources=None,
         out.append("static struct kpb_reloc kpb_relocs[] %s = {" %
                    (sec % ".kpatch.relocs"))
         for i, r in enumerate(relocs):
-            out.append("\t{ %s, \"kernel\", %d, %d },\t/* %d: %s */" %
-                       (_cstr(r.real_name), r.sympos, PATCH_USING_SYMPOS, i,
-                        r.local_name))
+            out.append("\t{ %s, %s, %d, %d },\t/* %d: %s */" %
+                       (_cstr(r.real_name), _cstr(r.obj),
+                        r.sympos, PATCH_USING_SYMPOS, i, r.local_name))
         out += ["};", ""]
+    if targets:
+        out.append("struct kpb_obj %s[] %s = {" %
+                   (OBJS_SYMBOL, sec % ".kpatch.objs"))
+        for name, nfuncs, ident in targets:
+            out.append("\t{ %s, %d, 0x%08x }," % (_cstr(name), nfuncs,
+                                                  ident))
+        out += ["\t{ 0, 0, 0 },", "};", ""]
     bid = ", ".join("0x%02x" % b for b in build_id)
     out += ["struct kpb_info %s %s = {" % (METADATA_SYMBOL,
                                           sec % ".kpatch.info"),
@@ -193,15 +235,19 @@ def render_relocs_list(extractions):
     return "".join(r.local_name + "\n" for r in reloc_order(extractions))
 
 
-def render_makefile(set_name, objs, srcdir, finalize_cmd, extra_srcs=()):
+def render_makefile(set_name, objs, srcdir, finalize_cmd, extra_srcs=(),
+                    targets=False):
+    """targets: the patch changes modules, and the kernel side has to
+    find their list by its name too."""
     srcs = ["kpb_meta.c"] + [os.path.basename(s) for s in extra_srcs]
+    export = [METADATA_SYMBOL] + ([OBJS_SYMBOL] if targets else [])
     return "\n".join([
         "# Generated by kpatch-build %s; do not edit." % __version__,
         "KMOD=\t%s" % set_name,
         "SRCS=\t%s" % " ".join(srcs),
         "OBJS+=\t%s" % " ".join(os.path.basename(o) for o in objs),
         "SYSDIR=\t%s" % os.path.join(srcdir, "sys"),
-        "EXPORT_SYMS=\t%s" % METADATA_SYMBOL,
+        "EXPORT_SYMS=\t%s" % " ".join(export),
         "WERROR=",
         "KPB_FINALIZE=\t%s" % finalize_cmd,
         "",
@@ -282,6 +328,7 @@ def read_list(path):
 
 _I32 = struct.Struct("<i")
 _I32X2 = struct.Struct("<ii")
+_U32X2 = struct.Struct("<II")
 _U64 = struct.Struct("<Q")
 
 
@@ -332,6 +379,33 @@ class PatchModule:
                     "sympos": sympos, "flags": flags})
         self.marked = {s.name: s.value for s in self.elf.symbols
                        if s.shndx == SHN_FREEBSD_KPATCH}
+        self.objs = self._objs()
+
+    def _objs(self):
+        """[{name, funcs, id}]: the modules the patch changes."""
+        syms = [s for s in self.elf.symbols
+                if s.name == OBJS_SYMBOL and s.defined]
+        if not syms:
+            return []
+        if syms[0].shndx >= elf.SHN_LORESERVE:
+            raise ModuleError("%s: '%s' is in no section" %
+                              (self.path, OBJS_SYMBOL))
+        sec = self.elf.sec(syms[0].shndx)
+        size, f = LAYOUT["obj"]
+        objs = []
+        for i in range(MAX_OBJS + 1):
+            o = syms[0].value + i * size
+            if o + size > len(sec.data):
+                raise ModuleError("%s: '%s' has no end" %
+                                  (self.path, OBJS_SYMBOL))
+            name = self._str(sec, o + f["name"])
+            if name is None:
+                return objs
+            nfuncs, ident = sec.unpack(_U32X2, o + f["funcs"])
+            self.spans.append(("obj", sec, o))
+            objs.append({"name": name, "funcs": nfuncs, "id": ident})
+        raise ModuleError("%s: more than %d modules in '%s'" %
+                          (self.path, MAX_OBJS, OBJS_SYMBOL))
 
     def _rela(self, sec, off):
         for r in self.elf.relas_for(sec.index):

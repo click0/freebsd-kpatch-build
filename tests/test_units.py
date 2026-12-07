@@ -222,14 +222,15 @@ class KernelImageTest(TmpCase):
         self.assertEqual(stats["first_bytes"], {0x90: 1})
 
 
-def fake_extraction(funcs=(("f", 0),), relocs=()):
+def fake_extraction(funcs=(("f", 0),), relocs=(), target=None):
+    """An Extraction as the writers read it; target: what stands for a
+    kernel.ModuleImage (name, func_id())."""
+    obj = target.name if target is not None else extract.KERNEL
     return types.SimpleNamespace(
-        srcfile="x.c", out_path="/w/kpb_tu0.o",
-        funcs=[types.SimpleNamespace(name=n, sympos=p, srcfile="x.c",
-                                     new_name="__kpb_new_0_" + n)
-               for n, p in funcs],
-        relocs=[types.SimpleNamespace(real_name=n, sympos=p, srcfile="x.c",
-                                      local_name="__kpb_0_" + n)
+        srcfile="x.c", out_path="/w/kpb_tu0.o", target=target,
+        funcs=[extract.PatchedFunc(n, "__kpb_new_0_" + n, p, "x.c", False,
+                                   obj) for n, p in funcs],
+        relocs=[extract.LocalReloc("__kpb_0_" + n, n, p, "x.c", obj)
                 for n, p in relocs])
 
 

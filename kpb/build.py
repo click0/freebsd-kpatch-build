@@ -5,7 +5,8 @@ Pipeline:
   2. find the objects the patched files go into and how each of them is
      compiled: from the meta files of a kernel built in meta mode
      (bmeta.py), else by asking make(1) in the kernel build directory
-     what is now out of date ("make -n");
+     what is now out of date ("make -n"); the objects of the modules
+     built with the kernel are asked of make in the same way;
   3. compile those files with the same command plus -ffunction-sections
      -fdata-sections, once patched and once (after reverting) original;
   4. compare the object pairs (diff.py) and extract changed code (extract.py);
@@ -21,6 +22,7 @@ Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 """
 
 import concurrent.futures
+import glob
 import json
 import os
 import re
@@ -29,8 +31,8 @@ import shutil
 import subprocess
 import sys
 
-from . import bmeta, diff, extract, meta, module, patchmap
-from .kernel import KernelImage
+from . import bmeta, diff, elf, extract, meta, module, patchmap
+from .kernel import KernelError, KernelImage, ModuleImage
 
 COMPILERS = re.compile(r"(^|/)(cc|c\+\+|clang(\+\+)?(-\d+)?|gcc\d*|"
                        r"x86_64-[\w.-]+-(cc|gcc|clang))$")
@@ -38,6 +40,14 @@ DROP_WITH_ARG = {"-MF", "-MT", "-MQ", "-o"}
 DROP_FLAGS = {"-MD", "-MMD", "-MP", "-Werror"}
 EXTRA_FLAGS = ["-ffunction-sections", "-fdata-sections", "-Wno-error"]
 ALWAYS_REBUILT = {"vers.c"}
+KERNEL = extract.KERNEL
+# The modules of a kernel are built by a make of their own, in
+# sys/modules, with their objects under 'modules' of the kernel's build
+# directory.
+MODULES_TARGET = "modules-all"
+MODULES_DIR = "modules"
+SUBDIR_MARK = re.compile(r"^===> (\S+) \(all\)\s*$")
+ASSIGNMENT = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.S)
 
 
 class BuildError(Exception):
@@ -145,6 +155,12 @@ class CompileCmd:
         self.obj = obj
         self.argv = argv
         self.cwd = cwd          # where it runs: the line's last 'cd'
+        self.module = None      # the .ko the object is part of, if any
+
+    @property
+    def target(self):
+        """The name of what the object is part of, as records have it."""
+        return os.path.basename(self.module) if self.module else KERNEL
 
     def variant(self, out):
         argv = []
@@ -210,13 +226,15 @@ def split_commands(line):
     return [argv for _cwd, argv in shell_commands(line, os.curdir)]
 
 
-def parse_make_n(output, objdir):
-    """Extract compile commands from 'make -n' output."""
+def parse_make_n(output, objdir, start=None):
+    """Extract compile commands from 'make -n' output.  start: where
+    make ran, when that is not objdir (a directory of a module)."""
     result = {}
     objdir = os.path.normpath(objdir)
+    start = objdir if start is None else os.path.normpath(start)
     for line in output.splitlines():
         # A line is one shell: 'cd DIR && cc -c file.c' compiles in DIR.
-        for cwd, argv in shell_commands(line, objdir):
+        for cwd, argv in shell_commands(line, start):
             ci = 0
             if os.path.basename(argv[0]) == "ccache":
                 ci = 1
@@ -254,6 +272,80 @@ def discover(objdir, target, env, make=("make",)):
     out = run(list(make) + ["-n", target], cwd=objdir, env=env,
               capture=True)
     return parse_make_n(out, objdir)
+
+
+def submake(line, cwd):
+    """What a line of 'make -n modules-all' would run for the modules:
+    'cd SYSDIR/modules; MAKEOBJDIRPREFIX=... VAR=value ... make all'.
+    Returns (directory, variables, argv), or None for another line."""
+    for d, argv in shell_commands(line, cwd):
+        env, i = {}, 0
+        while i < len(argv):
+            m = ASSIGNMENT.match(argv[i])
+            if m is None:
+                break
+            env[m.group(1)] = m.group(2)
+            i += 1
+        if "MAKEOBJDIRPREFIX" in env and i < len(argv):
+            return d, env, argv[i:]
+    return None
+
+
+def module_file(moddir):
+    """The module that the objects of a module's build directory are
+    linked into."""
+    kos = sorted(glob.glob(os.path.join(glob.escape(moddir), "*.ko")))
+    if len(kos) != 1:
+        raise BuildError("%s in %s; build the modules of the kernel first"
+                         % ("no module" if not kos else "%d modules" %
+                            len(kos), moddir))
+    return kos[0]
+
+
+def discover_modules(objdir, env, make=("make",)):
+    """The compile commands of the modules built with the kernel that
+    are now out of date, like discover(): every command with the module
+    its object is part of.  The kernel's make only prints the make it
+    would run in sys/modules; that one is asked in its turn ('-n'), and
+    names each directory before the commands it would run there."""
+    objdir = os.path.normpath(objdir)
+    if not os.path.isdir(os.path.join(objdir, MODULES_DIR)):
+        return {}
+    out = run(list(make) + ["-n", MODULES_TARGET], cwd=objdir, env=env,
+              capture=True)
+    result = {}
+    for line in out.splitlines():
+        sub = submake(line, objdir)
+        if sub is None:
+            continue
+        top, variables, argv = sub
+        prefix = variables["MAKEOBJDIRPREFIX"]
+        out2 = run(argv + ["-n"], cwd=top, env=dict(env, **variables),
+                   capture=True)
+        moddir, lines = None, []
+
+        def flush():
+            if moddir is None or not lines:
+                return
+            cmds = parse_make_n("\n".join(lines), objdir, moddir)
+            if cmds:
+                ko = module_file(moddir)
+                for c in cmds.values():
+                    c.module = ko
+                result.update(cmds)
+
+        for l2 in out2.splitlines():
+            m = SUBDIR_MARK.match(l2)
+            if m is None:
+                lines.append(l2)
+                continue
+            flush()
+            # make's object directory: the prefix, then the full path of
+            # the source directory.
+            moddir = prefix + os.path.normpath(os.path.join(top, m.group(1)))
+            lines = []
+        flush()
+    return result
 
 
 def discover_meta(objdir, files):
@@ -364,11 +456,26 @@ def running_build_id():
 
 # -- the pipeline -------------------------------------------------------------
 
+def output_names(cmds):
+    """{object: file name} for the copies compiled here: the object's
+    own name, with a number in front when the kernel and a module, or
+    two modules, have an object of that name."""
+    names, taken = {}, set()
+    for i, c in enumerate(cmds):
+        name = os.path.basename(c.obj)
+        if name in taken:
+            name = "%d_%s" % (i, name)
+        taken.add(name)
+        names[c.obj] = name
+    return names
+
+
 def compile_all(cmds, outdir, objdir, env, jobs):
     os.makedirs(outdir, exist_ok=True)
+    names = output_names(cmds)
 
     def one(c):
-        out = os.path.join(outdir, os.path.basename(c.obj))
+        out = os.path.join(outdir, names[c.obj])
         run(c.variant(out), cwd=c.cwd or objdir, env=env, capture=True)
         return out
 
@@ -398,14 +505,35 @@ def check_replace(kimg, buildpatch):
                                      "no live-patching code"))
 
 
+def check_targets(kimg, buildpatch):
+    """A patch for a module, like a cumulative one, is something only
+    kernel/ of this repository takes."""
+    if buildpatch:
+        raise BuildError("a patch for a module cannot be built with "
+                         "--buildpatch: the upstream code patches only "
+                         "the kernel (--only kernel leaves the modules "
+                         "out)")
+    side = kimg.live_patch_side
+    if side != "livepatch":
+        raise BuildError("a patch for a module needs a kernel with "
+                         "'options LIVEPATCH' (kernel/ of kpatch-build); "
+                         "this one has %s (--only kernel leaves the "
+                         "modules out)" % (
+                             "the upstream code, which patches only the "
+                             "kernel" if side else "no live-patching code"))
+
+
 def write_module_sources(kmoddir, name, extractions, kimg, hooks, sources,
                          srcdir, objdir, kpath, extra, buildpatch=None,
                          replace=False):
     """kpb_meta.c and Makefile; the kernel's record format unless
     buildpatch names buildpatch(8) (then buildpatch.h records)."""
     objs = [x.out_path for x in extractions]
+    targets = bool(module.targets_of(extractions))
     if replace:
         check_replace(kimg, buildpatch)
+    if targets:
+        check_targets(kimg, buildpatch)
     if buildpatch:
         with open(os.path.join(kmoddir, "kpb_meta.c"), "w") as fh:
             fh.write(meta.render_meta_c(name, extractions, hooks, sources))
@@ -421,7 +549,7 @@ def write_module_sources(kmoddir, name, extractions, kimg, hooks, sources,
         fh.write(module.render_relocs_list(extractions))
     with open(os.path.join(kmoddir, "Makefile"), "w") as fh:
         fh.write(module.render_makefile(name, objs, srcdir,
-                                        finalize_command(), extra))
+                                        finalize_command(), extra, targets))
 
 
 def check_module(ko, name, extractions, kimg):
@@ -438,12 +566,16 @@ def check_module(ko, name, extractions, kimg):
     if [st["name"] for st in pm.sets] != [name]:
         problems.append("unexpected sets %r" % [st["name"] for st in pm.sets])
     else:
-        got = [(f["old_sym"], f["sympos"]) for f in pm.sets[0]["funcs"]]
-        if got != [(f.name, f.sympos) for f in funcs]:
+        got = [(f["old_sym"], f["sympos"], f["old_obj"])
+               for f in pm.sets[0]["funcs"]]
+        if got != [(f.name, f.sympos, f.obj) for f in funcs]:
             problems.append("function records %r" % got)
-    if [(r["sym"], r["sympos"]) for r in pm.relocs] != \
-            [(r.real_name, r.sympos) for r in relocs]:
+    if [(r["sym"], r["sympos"], r["obj"]) for r in pm.relocs] != \
+            [(r.real_name, r.sympos, r.obj) for r in relocs]:
         problems.append("relocation records differ")
+    got = [(o["name"], o["funcs"], o["id"]) for o in pm.objs]
+    if got != module.targets_of(extractions):
+        problems.append("module list %r" % got)
     want = {r.local_name: i for i, r in enumerate(relocs)}
     if pm.marked != want:
         problems.append("marked symbols %r, expected %r" % (pm.marked, want))
@@ -483,23 +615,27 @@ def kernel_image_path(objdir):
 
 
 def analyze(pairs, kimg, kmoddir, line_ctx=None, keep_line_only=False):
-    """pairs: list of (srcfile, orig_obj, patched_obj); line_ctx:
-    {patched_obj: patchmap.LineContext}. Returns report."""
+    """pairs: list of (srcfile, orig_obj, patched_obj), with the
+    kernel.ModuleImage as a fourth item for an object of a module;
+    line_ctx: {patched_obj: patchmap.LineContext}. Returns report."""
     diffs, extractions = [], []
     os.makedirs(kmoddir, exist_ok=True)
     tu = 0
-    for srcfile, o, p in pairs:
+    for pair in pairs:
+        srcfile, o, p = pair[:3]
+        target = pair[3] if len(pair) > 3 else None
         oi = diff.ObjInfo(o, srcfile)
         pi = diff.ObjInfo(p, srcfile)
         d = diff.diff_objects(oi, pi, (line_ctx or {}).get(p))
         if keep_line_only and d.line_only:
             d.changed = sorted(d.changed + d.line_only)
             d.kept_line_only = True
+        d.target = target.name if target is not None else KERNEL
         diffs.append(d)
         if not d.has_changes or d.errors:
             continue
         out = os.path.join(kmoddir, "kpb_tu%d.o" % tu)
-        ex = extract.extract(d, pi, kimg, tu, out)
+        ex = extract.extract(d, pi, kimg, tu, out, target)
         extractions.append(ex)
         tu += 1
     return diffs, extractions
@@ -509,7 +645,9 @@ def print_report(diffs, extractions, fh=sys.stderr):
     for d in diffs:
         if not (d.has_changes or d.errors or d.warnings):
             continue
-        print("  %s:" % d.srcfile, file=fh)
+        where = getattr(d, "target", KERNEL)
+        print("  %s%s:" % (d.srcfile, "" if where == KERNEL else
+                           " (%s)" % where), file=fh)
         kept = getattr(d, "kept_line_only", False)
         for n in d.changed:
             if not (kept and n in d.line_only):
@@ -531,8 +669,9 @@ def print_report(diffs, extractions, fh=sys.stderr):
             print("    note: %d GOT reference(s) rewritten as direct ones" %
                   ex.relaxed, file=fh)
         for r in ex.relocs:
-            print("    static ref %s (%s, sympos %d)" %
-                  (r.real_name, r.srcfile, r.sympos), file=fh)
+            print("    static ref %s (%s, sympos %d%s)" %
+                  (r.real_name, r.srcfile, r.sympos,
+                   "" if r.obj == KERNEL else ", " + r.obj), file=fh)
         for w in ex.warnings:
             print("    warning: %s" % w, file=fh)
         for e in ex.errors:
@@ -542,14 +681,18 @@ def print_report(diffs, extractions, fh=sys.stderr):
 def report_json(diffs, extractions, kimg):
     return {
         "kernel": kimg.path, "build_id": kimg.build_id_hex,
-        "units": [d.as_dict() for d in diffs],
+        "units": [dict(d.as_dict(), object=getattr(d, "target", KERNEL))
+                  for d in diffs],
+        "modules": [
+            {"name": name, "functions": nfuncs, "id": "%08x" % ident}
+            for name, nfuncs, ident in module.targets_of(extractions)],
         "patched_functions": [
             {"name": f.name, "file": f.srcfile, "sympos": f.sympos,
-             "replacement": f.new_name}
+             "object": f.obj, "replacement": f.new_name}
             for ex in extractions for f in ex.funcs],
         "static_references": [
             {"name": r.real_name, "file": r.srcfile, "sympos": r.sympos,
-             "symbol": r.local_name}
+             "object": r.obj, "symbol": r.local_name}
             for ex in extractions for r in ex.relocs],
     }
 
@@ -572,6 +715,7 @@ def build(args):
     replace = bool(getattr(args, "replace", False))
     if replace:
         check_replace(kimg, args.buildpatch)
+    only = set(getattr(args, "only", None) or ())
 
     sp = SourcePatch(srcdir, args.patches, args.strip)
     sp.check()
@@ -598,6 +742,17 @@ def build(args):
                 cmds = discover(objdir, target, env, make_argv(args))
             cmds = {k: v for k, v in cmds.items()
                     if os.path.basename(v.src) not in ALWAYS_REBUILT}
+            if only != {KERNEL}:
+                cmds.update(discover_modules(objdir, env, make_argv(args)))
+            if only:
+                for c in sorted(cmds.values(), key=lambda c: c.obj):
+                    if c.target not in only:
+                        log("note: %s of %s left out (--only)" %
+                            (os.path.basename(c.obj), c.target))
+                cmds = {k: v for k, v in cmds.items() if v.target in only}
+                if not cmds:
+                    raise BuildError("the patch changes nothing of %s "
+                                     "(--only)" % ", ".join(sorted(only)))
             asm = [c.src for c in cmds.values() if not c.src.endswith(".c")]
             if asm:
                 raise BuildError("assembly sources changed, not supported: "
@@ -609,6 +764,16 @@ def build(args):
                                      if asked else "no object depends on "
                                      "the patched files", objdir))
             clist = sorted(cmds.values(), key=lambda c: c.obj)
+            images = {}
+            for c in clist:
+                if c.module and c.module not in images:
+                    check_targets(kimg, args.buildpatch)
+                    try:
+                        images[c.module] = ModuleImage(c.module)
+                    except (KernelError, elf.ElfError) as e:
+                        raise BuildError("module %s: %s" % (c.module, e))
+                    log("module %s: %d function(s), id %08x" % ((
+                        c.module,) + images[c.module].func_id()))
             if not args.skip_compiler_check:
                 check_compiler(kimg, clist[0], env)
             log("%d object(s) affected; compiling patched sources" %
@@ -623,8 +788,8 @@ def build(args):
     finally:
         sp.restore_times()
 
-    pairs = [(os.path.basename(c.src), orig[c.obj], patched[c.obj])
-             for c in clist]
+    pairs = [(os.path.basename(c.src), orig[c.obj], patched[c.obj],
+              images.get(c.module)) for c in clist]
     # The tree is back to the original: read the sources as they were.
     pmaps = patchmap.parse_files(args.patches, args.strip)
     rsrc = os.path.realpath(srcdir)
@@ -678,6 +843,10 @@ def build(args):
     dest = os.path.join(args.output_dir, args.name + ".ko")
     shutil.copy(ko, dest)
     log("done: %s" % dest)
+    for t in module.targets_of(extractions):
+        log("needs:  %s loaded (kldload %s)" % (t[0], t[0][:-3] if
+                                                 t[0].endswith(".ko")
+                                                 else t[0]))
     log("load:   kldload %s" % os.path.abspath(dest))
     log("enable: sysctl kern.patch.%s.enable=1" % args.name)
     return dest

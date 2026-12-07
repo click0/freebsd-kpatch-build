@@ -3,8 +3,10 @@
 The objects, the kernel image and the patch module of the pipeline test
 are mutated (bit flips, boundary values, truncation, fields of the
 section headers, symbols and relocations) and fed to every reader:
-ElfFile, KernelImage, PatchModule, finalize, diff, extract and the
-command line itself.  Each must end in one of the tool's own errors.
+ElfFile, KernelImage, ModuleImage (a module a patch is for, with its
+unstripped file and its objects), PatchModule, finalize, diff, extract
+and the command line itself.  Each must end in one of the tool's own
+errors.
 
 Author: Vladyslav V. Prodan
 Contact: github.com/click0
@@ -24,7 +26,7 @@ sys.path.insert(0, HERE)
 import fuzzlib  # noqa: E402
 import test_pipeline as tp  # noqa: E402
 from kpb import cli, diff, elf, extract, module  # noqa: E402
-from kpb.kernel import KernelError, KernelImage  # noqa: E402
+from kpb.kernel import KernelError, KernelImage, ModuleImage  # noqa: E402
 
 
 @unittest.skipUnless(tp.have(tp.CC) and tp.have(tp.LD),
@@ -53,6 +55,18 @@ class ElfFuzzTest(fuzzlib.FuzzCase):
         cls.work = os.path.join(cls.tmp, "fuzz-work")
         os.makedirs(cls.work)
         cls.kimg = KernelImage(cls.kernel)
+        # A module as the target of a patch: demo.ko, the file with its
+        # file symbols, the objects next to it.
+        cls.moddir = os.path.join(cls.tmp, "fuzz-module")
+        os.makedirs(cls.moddir)
+        objs = []
+        for f in ("mod_main.c", "mod_util.c", "mod_third.c"):
+            objs.append(os.path.join(cls.moddir, f[:-2] + ".o"))
+            tp.sh([tp.CC, "-c"] + tp.KFLAGS +
+                  [os.path.join(tp.FIX, "module", f), "-o", objs[-1]])
+        cls.module = os.path.join(cls.moddir, "demo.ko")
+        tp.sh([tp.LD, "-r", "-o", cls.module + ".full"] + objs)
+        shutil.copy(cls.module + ".full", cls.module)
 
     @classmethod
     def tearDownClass(cls):
@@ -78,6 +92,7 @@ class ElfFuzzTest(fuzzlib.FuzzCase):
         self.walk_elf(self.ko)
         self.assertEqual(len(module.PatchModule(self.ko).sets), 1)
         self.walk_kernel(self.kernel)
+        self.assertEqual(self.walk_module(self.module), 4)
         self.assertEqual(self.run_diff(self.orig, self.patched), 2)
         self.assertEqual(self.run_extract(self.orig, self.patched), [])
         self.assertEqual(self.quiet(["inspect", "--kernel", self.kernel,
@@ -118,6 +133,25 @@ class ElfFuzzTest(fuzzlib.FuzzCase):
                 k.check_patchable(sym)
             except KernelError:
                 pass
+
+    @staticmethod
+    def walk_module(path):
+        m = ModuleImage(path)
+        m.func_id()
+        found = 0
+        for name, src, local in (("mod_helper", "mod_main.c", True),
+                                 ("mod_state", "mod_util.c", True),
+                                 ("mod_scale", None, False),
+                                 ("mod_entry", None, False),
+                                 ("nothing", None, False)):
+            try:
+                _pos, sym = m.find(name, src, want_local=local)
+                m.check_patchable(sym)
+                m.file_of(sym)
+                found += 1
+            except KernelError:
+                pass
+        return found
 
     @staticmethod
     def run_diff(a, b):
@@ -161,12 +195,41 @@ class ElfFuzzTest(fuzzlib.FuzzCase):
         self.campaign("kernel image", gen, lambda _m: self.walk_kernel(path),
                       (elf.ElfError, KernelError))
 
+    def test_module_image(self):
+        # The module itself, then each file read with it, damaged in
+        # its place and put back.
+        path, gen = self.mutants(self.module)
+        ok = self.campaign("module image", gen,
+                           lambda _m: self.walk_module(path),
+                           (elf.ElfError, KernelError))
+        self.assertGreater(ok, 0)
+        for name in ("demo.ko.full", "mod_util.o"):
+            seed = os.path.join(self.moddir, name)
+            with open(seed, "rb") as fh:
+                data = fh.read()
+            spans = fuzzlib.structure(seed)
+
+            def gen(rng, seed=seed, data=data, spans=spans):
+                m = fuzzlib.mutate(data, spans, rng)
+                with open(seed, "wb") as fh:
+                    fh.write(m)
+                return m
+            try:
+                self.campaign("module image, " + name, gen,
+                              lambda _m: self.walk_module(self.module),
+                              (elf.ElfError, KernelError),
+                              n=max(1, fuzzlib.N // 2))
+            finally:
+                with open(seed, "wb") as fh:
+                    fh.write(data)
+
     def test_patch_module_reader(self):
         path, gen = self.mutants(self.ko)
 
         def run(_m):
             pm = module.PatchModule(path)
-            repr((pm.version, pm.build_id, pm.sets, pm.relocs, pm.marked))
+            repr((pm.version, pm.build_id, pm.sets, pm.relocs, pm.marked,
+                  pm.objs))
         self.campaign("patch module", gen, run,
                       (elf.ElfError, module.ModuleError))
 

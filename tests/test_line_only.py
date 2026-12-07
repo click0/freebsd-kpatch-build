@@ -404,7 +404,7 @@ class LineOnlyDiffTest(unittest.TestCase):
         kmod = os.path.join(self.tmp, "kmod")
         seen = []
 
-        def fake_extract(d, _obj, _kimg, _tu, _out):
+        def fake_extract(d, _obj, _kimg, _tu, _out, _target=None):
             seen.append(list(d.changed))
             return "extraction"
         with mock.patch.object(build.extract, "extract", fake_extract):

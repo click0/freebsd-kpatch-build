@@ -19,7 +19,11 @@ Version: 0.1.0
 Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 """
 
+import glob
+import os
 import re
+import struct
+import zlib
 
 from . import elf
 
@@ -131,6 +135,11 @@ class KernelImage:
     def is_ambiguous(self, name):
         return len(self.matches(name)) > 1
 
+    @staticmethod
+    def file_of(sym):
+        """The source file of a static symbol; None for a global one."""
+        return sym.file if sym.local else None
+
     @property
     def live_patch_side(self):
         """Which kernel side the image contains.
@@ -226,3 +235,156 @@ class KernelImage:
                 b = self.elf.read_vaddr(sym.value, 1)[0]
                 stats["first_bytes"][b] = stats["first_bytes"].get(b, 0) + 1
         return stats
+
+
+class ModuleImage:
+    """A kernel module (foo.ko, a relocatable object) as the target of a
+    patch: kernel/ of this repository patches the functions of a loaded
+    module too.
+
+    The kernel side sees the module's symbol table as the file has it:
+    sympos counts the symbols with a name that the module defines, and
+    func_id() is what it compares to know the build.  The build makes
+    most global symbols of a module local (kmod_syms.awk) and strips the
+    STT_FILE symbols; foo.ko.full and the objects next to the module tell
+    which file a local symbol is from and which names were global.
+    """
+
+    def __init__(self, path):
+        self.path = path
+        self.name = os.path.basename(path)
+        self.elf = elf.ElfFile(path)
+        if self.elf.e_type != elf.ET_REL:
+            raise KernelError("%s: not a kernel module (a relocatable "
+                              "object)" % path)
+        if self.elf.symtab is None:
+            raise KernelError("%s: no .symtab" % path)
+        self._by_name = {}
+        for sym in self._defined(self.elf):
+            self._by_name.setdefault(sym.name, []).append(sym)
+        self._files = self._file_names()
+        self._globals = None
+
+    @staticmethod
+    def _defined(ef):
+        """The named symbols a module defines, in symbol table order."""
+        return [s for s in ef.symbols if s.name and
+                s.shndx != elf.SHN_UNDEF and s.shndx < elf.SHN_LORESERVE]
+
+    def _file_names(self):
+        """{symbol index: source file} of the local symbols, from the
+        unstripped module when there is one; None when nothing tells."""
+        own = self._defined(self.elf)
+        for path in (self.path + ".full", self.path):
+            if not os.path.exists(path):
+                continue
+            ef = self.elf if path == self.path else elf.ElfFile(path)
+            if not any(s.type == elf.STT_FILE for s in ef.symbols):
+                continue
+            syms = self._defined(ef)
+            if [s.name for s in syms] != [s.name for s in own]:
+                raise KernelError("%s does not have the symbols of %s; "
+                                  "rebuild the module" % (path, self.path))
+            return {o.index: s.file for o, s in zip(own, syms)}
+        return None
+
+    def _object_globals(self):
+        """Names the module's objects define as global symbols: the
+        objects next to the module that have nothing global the module
+        lacks (a build directory holds objects of other things too)."""
+        if self._globals is None:
+            names, seen = set(), 0
+            pattern = os.path.join(glob.escape(os.path.dirname(
+                os.path.abspath(self.path))), "*.o")
+            for path in sorted(glob.glob(pattern)):
+                try:
+                    own = {s.name for s in self._defined(elf.ElfFile(path))
+                           if not s.local}
+                except elf.ElfError:
+                    continue
+                if all(n in self._by_name for n in own):
+                    names |= own
+                    seen += 1
+            if not seen:
+                raise KernelError(
+                    "no objects of %s next to it: they tell which of its "
+                    "symbols were global before the build made them "
+                    "local" % self.path)
+            self._globals = names
+        return self._globals
+
+    # -- identity ------------------------------------------------------------
+
+    def func_id(self):
+        """(count, CRC-32) of the function symbols the module defines:
+        names, each with its NUL, and sizes, in symbol table order
+        (struct livepatch_md_obj of kernel/)."""
+        n, crc = 0, 0
+        for s in self._defined(self.elf):
+            if s.type != elf.STT_FUNC:
+                continue
+            crc = zlib.crc32(s.name.encode("utf-8", "replace") + b"\0" +
+                             struct.pack("<Q", s.size), crc)
+            n += 1
+        return n, crc & 0xFFFFFFFF
+
+    # -- symbols -------------------------------------------------------------
+
+    def matches(self, name):
+        return self._by_name.get(name, [])
+
+    def find(self, name, srcfile=None, want_local=None):
+        """(sympos, Symbol) of the symbol a patch means, like
+        KernelImage.find().  want_local says what the symbol is in its
+        object.  A global one is global in the module too, or the last
+        local symbol with the name (the build puts the symbols it makes
+        local after the others); a static one is one of the other local
+        symbols, told by its file."""
+        cands = list(enumerate(self.matches(name)))
+        if not cands:
+            raise KernelError("symbol '%s' not found in %s" % (name,
+                                                                self.path))
+        glob_ = [(p, s) for p, s in cands if not s.local]
+        loc = [(p, s) for p, s in cands if s.local]
+        if not glob_ and name in self._object_globals():
+            glob_, loc = loc[-1:], loc[:-1]
+        if not want_local:
+            picked = glob_
+        elif self._files is not None:
+            picked = [(p, s) for p, s in loc
+                      if self._files.get(s.index) == srcfile][:1]
+        elif len(loc) > 1:
+            raise KernelError(
+                "symbol '%s' is ambiguous in %s (%d static symbols, and "
+                "no %s.full to tell their files)" %
+                (name, self.path, len(loc), self.name))
+        else:
+            picked = loc
+        if not picked:
+            raise KernelError("symbol '%s' (file %s, %s) not found in %s" %
+                              (name, srcfile or "-", "static" if want_local
+                               else "global", self.path))
+        return picked[0]
+
+    def file_of(self, sym):
+        """The source file of a symbol the build left local, when the
+        unstripped module tells; None otherwise."""
+        if not sym.local or self._files is None:
+            return None
+        return self._files.get(sym.index)
+
+    def problems(self, sym, side=None):
+        """Like KernelImage.problems(); only kernel/ patches modules."""
+        if sym.type != elf.STT_FUNC:
+            return [("type", "not a function (type %d)" % sym.type)]
+        problems = []
+        if sym.size < AMD64_JMP_LEN:
+            problems.append(("small", "too small (%d bytes, need %d)" %
+                             (sym.size, AMD64_JMP_LEN)))
+        if sym.name.startswith("livepatch_"):
+            problems.append(("protected", "livepatch_* functions are "
+                             "protected by the kernel"))
+        return problems
+
+    def check_patchable(self, sym, side=None):
+        return [msg for _code, msg in self.problems(sym, side)]
