@@ -476,6 +476,31 @@ class BuildPiecesTest(TmpCase):
                                         "two.o"])
         self.assertEqual(cmds["one.o"].src, "/obj/one.c")
         self.assertEqual(cmds["four.o"].src, "/abs/four.S")
+        # A line is one shell: after 'cd' the compiler runs elsewhere.
+        cmds = build.parse_make_n("\n".join([
+            "cd /src/kern && cc -c -I. -o /obj/six.o six.c",
+            "cd sub; cc -c ../seven.c; cd /else && cc -c eight.c",
+            "cd /src && cc -c nine.c -o /other/nine.o",
+            "cc -c ten.c",                              # a new line
+            "cd a b && cc -c eleven.c",                 # not a plain cd
+            "(cd /src && cc -c twelve.c) && cc -c thirteen.c",
+            "(cd /src; (cd x; cc -c 14.c); cc -c 15.c); cc -DX=f(1) -c 16.c",
+        ]), "/obj/")
+        self.assertEqual({k: (c.src, c.cwd) for k, c in cmds.items()}, {
+            "six.o": ("/src/kern/six.c", "/src/kern"),
+            "sub/seven.o": ("/obj/seven.c", "/obj/sub"),
+            "/else/eight.o": ("/else/eight.c", "/else"),
+            "/other/nine.o": ("/src/nine.c", "/src"),
+            "ten.o": ("/obj/ten.c", "/obj"),
+            "eleven.o": ("/obj/eleven.c", "/obj"),
+            "/src/twelve.o": ("/src/twelve.c", "/src"),
+            "thirteen.o": ("/obj/thirteen.c", "/obj"),
+            "/src/x/14.o": ("/src/x/14.c", "/src/x"),
+            "/src/15.o": ("/src/15.c", "/src"),
+            "16.o": ("/obj/16.c", "/obj")})
+        self.assertIn("-DX=f(1)", cmds["16.o"].argv)
+        self.assertEqual(build.split_commands("(a; b) | c;d ; )e"),
+                         [["a"], ["b"], ["c;d"], [")e"]])
         self.assertEqual(build.split_commands("a ; ; b && c"),
                          [["a"], ["b"], ["c"]])
         self.assertEqual(build.split_commands("a 'b"), [])

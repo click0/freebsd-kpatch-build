@@ -140,10 +140,11 @@ class SourcePatch:
 # -- compile command discovery ----------------------------------------------
 
 class CompileCmd:
-    def __init__(self, src, obj, argv):
+    def __init__(self, src, obj, argv, cwd=None):
         self.src = src
         self.obj = obj
         self.argv = argv
+        self.cwd = cwd          # where it runs: the line's last 'cd'
 
     def variant(self, out):
         argv = []
@@ -161,31 +162,63 @@ class CompileCmd:
         return argv + EXTRA_FLAGS + ["-o", out]
 
 
-def split_commands(line):
+SEPARATORS = (";", "&&", "||", "|", "&")
+
+
+def shell_commands(line, cwd):
+    """The simple commands of one shell line, as (directory, argv).  A
+    'cd DIR' moves the commands after it, to the end of the line or of
+    the subshell it stands in.  Enough for the lines make runs, not a
+    shell parser: quotes are undone first, so a quoted ';' at the end of
+    a word is taken for a real one."""
     try:
         toks = shlex.split(line)
     except ValueError:
         return []
-    cmds, cur = [], []
+    out, cur, stack = [], [], []
+
+    def end():
+        nonlocal cwd
+        if cur:
+            out.append((cwd, list(cur)))
+            if cur[0] == "cd" and len(cur) == 2:
+                cwd = os.path.normpath(os.path.join(cwd, cur[1]))
+            del cur[:]
+
     for t in toks:
-        if t in (";", "&&", "||"):
-            if cur:
-                cmds.append(cur)
-            cur = []
-        else:
-            cur.append(t)
-    if cur:
-        cmds.append(cur)
-    return cmds
+        while not cur and t[:1] == "(":
+            stack.append(cwd)
+            t = t[1:]
+        tail = []
+        while len(t) > 1 and (t[-1] == ";" or (t[-1] == ")" and
+                                               len(stack) > tail.count(")"))):
+            tail.insert(0, t[-1])
+            t = t[:-1]
+        for w in [t] + tail:
+            if w in SEPARATORS:
+                end()
+            elif w == ")" and stack and (tail or not cur or t == ")"):
+                end()
+                cwd = stack.pop()
+            elif w:
+                cur.append(w)
+    end()
+    return out
+
+
+def split_commands(line):
+    return [argv for _cwd, argv in shell_commands(line, os.curdir)]
 
 
 def parse_make_n(output, objdir):
     """Extract compile commands from 'make -n' output."""
     result = {}
+    objdir = os.path.normpath(objdir)
     for line in output.splitlines():
-        for argv in split_commands(line):
+        # A line is one shell: 'cd DIR && cc -c file.c' compiles in DIR.
+        for cwd, argv in shell_commands(line, objdir):
             ci = 0
-            if argv and os.path.basename(argv[0]) == "ccache":
+            if os.path.basename(argv[0]) == "ccache":
                 ci = 1
             if len(argv) <= ci or not COMPILERS.search(argv[ci]):
                 continue
@@ -197,13 +230,18 @@ def parse_make_n(output, objdir):
                 continue
             src = srcs[0]
             if not os.path.isabs(src):
-                src = os.path.normpath(os.path.join(objdir, src))
+                src = os.path.normpath(os.path.join(cwd, src))
             obj = None
             if "-o" in argv[:-1]:
                 obj = argv[argv.index("-o") + 1]
             if not obj:
                 obj = os.path.splitext(os.path.basename(src))[0] + ".o"
-            result[obj] = CompileCmd(src, obj, argv)
+            if cwd != objdir:
+                # Named as make names it: by its place in objdir.
+                full = os.path.normpath(os.path.join(cwd, obj))
+                obj = os.path.relpath(full, objdir) \
+                    if full.startswith(objdir + os.sep) else full
+            result[obj] = CompileCmd(src, obj, argv, cwd)
     return result
 
 
@@ -331,7 +369,7 @@ def compile_all(cmds, outdir, objdir, env, jobs):
 
     def one(c):
         out = os.path.join(outdir, os.path.basename(c.obj))
-        run(c.variant(out), cwd=objdir, env=env, capture=True)
+        run(c.variant(out), cwd=c.cwd or objdir, env=env, capture=True)
         return out
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
