@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+- Cumulative patches. `build --replace` (and `extract --replace`) marks
+  the set (`LIVEPATCH_SET_REPLACE`, bit 0 of the set flags, an extension
+  of the format; refused with `--buildpatch` and for a kernel without
+  `kernel/`). In `kernel/`, enabling such a set disables every other
+  enabled set in the same stop of the CPUs: functions both patch are
+  redirected anew, functions only the old sets patched get their code
+  back, the code of the old modules is checked as for a disable, their
+  hooks do not run. `kern.patch.<set>.replace`; `inspect` shows the
+  flag. `tests/realkernel/replace.vm`.
+- Shadow variables in `kernel/`: `livepatch_shadow_get()`, `_alloc()`,
+  `_get_or_alloc()`, `_free()`, `_free_all()` in `<sys/livepatch.h>`
+  give a patch data of its own for an existing object, found by the
+  object's address and an id; `kern.patch.shadow_count`, malloc type
+  `livepatch_shadow`. `tests/realkernel/shadow.vm`.
+- `kpatch-build hooks-template [-n NAME] [-o FILE.c] [--shadow]` writes
+  a C file with the four callbacks of a patch to start from, with
+  `--shadow` also a shadow variable and the callback that frees it
+  (`kpb/hooks.py`).
+- `kernel/`: the frames of the transition itself are skipped only for
+  the code of a module that is left (a disable, a replace), not as a
+  whole: a replace still checks them against the old functions.
+- `vm.py`: `@module NAME PATCH [ARG...]` passes arguments on to
+  `kpatch-build build` (hooks, `--replace`); `run-cycle.sh` follows.
+
 - `build` reads the compile commands from the `.meta` files of a kernel
   built in meta mode (`WITH_META_MODE`), when the build directory has
   them: the commands as bmake ran them, the objects chosen by what they

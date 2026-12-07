@@ -392,3 +392,41 @@ A whole kernel built with filemon is still to try (TODO.md): in the VM
 without KVM that build takes hours.
 Found on the way: `build` did not put back the timestamp of a file a
 patch deletes.
+
+### 2026-12-07: cumulative patches and shadow variables in kernel/
+
+Two things the upstream branch does not have (Linux livepatch has both:
+atomic replace, shadow variables), added to `kernel/` and the tool
+(DESIGN.md 4.6, 4.7). A cumulative set is marked in the set flags of the
+module format (bit 0), a field the branch has and ignores; nothing else
+in the format changes, and `build --replace` is refused for a kernel
+without `kernel/`.
+
+Stock tree with `kernel/`, `LIVEPATCH-DEBUG` (`WITNESS`, `INVARIANTS`),
+QEMU with 4 CPUs:
+
+| Check | Result |
+|---|---|
+| `shadow.vm`: a counter per prison in a shadow variable | two jails count apart (`jailed-read3`, `other-read1`), `kern.patch.shadow_count` 3 with the host's; a jail that is removed leaves its variable; after the disable the `post_unpatch` callback has freed all three, and a new enable starts from 0 |
+| `replace.vm`: `cumulative` (built with `--replace`) enabled over `shadow_reads` and `nanosleep_edom` | one transition: `sysctl_hostname()` now runs the new set's code and goes on with the old set's count (`jailed-seen2`), `kern_clock_nanosleep()` has its own code back, `sysctl_osreldate()` is patched; both old sets read `enable` 0 and unload |
+| a plain set over a function another set has | `EBUSY`, also when that set is the cumulative one |
+| 60 rounds (enable a plain set, replace it, disable) while two processes read the sysctl | 60 of 60 replaced, no busy attempt; 43999 values read, each from one of the three functions |
+| `--suite` (hostname, nanosleep, shadow, replace, stress; one boot, 8 min 14 s) | 68 checks pass; no report of the debug kernel names the code; malloc types `livepatch` and `livepatch_shadow` back to 0 |
+| `fuzz.vm`, 600 damaged modules | as on 2026-12-06: 466 refused, 134 loaded and unloaded, 87 with only ignored fields changed work when enabled (the set flags are among those fields: a cumulative set alone is enabled like any other), no panic, nothing left |
+| `--suite` on `LIVEPATCH-GENERIC`, 4 CPUs | 68 checks pass |
+| `--suite` on `LIVEPATCH-MINI`, 2 CPUs | 68 checks pass |
+
+Two failures on the way were the tests' own assumptions, not the
+kernel's doing:
+
+- sysctl(8) calls a string handler twice (once for the length), so each
+  read counted two. The test patches now count only a call with a
+  buffer.
+- On `LIVEPATCH-GENERIC` the host's count ran ahead of the script (4
+  more reads in 2 seconds; which program was not looked up): other
+  programs read the host's name. The exact counts are now read in
+  jails made for the test; the host's is only checked for its form.
+
+Not tested: a replace that fails as busy (no thread can be made to
+stay in the replaced code with these patches; the path is the one of
+a busy enable, nothing is written), and more than two replaced sets.

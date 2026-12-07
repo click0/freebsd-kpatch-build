@@ -59,11 +59,17 @@ on the kernel side and are tracked, not implemented, here.
 
 ## Later
 
-- [ ] Callback templates and shadow-variable helpers (state that a fix needs
-      to add without touching existing structures).
+- [x] Callback templates and shadow-variable helpers (state that a fix needs
+      to add without touching existing structures): `kpatch-build
+      hooks-template [--shadow]`, `livepatch_shadow_*()` in `kernel/`
+      (2026-12-07; `tests/realkernel/shadow.vm`; docs/DESIGN.md 4.7).
 - [ ] Patches for kernel modules (`.ko`) *(kernel: only the `kernel`
       object is a supported target today)*.
-- [ ] Cumulative patches that replace a previous set atomically *(kernel)*.
+- [x] Cumulative patches that replace a previous set atomically: `build
+      --replace`, `LIVEPATCH_SET_REPLACE` in `kernel/` (2026-12-07;
+      `tests/realkernel/replace.vm`; docs/DESIGN.md 4.6). *(The upstream
+      kernel side has no such flag and treats the module as a plain
+      set.)*
 - [ ] arm64 *(kernel)*.
 - [ ] Integration with release builds: keep the kernel build directory of
       every published kernel, publish patches as release assets next to it.
@@ -79,7 +85,12 @@ on the kernel side and are tracked, not implemented, here.
 - [ ] Scan NMI/IST stacks, or refuse functions reachable from them.
 - [ ] Unwind frame pointers where the chain is intact, so that a stale
       return address left in an unused slot does not block a switch.
-- [ ] Atomic replace, shadow variables, module targets, arm64.
+- [x] Atomic replace, shadow variables (see above).
+- [ ] Replace a chosen set instead of every enabled one; free shadow
+      variables with their object without a patched destructor; a VM
+      test of a replace that fails as busy (needs a patch whose new
+      code a thread can be kept in).
+- [ ] Module targets, arm64.
 
 ## Upstream items worth tracking
 

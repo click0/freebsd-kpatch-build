@@ -41,10 +41,11 @@ kpb/extract.py        builds the patch object, PATCH_RELOC for statics
 kpb/module.py         module records (kpatch_info), Makefile, finalize, reader
 kpb/meta.py           kpb_meta.c + Makefile for buildpatch.mk (--buildpatch)
 kpb/bmeta.py          bmake meta files (META_MODE): commands, files read
+kpb/hooks.py          template of a hooks file (callbacks, shadow variable)
 kpb/build.py          FreeBSD pipeline: patch, meta files or make -n,
                       compile x2, revert
 kpb/cli.py            subcommands: build, diff, extract, finalize, inspect,
-                      kernel-info
+                      kernel-info, hooks-template
 kernel/               kernel side: sys/ overlay, link_elf_obj.c.diff, apply.sh
 tests/                unittest suite, fixtures (filemon/: meta files
                       from a FreeBSD host), stubs, fetch_upstream.sh
@@ -57,8 +58,10 @@ tests/fuzz/           fuzz tests (README.md there): test_fuzz_*.py, one
                       copies of a module), fuzz-guest.sh (loads them)
 tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       LIVEPATCH-DEBUG, LIVEPATCH-GENERIC configs; patches
-                      (hostname, nanosleep) + .vm scripts
-                      (stress.vm: switching and load cycles under load;
+                      (hostname, nanosleep, shadow, cumulative) + .vm
+                      scripts (shadow.vm: shadow variables and a callback,
+                      shadow-hooks.c; replace.vm: a cumulative patch;
+                      stress.vm: switching and load cycles under load;
                       stress-upstream.vm: the same for the upstream branch;
                       boot.vm, included by all; suite*.vm: all in one boot)
 tools/vmtest/vm.py    drives a FreeBSD VM in QEMU over the serial console
@@ -172,7 +175,7 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   return addresses (call-preceded) and trap-frame PCs in the affected
   code; disable checks the module's functions. Test changes there with
   `run-cycle.sh --overlay -k LIVEPATCH-DEBUG --suite` (`SMP=4`): hostname,
-  nanosleep and stress in one boot. After a change to what it reads from
+  nanosleep, shadow, replace and stress in one boot. After a change to what it reads from
   a module (`livepatch_read()`, the link hooks), also run
   `-s tests/fuzz/fuzz.vm`: 600 damaged modules, none may panic,
   stay loaded or leak, and one whose replacement or hook is not the
@@ -180,6 +183,15 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   malformed records, not against a hostile module (a module is kernel
   code anyway). Keep its sysctl names compatible with the upstream
   branch (`kern.patch.<set>.enable`, `kern.patch.trampolines`).
+- Extensions of `kernel/` that the upstream branch does not have: a
+  cumulative set (`build --replace`, `LIVEPATCH_SET_REPLACE` =
+  `module.SET_REPLACE`, bit 0 of the set flags, which upstream ignores;
+  the tool refuses it for another kernel side and with `--buildpatch`)
+  and shadow variables (`livepatch_shadow_*()`; a patch that uses them
+  includes `<sys/livepatch.h>` and loads on `kernel/` only). The hooks
+  of a replaced set do not run. `tests/realkernel/shadow-hooks.c` is
+  the text of `hooks-template --shadow -n kpbtest` (a unit test
+  compares them): change `kpb/hooks.py` and the file together.
 - Patches must be compiled with the same compiler as the kernel (checked
   against `.comment`); run `build` inside `make buildenv` of the same tree.
 - Only the `kernel` object is a valid target; modules are not supported by

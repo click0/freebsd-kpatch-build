@@ -41,7 +41,9 @@ Three kernel sides can load the modules this tool writes:
   source tree (`options LIVEPATCH`), written from the same interface and the
   review's findings: a `jmp` at the entry of any function of 5+ bytes, a
   stop-the-world switch that scans every kernel stack, unloading only when
-  no thread can still run the module ([docs/DESIGN.md](docs/DESIGN.md)).
+  no thread can still run the module; cumulative patches that replace the
+  enabled ones in one switch, and shadow variables for new per-object
+  state ([docs/DESIGN.md](docs/DESIGN.md)).
 
 The tool is tested against a synthetic kernel image and against the real
 `buildpatch(8)` from the author's branch (see [Testing](#testing)).
@@ -168,12 +170,29 @@ kldunload fix_foo
 | `-w, --workdir` | keep intermediate files here (objects, `report.json`) |
 | `-j, --jobs` | parallel compiles |
 | `--buildpatch PATH\|auto` | pack the module with `buildpatch(8)` of the author's branch (`auto`: from `$PATH` or built from the tree) instead of writing the records itself |
-| `--hooks FILE.c` + `--pre-patch/--post-patch/--pre-unpatch/--post-unpatch FUNC` | callbacks run around enabling and disabling |
+| `--hooks FILE.c` + `--pre-patch/--post-patch/--pre-unpatch/--post-unpatch FUNC` | callbacks run around enabling and disabling (`hooks-template` writes a file to start from) |
+| `--replace` | a cumulative patch: enabling it disables every other enabled patch in the same switch (`kernel/` only) |
 | `--check-running` | require the running kernel to have the same build-id |
 | `--skip-compiler-check` | do not compare compiler versions (not recommended) |
 | `--no-module` | stop after writing the module sources (debugging) |
 | `--make CMD` | make(1) to run; on Linux e.g. `"bmake -m /usr/src/share/mk"` |
 | `--commands auto\|meta\|make` | where the compile commands come from: the `.meta` files of a kernel built in meta mode, or `make -n` on the patched tree (default: the meta files when the build directory has them and they can tell) |
+
+Callbacks and new state. `kpatch-build hooks-template -n fix_foo -o
+fix_foo_hooks.c` writes a C file with the four callbacks, each with a
+comment on when it runs and what it may do; keep the ones the fix needs
+and name them with `--hooks` and `--pre-patch` etc. With `--shadow` the
+file also shows a *shadow variable*: data the fix keeps for an existing
+kernel object (found by the object's address and an id) instead of a new
+structure field, which a live patch cannot add; the `post_unpatch`
+callback frees them. Shadow variables need `kernel/`
+([kernel/README.md](kernel/README.md#shadow-variables)).
+
+A cumulative patch (`--replace`) is the diff of *all* fixes against the
+kernel as it was built. Enabling it takes the place of every patch that
+is enabled, without a moment in which a function runs unpatched; the
+older modules can then be unloaded. Functions the older patches changed
+and the new one does not get their original code back.
 
 Lower-level subcommands, useful for debugging and on non-FreeBSD hosts:
 
@@ -251,7 +270,10 @@ rebuilds the kernel and the patch and runs the checks in a VM in about
 a thread sleeps in the old function, and that the patch writes a kernel
 static at the right address; `tests/realkernel/stress.vm` switches a set
 200 times under load and loads and unloads it 30 times, best on the
-`LIVEPATCH-DEBUG` kernel (`WITNESS`, `INVARIANTS`) with `SMP=4`.
+`LIVEPATCH-DEBUG` kernel (`WITNESS`, `INVARIANTS`) with `SMP=4`;
+`shadow.vm` keeps a counter in a shadow variable of each jail's prison
+and frees it from a callback; `replace.vm` lets a cumulative patch take
+the place of two enabled ones (and 60 times under load).
 `run-cycle.sh --suite` runs all of them in one boot of the VM; they also
 pass on `LIVEPATCH-GENERIC` (`GENERIC` with `options LIVEPATCH`).
 `tests/fuzz/fuzz.vm` gives 600 damaged copies of the test modules

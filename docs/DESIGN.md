@@ -140,11 +140,15 @@ kern.patch.trampolines        enabled redirections: "old:sympos old -> new (set)
 kern.patch.<set>.enable       0/1 (write needs root, securelevel <= 0)
 kern.patch.<set>.syms         functions of the set (name:sympos)
 kern.patch.<set>.file         module that holds the set
+kern.patch.<set>.replace      1: a cumulative set (4.6), read-only
+kern.patch.shadow_count       shadow variables in use (4.7)
 ```
 
 The names follow the upstream branch, so its tests and habits carry
-over. A function can be patched by one enabled set at a time; enabling a
-second one fails with `EBUSY` and names the first.
+over; `replace` and `shadow_count` are additions. A function can be
+patched by one enabled set at a time; enabling a second one fails with
+`EBUSY` and names the first, unless the second is a cumulative set
+(4.6), which takes the place of the first.
 
 Hooks, all optional: `pre_patch()` and `pre_unpatch()` run before a
 transition and can refuse it (non-zero); `post_patch(error)` and
@@ -195,11 +199,13 @@ Details that keep the scan honest without changing lock semantics
 - New (`PRS_NEW`) and zombie processes and inactive threads are skipped;
   a thread that is on a CPU is always scanned from its recorded stack
   pointer, whatever its process state.
-- The requesting thread is scanned from the frame of the sysctl handler
-  up when disabling, because the transition's own frames hold pointers
-  to the module's hooks. Functions on the sysctl path itself
-  (`sysctl_root()` and its callers) therefore cannot be enabled: they are
-  always on the requester's stack.
+- The requesting thread's own frames, below the frame of the sysctl
+  handler, are not matched against the code of a module that is being
+  left: they hold pointers to the hooks the transition ran and what
+  those left behind. They are matched against old functions like any
+  other frames (so a set cannot patch what the transition itself
+  runs). Functions on the sysctl path (`sysctl_root()` and its callers)
+  cannot be enabled: they are always on the requester's stack.
 
 ### 4.4 Writing the text (amd64)
 
@@ -222,6 +228,77 @@ and nothing else: no `push %rbp` at the entry, no compiler options
   the unload goes ahead the sets cannot be enabled again.
 - A record never points outside its module; counts are bounded
   (32 sets, 256 functions per set, 4096 relocs).
+
+### 4.6 Cumulative sets (atomic replace)
+
+A set whose flags have `LIVEPATCH_SET_REPLACE` (`kpatch-build build
+--replace`) is a cumulative patch: it holds every change the running
+kernel should have, and enabling it disables every other enabled set in
+the same stop of the CPUs. There is no moment in which neither or both
+are in effect, which enabling one set and disabling another cannot
+give. The module format has no set flags upstream (the field is there
+and ignored), so the bit is an extension: the upstream kernel side
+loads such a module and treats it as a plain set.
+
+The transition is the one of 4.3 with more to check and more to write:
+
+- Ranges: the old functions of the new set (as for an enable) and the
+  code of every module that holds a replaced set (as for a disable).
+  One thread in either makes the attempt fail and be retried.
+- Text: a function that a replaced set redirects must hold that set's
+  `jmp`; any other function of the new set must pass the checks of an
+  enable; every function of a replaced set must hold its `jmp`.
+- Writes: each function of the new set gets the new `jmp` (for one that
+  was redirected already, the original bytes are taken over from the
+  replaced set, not read from the text); a function that only a
+  replaced set patched gets its original bytes back.
+
+Afterwards the replaced sets are disabled (`livepatch: old: replaced by
+new` on the console) and their modules can be unloaded. Their
+`pre_unpatch`/`post_unpatch` hooks do **not** run: the new set takes
+their state over (a shadow variable of the old code is found by the new
+code under the same id), and its own hooks see the transition as an
+enable. Disabling the cumulative set gives every function it patches
+its original code back; the replaced sets stay disabled.
+
+With nothing else enabled, a cumulative set is enabled like any other.
+The conflict rule of 4.2 does not apply to it; it applies to a plain
+set enabled after it.
+
+### 4.7 Shadow variables
+
+A fix that needs new per-object state cannot add a field to a structure
+of a running kernel. `<sys/livepatch.h>` gives patched code a variable
+attached to an existing object instead, found by the object's address
+and an id the patch picks:
+
+```c
+void *livepatch_shadow_get(const void *obj, uintptr_t id);
+void *livepatch_shadow_alloc(const void *obj, uintptr_t id, size_t size, int mflags);
+void *livepatch_shadow_get_or_alloc(const void *obj, uintptr_t id, size_t size, int mflags);
+void  livepatch_shadow_free(const void *obj, uintptr_t id, livepatch_shadow_dtor_t *dtor);
+void  livepatch_shadow_free_all(uintptr_t id, livepatch_shadow_dtor_t *dtor);
+```
+
+`alloc` returns zeroed memory, or `NULL` when the object already has the
+variable (or `M_NOWAIT` fails); `get_or_alloc` returns the one that is
+there, so that two threads that get there together end up with the
+same variable. The memory is aligned for any type. A hash of the
+object's address (256 chains) finds it under a spin mutex, so a lookup
+works wherever the patched code runs; memory is allocated and freed
+outside the mutex (`alloc` with `M_WAITOK` may sleep, the others do
+not). The data itself is the patch's to lock, as a field would be.
+
+The kernel does not know when an object dies: the patch frees the
+variable where the object is freed (a patched destructor), and frees
+all of them with `free_all` in its `post_unpatch` hook when the
+transition succeeded, where no thread runs the new code any more.
+`kpatch-build hooks-template --shadow` writes that hook, with an id
+made from the name (CRC-32). A cumulative set keeps the id of the set
+it replaces and so takes its variables over. `kern.patch.shadow_count`
+and the malloc type `livepatch_shadow` show what is in use; variables
+left behind by an unloaded patch stay allocated, and a later patch
+that uses the same id finds them.
 
 ## 5. Why not the upstream branch's approach
 
@@ -264,6 +341,13 @@ safe trap handling first (A1, B1, B2); see the roadmap.
 - **One module, one set in practice.** Disabling a set checks all of the
   module's code, so with several sets in one module, disabling one waits
   for threads in the others.
+- **A cumulative set replaces everything enabled**, not a chosen set,
+  and waits for the threads in all of that code at once: the more it
+  replaces, the more attempts it can take. The hooks of the replaced
+  sets do not run (4.6), so state they own must be taken over by the
+  new set or is left behind.
+- **Shadow variables are not freed with their object** unless the patch
+  does it (4.7).
 - **Only the kernel.** Functions of loaded modules are not targets yet.
 - **A vetoed unload.** If an unload is refused after the `kld_unload_try`
   event (a module in the file vetoes it), the sets stay unusable until the
@@ -284,7 +368,7 @@ safe trap handling first (A1, B1, B2); see the roadmap.
    unloading by reference count instead of a stack check.
 5. Text ownership shared with DTrace FBT and kinst.
 6. Atomic replace (a cumulative patch replaces all earlier ones), shadow
-   variables for new data.
+   variables for new data (done: 4.6, 4.7).
 7. Functions of modules as targets; arm64.
 
 ## 8. How it is tested
@@ -309,7 +393,18 @@ safe trap handling first (A1, B1, B2); see the roadmap.
     `INVARIANTS`) with `SMP=4`: 200 switches while two processes read the
     patched sysctl, then 30 load-enable-disable-unload cycles; no report
     of the debug kernel may name `kern_livepatch.c`;
-  - `--suite` (`tests/realkernel/suite.vm`): all three in one boot; also
+  - `tests/realkernel/shadow.vm`: a patch counts the reads of a jail's
+    host name in a shadow variable of its prison (two jails count
+    apart; a removed jail leaves its variable); the `post_unpatch` hook
+    of `shadow-hooks.c` (the text of `hooks-template --shadow`) frees
+    them, and nothing stays allocated;
+  - `tests/realkernel/replace.vm`: a cumulative patch takes the place of
+    two enabled sets (one function redirected anew with its shadow
+    variable taken over, one given back its code), the replaced modules
+    unload, a plain set cannot take a function the cumulative set has;
+    then 60 enable-replace-disable rounds while two processes read the
+    patched sysctl;
+  - `--suite` (`tests/realkernel/suite.vm`): all of them in one boot; also
     on `LIVEPATCH-GENERIC` (`GENERIC`: every driver, DTrace hooks);
   - `tests/fuzz/fuzz.vm` on `LIVEPATCH-DEBUG`: 300 damaged copies
     of each of the two modules (`tests/fuzz/fuzzmod.py`: record fields,

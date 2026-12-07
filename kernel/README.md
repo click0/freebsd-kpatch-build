@@ -12,8 +12,8 @@ design, its reasons and its limits are in [../docs/DESIGN.md](../docs/DESIGN.md)
 
 | File | Goes to | What |
 |---|---|---|
-| `sys/sys/livepatch.h` | `sys/sys/` | record layout, hooks for the module linker, MD interface |
-| `sys/kern/kern_livepatch.c` | `sys/kern/` | records, sysctls, transitions (rendezvous + stack scan) |
+| `sys/sys/livepatch.h` | `sys/sys/` | record layout, hooks for the module linker, MD interface, shadow variables |
+| `sys/kern/kern_livepatch.c` | `sys/kern/` | records, sysctls, transitions (rendezvous + stack scan), cumulative sets, shadow variables |
 | `sys/amd64/amd64/livepatch_machdep.c` | `sys/amd64/amd64/` | `jmp rel32`, text write, stack bounds |
 | `patches/link_elf_obj.c.diff` | `sys/kern/link_elf_obj.c` | four hooks in the module linker |
 | `apply.sh` | | puts all of the above in place |
@@ -56,6 +56,44 @@ example `livepatch: fix_foo: thread 100123 (pid 42, sleep) is in
 kern_clock_nanosleep`. `kern.patch.transition_tries` (default 20, 100 ms
 apart) sets how long it keeps trying.
 
+### Cumulative patches
+
+A patch built with `kpatch-build build --replace` holds every change the
+kernel should have. Enabling it disables every other enabled set in the
+same transition; their modules can be unloaded afterwards.
+
+```sh
+sysctl kern.patch.fix_foo.enable=1      # the first fix
+kldload ./fixes_2.ko                    # built with --replace: fix_foo + more
+sysctl kern.patch.fixes_2.replace       # 1
+sysctl kern.patch.fixes_2.enable=1      # livepatch: fix_foo: replaced by fixes_2
+kldunload fix_foo
+```
+
+The hooks of the replaced sets do not run; the new set takes their
+state over.
+
+### Shadow variables
+
+New state for an existing object, without a new field in its structure
+(`<sys/livepatch.h>`):
+
+```c
+struct fix_state *st;
+
+st = livepatch_shadow_get_or_alloc(pr, FIX_ID, sizeof(*st), M_NOWAIT);
+if (st != NULL)
+	st->count++;
+...
+livepatch_shadow_free(pr, FIX_ID, NULL);        /* where pr is freed */
+livepatch_shadow_free_all(FIX_ID, NULL);        /* post_unpatch hook */
+```
+
+`kpatch-build hooks-template --shadow -n fix_foo` writes the hooks file
+with the id and the `post_unpatch` hook; `sysctl kern.patch.shadow_count`
+and `vmstat -m | grep livepatch_shadow` show what is in use. Details:
+../docs/DESIGN.md, 4.6 and 4.7.
+
 ## License
 
 BSD 2-Clause ([LICENSE](LICENSE)), the license FreeBSD asks for in new
@@ -71,6 +109,7 @@ BSD-2-Clause terms.
 The base of `gsoc-livepatch` (FreeBSD main, October 2026) with the
 branch's own kernel changes reverted, `LIVEPATCH-MINI` and the debug
 kernel `LIVEPATCH-DEBUG` (`WITNESS`, `INVARIANTS`; stress run with 4
-CPUs, and 600 damaged modules given to `kldload`:
+CPUs, shadow variables and cumulative sets included, and 600 damaged
+modules given to `kldload`:
 `tests/fuzz/fuzz.vm`), both in `tests/realkernel/`, QEMU; see
 `../docs/UPSTREAM.md` for the log.
