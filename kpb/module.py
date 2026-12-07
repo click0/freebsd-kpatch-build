@@ -37,6 +37,9 @@ METADATA_SYMBOL = "kpatch_info"
 FORMAT_VERSION = 0
 BUILD_ID_MAX = 32
 PATCH_USING_SYMPOS = 0x1
+# Set flag of kernel/ (LIVEPATCH_SET_REPLACE): a cumulative patch, whose
+# enabling disables every other enabled set in the same transition.
+SET_REPLACE = 0x1
 SHN_FREEBSD_KPATCH = 0xFF21           # SHN_LOOS + 1
 
 # amd64 layout: (size, {field: offset})
@@ -121,7 +124,8 @@ def reloc_order(extractions):
     return [r for ex in extractions for r in ex.relocs]
 
 
-def render_meta_c(set_name, extractions, build_id, hooks=None, sources=None):
+def render_meta_c(set_name, extractions, build_id, hooks=None, sources=None,
+                  replace=False):
     if not build_id or len(build_id) > BUILD_ID_MAX:
         raise ModuleError("kernel build-id missing or longer than %d bytes"
                           % BUILD_ID_MAX)
@@ -161,8 +165,9 @@ def render_meta_c(set_name, extractions, build_id, hooks=None, sources=None):
     hook_args = ", ".join(hooks.get(h) or "0" for h in
                           ("pre_patch", "post_patch", "pre_unpatch",
                            "post_unpatch"))
-    out += ["\t{ %s, kpb_funcs, %d, 0, %s }," % (_cstr(set_name), len(funcs),
-                                                 hook_args), "};", ""]
+    out += ["\t{ %s, kpb_funcs, %d, %d, %s }," % (
+        _cstr(set_name), len(funcs), SET_REPLACE if replace else 0,
+        hook_args), "};", ""]
     relocs = reloc_order(extractions)
     if relocs:
         out.append("static struct kpb_reloc kpb_relocs[] %s = {" %

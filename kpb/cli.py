@@ -51,6 +51,10 @@ def add_hook_args(p):
     for h in meta.HOOK_NAMES:
         p.add_argument("--" + h.replace("_", "-"), dest=h, metavar="FUNC",
                        help="name of the %s callback in --hooks" % h)
+    p.add_argument("--replace", action="store_true",
+                   help="a cumulative patch: enabling it disables every "
+                        "other enabled set in the same transition (kernel "
+                        "with 'options LIVEPATCH' of kernel/ only)")
 
 
 def add_patch_args(p):
@@ -245,7 +249,7 @@ def cmd_extract(args):
         build.write_module_sources(
             args.out, args.name, exs, kimg, hooks, None, args.srcdir, objdir,
             os.path.abspath(args.kernel), [args.hooks] if args.hooks else [],
-            args.buildpatch)
+            args.buildpatch, args.replace)
     with open(os.path.join(args.out, "report.json"), "w") as fh:
         json.dump(build.report_json(diffs, exs, kimg), fh, indent=2)
     bad = [e for d in diffs for e in d.errors] + \
@@ -297,8 +301,10 @@ def cmd_inspect(args):
     print("module:    %s (format %d)" % (args.module, pm.version))
     print("build-id:  %s" % pm.build_id.hex())
     for st in pm.sets:
-        print("set %s:%s" % (st["name"], "".join(
-            " %s=%s" % kv for kv in sorted(st["hooks"].items()))))
+        print("set %s:%s%s" % (
+            st["name"],
+            " replace" if st["flags"] & module.SET_REPLACE else "",
+            "".join(" %s=%s" % kv for kv in sorted(st["hooks"].items()))))
         for f in st["funcs"]:
             print("  func  %s #%d (%s) -> %s" % (f["old_sym"], f["sympos"],
                                                  f["old_obj"], f["new_sym"]))

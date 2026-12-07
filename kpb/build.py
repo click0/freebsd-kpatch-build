@@ -383,11 +383,29 @@ def finalize_command():
     return "%s %s finalize" % (shlex.quote(sys.executable), shlex.quote(tool))
 
 
+def check_replace(kimg, buildpatch):
+    """A cumulative patch (--replace) is a set flag that only kernel/ of
+    this repository knows and only the tool's own writer sets."""
+    if buildpatch:
+        raise BuildError("--replace cannot be used with --buildpatch: "
+                         "buildpatch(8) writes no set flags")
+    side = kimg.live_patch_side
+    if side != "livepatch":
+        raise BuildError("--replace needs a kernel with 'options "
+                         "LIVEPATCH' (kernel/ of kpatch-build); this one "
+                         "has %s" % ("the upstream code, which has no "
+                                     "cumulative patches" if side else
+                                     "no live-patching code"))
+
+
 def write_module_sources(kmoddir, name, extractions, kimg, hooks, sources,
-                         srcdir, objdir, kpath, extra, buildpatch=None):
+                         srcdir, objdir, kpath, extra, buildpatch=None,
+                         replace=False):
     """kpb_meta.c and Makefile; the kernel's record format unless
     buildpatch names buildpatch(8) (then buildpatch.h records)."""
     objs = [x.out_path for x in extractions]
+    if replace:
+        check_replace(kimg, buildpatch)
     if buildpatch:
         with open(os.path.join(kmoddir, "kpb_meta.c"), "w") as fh:
             fh.write(meta.render_meta_c(name, extractions, hooks, sources))
@@ -398,7 +416,7 @@ def write_module_sources(kmoddir, name, extractions, kimg, hooks, sources,
         return
     with open(os.path.join(kmoddir, "kpb_meta.c"), "w") as fh:
         fh.write(module.render_meta_c(name, extractions, kimg.build_id,
-                                      hooks, sources))
+                                      hooks, sources, replace))
     with open(os.path.join(kmoddir, module.RELOCS_LIST), "w") as fh:
         fh.write(module.render_relocs_list(extractions))
     with open(os.path.join(kmoddir, "Makefile"), "w") as fh:
@@ -551,6 +569,9 @@ def build(args):
             raise BuildError("running kernel build-id %s differs from %s" %
                              (rid, kimg.build_id_hex))
     target = args.make_target or os.path.basename(kpath)
+    replace = bool(getattr(args, "replace", False))
+    if replace:
+        check_replace(kimg, args.buildpatch)
 
     sp = SourcePatch(srcdir, args.patches, args.strip)
     sp.check()
@@ -635,7 +656,7 @@ def build(args):
     native = not args.buildpatch
     write_module_sources(kmoddir, args.name, extractions, kimg, hooks,
                          args.patches, srcdir, objdir, kpath, extra,
-                         None if native else args.buildpatch)
+                         None if native else args.buildpatch, replace)
     if args.no_module:
         log("module sources left in %s (--no-module)" % kmoddir)
         return kmoddir
