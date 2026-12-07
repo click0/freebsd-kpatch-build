@@ -843,10 +843,9 @@ def build(args):
     dest = os.path.join(args.output_dir, args.name + ".ko")
     shutil.copy(ko, dest)
     log("done: %s" % dest)
-    for t in module.targets_of(extractions):
-        log("needs:  %s loaded (kldload %s)" % (t[0], t[0][:-3] if
-                                                 t[0].endswith(".ko")
-                                                 else t[0]))
     log("load:   kldload %s" % os.path.abspath(dest))
     log("enable: sysctl kern.patch.%s.enable=1" % args.name)
+    for t in module.targets_of(extractions):
+        log("note:   %s is patched while it is loaded, and each time it "
+            "is loaded" % t[0])
     return dest

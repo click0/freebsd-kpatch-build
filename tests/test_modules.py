@@ -354,7 +354,8 @@ class ModuleBuildTest(ModuleCase):
         ident = m.func_id()
         self.assertIn("module %s: 8 function(s), id %08x" %
                       (self.ko, ident[1]), log)
-        self.assertIn("needs:  demo.ko loaded (kldload demo)", log)
+        self.assertIn("note:   demo.ko is patched while it is loaded, and "
+                      "each time it is loaded", log)
         rep = self.report(ko)
         self.assertEqual(rep["modules"], [{
             "name": "demo.ko", "functions": 8, "id": "%08x" % ident[1]}])
