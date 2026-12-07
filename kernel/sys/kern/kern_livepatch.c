@@ -546,8 +546,8 @@ livepatch_target(struct livepatch_file *f, const char *obj,
 			return (0);
 		}
 	}
-	printf("livepatch: %s: %s is not in the patch's list of modules "
-	    "(%s)\n", f->lf->filename, obj, LIVEPATCH_OBJS_SYMBOL);
+	printf("livepatch: %s: %s is not in the patch's list of modules\n",
+	    f->lf->filename, obj);
 	return (EINVAL);
 }
 
