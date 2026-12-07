@@ -363,7 +363,9 @@ only `kernel`. What is different about a module:
   (constructors, SYSINITs, the module event handler): the records are
   resolved, the relocations of the patch against them are applied
   again by the linker (`link_elf_obj_livepatch_relocate()`: the first
-  time they were computed with the address 0), and the functions of
+  time they were computed with the address 0; only relocations with an
+  addend, the kind amd64 has, can be applied twice, and a module is
+  kept out by a patch with others), and the functions of
   every enabled set are redirected at once. Nobody is in them yet, so
   no CPU is stopped and nothing can be busy; the module never runs
   them unpatched. When the module is unloaded, the hook at the start

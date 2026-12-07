@@ -130,7 +130,8 @@ struct livepatch_md {
  *
  * link_elf_obj_livepatch_relocate(): applies once more the relocations of
  *	a loaded live patch against SHN_FREEBSD_KPATCH symbols, after a
- *	module they refer to has been loaded.
+ *	module they refer to has been loaded.  Those with an addend only:
+ *	one that keeps its addend in place cannot be applied twice.
  *
  * The sets become visible under kern.patch once the module is fully
  * loaded (kld_load event, or at boot for preloaded modules).
