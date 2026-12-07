@@ -1,0 +1,23 @@
+--- a/sys/netinet/cc/cc.c
++++ b/sys/netinet/cc/cc.c
+@@ -214,7 +214,7 @@
+ 	buffer = malloc(bufsz, M_TEMP, M_WAITOK);
+ 	cp = buffer;
+ 
+-	linesz = snprintf(cp, bufsz, "\n%-16s%c %s\n", "CCmod", 'D',
++	linesz = snprintf(cp, bufsz, "\n%-16s%c %s\n", "CCpatched", 'D',
+ 	    "PCB count");
+ 	cp += linesz;
+ 	bufsz -= linesz;
+--- a/sys/netinet/cc/cc_dctcp.c
++++ b/sys/netinet/cc/cc_dctcp.c
+@@ -454,6 +454,9 @@
+ 	int error;
+ 
+ 	new = V_dctcp_slowstart;
++	/* kpatch-build test: make the live patch visible on read. */
++	if (req->newptr == NULL)
++		new += 7000;
+ 	error = sysctl_handle_int(oidp, &new, 0, req);
+ 	if (error == 0 && req->newptr != NULL) {
+ 		if (new > 1)

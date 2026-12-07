@@ -1,0 +1,114 @@
+# module.vm — a live patch for a kernel module (kpatch-build)
+#
+# Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh on a tree
+# with kernel/ (also part of --suite).  module.patch changes a function of
+# cc_dctcp.ko, the module the LIVEPATCH-* kernels are built with: the
+# handler of net.inet.tcp.cc.dctcp.shift_g, a static function that reads a
+# per-vnet variable of the module, shows the value 4000 larger.  The patch
+# loads only while its module is loaded, and the module stays while the
+# patch is loaded.  module-kernel.patch changes another function of the
+# module and one of the kernel (the heading of net.inet.tcp.cc.available,
+# in cc.c): one set with records for both objects.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.1.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+
+@module dctcp_shift module.patch
+@module cc_both module-kernel.patch
+@include boot.vm
+kldstat -q -n cc_dctcp.ko
+@expect-rc 1
+
+# Without its module the patch is refused, and the kernel says why.
+kldload /mnt/dctcp_shift.ko
+@expect-rc 1
+dmesg | grep 'livepatch:' | tail -1
+@expect livepatch: dctcp_shift\.ko: cc_dctcp\.ko is not loaded; load it first
+
+kldload cc_dctcp
+@expect-rc 0
+sysctl -n net.inet.tcp.cc.dctcp.shift_g
+@expect (?m)^4\s*$
+kldload /mnt/dctcp_shift.ko
+@expect-rc 0
+sysctl -n net.inet.tcp.cc.dctcp.shift_g
+@expect (?m)^4\s*$
+sysctl kern.patch.dctcp_shift.enable=1
+@expect-rc 0
+sysctl kern.patch.trampolines
+@expect dctcp_shift_g_handler:\d+ 0x[0-9a-f]+ -> 0x[0-9a-f]+ \(dctcp_shift\)
+sysctl -n net.inet.tcp.cc.dctcp.shift_g
+@expect (?m)^4004\s*$
+# The new code writes the module's own variable.
+sysctl net.inet.tcp.cc.dctcp.shift_g=5
+@expect-rc 0
+sysctl -n net.inet.tcp.cc.dctcp.shift_g
+@expect (?m)^4005\s*$
+
+# The module cannot go while a patch for it is loaded, enabled or not.
+kldunload cc_dctcp
+@expect-rc 1
+dmesg | grep 'is patched by' | tail -1
+@expect livepatch: cc_dctcp\.ko is patched by dctcp_shift\.ko; unload that first
+kldunload -f cc_dctcp
+@expect-rc 1
+sysctl kern.patch.dctcp_shift.enable=0
+@expect-rc 0
+sysctl -n net.inet.tcp.cc.dctcp.shift_g
+@expect (?m)^5\s*$
+kldunload cc_dctcp
+@expect-rc 1
+kldunload dctcp_shift
+@expect-rc 0
+kldunload cc_dctcp
+@expect-rc 0
+
+# Loaded again, the module is at another address with its first value;
+# the patch finds it anew.
+kldload cc_dctcp && kldload /mnt/dctcp_shift.ko && sysctl kern.patch.dctcp_shift.enable=1
+@expect-rc 0
+sysctl -n net.inet.tcp.cc.dctcp.shift_g
+@expect (?m)^4004\s*$
+
+# A second patch for the same module, with a function of the kernel in
+# the same set: one switch changes both.
+sysctl -n net.inet.tcp.cc.available
+@expect CCmod
+kldload /mnt/cc_both.ko
+@expect-rc 0
+sysctl kern.patch.cc_both.enable=1
+@expect-rc 0
+sysctl kern.patch.trampolines
+@expect cc_list_available:\d+ 0x[0-9a-f]+ -> 0x[0-9a-f]+ \(cc_both\)
+sysctl kern.patch.trampolines
+@expect dctcp_slowstart_handler:\d+ 0x[0-9a-f]+ -> 0x[0-9a-f]+ \(cc_both\)
+sysctl -n net.inet.tcp.cc.available
+@expect CCpatched
+sysctl -n net.inet.tcp.cc.dctcp.slowstart
+@expect (?m)^7000\s*$
+sysctl -n net.inet.tcp.cc.dctcp.shift_g
+@expect (?m)^4004\s*$
+# The module stays for the patch that is left.
+sysctl kern.patch.dctcp_shift.enable=0 && kldunload dctcp_shift
+@expect-rc 0
+kldunload cc_dctcp
+@expect-rc 1
+dmesg | grep 'is patched by' | tail -1
+@expect livepatch: cc_dctcp\.ko is patched by cc_both\.ko; unload that first
+sysctl -n net.inet.tcp.cc.dctcp.slowstart
+@expect (?m)^7000\s*$
+sysctl -n net.inet.tcp.cc.dctcp.shift_g
+@expect (?m)^4\s*$
+sysctl kern.patch.cc_both.enable=0
+@expect-rc 0
+sysctl -n net.inet.tcp.cc.available
+@expect CCmod
+sysctl -n net.inet.tcp.cc.dctcp.slowstart
+@expect (?m)^0\s*$
+kldunload cc_both && kldunload cc_dctcp
+@expect-rc 0
+kldstat
+sysctl kern.patch
+dmesg | tail -20

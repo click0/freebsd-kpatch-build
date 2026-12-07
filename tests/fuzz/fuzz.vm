@@ -3,9 +3,11 @@
 # Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh (-s this
 # file) on a tree with kernel/ of this repository, best with a debug
 # kernel (--overlay -k LIVEPATCH-DEBUG, SMP=4).  The @fuzz lines make
-# run-cycle.sh write mutants of the two modules (fuzzmod.py in this
+# run-cycle.sh write mutants of the three modules (fuzzmod.py in this
 # directory: what is changed and why) to /mnt/fuzz/NAME on the transfer
-# disk, with fuzz-guest.sh, which loads each of them.  KPB_FUZZ_N and
+# disk, with fuzz-guest.sh, which loads each of them.  The third is a
+# patch for a kernel module (cc_dctcp.ko, loaded for it): its mutants also
+# damage the list of the modules it changes.  KPB_FUZZ_N and
 # KPB_FUZZ_SEED in the environment of run-cycle.sh override the count and
 # the seed.  No mutant may panic the kernel, stay loaded or leave memory
 # behind; the modules themselves must still work afterwards.
@@ -17,8 +19,10 @@
 
 @module hostname_tag ../realkernel/hostname.patch
 @module nanosleep_edom ../realkernel/nanosleep.patch
+@module dctcp_shift ../realkernel/module.patch
 @fuzz hostname_tag 300
 @fuzz nanosleep_edom 300
+@fuzz dctcp_shift 300
 @include ../realkernel/boot.vm
 # cron sleeps in nanosleep(2) between its minutes.
 service cron onestop
@@ -37,6 +41,17 @@ sh /mnt/fuzz-guest.sh /mnt/fuzz/nanosleep_edom nanosleep_edom 'timeout 5 sleep 4
 @expect FUZZ: nanosleep_edom: \d+ mutants, .* [1-9]\d* enabled, \d+ busy, 0 bad
 sleep 0.2
 @expect-rc 0
+kldload cc_dctcp
+@expect-rc 0
+@timeout 3600
+sh /mnt/fuzz-guest.sh /mnt/fuzz/dctcp_shift dctcp_shift 'test "$(sysctl -n net.inet.tcp.cc.dctcp.shift_g)" = 4004'
+@expect-rc 0
+@expect FUZZ: dctcp_shift: \d+ mutants, .* [1-9]\d* enabled, \d+ busy, 0 bad
+sysctl -n net.inet.tcp.cc.dctcp.shift_g
+@expect (?m)^4\s*$
+# No mutant left a hold on the module.
+kldunload cc_dctcp
+@expect-rc 0
 
 # Nothing stays behind: no module, no set, no memory.
 kldstat
@@ -46,6 +61,7 @@ sysctl kern.patch
 vmstat -m | grep -E '^ *livepatch|Type'
 @expect (?m)^\s*livepatch\s+0\s
 dmesg | grep livepatch: | sed -E 's/[elr][0-9]+\.ko/N.ko/; s/(set|resolve|function|record|index) [^:]*/\1 X/' | sort | uniq -c | sort -rn | head -40
+dmesg | grep -e 'livepatch_' -e 'kern_livepatch' | head -5
 dmesg | grep -c -e 'livepatch_' -e 'kern_livepatch'
 @expect (?m)^0\s*$
 
@@ -69,5 +85,11 @@ sleep 4242
 sysctl kern.patch.nanosleep_edom.enable=0
 @expect-rc 0
 kldunload nanosleep_edom
+@expect-rc 0
+kldload cc_dctcp && kldload /mnt/dctcp_shift.ko && sysctl kern.patch.dctcp_shift.enable=1
+@expect-rc 0
+sysctl -n net.inet.tcp.cc.dctcp.shift_g
+@expect (?m)^4004\s*$
+sysctl kern.patch.dctcp_shift.enable=0 && kldunload dctcp_shift && kldunload cc_dctcp
 @expect-rc 0
 service cron onestart

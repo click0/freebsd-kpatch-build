@@ -257,7 +257,8 @@ class FuzzScriptTest(unittest.TestCase):
         fuzz = []
         items, mods = vm.parse_script(os.path.join(HERE, "fuzz.vm"), fuzz=fuzz)
         declared = [m for m, _p in mods]
-        self.assertEqual(declared, ["hostname_tag", "nanosleep_edom"])
+        self.assertEqual(declared, ["hostname_tag", "nanosleep_edom",
+                                    "dctcp_shift"])
         self.assertEqual([f[0] for f in fuzz], declared)
         lines = [line for _label, line in items]
         for name, _count, _seed in fuzz:

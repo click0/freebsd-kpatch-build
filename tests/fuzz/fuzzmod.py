@@ -61,7 +61,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
 from kpb import elf, module  # noqa: E402
 
 RECORD_SECTIONS = (".kpatch.info", ".kpatch.sets", ".kpatch.funcs",
-                   ".kpatch.relocs")
+                   ".kpatch.relocs", ".kpatch.objs")
 SYM_SIZE = 24                   # Elf64_Sym: name, info, other, shndx, value,
 SYM_INFO, SYM_SHNDX, SYM_VALUE, SYM_SIZE_OFF = 4, 6, 8, 16      # size
 RELA_SIZE = 24                  # Elf64_Rela: offset, info, addend

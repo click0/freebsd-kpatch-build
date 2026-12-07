@@ -1,0 +1,12 @@
+--- a/sys/netinet/cc/cc_dctcp.c
++++ b/sys/netinet/cc/cc_dctcp.c
+@@ -436,6 +436,9 @@
+ 	int error;
+ 
+ 	new = V_dctcp_shift_g;
++	/* kpatch-build test: make the live patch visible on read. */
++	if (req->newptr == NULL)
++		new += 4000;
+ 	error = sysctl_handle_int(oidp, &new, 0, req);
+ 	if (error == 0 && req->newptr != NULL) {
+ 		if (new > DCTCP_SHIFT)
