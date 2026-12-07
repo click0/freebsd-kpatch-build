@@ -13,7 +13,7 @@ design, its reasons and its limits are in [../docs/DESIGN.md](../docs/DESIGN.md)
 | File | Goes to | What |
 |---|---|---|
 | `sys/sys/livepatch.h` | `sys/sys/` | record layout, hooks for the module linker, MD interface, shadow variables |
-| `sys/kern/kern_livepatch.c` | `sys/kern/` | records, sysctls, transitions (rendezvous + stack scan), cumulative sets, shadow variables |
+| `sys/kern/kern_livepatch.c` | `sys/kern/` | records, sysctls, transitions (rendezvous + stack scan), cumulative sets, modules as targets, shadow variables |
 | `sys/amd64/amd64/livepatch_machdep.c` | `sys/amd64/amd64/` | `jmp rel32`, text write, stack bounds |
 | `patches/link_elf_obj.c.diff` | `sys/kern/link_elf_obj.c` | four hooks in the module linker |
 | `apply.sh` | | puts all of the above in place |
@@ -73,6 +73,25 @@ kldunload fix_foo
 The hooks of the replaced sets do not run; the new set takes their
 state over.
 
+### Patches for modules
+
+A patch can change functions of a loaded module as well as of the
+kernel; `kpatch-build build` finds the module's objects when the modules
+were built with the kernel. The module must be there first and stays
+while the patch is loaded:
+
+```sh
+kldload ./fix_dctcp.ko                  # cc_dctcp.ko is not loaded; load it first
+kldload cc_dctcp
+kldload ./fix_dctcp.ko                  # also checks that it is the same build
+sysctl kern.patch.fix_dctcp.enable=1
+kldunload cc_dctcp                      # cc_dctcp.ko is patched by fix_dctcp.ko;
+                                        # unload that first
+```
+
+A module loaded after the patch is not patched. Details:
+../docs/DESIGN.md, 4.8.
+
 ### Shadow variables
 
 New state for an existing object, without a new field in its structure
@@ -109,7 +128,7 @@ BSD-2-Clause terms.
 The base of `gsoc-livepatch` (FreeBSD main, October 2026) with the
 branch's own kernel changes reverted, `LIVEPATCH-MINI` and the debug
 kernel `LIVEPATCH-DEBUG` (`WITNESS`, `INVARIANTS`; stress run with 4
-CPUs, shadow variables and cumulative sets included, and 600 damaged
-modules given to `kldload`:
+CPUs, shadow variables, cumulative sets and a patch for a module
+included, and 900 damaged modules given to `kldload`:
 `tests/fuzz/fuzz.vm`), both in `tests/realkernel/`, QEMU; see
 `../docs/UPSTREAM.md` for the log.

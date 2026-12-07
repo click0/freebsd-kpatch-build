@@ -36,6 +36,15 @@
  * Symbol positions (sympos): among all symbols of the target object whose
  * name matches and whose st_value is not 0, in symbol table order, the
  * zero-based index of the one meant.
+ *
+ * Targets other than the kernel are an extension of this kernel side.
+ * old_obj and obj then hold the file name of a loaded module ("foo.ko"),
+ * and sympos counts the symbols with that name that the module defines
+ * (st_shndx names a section; in a relocatable object st_value can be 0).
+ * A module has no build-id the kernel could read, so the patch says which
+ * build of it is meant: the global symbol LIVEPATCH_OBJS_SYMBOL points to
+ * an array of struct livepatch_md_obj that ends with an entry without a
+ * name, with one entry for each such object.
  */
 #define	LIVEPATCH_MD_SYMBOL	"kpatch_info"
 #define	LIVEPATCH_MD_VERSION	0
@@ -47,11 +56,12 @@
  * every other enabled set in the same transition.
  */
 #define	LIVEPATCH_SET_REPLACE	0x1
+#define	LIVEPATCH_OBJS_SYMBOL	"livepatch_objs"
 
 struct livepatch_md_func {
 	void		*new_addr;	/* replacement, inside the module */
 	const char	*old_sym;	/* function to replace */
-	const char	*old_obj;	/* "kernel" (or NULL) */
+	const char	*old_obj;	/* "kernel" (or NULL), or "foo.ko" */
 	int		sympos;
 	int		flags;
 };
@@ -69,9 +79,21 @@ struct livepatch_md_set {
 
 struct livepatch_md_reloc {
 	const char	*sym;
-	const char	*obj;		/* "kernel" (or NULL) */
+	const char	*obj;		/* "kernel" (or NULL), or "foo.ko" */
 	int		sympos;
 	int		flags;
+};
+
+/*
+ * A module that the patch changes or refers to, as the patch was built
+ * against it: the number of function symbols it defines, and the CRC-32
+ * (as crc32()) of their names, each with its NUL, and sizes (8 bytes,
+ * little endian), in symbol table order.
+ */
+struct livepatch_md_obj {
+	const char	*name;		/* "foo.ko" */
+	uint32_t	funcs;
+	uint32_t	id;
 };
 
 struct livepatch_md {

@@ -34,6 +34,11 @@
  * neither or both in effect.  Shadow variables (the end of this file) let
  * a patch keep data of its own for an existing object.
  *
+ * The functions of a loaded module can be patched too (old_obj names its
+ * file).  The patch lists such modules with what identifies their build
+ * (LIVEPATCH_OBJS_SYMBOL); they must be loaded before the patch and
+ * cannot be unloaded while it is.
+ *
  * Not covered: NMI and other IST stacks are not scanned (do not patch
  * functions called from NMI or machine-check handlers); a DTrace FBT
  * probe enabled on a patched function breaks the jump.  See docs/DESIGN.md
@@ -42,8 +47,10 @@
 
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/endian.h>
 #include <sys/errno.h>
 #include <sys/eventhandler.h>
+#include <sys/gsb_crc32.h>
 #include <sys/kernel.h>
 #include <sys/linker.h>
 #include <sys/lock.h>
@@ -68,11 +75,13 @@ _Static_assert(sizeof(struct livepatch_md) == 80, "livepatch_md layout");
 _Static_assert(sizeof(struct livepatch_md_set) == 64, "livepatch_md_set");
 _Static_assert(sizeof(struct livepatch_md_func) == 32, "livepatch_md_func");
 _Static_assert(sizeof(struct livepatch_md_reloc) == 24, "livepatch_md_reloc");
+_Static_assert(sizeof(struct livepatch_md_obj) == 16, "livepatch_md_obj");
 #endif
 
 #define	LIVEPATCH_MAX_SETS	32
 #define	LIVEPATCH_MAX_FUNCS	256
 #define	LIVEPATCH_MAX_RELOCS	4096
+#define	LIVEPATCH_MAX_OBJS	16	/* modules a patch changes */
 #define	LIVEPATCH_MAX_SYM	256	/* longest symbol name */
 #define	LIVEPATCH_MAX_NAME	64	/* longest set name */
 #define	LIVEPATCH_PREFIX	"livepatch_"
@@ -87,8 +96,18 @@ static MALLOC_DEFINE(M_LIVEPATCH, "livepatch", "Kernel live patches");
 
 struct livepatch_file;
 
+/*
+ * A loaded module that a patch changes or refers to.  It stays loaded
+ * as long as the patch is (livepatch_kld_unload_try()).
+ */
+struct livepatch_target {
+	linker_file_t	lf;
+	const char	*name;		/* file name (patch module memory) */
+};
+
 struct livepatch_func {
 	const char	*name;		/* old_sym (module memory) */
+	struct livepatch_target *target;	/* NULL: the kernel */
 	int		sympos;
 	uintptr_t	old_addr;
 	size_t		old_size;
@@ -117,6 +136,8 @@ struct livepatch_file {
 	uintptr_t		code_hi;	/* [code_lo, code_hi) */
 	struct livepatch_set	*sets;
 	size_t			nsets;
+	struct livepatch_target	targets[LIVEPATCH_MAX_OBJS];
+	size_t			ntargets;
 	bool			linked;		/* livepatch_link_finish() passed */
 	bool			registered;	/* sysctls exist */
 	bool			dying;		/* unload under way */
@@ -250,22 +271,32 @@ livepatch_set_name_ok(linker_file_t lf, const char *s)
 static bool
 livepatch_obj_ok(linker_file_t lf, const char *obj)
 {
-	if (obj == NULL)
-		return (true);
-	if (!livepatch_str_ok(lf, obj, LIVEPATCH_MAX_SYM))
-		return (false);
-	return (strcmp(obj, "kernel") == 0);
+	return (obj == NULL || livepatch_str_ok(lf, obj, LIVEPATCH_MAX_SYM));
+}
+
+static bool
+livepatch_obj_kernel(const char *obj)
+{
+	return (obj == NULL || strcmp(obj, "kernel") == 0);
+}
+
+/* A symbol that its object defines (a relocatable one can have it at 0). */
+static bool
+livepatch_sym_defined(const Elf_Sym *s)
+{
+	return (s->st_shndx != SHN_UNDEF && s->st_shndx < SHN_LORESERVE);
 }
 
 /*
- * The symbol 'name' of the running kernel.  With usepos, the sympos-th
- * (from 0) of the symbols with that name and a non-zero value, in symbol
+ * The symbol 'name' of the running kernel or of a loaded module.  With
+ * usepos, the sympos-th (from 0) of the symbols with that name, in symbol
  * table order (the rule kpatch-build and buildpatch(8) follow); without,
- * the name must be unique.
+ * the name must be unique.  The kernel's symbols count when they have a
+ * value, a module's when the module defines them.
  */
 static int
-livepatch_kernel_sym(const char *name, int sympos, bool usepos, bool func,
-    uintptr_t *addr, size_t *size)
+livepatch_sym(linker_file_t t, const char *name, int sympos, bool usepos,
+    bool func, uintptr_t *addr, size_t *size)
 {
 	const Elf_Sym *symtab, *s, *found;
 	linker_symval_t val;
@@ -273,15 +304,18 @@ livepatch_kernel_sym(const char *name, int sympos, bool usepos, bool func,
 	long nsyms, nstr, i;
 	int n;
 
-	nsyms = LINKER_SYMTAB_GET(linker_kernel_file, &symtab);
-	nstr = LINKER_STRTAB_GET(linker_kernel_file, &strtab);
+	nsyms = LINKER_SYMTAB_GET(t, &symtab);
+	nstr = LINKER_STRTAB_GET(t, &strtab);
 	if (nsyms <= 0 || nstr <= 0)
 		return (ENOENT);
 	found = NULL;
 	n = 0;
 	for (i = 0; i < nsyms; i++) {
 		s = &symtab[i];
-		if (s->st_value == 0 || s->st_name >= (u_long)nstr)
+		if (s->st_name >= (u_long)nstr)
+			continue;
+		if (t == linker_kernel_file ? s->st_value == 0 :
+		    !livepatch_sym_defined(s))
 			continue;
 		if (strcmp(strtab + s->st_name, name) != 0)
 			continue;
@@ -300,13 +334,65 @@ livepatch_kernel_sym(const char *name, int sympos, bool usepos, bool func,
 		return (ENOENT);
 	if (func && ELF_ST_TYPE(found->st_info) != STT_FUNC)
 		return (EFTYPE);
-	if (LINKER_DEBUG_SYMBOL_VALUES(linker_kernel_file, (c_linker_sym_t)found,
-	    &val) != 0)
+	if (LINKER_DEBUG_SYMBOL_VALUES(t, (c_linker_sym_t)found, &val) != 0)
 		return (ENOENT);
 	*addr = (uintptr_t)val.value;
 	if (size != NULL)
 		*size = val.size;
 	return (0);
+}
+
+/*
+ * What tells one build of a module from another, as far as the kernel
+ * can see it: the function symbols it defines, by name and size, in
+ * symbol table order (struct livepatch_md_obj).
+ */
+static void
+livepatch_obj_id(linker_file_t t, uint32_t *funcs, uint32_t *id)
+{
+	const Elf_Sym *symtab, *s;
+	const char *name;
+	caddr_t strtab;
+	uint64_t size;
+	uint32_t crc;
+	long nsyms, nstr, i;
+
+	nsyms = LINKER_SYMTAB_GET(t, &symtab);
+	nstr = LINKER_STRTAB_GET(t, &strtab);
+	*funcs = 0;
+	crc = ~0U;
+	for (i = 0; i < nsyms && nstr > 0; i++) {
+		s = &symtab[i];
+		if (ELF_ST_TYPE(s->st_info) != STT_FUNC ||
+		    !livepatch_sym_defined(s) || s->st_name >= (u_long)nstr)
+			continue;
+		name = strtab + s->st_name;
+		crc = crc32_raw(name, strnlen(name, nstr - s->st_name) + 1,
+		    crc);
+		size = htole64(s->st_size);
+		crc = crc32_raw(&size, sizeof(size), crc);
+		(*funcs)++;
+	}
+	*id = crc ^ ~0U;
+}
+
+/*
+ * A loaded module by its file name.  The linker's list of files starts
+ * with the kernel; our callers are the module linker's, which hold its
+ * lock (at boot the system is still single-threaded).
+ */
+static linker_file_t
+livepatch_loaded(const char *name)
+{
+	linker_file_t lf;
+
+	for (lf = TAILQ_NEXT(linker_kernel_file, link); lf != NULL;
+	    lf = TAILQ_NEXT(lf, link)) {
+		if ((lf->flags & LINKER_FILE_LINKED) != 0 &&
+		    strcmp(lf->filename, name) == 0)
+			return (lf);
+	}
+	return (NULL);
 }
 
 static bool
@@ -375,6 +461,97 @@ livepatch_file_free(struct livepatch_file *f)
 }
 
 /*
+ * The modules a patch names (LIVEPATCH_OBJS_SYMBOL): each must be loaded
+ * and be the build the patch was made for.
+ */
+static int
+livepatch_read_objs(struct livepatch_file *f)
+{
+	const struct livepatch_md_obj *mo;
+	struct livepatch_target *t;
+	c_linker_sym_t sym;
+	linker_symval_t val;
+	linker_file_t lf, tlf;
+	uint32_t funcs, id;
+	size_t i, j;
+
+	lf = f->lf;
+	if (LINKER_LOOKUP_SYMBOL(lf, LIVEPATCH_OBJS_SYMBOL, &sym) != 0 ||
+	    LINKER_DEBUG_SYMBOL_VALUES(lf, sym, &val) != 0)
+		return (0);		/* the kernel alone */
+	mo = (const struct livepatch_md_obj *)val.value;
+	for (i = 0;; i++) {
+		if (i > LIVEPATCH_MAX_OBJS ||
+		    !livepatch_in_file(lf, &mo[i], sizeof(*mo))) {
+			printf("livepatch: %s: bad list of modules\n",
+			    lf->filename);
+			return (EINVAL);
+		}
+		if (mo[i].name == NULL)
+			break;
+		if (i == LIVEPATCH_MAX_OBJS ||
+		    !livepatch_str_ok(lf, mo[i].name, LIVEPATCH_MAX_SYM) ||
+		    livepatch_obj_kernel(mo[i].name)) {
+			printf("livepatch: %s: bad module record %zu\n",
+			    lf->filename, i);
+			return (EINVAL);
+		}
+		for (j = 0; j < i; j++) {
+			if (strcmp(f->targets[j].name, mo[i].name) == 0) {
+				printf("livepatch: %s: %s listed twice\n",
+				    lf->filename, mo[i].name);
+				return (EINVAL);
+			}
+		}
+		tlf = livepatch_loaded(mo[i].name);
+		if (tlf == NULL) {
+			printf("livepatch: %s: %s is not loaded; load it "
+			    "first\n", lf->filename, mo[i].name);
+			return (ENOENT);
+		}
+		if (tlf == lf || livepatch_file_find(tlf) != NULL) {
+			printf("livepatch: %s: %s is a live patch and cannot "
+			    "be patched\n", lf->filename, mo[i].name);
+			return (EINVAL);
+		}
+		livepatch_obj_id(tlf, &funcs, &id);
+		if (funcs != mo[i].funcs || id != mo[i].id) {
+			printf("livepatch: %s: built for another %s (%u "
+			    "functions, id %08x; loaded: %u, %08x)\n",
+			    lf->filename, mo[i].name, mo[i].funcs, mo[i].id,
+			    funcs, id);
+			return (EFTYPE);
+		}
+		t = &f->targets[i];
+		t->lf = tlf;
+		t->name = mo[i].name;
+		f->ntargets = i + 1;
+	}
+	return (0);
+}
+
+/* The object a record names: NULL for the kernel. */
+static int
+livepatch_target(struct livepatch_file *f, const char *obj,
+    struct livepatch_target **tp)
+{
+	size_t i;
+
+	*tp = NULL;
+	if (livepatch_obj_kernel(obj))
+		return (0);
+	for (i = 0; i < f->ntargets; i++) {
+		if (strcmp(f->targets[i].name, obj) == 0) {
+			*tp = &f->targets[i];
+			return (0);
+		}
+	}
+	printf("livepatch: %s: %s is not in the patch's list of modules "
+	    "(%s)\n", f->lf->filename, obj, LIVEPATCH_OBJS_SYMBOL);
+	return (EINVAL);
+}
+
+/*
  * Read the records once the module's own relocations are applied: check
  * them, resolve every reloc and every old function.  Called with the lock
  * held, before the file is on the list.
@@ -388,6 +565,7 @@ livepatch_read(struct livepatch_file *f)
 	struct livepatch_md_func *mf;
 	struct livepatch_set *s;
 	struct livepatch_func *fn;
+	struct livepatch_target *t;
 	linker_file_t lf;
 	const char *why;
 	size_t i, j, k;
@@ -414,6 +592,9 @@ livepatch_read(struct livepatch_file *f)
 		printf("livepatch: %s: bad records\n", lf->filename);
 		return (EINVAL);
 	}
+	error = livepatch_read_objs(f);
+	if (error != 0)
+		return (error);
 
 	if (md->relocs_count > 0)
 		f->reloc_addr = mallocarray(md->relocs_count,
@@ -426,12 +607,17 @@ livepatch_read(struct livepatch_file *f)
 			    lf->filename, i);
 			return (EINVAL);
 		}
-		error = livepatch_kernel_sym(r->sym, r->sympos,
+		error = livepatch_target(f, r->obj, &t);
+		if (error != 0)
+			return (error);
+		error = livepatch_sym(t != NULL ? t->lf : linker_kernel_file,
+		    r->sym, r->sympos,
 		    (r->flags & LIVEPATCH_USING_SYMPOS) != 0, false,
 		    &f->reloc_addr[i], NULL);
 		if (error != 0) {
-			printf("livepatch: %s: cannot resolve %s (sympos %d): "
-			    "error %d\n", lf->filename, r->sym, r->sympos,
+			printf("livepatch: %s: cannot resolve %s (sympos %d) "
+			    "in %s: error %d\n", lf->filename, r->sym,
+			    r->sympos, t != NULL ? t->name : "the kernel",
 			    error);
 			return (error == EEXIST ? EINVAL : ENOENT);
 		}
@@ -476,10 +662,12 @@ livepatch_read(struct livepatch_file *f)
 			    LIVEPATCH_MAX_SYM) ||
 			    !livepatch_obj_ok(lf, mf->old_obj)) {
 				printf("livepatch: %s: set %s: bad function "
-				    "record %zu (only the kernel can be "
-				    "patched)\n", lf->filename, ms->name, j);
+				    "record %zu\n", lf->filename, ms->name, j);
 				return (EINVAL);
 			}
+			error = livepatch_target(f, mf->old_obj, &fn->target);
+			if (error != 0)
+				return (error);
 			fn->name = mf->old_sym;
 			fn->sympos = mf->sympos;
 			if (strncmp(fn->name, LIVEPATCH_PREFIX,
@@ -489,13 +677,17 @@ livepatch_read(struct livepatch_file *f)
 				    fn->name);
 				return (EINVAL);
 			}
-			error = livepatch_kernel_sym(fn->name, fn->sympos,
+			error = livepatch_sym(fn->target != NULL ?
+			    fn->target->lf : linker_kernel_file, fn->name,
+			    fn->sympos,
 			    (mf->flags & LIVEPATCH_USING_SYMPOS) != 0, true,
 			    &fn->old_addr, &fn->old_size);
 			if (error != 0) {
 				printf("livepatch: %s: set %s: no function %s "
-				    "(sympos %d): error %d\n", lf->filename,
-				    ms->name, fn->name, fn->sympos, error);
+				    "(sympos %d) in %s: error %d\n",
+				    lf->filename, ms->name, fn->name,
+				    fn->sympos, fn->target != NULL ?
+				    fn->target->name : "the kernel", error);
 				return (error == ENOENT ? ENOENT : EINVAL);
 			}
 			error = livepatch_md_check(fn->old_addr, fn->old_size,
@@ -1284,6 +1476,22 @@ livepatch_kld_unload_try(void *arg __unused, linker_file_t lf, int *error)
 	if (*error != 0)
 		return;
 	sx_xlock(&livepatch_lock);
+	/*
+	 * A patch holds addresses of the module, and its jumps are in the
+	 * module's text: the patch goes first.  The linker asks before any
+	 * unload, a forced one too, so a target cannot go away under us.
+	 */
+	TAILQ_FOREACH(f, &livepatch_files, link) {
+		for (i = 0; i < f->ntargets; i++) {
+			if (f->targets[i].lf != lf)
+				continue;
+			printf("livepatch: %s is patched by %s; unload that "
+			    "first\n", lf->filename, f->lf->filename);
+			*error = EBUSY;
+			sx_xunlock(&livepatch_lock);
+			return;
+		}
+	}
 	f = livepatch_file_find(lf);
 	for (i = 0; f != NULL && i < f->nsets; i++) {
 		if (f->sets[i].enabled) {
