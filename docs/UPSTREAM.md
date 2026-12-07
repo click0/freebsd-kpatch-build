@@ -570,8 +570,8 @@ Found on the way:
   and would have left the new function out; it now tells the versions
   apart and asks for a restored `link_elf_obj.c`.
 
-Not tested in a real kernel: a patch that changes two modules, two
-patch files that wait for the same module (the code paths are the same
-loop), a module of several files with statics of one name, a module
-built outside the kernel build, and a module loaded by `link_elf.c`
-(none on amd64; such a module is never bound).
+Not tested in a real kernel: a patch that changes two modules, a
+module of several files with statics of one name, a module built
+outside the kernel build, and a module loaded by `link_elf.c` (none on
+amd64; such a module is never bound). Two patches that wait for the
+same module are tested (`module.vm` loads the module under both).
