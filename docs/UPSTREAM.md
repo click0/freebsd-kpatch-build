@@ -500,3 +500,78 @@ module of several files with statics of one name (both only in the
 unit tests of the tool, the first in pieces), a patch module preloaded
 by the loader together with its target, and a module built outside the
 kernel build.
+
+### 2026-12-07: modules that come and go
+
+The entry above describes the first version of module targets: the
+module had to be loaded before the patch and could not be unloaded
+while the patch was. The same day that was replaced by what Linux
+livepatch does for a module that is loaded later (DESIGN.md 4.8,
+"Coming and going"); the rows of that table about a refused patch and a
+refused `kldunload` no longer hold, the others do.
+
+A patch now loads without its module. The records that name the module
+stay unbound (`kern.patch.<set>.pending` counts their functions), and
+each time the module is linked, before any of its code runs,
+`kernel/` resolves them, has the linker apply the patch's relocations
+against them again (`link_elf_obj_livepatch_relocate()`, the one
+function the diff for `link_elf_obj.c` adds next to the hooks) and
+redirects the functions of enabled sets. Unloading the module unbinds
+them. Nothing of this exists in the upstream branch, whose only target
+is the kernel.
+
+Stock tree with `kernel/`, `LIVEPATCH-DEBUG`, QEMU with 4 CPUs:
+
+| Check | Result |
+|---|---|
+| patch loaded and enabled before its module | loads: `cc_dctcp.ko is not loaded; its functions are patched when it is`; `pending` 1; nothing in `kern.patch.trampolines` |
+| `kldload cc_dctcp` | `cc_dctcp.ko is loaded, 1 function(s) redirected`; `pending` 0; the first read of `net.inet.tcp.cc.dctcp.shift_g` gives 4004; a write of 5 reads 4005 (the patch's relocation against the module's per-vnet variable was applied again) |
+| `kldunload cc_dctcp` under the enabled set, then `kldload` | `cc_dctcp.ko is unloaded`, `pending` 1; after the load 4004 again |
+| module loaded under a disabled set | `0 function(s) redirected`, reads 4; enabling switches it as before (4004) |
+| a set with a function of the kernel and one of the module, the module away | the kernel half works alone (`CCpatched`), `pending` 1; the module's half (`slowstart` 7000) follows each load; the set is disabled while the module is away |
+| another build of the module (`cc_htcp.ko` under the name `cc_dctcp.ko`), loaded first | the patch is refused: `built for another cc_dctcp.ko (12 functions, id …; this one: 7, …)` |
+| the same file loaded next to the loaded patch | the module is refused: `cc_dctcp.ko does not fit the loaded patch dctcp_shift.ko and is not loaded; unload the patch first`; the patch stays usable for the right build |
+| the patch loaded by the boot loader (`nextboot -e dctcp_shift_load=YES`) | `pending` 1 after the boot; enabled; `kldload cc_dctcp` gives 4004, a write of 6 reads 4006: the relocations of a preloaded file can be applied again too |
+| patch and module both loaded by the boot loader | `pending` 0 after the boot, 4 until the set is enabled, then 4004; the module unloaded and loaded again: 4004 |
+| `--suite` (hostname, nanosleep, shadow, replace, module, stress in one boot, then preload with two more; 7 min 58 s with the build) | 115 checks pass (36 of `module.vm`, 11 of `preload.vm`); the reports of the debug kernel are the `vtnet` driver's, none names the code |
+| `fuzz.vm`: 900 damaged modules, the 300 of the module patch a second time with the module loaded after each | first pass as before: 690 refused, 210 loaded and unloaded, 127 of 127 with only ignored fields changed work when enabled, all with a replacement or hook off a function refused. Second pass: 203 refused, 97 loaded without the module; 21 of them kept the module out (a function or a symbol the damaged record names is not in it), under the other 76 it loaded, and under all 40 with only ignored fields changed it worked patched (4004) at its first read. No panic, nothing left loaded, malloc type `livepatch` 0 in use after 4568 requests; 8 min 16 s, the mutants 111 seconds of it |
+| `--suite` on `LIVEPATCH-GENERIC`, 4 CPUs | 115 checks pass |
+| `--suite` on `LIVEPATCH-MINI`, 2 CPUs | 115 checks pass |
+
+All four runs are of the code as committed, after the change to the
+linker's function noted below.
+
+Fewer mutants are refused than on the entry above (690, then 696): a
+damaged module name is no longer an error at load time, only a module
+that never comes.
+
+Found on the way:
+
+- The text of a loaded module can be relocated again. The linker maps
+  a module's sections with their final protection after the first
+  pass; `link_elf_obj_livepatch_relocate()` makes the whole file
+  writable for the second one and restores the protection
+  (`link_elf_protect()`), which the VM showed to work for a file
+  `kldload` loaded and for one the boot loader loaded.
+- The linker's symbol lookup for a patch (`livepatch_link_lookup()`)
+  runs under that second pass too, when the lock of the code is
+  already held exclusively by the caller; it takes the lock only when
+  it is not.
+- A relocation can be applied twice only when its addend is in the
+  record (`RELA`, the only kind an amd64 module has). The first version
+  of the linker's function also went through `REL` tables, where the
+  first pass has overwritten the addend; it now gives `ENOEXEC` for a
+  patch that has such a relocation against a record, and the module is
+  kept out. Found by reading the code: no test has such a module.
+- The veto of `kld_unload_try` for a patched module, described above,
+  is gone with the reason for it: an unloaded module takes the jumps
+  along with its text, and its records wait for the next load.
+- `kernel/apply.sh` took a tree with the four hooks for an applied one
+  and would have left the new function out; it now tells the versions
+  apart and asks for a restored `link_elf_obj.c`.
+
+Not tested in a real kernel: a patch that changes two modules, two
+patch files that wait for the same module (the code paths are the same
+loop), a module of several files with statics of one name, a module
+built outside the kernel build, and a module loaded by `link_elf.c`
+(none on amd64; such a module is never bound).
