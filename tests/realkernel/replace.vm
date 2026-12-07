@@ -6,7 +6,8 @@
 # enabled sets in the same transition.  It changes sysctl_hostname() (which
 # shadow.patch changes too: redirected anew, and the shadow variable is
 # taken over) and sysctl_osreldate() (only here); kern_clock_nanosleep() of
-# nanosleep.patch gets its own code back.
+# nanosleep.patch gets its own code back.  Exact counts are read in a jail:
+# other programs read the host's name too.
 #
 # Author: Vladyslav V. Prodan
 # Contact: github.com/click0
@@ -25,10 +26,14 @@ kldload /mnt/shadow_reads.ko && kldload /mnt/nanosleep_edom.ko && kldload /mnt/c
 @expect-rc 0
 sysctl -n kern.patch.shadow_reads.replace kern.patch.cumulative.replace
 @expect (?s)0\s+1\s*$
+jail -c name=kpbrepl path=/ host.hostname=jailed persist
+@expect-rc 0
 sysctl kern.patch.shadow_reads.enable=1 kern.patch.nanosleep_edom.enable=1
 @expect-rc 0
+jexec kpbrepl sysctl -n kern.hostname
+@expect (?m)^jailed-read1\s*$
 sysctl -n kern.hostname
-@expect (?m)^freebsd-read1\s*$
+@expect (?m)^freebsd-read\d+\s*$
 sleep 4242
 @expect-rc 1
 sysctl -n kern.osreldate
@@ -54,28 +59,30 @@ sysctl kern.patch.trampolines
 sysctl -n kern.patch.trampolines | grep -c -e nanosleep -e shadow_reads
 @expect (?m)^0\s*$
 # The new code of sysctl_hostname() goes on with the count of the old one.
+jexec kpbrepl sysctl -n kern.hostname
+@expect (?m)^jailed-seen2\s*$
 sysctl -n kern.hostname
-@expect (?m)^freebsd-seen2\s*$
+@expect (?m)^freebsd-seen\d+\s*$
 sysctl -n kern.osreldate
 @expect (?m)^-\d+\s*$
 # kern_clock_nanosleep() has its own code back.
 timeout 2 sleep 4242
 @expect-rc 124
 
-# The replaced modules can go.  Their callbacks did not run: the variable
-# is still there.
+# The replaced modules can go.  Their callbacks did not run: the variables
+# (the host's and the jail's) are still there.
 kldunload shadow_reads && kldunload nanosleep_edom
 @expect-rc 0
 sysctl -n kern.patch.shadow_count
-@expect (?m)^1\s*$
-sysctl -n kern.hostname
-@expect (?m)^freebsd-seen3\s*$
+@expect (?m)^2\s*$
+jexec kpbrepl sysctl -n kern.hostname
+@expect (?m)^jailed-seen3\s*$
 sysctl kern.patch.hostname_tag.enable=1
 @expect-rc 1
 dmesg | grep 'already patched' | tail -1
 @expect livepatch: hostname_tag: sysctl_hostname is already patched by cumulative
 
-# Disabled like any set; its callback frees the variable.
+# Disabled like any set; its callback frees the variables.
 sysctl kern.patch.cumulative.enable=0
 @expect-rc 0
 sysctl -n kern.hostname
@@ -92,8 +99,10 @@ sysctl -n kern.hostname
 @expect (?m)^kpatched-freebsd\s*$
 sysctl kern.patch.cumulative.enable=1
 @expect-rc 0
+jexec kpbrepl sysctl -n kern.hostname
+@expect (?m)^jailed-seen1\s*$
 sysctl -n kern.hostname kern.patch.hostname_tag.enable
-@expect (?s)^freebsd-seen1\s+0\s*$
+@expect (?s)^freebsd-seen\d+\s+0\s*$
 sysctl kern.patch.cumulative.enable=0
 @expect-rc 0
 sysctl kern.patch.cumulative.enable=1
@@ -125,6 +134,8 @@ dmesg | grep -c 'hostname_tag: replaced by cumulative'
 sysctl -n kern.patch.shadow_count kern.hostname
 @expect (?s)^0\s+freebsd\s*$
 kldunload cumulative && kldunload hostname_tag
+@expect-rc 0
+jail -r kpbrepl
 @expect-rc 0
 service cron onestart
 vmstat -m | awk '$1 == "livepatch" || $1 == "livepatch_shadow" { print $1 "=" $2 }'

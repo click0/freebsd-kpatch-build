@@ -20,27 +20,33 @@ kldload /mnt/shadow_reads.ko
 sysctl kern.patch.shadow_reads.enable=1
 @expect-rc 0
 
-# The variable is made at the first read and found at the next ones.
-sysctl -n kern.hostname
-@expect (?m)^freebsd-read1\s*$
-sysctl -n kern.hostname
-@expect (?m)^freebsd-read2\s*$
-sysctl -n kern.patch.shadow_count
-@expect (?m)^1\s*$
-
-# Another object has a variable of its own: a jail's prison.
-jail -c name=kpbtest path=/ host.hostname=jailed persist
+# The variable is made at the first read and found at the next ones.  The
+# exact counts are those of jails: other programs read the host's name too.
+jail -c name=kpbone path=/ host.hostname=jailed persist
 @expect-rc 0
-jexec kpbtest sysctl -n kern.hostname
+jexec kpbone sysctl -n kern.hostname
 @expect (?m)^jailed-read1\s*$
-jexec kpbtest sysctl -n kern.hostname
+jexec kpbone sysctl -n kern.hostname
 @expect (?m)^jailed-read2\s*$
-sysctl -n kern.hostname
-@expect (?m)^freebsd-read3\s*$
 sysctl -n kern.patch.shadow_count
-@expect (?m)^2\s*$
-jail -r kpbtest
+@expect (?m)^[12]\s*$
+
+# Another object has a variable of its own: each prison counts apart.
+jail -c name=kpbtwo path=/ host.hostname=other persist
 @expect-rc 0
+jexec kpbtwo sysctl -n kern.hostname
+@expect (?m)^other-read1\s*$
+jexec kpbone sysctl -n kern.hostname
+@expect (?m)^jailed-read3\s*$
+sysctl -n kern.hostname
+@expect (?m)^freebsd-read\d+\s*$
+sysctl -n kern.patch.shadow_count
+@expect (?m)^3\s*$
+# A prison that is gone leaves its variable: only the patch could free it.
+jail -r kpbtwo
+@expect-rc 0
+sysctl -n kern.patch.shadow_count
+@expect (?m)^3\s*$
 
 # The callback frees every variable once the old code is back.
 sysctl kern.patch.shadow_reads.enable=0
@@ -52,9 +58,11 @@ sysctl -n kern.hostname
 # Enabled again, the patch starts from a new, zeroed variable.
 sysctl kern.patch.shadow_reads.enable=1
 @expect-rc 0
-sysctl -n kern.hostname
-@expect (?m)^freebsd-read1\s*$
+jexec kpbone sysctl -n kern.hostname
+@expect (?m)^jailed-read1\s*$
 sysctl kern.patch.shadow_reads.enable=0
+@expect-rc 0
+jail -r kpbone
 @expect-rc 0
 kldunload shadow_reads
 @expect-rc 0
