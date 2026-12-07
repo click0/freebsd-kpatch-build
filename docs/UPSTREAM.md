@@ -371,8 +371,24 @@ compiled object but `vers.o`.
 | `kern/vnode_if.src`, `conf/ldscript.amd64` | refused: `vnode_if.c` and `vnode_if.h`, or `kernel.full`, are generated from them |
 | `run-cycle.sh -k LIVEPATCH-META --suite` with the modules built from the meta files | passes in the VM (23 checks) |
 
-The filemon records (`R`, `E`, `C`, `F`) are read as
-`sys/dev/filemon` writes them and are tested on hand-written files
-only: a run on a FreeBSD host with filemon is still to do (TODO.md).
+The filemon records (`R`, `E`, `C`, `F`) were first read as
+`sys/dev/filemon` writes them and tested on hand-written files. On
+2026-12-07 the two test trees were built in the VM (FreeBSD 15.2-STABLE,
+its own `make` in meta mode with `filemon.ko`, clang 21.1.8), and the
+meta files are kept as `tests/fixtures/filemon`:
+
+- the records are as assumed: paths as the process gave them (`R 1330
+  ./machine/m.h`, `R 1333 b.c` after `C 1333 /…/kern`), a child after
+  `F parent child` reads in its parent's directory;
+- `build` gives the same module from them as from `make -n` (compiler
+  of the host, commands of the guest);
+- a compile after `cd DIR &&` was read wrong by both ways of asking (the
+  source taken as relative to the build directory); fixed. No kernel
+  object is built so, modules are neither;
+- as fuzz seeds the files found a `TypeError` in the reader (a `C`
+  record in a file without `CWD`); fixed.
+
+A whole kernel built with filemon is still to try (TODO.md): in the VM
+without KVM that build takes hours.
 Found on the way: `build` did not put back the timestamp of a file a
 patch deletes.

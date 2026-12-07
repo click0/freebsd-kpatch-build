@@ -47,10 +47,12 @@ on the kernel side and are tracked, not implemented, here.
 - [x] Read compile commands from META_MODE `.meta` files when present
       (exact commands, no dependence on file timestamps): `kpb/bmeta.py`,
       `build --commands` (2026-12-06; checked on a kernel built in meta
-      mode without filemon; the filemon records only on hand-written
-      files so far, see below).
-- [ ] Run `build` on a FreeBSD host with a kernel built in meta mode
-      with filemon(4): the cross-build on Linux has no filemon.
+      mode without filemon, and on the meta files a bmake with
+      filemon(4) wrote for the test trees on FreeBSD 15.2:
+      `tests/fixtures/filemon`).
+- [ ] Run `build` on a FreeBSD host with a whole kernel built in meta
+      mode with filemon(4): the cross-build on Linux has no filemon, and
+      a kernel build in the VM (QEMU without KVM) takes hours.
 - [x] Detect `__LINE__`-only differences (kernels with `WITNESS` or
       `INVARIANTS`) and report them separately (`kpb/patchmap.py`; left
       out of the patch unless `--keep-line-only`).

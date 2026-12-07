@@ -1,0 +1,46 @@
+# Meta data file /kpbtree/obj/sys/GENERIC/kern_bad.o.meta
+CMD clang -c --target=x86_64-unknown-freebsd14.0 -O2 -ffreestanding -fno-builtin -nostdinc -mcmodel=kernel -mno-red-zone -fno-pic -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer -mllvm -enable-shrink-wrap=false -fno-asynchronous-unwind-tables -mno-mmx -mno-sse -msoft-float -fno-common -fno-stack-protector -Wall -Wno-unused-function -MD -MF.depend.kern_bad.o -Werror /kpbtree/src/sys/kern/kern_bad.c
+CWD /kpbtree/obj/sys/GENERIC
+TARGET kern_bad.o
+OODATE /kpbtree/src/sys/kern/kern_bad.c
+-- command output --
+
+-- filemon acquired metadata --
+# filemon version 5
+# Target pid 1317
+# Start 1796620312.210254
+V 5
+E 1322 /bin/sh
+R 1322 /etc/libmap.conf
+R 1322 /var/run/ld-elf.so.hints
+R 1322 /lib/libedit.so.8
+R 1322 /lib/libc.so.7
+R 1322 /lib/libtinfow.so.9
+R 1322 /lib/libsys.so.7
+R 1322 /usr/share/locale/C.UTF-8/LC_CTYPE
+E 1322 /usr/bin/clang
+R 1322 /etc/libmap.conf
+R 1322 /var/run/ld-elf.so.hints
+R 1322 /usr/lib/libprivateclang.so.21
+R 1322 /usr/lib/libprivatellvm.so.21
+R 1322 /lib/libz.so.6
+R 1322 /usr/lib/libprivatezstd.so.5
+R 1322 /usr/lib/libexecinfo.so.1
+R 1322 /lib/libncursesw.so.9
+R 1322 /lib/libthr.so.3
+R 1322 /lib/libc++.so.1
+R 1322 /lib/libcxxrt.so.1
+R 1322 /lib/libm.so.5
+R 1322 /lib/libc.so.7
+R 1322 /lib/libgcc_s.so.1
+R 1322 /lib/libelf.so.2
+R 1322 /lib/libtinfow.so.9
+R 1322 /lib/libsys.so.7
+R 1322 /kpbtree/src/sys/kern/kern_bad.c
+R 1322 kern_bad-a504825b.o.tmp
+W 1322 kern_bad-a504825b.o.tmp
+W 1322 .depend.kern_bad.o
+M 1322 'kern_bad-a504825b.o.tmp' 'kern_bad.o'
+X 1322 0 0
+# Stop 1796620313.480224
+# Bye bye

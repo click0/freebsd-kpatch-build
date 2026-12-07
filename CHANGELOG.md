@@ -12,6 +12,15 @@
   interface `.m` file, the linker script) is refused with a message.
   When the meta files cannot tell, `make -n` is asked as before.
 - `build` puts back the timestamp of a file that a patch deletes.
+- A compile command after a `cd` (`cd DIR && cc -c file.c`, also in a
+  subshell, also with `;` right after a word) is read with the right
+  source and runs in that directory; it was taken as run in the build
+  directory.
+- `tests/fixtures/filemon`: meta files written by bmake with filemon(4)
+  on FreeBSD 15.2 for the test trees, and tests on them (the records
+  `R`, `E`, `C`, `F`; the same module as with `make -n`); `regen.sh`
+  writes them again in the VM. As fuzz seeds they found a `TypeError` in
+  the reader (a `C` record in a file without `CWD`).
 - The fuzz tests have a directory of their own, `tests/fuzz/` (with a
   README): one file per target instead of `tests/test_fuzz.py`, a new
   target for meta files, and the VM run of the kernel side (`fuzz.vm`,

@@ -1,0 +1,40 @@
+# Meta data file /kpbtree/hdr/obj/a.o.meta
+CMD clang -c -O2 -ffreestanding -nostdinc -I. -I/kpbtree/hdr/src/sys /kpbtree/hdr/src/sys/kern/a.c
+CWD /kpbtree/hdr/obj
+TARGET a.o
+OODATE /kpbtree/hdr/src/sys/kern/a.c gen.h machine
+-- command output --
+
+-- filemon acquired metadata --
+# filemon version 5
+# Target pid 1324
+# Start 1796620314.330170
+V 5
+E 1328 /usr/bin/clang
+R 1328 /etc/libmap.conf
+R 1328 /var/run/ld-elf.so.hints
+R 1328 /usr/lib/libprivateclang.so.21
+R 1328 /usr/lib/libprivatellvm.so.21
+R 1328 /lib/libz.so.6
+R 1328 /usr/lib/libprivatezstd.so.5
+R 1328 /usr/lib/libexecinfo.so.1
+R 1328 /lib/libncursesw.so.9
+R 1328 /lib/libthr.so.3
+R 1328 /lib/libc++.so.1
+R 1328 /lib/libcxxrt.so.1
+R 1328 /lib/libm.so.5
+R 1328 /lib/libc.so.7
+R 1328 /lib/libgcc_s.so.1
+R 1328 /lib/libelf.so.2
+R 1328 /lib/libtinfow.so.9
+R 1328 /lib/libsys.so.7
+R 1328 /kpbtree/hdr/src/sys/kern/a.c
+R 1328 a-cd3093e7.o.tmp
+W 1328 a-cd3093e7.o.tmp
+R 1328 /kpbtree/hdr/src/sys/sys/h.h
+R 1328 ./machine/m.h
+R 1328 ./gen.h
+M 1328 'a-cd3093e7.o.tmp' 'a.o'
+X 1328 0 0
+# Stop 1796620315.440259
+# Bye bye

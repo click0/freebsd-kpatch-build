@@ -150,8 +150,9 @@ python3 -m unittest discover -s tests -v
 Потрібні `clang` і `ld.lld`. Для тесту сумісності зі справжнім `buildpatch`
 потрібні мережа та заголовки libelf. Набір також проходить шляхи помилок
 по одному (`tests/test_units.py`; виконується 99% рядків `kpb/`), читає
-команди компіляції з `.meta`-файлів, написаних вручну і (якщо встановлено
-bmake) справжнім bmake у meta-режимі (`tests/test_bmeta.py`), і подає
+команди компіляції з `.meta`-файлів, написаних вручну, справжнім bmake
+у meta-режимі (якщо його встановлено) і bmake з filemon(4) на FreeBSD
+(збережені в `tests/fixtures/filemon`) (`tests/test_bmeta.py`), і подає
 зіпсовані об'єктні файли, образи ядра, модулі, diff-и та `.meta`-файли
 кожному читачеві ([tests/fuzz/](tests/fuzz/README.md), із зерном:
 `KPB_FUZZ_SEED`, `KPB_FUZZ_N`): усе має закінчуватися однорядковою

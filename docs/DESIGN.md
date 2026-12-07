@@ -293,7 +293,8 @@ safe trap handling first (A1, B1, B2); see the roadmap.
   (also against the upstream `buildpatch(8)`), the x86 decoder against
   llvm-objdump; `tests/test_units.py` takes the error paths one by one
   (99% of the lines of `kpb/` run in the suite), `tests/test_bmeta.py`
-  builds from meta files (hand-written, and those of a real bmake),
+  builds from meta files (hand-written, those of a real bmake, and
+  those a bmake with filemon(4) wrote on FreeBSD),
   `tests/fuzz/` feeds damaged objects, kernel images, modules, diffs
   and meta files to every reader and to the command line: each must
   end in one of the tool's own one-line errors.

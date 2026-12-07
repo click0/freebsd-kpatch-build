@@ -1,0 +1,46 @@
+# Meta data file /kpbtree/obj/sys/GENERIC/kern_demo.o.meta
+CMD clang -c --target=x86_64-unknown-freebsd14.0 -O2 -ffreestanding -fno-builtin -nostdinc -mcmodel=kernel -mno-red-zone -fno-pic -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer -mllvm -enable-shrink-wrap=false -fno-asynchronous-unwind-tables -mno-mmx -mno-sse -msoft-float -fno-common -fno-stack-protector -Wall -Wno-unused-function -MD -MF.depend.kern_demo.o -Werror /kpbtree/src/sys/kern/kern_demo.c
+CWD /kpbtree/obj/sys/GENERIC
+TARGET kern_demo.o
+OODATE /kpbtree/src/sys/kern/kern_demo.c
+-- command output --
+
+-- filemon acquired metadata --
+# filemon version 5
+# Target pid 1317
+# Start 1796620308.900166
+V 5
+E 1320 /bin/sh
+R 1320 /etc/libmap.conf
+R 1320 /var/run/ld-elf.so.hints
+R 1320 /lib/libedit.so.8
+R 1320 /lib/libc.so.7
+R 1320 /lib/libtinfow.so.9
+R 1320 /lib/libsys.so.7
+R 1320 /usr/share/locale/C.UTF-8/LC_CTYPE
+E 1320 /usr/bin/clang
+R 1320 /etc/libmap.conf
+R 1320 /var/run/ld-elf.so.hints
+R 1320 /usr/lib/libprivateclang.so.21
+R 1320 /usr/lib/libprivatellvm.so.21
+R 1320 /lib/libz.so.6
+R 1320 /usr/lib/libprivatezstd.so.5
+R 1320 /usr/lib/libexecinfo.so.1
+R 1320 /lib/libncursesw.so.9
+R 1320 /lib/libthr.so.3
+R 1320 /lib/libc++.so.1
+R 1320 /lib/libcxxrt.so.1
+R 1320 /lib/libm.so.5
+R 1320 /lib/libc.so.7
+R 1320 /lib/libgcc_s.so.1
+R 1320 /lib/libelf.so.2
+R 1320 /lib/libtinfow.so.9
+R 1320 /lib/libsys.so.7
+R 1320 /kpbtree/src/sys/kern/kern_demo.c
+R 1320 kern_demo-549e7fb2.o.tmp
+W 1320 kern_demo-549e7fb2.o.tmp
+W 1320 .depend.kern_demo.o
+M 1320 'kern_demo-549e7fb2.o.tmp' 'kern_demo.o'
+X 1320 0 0
+# Stop 1796620310.830181
+# Bye bye

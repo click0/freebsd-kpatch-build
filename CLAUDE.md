@@ -46,7 +46,8 @@ kpb/build.py          FreeBSD pipeline: patch, meta files or make -n,
 kpb/cli.py            subcommands: build, diff, extract, finalize, inspect,
                       kernel-info
 kernel/               kernel side: sys/ overlay, link_elf_obj.c.diff, apply.sh
-tests/                unittest suite, fixtures, stubs, fetch_upstream.sh
+tests/                unittest suite, fixtures (filemon/: meta files
+                      from a FreeBSD host), stubs, fetch_upstream.sh
                       (test_pipeline: the good path; test_units: error
                       paths one by one; test_bmeta: builds from meta
                       files)
@@ -195,8 +196,10 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   before the tree is patched), else from `make -n` on the patched tree.
   Both must give the same module (`tests/test_bmeta.py`; on a real tree
   `KERNEL_MAKE_ARGS="WITH_META_MODE=yes -DNO_FILEMON"` with a KERNCONF
-  of its own, docs/CLOUD-TEST.md). Filemon records are tested on
-  hand-written files only; the Linux cross-build has no filemon.
+  of its own, docs/CLOUD-TEST.md). The Linux cross-build has no
+  filemon: its records are tested on the meta files a FreeBSD bmake
+  wrote for the test trees (`tests/fixtures/filemon`, `regen.sh` there
+  writes them again in the VM after a change to those trees or flags).
 - `build` leaves the source tree as it found it, timestamps included,
   however it ends (`tests/test_units.py` checks sources, objects and
   `make -n` after every build).

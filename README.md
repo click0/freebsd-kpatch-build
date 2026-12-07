@@ -226,8 +226,10 @@ The suite:
   compile twice, revert, restore timestamps);
 * takes the error paths one by one (`tests/test_units.py`; the suite runs
   99% of the lines of `kpb/`);
-* reads compile commands from meta files written by hand and, where
-  bmake is installed, by a real bmake in meta mode (`tests/test_bmeta.py`);
+* reads compile commands from meta files written by hand, by a real
+  bmake in meta mode where one is installed, and by a bmake with
+  filemon(4) on FreeBSD (kept in `tests/fixtures/filemon`)
+  (`tests/test_bmeta.py`);
 * feeds damaged objects, kernel images, modules, diffs and meta files to
   every reader ([tests/fuzz/](tests/fuzz/README.md), seeded:
   `KPB_FUZZ_SEED`, `KPB_FUZZ_N`): each must end in a one-line error;

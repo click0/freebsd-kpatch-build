@@ -1,0 +1,50 @@
+# Meta data file /kpbtree/obj/sys/GENERIC/kernel.full.meta
+CMD ld.lld -o kernel.full --build-id=sha1 -e _start -Ttext=0xffffffff80300000 -z norelro start.o kern_aaa.o kern_demo.o kern_other.o kern_bad.o
+CWD /kpbtree/obj/sys/GENERIC
+TARGET kernel.full
+OODATE start.o kern_aaa.o kern_demo.o kern_other.o kern_bad.o
+-- command output --
+
+-- filemon acquired metadata --
+# filemon version 5
+# Target pid 1317
+# Start 1796620313.480224
+V 5
+E 1323 /bin/sh
+R 1323 /etc/libmap.conf
+R 1323 /var/run/ld-elf.so.hints
+R 1323 /lib/libedit.so.8
+R 1323 /lib/libc.so.7
+R 1323 /lib/libtinfow.so.9
+R 1323 /lib/libsys.so.7
+R 1323 /usr/share/locale/C.UTF-8/LC_CTYPE
+E 1323 /usr/bin/ld.lld
+R 1323 /etc/libmap.conf
+R 1323 /var/run/ld-elf.so.hints
+R 1323 /usr/lib/libprivatellvm.so.21
+R 1323 /usr/lib/libexecinfo.so.1
+R 1323 /lib/libtinfow.so.9
+R 1323 /lib/libz.so.6
+R 1323 /usr/lib/libprivatezstd.so.5
+R 1323 /lib/libthr.so.3
+R 1323 /lib/libc++.so.1
+R 1323 /lib/libcxxrt.so.1
+R 1323 /lib/libm.so.5
+R 1323 /lib/libc.so.7
+R 1323 /lib/libgcc_s.so.1
+R 1323 /lib/libelf.so.2
+R 1323 /lib/libsys.so.7
+R 1323 start.o
+R 1323 kern_aaa.o
+R 1323 kern_demo.o
+R 1323 kern_other.o
+R 1323 kern_bad.o
+R 1323 kernel.full.tmpdd911eb
+W 1323 kernel.full.tmpdd911eb
+D 1323 kernel.full.tmpdd911eb
+R 1323 kernel.full.tmp14813e0
+W 1323 kernel.full.tmp14813e0
+M 1323 'kernel.full.tmp14813e0' 'kernel.full'
+X 1323 0 0
+# Stop 1796620314.010147
+# Bye bye

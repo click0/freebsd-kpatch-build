@@ -34,6 +34,17 @@ PIECES = (b"CMD ", b"CWD ", b"TARGET ", b"OODATE ", b"ENV ", b"\n",
           b"@-+", b"x.o", b".c ")
 
 
+class RealTree:
+    """The header tree of the unit test with the meta files that bmake
+    wrote for it with filemon(4) on FreeBSD (tests/fixtures/filemon)."""
+
+    def __init__(self, tmp):
+        self.src, self.obj = tb.header_tree(tmp)
+        os.symlink(os.path.join(self.src, "amd64/include"),
+                   os.path.join(self.obj, "machine"))
+        tb.place_metas("hdr", self.obj, tmp)
+
+
 class MetaFuzzTest(fuzzlib.FuzzCase):
 
     def setUp(self):
@@ -46,6 +57,7 @@ class MetaFuzzTest(fuzzlib.FuzzCase):
             t = tb.HandMadeTree(os.path.join(self.tmp, name))
             t.tree(**kw)
             self.trees.append(t)
+        self.trees.append(RealTree(os.path.join(self.tmp, "real")))
 
     def files(self, t):
         return sorted(os.path.join(t.obj, n) for n in os.listdir(t.obj)
@@ -56,7 +68,7 @@ class MetaFuzzTest(fuzzlib.FuzzCase):
             cmds = build.discover_meta(t.obj, [t.src + "/sys/h.h",
                                                t.src + "/kern/a.c"])
             self.assertEqual(sorted(cmds), ["a.o", "b.o"])
-            self.assertGreaterEqual(len(self.files(t)), 6)
+            self.assertGreaterEqual(len(self.files(t)), 4)
 
     def test_damaged_files(self):
         targets = [(t, f) for t in self.trees for f in self.files(t)]

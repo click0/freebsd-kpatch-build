@@ -111,6 +111,8 @@ class MetaFile:
             start = lines.index(FILEMON, n)
         except ValueError:
             return
+        if not self.cwd:
+            return              # not a meta file: __init__ says so
         self.reads = set()
         cwd = {}
         for line in lines[start + 1:]:

@@ -4,7 +4,8 @@ The reader (kpb/bmeta.py) on hand-written meta and .depend files, the
 choice of objects (build.discover_meta) on a hand-made build directory,
 and the 'build' command on the fake tree of the pipeline test with meta
 files: written by hand in both flavours (filemon data, or the compiler's
-.depend files), and by a real bmake in meta mode where one is installed.
+.depend files), by a real bmake in meta mode where one is installed, and
+by a bmake with filemon(4) on FreeBSD (kept in tests/fixtures/filemon).
 
 Author: Vladyslav V. Prodan
 Contact: github.com/click0
@@ -131,7 +132,10 @@ class MetaFileTest(tu.TmpCase):
     def test_not_a_meta_file(self):
         for text in ("", "\n", "CMD cc -c x.c\n", "TARGET x.o\n",
                      "CWD /obj\n", "CWD obj\nTARGET x.o\n",
-                     "TARGET\nCWD /obj\n", "\0\xff\0"):
+                     "TARGET\nCWD /obj\n", "\0\xff\0",
+                     # filemon records, but no directory to read them in
+                     "TARGET x.o\n-- command output --\n"
+                     "-- filemon acquired metadata --\nC 1 /a\nR 1 b\n"):
             with self.assertRaisesRegex(bmeta.MetaError, "not a meta file"):
                 self.parse(text)
         with self.assertRaisesRegex(bmeta.MetaError, "x.o.meta: No such"):
@@ -249,6 +253,128 @@ class HandMadeTree:
             "@rm -f kernel.full", "@echo linking kernel.full",
             "@ld -T %s/conf/ldscript -o kernel.full a.o b.o vers.o" %
             self.src])
+
+
+# Meta files that bmake wrote with filemon(4) on a FreeBSD host for two
+# trees that stood in GUEST there (tests/fixtures/filemon/README.md).
+FILEMON_FIX = os.path.join(tp.FIX, "filemon")
+GUEST = "/kpbtree"
+
+
+def header_tree(t):
+    """The second tree of those fixtures, in t/hdr: two sources and their
+    headers (one behind the 'machine' link of the build directory), a
+    header the build generates in another directory, and an object that
+    is compiled after a 'cd'.  Returns (sources, build directory); the
+    Makefile there builds it."""
+    src = os.path.join(t, "hdr", "src", "sys")
+    obj = os.path.join(t, "hdr", "obj")
+    write(os.path.join(src, "kern/a.c"),
+          '#include <sys/h.h>\n#include <machine/m.h>\n#include "gen.h"\n'
+          "int a(void) { return H + M + GEN; }\n")
+    write(os.path.join(src, "kern/b.c"),
+          "#include <sys/h.h>\nint b(void) { return H; }\n")
+    write(os.path.join(src, "sys/h.h"), "#define H 1\n")
+    write(os.path.join(src, "amd64/include/m.h"), "#define M 2\n")
+    write(os.path.join(src, "kern/gen.src"), "3\n")
+    write(os.path.join(obj, "Makefile"), "\n".join([
+        "S=\t%s" % src,
+        "CC=\tclang",
+        "CFLAGS=\t-O2 -ffreestanding -nostdinc -I. -I$(S)",
+        "",
+        "all: a.o b.o",
+        "",
+        "machine:",
+        "\tln -sf $(S)/amd64/include machine",
+        "",
+        "gen.h: $(S)/kern/gen.src",
+        '\t(cd $(S)/kern && echo "#define GEN `cat gen.src`") > gen.h',
+        "",
+        "a.o: $(S)/kern/a.c gen.h machine",
+        "\t$(CC) -c $(CFLAGS) $(S)/kern/a.c",
+        "",
+        "b.o: $(S)/kern/b.c machine",
+        "\tcd $(S)/kern && $(CC) -c $(CFLAGS) -I%s -o %s/b.o b.c" %
+        (obj, obj),
+        ""]))
+    return src, obj
+
+
+def place_metas(which, objdir, root):
+    """Put the fixture meta files of a tree ('kernel': tp.fake_tree(),
+    'hdr': header_tree()) into its build directory; root is where the
+    tree stands here."""
+    d = os.path.join(FILEMON_FIX, which)
+    for n in sorted(os.listdir(d)):
+        if n.endswith(bmeta.SUFFIX):
+            with open(os.path.join(d, n)) as fh:
+                write(os.path.join(objdir, n), fh.read().replace(GUEST, root))
+
+
+class RealFilemonTest(tu.TmpCase):
+    """What filemon(4) recorded on FreeBSD: reads by a path relative to
+    the directory of the process, after a chdir (C) and in a child (F)."""
+
+    def setUp(self):
+        super().setUp()
+        self.tmp = os.path.realpath(self.tmp)
+        self.src, self.obj = header_tree(self.tmp)
+        os.symlink(os.path.join(self.src, "amd64/include"),
+                   os.path.join(self.obj, "machine"))
+        place_metas("hdr", self.obj, self.tmp)
+
+    def test_records(self):
+        metas = {m.target: m for m in bmeta.scan(self.obj)}
+        self.assertEqual(sorted(metas), ["a.o", "b.o", "gen.h", "machine"])
+        kern = os.path.join(self.src, "kern")
+        a, b, gen = metas["a.o"], metas["b.o"], metas["gen.h"]
+        self.assertTrue({(self.obj, "/usr/bin/clang"),
+                         (self.obj, os.path.join(kern, "a.c")),
+                         (self.obj, "./machine/m.h"),
+                         (self.obj, "./gen.h")} <= a.reads)
+        # sh ran 'cd', then the compiler in the same process.
+        self.assertIn((self.obj, "/bin/sh"), b.reads)
+        self.assertIn((kern, "/usr/bin/clang"), b.reads)
+        self.assertIn((kern, "b.c"), b.reads)
+        # A subshell changed the directory; its child read the file.
+        self.assertIn((kern, "/bin/cat"), gen.reads)
+        self.assertIn((kern, "gen.src"), gen.reads)
+        self.assertEqual(metas["machine"].oodate, [])
+        self.assertEqual(a.oodate, [os.path.join(kern, "a.c"), "gen.h",
+                                    "machine"])
+
+    def discover(self, *files):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            cmds = build.discover_meta(
+                self.obj, [os.path.join(self.src, f) for f in files])
+        self.assertEqual(err.getvalue(), "")
+        return cmds
+
+    def test_objects(self):
+        for files, want in ((["kern/a.c"], ["a.o"]),
+                            (["kern/b.c"], ["b.o"]),
+                            (["sys/h.h"], ["a.o", "b.o"]),
+                            (["amd64/include/m.h"], ["a.o"])):
+            self.assertEqual(sorted(self.discover(*files)), want, files)
+        with self.assertRaisesRegex(
+                build.BuildError, r"generates other files from, not "
+                r"supported: gen\.h \(from .*/kern/gen\.src\)"):
+            self.discover("kern/gen.src")
+
+    @unittest.skipUnless(tp.have("clang"), "needs clang")
+    def test_command_after_cd(self):
+        # b.o was compiled as 'cd DIR && clang -c ... -o OBJDIR/b.o b.c':
+        # the command runs where make ran it.
+        cmd = self.discover("kern/b.c")["b.o"]
+        kern = os.path.join(self.src, "kern")
+        self.assertEqual((cmd.src, cmd.obj, cmd.cwd),
+                         (os.path.join(kern, "b.c"), "b.o", kern))
+        out = os.path.join(self.tmp, "out")
+        built = build.compile_all([cmd], out, self.obj, None, 1)
+        self.assertEqual(built, {"b.o": os.path.join(out, "b.o")})
+        self.assertTrue(os.path.getsize(built["b.o"]) > 0)
+        self.assertFalse(os.path.exists(os.path.join(self.obj, "b.o")))
 
 
 class DiscoverTest(tu.TmpCase):
@@ -558,6 +684,35 @@ class FilemonBuildTest(MetaBuildTests, tu.BuildCase):
                                     "--commands meta: .*kern_demo.o is "
                                     "newer than its meta file"):
             self.build(commands="meta")
+
+
+@unittest.skipUnless((tp.CC, tp.LD) == ("clang", "ld.lld"),
+                     "the fixtures were made with CC=clang, LD=ld.lld")
+class RealFilemonBuildTest(MetaBuildTests, tu.BuildCase):
+    """The meta files that bmake wrote for this tree with filemon(4) on
+    FreeBSD."""
+
+    @classmethod
+    def make_metas(cls):
+        for n in os.listdir(cls.objdir):
+            if n.startswith(".depend"):
+                os.unlink(os.path.join(cls.objdir, n))
+        # The tree: objdir is obj/sys/GENERIC in it.
+        place_metas("kernel", cls.objdir,
+                    os.path.normpath(os.path.join(cls.objdir, "../../..")))
+
+    def test_fixtures_are_current(self):
+        # The commands of the fixtures are those of the tree's Makefile.
+        lines = tp.sh(["make", "-n", "-B", "kernel.full"],
+                      cwd=self.objdir).splitlines()
+        metas = bmeta.scan(self.objdir)
+        self.assertEqual(
+            sorted(c for m in metas for c in m.cmds), sorted(lines),
+            "tests/fixtures/filemon is out of date: see its README.md")
+        for m in metas:
+            self.assertIsNotNone(m.reads, m.path)
+        demo = [m for m in metas if m.target == "kern_demo.o"][0]
+        self.assertIn((self.objdir, self.src), demo.reads)
 
 
 BMAKE = shutil.which("bmake")
