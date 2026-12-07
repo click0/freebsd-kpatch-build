@@ -41,6 +41,12 @@
 #define	LIVEPATCH_MD_VERSION	0
 #define	LIVEPATCH_BUILD_ID_MAX	32
 #define	LIVEPATCH_USING_SYMPOS	0x1	/* func/reloc flag; always set */
+/*
+ * Set flag, an extension of this kernel side (the branch has no set flags
+ * and ignores the field): a cumulative patch.  Enabling the set disables
+ * every other enabled set in the same transition.
+ */
+#define	LIVEPATCH_SET_REPLACE	0x1
 
 struct livepatch_md_func {
 	void		*new_addr;	/* replacement, inside the module */
@@ -54,7 +60,7 @@ struct livepatch_md_set {
 	const char	*name;		/* kern.patch.<name> */
 	struct livepatch_md_func *funcs;
 	size_t		funcs_count;
-	int		flags;
+	int		flags;		/* LIVEPATCH_SET_* */
 	int		(*pre_patch)(void);
 	void		(*post_patch)(int);
 	int		(*pre_unpatch)(void);
