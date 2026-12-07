@@ -1,0 +1,137 @@
+"""hooks.py — a template for the callbacks of a live patch (kpatch-build)
+
+A patch set can carry four callbacks (hooks): pre_patch and pre_unpatch
+run before a switch and can refuse it, post_patch and post_unpatch run
+after it with its result.  'kpatch-build hooks-template' writes a C file
+with all four to start from; 'build --hooks FILE.c --pre-patch NAME ...'
+links it into the module.
+
+With shadow=True the template also shows a shadow variable: data that a
+fix keeps for an existing object without changing its structure.  That
+needs the kernel side of this repository (kernel/, <sys/livepatch.h>).
+
+Author: Vladyslav V. Prodan
+Contact: github.com/click0
+Version: 0.1.0
+Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+"""
+
+import re
+import zlib
+
+from . import __version__
+
+NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,47}$")
+
+_HEAD = """\
+/*
+ * Callbacks of the live patch '%(name)s'.
+ * Template written by kpatch-build %(version)s: edit it, then build with
+ *
+ *	kpatch-build build --hooks THIS_FILE.c \\
+ *	    --pre-patch %(name)s_pre_patch --post-patch %(name)s_post_patch \\
+ *	    --pre-unpatch %(name)s_pre_unpatch \\
+ *	    --post-unpatch %(name)s_post_unpatch ... fix.patch
+ *
+ * and name only the callbacks you keep.  The file is compiled like any
+ * source of a kernel module.  It can call the kernel, but it does not
+ * see the static functions and variables of the patched files.
+ *
+ * The callbacks of a set do not run when a cumulative patch
+ * (build --replace) takes its place: the new set takes its state over.
+ */
+
+#include <sys/param.h>
+#include <sys/systm.h>
+#include <sys/kernel.h>
+#include <sys/malloc.h>
+"""
+
+_SHADOW_HEAD = """\
+#include <sys/livepatch.h>
+
+/*
+ * A shadow variable: data of the patch for an object of the kernel, found
+ * by the object's address and this id.  The patched code and this file
+ * must use the same id, and so must a cumulative patch that takes the
+ * data over.  In the patched function, where 'obj' is the object:
+ *
+ *	struct %(name)s_shadow *sh;
+ *
+ *	sh = livepatch_shadow_get_or_alloc(obj, %(upper)s_SHADOW_ID,
+ *	    sizeof(*sh), M_NOWAIT);		(or M_WAITOK; zeroed when new)
+ *	if (sh != NULL)
+ *		sh->count++;
+ *
+ * and where the object is destroyed:
+ *
+ *	livepatch_shadow_free(obj, %(upper)s_SHADOW_ID, NULL);
+ */
+#define	%(upper)s_SHADOW_ID	%(shadow_id)s
+"""
+
+_BODY = """\
+
+/*
+ * Before the functions are switched to the new code.  A value other than
+ * 0 (an errno) refuses the switch.  Prepare here what the new code needs.
+ */
+int
+%(name)s_pre_patch(void)
+{
+
+	return (0);
+}
+
+/*
+ * After the attempt: error is 0 when the new code is in effect, else undo
+ * what %(name)s_pre_patch() prepared.
+ */
+void
+%(name)s_post_patch(int error)
+{
+
+	if (error != 0) {
+		/* The switch failed. */
+	}
+}
+
+/*
+ * Before the old code is restored.  A value other than 0 refuses.
+ */
+int
+%(name)s_pre_unpatch(void)
+{
+
+	return (0);
+}
+
+/*
+ * After the attempt: with error 0 the old code is back and no thread runs
+ * the new code any more.  Free here what the new code used.
+ */
+void
+%(name)s_post_unpatch(int error)
+{
+
+	if (error != 0)
+		return;
+%(free)s}
+"""
+
+
+def shadow_id(name):
+    """An id for the shadow variable of a patch: the same for the same
+    name, different between patches."""
+    return "0x%08x" % (zlib.crc32(name.encode()) or 1)
+
+
+def render(name, shadow=False):
+    """The text of the template; name prefixes the functions."""
+    if not NAME_RE.match(name):
+        raise ValueError("%r cannot start the name of a C function" % name)
+    v = {"name": name, "upper": name.upper(), "version": __version__,
+         "shadow_id": shadow_id(name),
+         "free": "\tlivepatch_shadow_free_all(%s_SHADOW_ID, NULL);\n" %
+                 name.upper() if shadow else ""}
+    return (_HEAD + (_SHADOW_HEAD if shadow else "") + _BODY) % v

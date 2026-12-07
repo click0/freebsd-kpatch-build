@@ -19,7 +19,7 @@ import re
 import sys
 import tempfile
 
-from . import (__version__, build, diff, elf, extract, meta, module,
+from . import (__version__, build, diff, elf, extract, hooks, meta, module,
                patchmap)
 from .kernel import SIDES, KernelError, KernelImage
 
@@ -163,6 +163,16 @@ def main(argv=None):
     i.add_argument("--kernel", help="kernel.full: also check build-id and "
                    "resolve every record like the kernel does")
     i.add_argument("--json", action="store_true")
+
+    t = sub.add_parser("hooks-template",
+                       help="write a C file with the four callbacks of a "
+                            "patch to start from (for build --hooks)")
+    t.add_argument("-n", "--name", default="livepatch",
+                   help="prefix of the function names (default: livepatch)")
+    t.add_argument("-o", "--output", metavar="FILE.c",
+                   help="write to a new file instead of standard output")
+    t.add_argument("--shadow", action="store_true",
+                   help="also show a shadow variable (kernel/ only)")
 
     k = sub.add_parser("kernel-info", help="inspect a kernel image")
     k.add_argument("kernel")
@@ -322,6 +332,16 @@ def cmd_inspect(args):
     return 1 if problems else 0
 
 
+def cmd_hooks_template(args):
+    text = hooks.render(args.name, args.shadow)
+    if args.output:
+        with open(args.output, "x") as fh:
+            fh.write(text)
+    else:
+        sys.stdout.write(text)
+    return 0
+
+
 def cmd_kernel_info(args):
     kimg = KernelImage(args.kernel)
     print("image:     %s" % kimg.path)
@@ -376,4 +396,5 @@ def print_function_stats(st):
 
 COMMANDS = {"build": cmd_build, "diff": cmd_diff, "extract": cmd_extract,
             "finalize": cmd_finalize, "inspect": cmd_inspect,
+            "hooks-template": cmd_hooks_template,
             "kernel-info": cmd_kernel_info}
