@@ -1,0 +1,79 @@
+# preload.vm — a live patch loaded by the boot loader (kpatch-build)
+#
+# Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh on a tree
+# with kernel/ (the last part of --suite: it boots twice more).  The patch
+# of module.vm for cc_dctcp.ko is preloaded, first alone, with the module
+# loaded later by kldload(8), then together with the module.  Either way
+# its records are bound when the module is linked, and a set enabled
+# later patches it.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.1.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+
+@module dctcp_shift module.patch
+@include boot.vm
+# The loader finds the patch next to the kernel under test.
+cp /mnt/dctcp_shift.ko /boot/kernel.kpatch/
+@expect-rc 0
+
+# The patch alone: it waits for its module.
+nextboot -k kernel.kpatch -e dctcp_shift_load=YES
+@expect-rc 0
+@reboot
+sysctl -n kern.build_id
+@expect ${KPB_BUILD_ID}
+kldstat -q -n dctcp_shift.ko
+@expect-rc 0
+kldstat -q -n cc_dctcp.ko
+@expect-rc 1
+sysctl -n kern.patch.dctcp_shift.pending
+@expect (?m)^1\s*$
+sysctl kern.patch.dctcp_shift.enable=1
+@expect-rc 0
+# The code of a preloaded patch gets the module's addresses as well.
+kldload cc_dctcp
+@expect-rc 0
+sysctl -n net.inet.tcp.cc.dctcp.shift_g
+@expect (?m)^4004\s*$
+sysctl net.inet.tcp.cc.dctcp.shift_g=6
+@expect-rc 0
+sysctl -n net.inet.tcp.cc.dctcp.shift_g
+@expect (?m)^4006\s*$
+sysctl kern.patch.dctcp_shift.enable=0
+@expect-rc 0
+sysctl -n net.inet.tcp.cc.dctcp.shift_g
+@expect (?m)^6\s*$
+
+# The patch and its module, both from the loader.
+nextboot -k kernel.kpatch -e dctcp_shift_load=YES -e cc_dctcp_load=YES
+@expect-rc 0
+@reboot
+sysctl -n kern.build_id
+@expect ${KPB_BUILD_ID}
+kldstat -q -n dctcp_shift.ko && kldstat -q -n cc_dctcp.ko
+@expect-rc 0
+dmesg | grep 'livepatch:'
+sysctl -n kern.patch.dctcp_shift.pending
+@expect (?m)^0\s*$
+sysctl -n net.inet.tcp.cc.dctcp.shift_g
+@expect (?m)^4\s*$
+sysctl kern.patch.dctcp_shift.enable=1
+@expect-rc 0
+sysctl -n net.inet.tcp.cc.dctcp.shift_g
+@expect (?m)^4004\s*$
+# Preloaded files come and go like any other.
+kldunload cc_dctcp && kldload cc_dctcp
+@expect-rc 0
+sysctl -n net.inet.tcp.cc.dctcp.shift_g
+@expect (?m)^4004\s*$
+sysctl kern.patch.dctcp_shift.enable=0 && kldunload dctcp_shift && kldunload cc_dctcp
+@expect-rc 0
+rm -f /boot/kernel.kpatch/dctcp_shift.ko
+mount -t msdosfs /dev/vtbd1 /mnt
+@expect-rc 0
+kldstat
+sysctl kern.patch
+dmesg | grep -c -e 'livepatch_' -e 'kern_livepatch'
+@expect (?m)^0\s*$

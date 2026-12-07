@@ -2,7 +2,8 @@
 #
 # Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh --suite on
 # a tree with kernel/.  The kernel boots once (boot.vm); the scripts run one
-# after the other and each leaves the system as it found it.  run-cycle.sh
+# after the other and each leaves the system as it found it (preload.vm,
+# the last, boots twice more: it has the loader load a patch).  run-cycle.sh
 # builds every module the scripts declare (@module).  Best on
 # LIVEPATCH-DEBUG with SMP=4.
 #
@@ -17,3 +18,4 @@
 @include replace.vm
 @include module.vm
 @include stress.vm
+@include preload.vm
