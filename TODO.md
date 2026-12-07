@@ -64,16 +64,20 @@ on the kernel side and are tracked, not implemented, here.
       hooks-template [--shadow]`, `livepatch_shadow_*()` in `kernel/`
       (2026-12-07; `tests/realkernel/shadow.vm`; docs/DESIGN.md 4.7).
 - [x] Patches for kernel modules (`.ko`): on `kernel/` a patch can
-      change functions of a loaded module (2026-12-07;
+      change functions of a module (2026-12-07;
       `tests/realkernel/module.vm`; docs/DESIGN.md 4.8). *(The upstream
       kernel side takes only the `kernel` object; the tool refuses such
       a patch for it.)*
+- [x] A patch for a module that is loaded later, or unloaded and loaded
+      again while the patch stays: the functions are redirected each
+      time the module is loaded, before its code runs
+      (`kern.patch.<set>.pending` counts those that wait). A patch the
+      boot loader loads, alone or with its target (2026-12-07;
+      `tests/realkernel/module.vm`, `preload.vm`; docs/DESIGN.md 4.8).
 - [ ] Module targets, what is left: the compile commands of a module's
       objects from meta files (today always from `make -n modules-all`);
-      a patch for a module that is loaded later (today the module must
-      be loaded first); a patch module preloaded by the loader together
-      with its target (not tried); modules built outside the kernel
-      build (ports).
+      modules built outside the kernel build (ports); modules the
+      kernel loads with `link_elf.c` (shared objects: none on amd64).
 - [x] Cumulative patches that replace a previous set atomically: `build
       --replace`, `LIVEPATCH_SET_REPLACE` in `kernel/` (2026-12-07;
       `tests/realkernel/replace.vm`; docs/DESIGN.md 4.6). *(The upstream

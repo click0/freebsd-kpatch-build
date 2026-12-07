@@ -64,9 +64,11 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       module-kernel)
                       + .vm scripts (shadow.vm: shadow variables and a
                       callback, shadow-hooks.c; replace.vm: a cumulative
-                      patch; module.vm: patches for cc_dctcp.ko, the
+                      patch; module.vm: patches for cc_dctcp.ko, a
                       module the LIVEPATCH-* configs are built with,
-                      one of them also for a function of the kernel;
+                      which comes and goes, one of them also for a
+                      function of the kernel; preload.vm: the patch
+                      loaded by the boot loader;
                       stress.vm: switching and load cycles under load;
                       stress-upstream.vm: the same for the upstream branch;
                       boot.vm, included by all; suite*.vm: all in one boot)
@@ -183,10 +185,12 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   return addresses (call-preceded) and trap-frame PCs in the affected
   code; disable checks the module's functions. Test changes there with
   `run-cycle.sh --overlay -k LIVEPATCH-DEBUG --suite` (`SMP=4`): hostname,
-  nanosleep, shadow, replace, module and stress in one boot. After a
+  nanosleep, shadow, replace, module and stress in one boot, then
+  preload with two more. After a
   change to what it reads from a module (`livepatch_read()`, the link
   hooks), also run
-  `-s tests/fuzz/fuzz.vm`: 900 damaged modules, none may panic,
+  `-s tests/fuzz/fuzz.vm`: 900 damaged modules (those of the module
+  patch twice, the module loaded before and after them), none may panic,
   stay loaded or leak, and one whose replacement or hook is not the
   start of a function must be refused. Its checks guard against
   malformed records, not against a hostile module (a module is kernel
@@ -204,7 +208,7 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
 - Patches must be compiled with the same compiler as the kernel (checked
   against `.comment`); run `build` inside `make buildenv` of the same tree.
 - Targets: the `kernel` object on every side; on `kernel/` also a
-  loaded module, named by its file (`cc_dctcp.ko`; docs/DESIGN.md 4.8).
+  module, named by its file (`cc_dctcp.ko`; docs/DESIGN.md 4.8).
   There `sympos` counts the symbols the module defines (`st_shndx`, not
   `st_value`), everything of the module is reached by position
   (`PATCH_RELOC` with the module as object; the module's build makes
@@ -212,8 +216,15 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   name), and the patch lists the module with the number of its function
   symbols and a CRC-32 of their names and sizes (`livepatch_objs`,
   `struct livepatch_md_obj`; `ModuleImage.func_id()` and
-  `livepatch_obj_id()` must agree). The module must be loaded before
-  the patch and cannot be unloaded while the patch is. The tool needs
+  `livepatch_obj_id()` must agree). The module may come and go while
+  the patch is loaded: its records are unbound (`old_addr` 0, every
+  loop over functions skips them) until `livepatch_link_finish()` runs
+  for the module, before the module's code; then the patch's
+  relocations are applied again (`link_elf_obj_livepatch_relocate()`
+  in the diff for `link_elf_obj.c`: the one function the linker has
+  for this code, next to the four hooks) and the functions of enabled
+  sets are redirected without a transition. Of a module and a patch of
+  different builds the one loaded second is refused. The tool needs
   the module's build directory (`foo.ko`, `foo.ko.full`, the objects)
   and refuses such a patch with `--buildpatch` or another kernel side;
   `build --only kernel` leaves modules out.

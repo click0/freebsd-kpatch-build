@@ -119,14 +119,16 @@ module the symbols with that name that the module defines are counted
 ### 4.1 Linker hooks
 
 `kernel/patches/link_elf_obj.c.diff` adds four calls to the module
-linker, all under `#ifdef LIVEPATCH`:
+linker, and one function that the live-patching code calls, all under
+`#ifdef LIVEPATCH`:
 
 | Hook | When | Does |
 |---|---|---|
-| `livepatch_link_prepare()` | after the module's local relocations, before its dependencies and external relocations (load and preload paths) | finds `kpatch_info`; checks version, build-id, every pointer and string (must lie in the module; names are printable ASCII without spaces), set names (unique, `[A-Za-z0-9_]`), limits; finds the modules the patch names and checks that they are the builds it was made for (4.8); resolves every reloc and old function; checks the old functions |
+| `livepatch_link_prepare()` | after the module's local relocations, before its dependencies and external relocations (load and preload paths) | finds `kpatch_info`; checks version, build-id, every pointer and string (must lie in the module; names are printable ASCII without spaces), set names (unique, `[A-Za-z0-9_]`), limits; finds the modules the patch names and checks that those that are loaded are the builds it was made for (4.8); resolves every reloc and old function; checks the old functions |
 | `livepatch_link_lookup()` | from `elf_obj_lookup()` for `SHN_FREEBSD_KPATCH` symbols | returns the address resolved in prepare |
-| `livepatch_link_finish()` | after all relocations, before constructors and SYSINITs | checks that every new function and hook is the start of a function of the module (a function symbol with that address), builds the `jmp` for each function (range check) |
-| `livepatch_link_unload()` | start of `link_elf_unload_file()` | removes the sysctls and frees the state |
+| `livepatch_link_finish()` | after all relocations, before constructors and SYSINITs | checks that every new function and hook is the start of a function of the module (a function symbol with that address), builds the `jmp` for each function (range check); for any other module: binds the records of the loaded patches that name it, and redirects what an enabled set patches, before the module's code runs (4.8) |
+| `livepatch_link_unload()` | start of `link_elf_unload_file()` | removes the sysctls and frees the state; for any other module: unbinds the records that name it |
+| `link_elf_obj_livepatch_relocate()` (called by this code) | when a module comes that a loaded patch names | applies once more the relocations of the patch against `SHN_FREEBSD_KPATCH` symbols, with the text made writable for it |
 
 Errors in prepare and finish fail `kldload` before any module code runs
 (finding D2). The checks are there for damaged or mis-built records: with
@@ -141,7 +143,7 @@ Nothing else in the kernel changes: no fields in `struct linker_file` or
 `struct thread`, no change to `kern_linker.c` or the trap path. The rest
 uses existing interfaces: the `kld_load` event (sysctls appear once the
 module is fully loaded), the `kld_unload_try` event (veto while a set is
-enabled, and for a module that a loaded patch changes), a SYSINIT for
+enabled), a SYSINIT for
 modules preloaded by the loader, the symbol tables of the kernel and of
 loaded modules through the linker methods.
 
@@ -342,18 +344,40 @@ only `kernel`. What is different about a module:
   livepatch_md_obj` that ends with an entry without a name. Each entry
   holds the file name, the number of function symbols the module
   defines and a CRC-32 over their names and sizes in symbol table
-  order. `livepatch_link_prepare()` computes the same from the loaded
-  module and refuses the patch when they differ (`EFTYPE`: `built for
-  another cc_dctcp.ko`). The kernel's build-id is checked as always;
-  the list tells apart builds of a module for the same kernel.
-- **Order.** The module must be loaded when the patch is: otherwise
-  `kldload` fails with `ENOENT` and `cc_dctcp.ko is not loaded; load it
-  first`. A module cannot be unloaded while a patch that names it is
-  loaded, enabled or not (`cc_dctcp.ko is patched by fix.ko; unload
-  that first`): the patch holds addresses of the module and its jumps
-  are in the module's text. The linker asks the `kld_unload_try`
-  handlers before any unload, also with `kldunload -f`, so the module
-  cannot go away under the patch. A live patch is not a target itself.
+  order. The kernel side computes the same from the module and takes
+  only the two together that fit: a patch is refused next to a loaded
+  module of another build (`EFTYPE`: `built for another cc_dctcp.ko`),
+  and a module of another build is refused next to a loaded patch
+  (`cc_dctcp.ko does not fit the loaded patch fix.ko and is not
+  loaded; unload the patch first`). The kernel's build-id is checked
+  as always; the list tells apart builds of a module for the same
+  kernel.
+- **Coming and going.** The module need not be loaded when the patch
+  is, and may be unloaded and loaded again while the patch stays (as
+  with Linux livepatch). Records that name a module that is not loaded
+  are unbound: they have no addresses, their functions are not
+  redirected (`kern.patch.<set>.pending` counts them), and the code of
+  the patch that refers to the module, which only the module's
+  functions lead to, cannot be reached. When the module is linked,
+  `livepatch_link_finish()` runs for it before any of its code does
+  (constructors, SYSINITs, the module event handler): the records are
+  resolved, the relocations of the patch against them are applied
+  again by the linker (`link_elf_obj_livepatch_relocate()`: the first
+  time they were computed with the address 0), and the functions of
+  every enabled set are redirected at once. Nobody is in them yet, so
+  no CPU is stopped and nothing can be busy; the module never runs
+  them unpatched. When the module is unloaded, the hook at the start
+  of `link_elf_unload_file()`, after its last code has run, unbinds
+  the records; the jumps go with the text. Until then a patched
+  function of the module runs the patch's code, also during the
+  module's own unload handlers. A set can be enabled and disabled
+  whether its modules are there or not. Two enabled sets cannot hold
+  the same function of an absent module either: unbound records are
+  compared by module, name and position. The hooks of a set run when
+  the set is enabled or disabled, not when a module comes or goes (a
+  hooks file is ordinary module code and has no records of its own, so
+  it does not refer to a module that may be absent).
+- A live patch is not a target itself.
 
 The transition is the one of 4.3: the old functions are ranges of text
 like any other, and the jump from a module to the patch is as short as
@@ -380,7 +404,7 @@ refused with `--buildpatch` and for a kernel without `kernel/`.
 | disable checks old functions only | disable checks the module's code | A2 |
 | `scheduler_stopped = true` during the walk | process-lock check and retry | A4 |
 | `wbinvd` | `cpuid` | A5 |
-| fields in `struct linker_file`, code in `kern_linker.c` | four hooks in `link_elf_obj.c`, events, a private list | smaller footprint in the base system, easier to review |
+| fields in `struct linker_file`, code in `kern_linker.c` | four hooks and one function in `link_elf_obj.c`, events, a private list | smaller footprint in the base system, easier to review |
 | kthread at `SI_SUB_KLD` (boot panic B10) | no kernel thread | B10 |
 
 The per-task consistency model of the branch (each thread switches to the
@@ -418,12 +442,17 @@ safe trap handling first (A1, B1, B2); see the roadmap.
   new set or is left behind.
 - **Shadow variables are not freed with their object** unless the patch
   does it (4.7).
-- **A module is patched only while it is loaded, and only if it was
-  loaded first** (4.8). A module loaded after the patch is not patched,
-  and a patch for a file that is part of the kernel and of a module, or
-  of several modules, needs all of them loaded (`build --only` limits
-  the patch to some). Preloading such a patch from the loader has not
-  been tried: load it with `kldload` once its modules are there.
+- **A module of another build keeps the patch out, or is kept out by
+  it** (4.8): there is no way to load both and leave that module
+  unpatched. A patch for a file that is part of the kernel and of
+  modules names all of them unless `build --only` limits it.
+- **No per-module callbacks.** Linux livepatch runs a patch's
+  callbacks for each object as it comes and goes; here the hooks belong
+  to the set, and a module that is loaded later is patched without any
+  of them running.
+- **Modules as relocatable objects only.** Coming and going is hooked
+  in `link_elf_obj.c`, the linker of amd64 modules; a module the other
+  linker class loads (`link_elf.c`) is never seen.
 - **The build of a module is told by the names and sizes of its
   functions**, not by its code: a rebuild that changes neither passes
   the check.
@@ -489,21 +518,26 @@ safe trap handling first (A1, B1, B2); see the roadmap.
     unload, a plain set cannot take a function the cumulative set has;
     then 60 enable-replace-disable rounds while two processes read the
     patched sysctl;
-  - `tests/realkernel/module.vm`: a patch for `cc_dctcp.ko`, the one
-    module the test kernels are built with (a static sysctl handler
-    that reads and writes a per-vnet variable of the module): refused
-    while the module is not loaded; enabled, the new code runs and
-    writes the module's variable; the module cannot be unloaded while
-    the patch is loaded (also not with `-f`); after both are unloaded
-    and loaded again the patch finds the module anew; a second patch
-    with a function of the module and one of the kernel in one set
-    (`module-kernel.patch`) switches both, and the module stays for
-    the patch that is left;
-  - `--suite` (`tests/realkernel/suite.vm`): all of them in one boot; also
+  - `tests/realkernel/module.vm`: a patch for `cc_dctcp.ko`, a module
+    the test kernels are built with (a static sysctl handler that
+    reads and writes a per-vnet variable of the module): loaded and
+    enabled before the module, it patches the module when that comes;
+    the new code runs and writes the module's variable; the module
+    goes and comes again, with the set enabled and disabled; a second
+    patch with a function of the module and one of the kernel in one
+    set (`module-kernel.patch`) switches both, and its kernel part
+    stays in effect without the module; another module under the
+    name of the first (`cc_htcp.ko`) and the patch do not load
+    together, in either order;
+  - `tests/realkernel/preload.vm`: the boot loader loads the patch,
+    alone (the module comes later) and together with its module;
+  - `--suite` (`tests/realkernel/suite.vm`): all of them in one run of the VM
+    (one boot, then two more for `preload.vm`); also
     on `LIVEPATCH-GENERIC` (`GENERIC`: every driver, DTrace hooks);
   - `tests/fuzz/fuzz.vm` on `LIVEPATCH-DEBUG`: 300 damaged copies
     of each of three modules, one of them the patch for `cc_dctcp.ko`
-    with its list of modules (`tests/fuzz/fuzzmod.py`: record fields,
+    with its list of modules, tried with the module loaded before it
+    and after it (`tests/fuzz/fuzzmod.py`: record fields,
     counters, build-id, the relocations and symbols of the records,
     strings; the file stays a well-formed object, so the checks of
     `kernel/` are tested and not the stock linker's trust in section

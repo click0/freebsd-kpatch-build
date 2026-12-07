@@ -20,7 +20,7 @@ disk, VM run with checks:
 
 ```sh
 WORK=$HOME/kpb-work tools/vmtest/run-cycle.sh            # KPATCH-MINI, hostname.vm
-tools/vmtest/run-cycle.sh --suite                        # every script, one boot
+tools/vmtest/run-cycle.sh --suite                        # every script, one run
 tools/vmtest/run-cycle.sh -k KPATCH -p my.patch -n my_fix -s my.vm
 ```
 
@@ -55,9 +55,13 @@ SRC=$WORK/src-lp SMP=4 tools/vmtest/run-cycle.sh --overlay \
     -k LIVEPATCH-DEBUG -s tests/fuzz/fuzz.vm             # damaged modules
 ```
 
-The `LIVEPATCH-*` configs build one kernel module with the kernel
-(`makeoptions MODULES_OVERRIDE="cc/cc_dctcp"`), the target of
-`module.vm`; `run-cycle.sh` leaves `NO_MODULES=yes` out for a config
+The `LIVEPATCH-*` configs build two kernel modules with the kernel
+(`makeoptions MODULES_OVERRIDE="cc/cc_dctcp cc/cc_htcp"`):
+`cc_dctcp.ko` is the target of `module.vm` and `preload.vm`, and a copy
+of `cc_htcp.ko` under the name `cc_dctcp.ko` stands in for another
+build of it. `preload.vm` has the boot loader load the patch (`nextboot
+-e dctcp_shift_load=YES`), so the suite boots the kernel under test
+three times. `run-cycle.sh` leaves `NO_MODULES=yes` out for a config
 with such a line and puts the modules on the transfer disk, `boot.vm`
 copies them next to the kernel under test. The copies go through
 `tools/vmtest/relaxko.py`: the host's clang 18 reads
@@ -68,7 +72,9 @@ in a patch module. Symbols and sizes stay, so a patch built against
 the module in the build directory fits the copy.
 
 `fuzz.vm` gives 300 damaged copies of each test module to `kldload`
-(three modules, one of them a patch for `cc_dctcp.ko`). `KPB_FUZZ_N` and `KPB_FUZZ_SEED` in the
+(three modules, one of them a patch for `cc_dctcp.ko`, whose copies
+are tried twice: with the module loaded before them and after them).
+`KPB_FUZZ_N` and `KPB_FUZZ_SEED` in the
 environment change the count and the seed (default 1); the copies and
 an `index` that says what was changed in each stay in `$WORK/xfer/fuzz/`.
 Run it after a change to what `kernel/` reads from a module

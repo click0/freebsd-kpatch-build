@@ -3,16 +3,27 @@
 ## Unreleased
 
 - Patches for kernel modules, on `kernel/`. A patch may change
-  functions of a module that is loaded (`cc_dctcp.ko`), alone or
+  functions of a module (`cc_dctcp.ko`), alone or
   together with functions of the kernel. The records name the module as
   their object, `sympos` counts the symbols the module defines, and the
   patch lists each module it changes with the number of its functions
   and a checksum of their names and sizes (`livepatch_objs`, section
   `.kpatch.objs`, `struct livepatch_md_obj`; an extension of the
-  format). `kernel/` refuses the patch when the module is not loaded
-  ("load it first") or is another build, and refuses to unload a
-  module while a patch for it is loaded, `kldunload -f` too.
-  docs/DESIGN.md 4.8, `tests/realkernel/module.vm`.
+  format). docs/DESIGN.md 4.8, `tests/realkernel/module.vm`.
+- The module of such a patch may come and go while the patch is
+  loaded. A patch loads without it ("its functions are patched when it
+  is"; `kern.patch.<set>.pending` counts the functions that wait), and
+  each time the module is loaded `kernel/` binds the records, applies
+  the patch's relocations again and redirects the functions of enabled
+  sets before the module's code runs
+  (`link_elf_obj_livepatch_relocate()`, a function the diff for
+  `link_elf_obj.c` adds next to the four hooks; `kernel/apply.sh` asks
+  for a restored file when it finds the hooks of an older version).
+  Unloading the module unbinds them. Of a module and a patch of
+  different builds the one loaded second is refused. The boot loader
+  may load the patch, alone or with its module
+  (`tests/realkernel/preload.vm`). `build` says so at the end ("is
+  patched while it is loaded, and each time it is loaded").
 - `build` finds the objects of the modules built with the kernel
   (`make -n modules-all` in the kernel build directory) and reads the
   module itself (`kernel.ModuleImage`: `foo.ko`, `foo.ko.full` and the
@@ -24,13 +35,15 @@
   `extract --target FILE.ko`; `inspect` resolves the records of a
   module against `--target FILE.ko` or the module under `modules/`
   next to `--kernel`.
-- Test rig: the `LIVEPATCH-*` configs build `cc_dctcp.ko` with the
-  kernel (`MODULES_OVERRIDE`), `run-cycle.sh` puts the modules on the
+- Test rig: the `LIVEPATCH-*` configs build `cc_dctcp.ko` and
+  `cc_htcp.ko` (which stands in for another build of the former) with
+  the kernel (`MODULES_OVERRIDE`), `run-cycle.sh` puts the modules on the
   transfer disk and `boot.vm` installs them. `tools/vmtest/relaxko.py`
   rewrites the GOT references the host's clang 18 leaves in a module
   (`__stack_chk_guard`), which the kernel's module loader refuses.
   `fuzz.vm` damages a third module, a patch for `cc_dctcp.ko` (900
-  mutants).
+  mutants), and tries its copies twice: with the module loaded before
+  them and after each of them (`fuzz-guest.sh DIR SET CHECK MODULE`).
 - Cumulative patches. `build --replace` (and `extract --replace`) marks
   the set (`LIVEPATCH_SET_REPLACE`, bit 0 of the set flags, an extension
   of the format; refused with `--buildpatch` and for a kernel without
