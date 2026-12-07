@@ -55,8 +55,20 @@ SRC=$WORK/src-lp SMP=4 tools/vmtest/run-cycle.sh --overlay \
     -k LIVEPATCH-DEBUG -s tests/fuzz/fuzz.vm             # damaged modules
 ```
 
+The `LIVEPATCH-*` configs build one kernel module with the kernel
+(`makeoptions MODULES_OVERRIDE="cc/cc_dctcp"`), the target of
+`module.vm`; `run-cycle.sh` leaves `NO_MODULES=yes` out for a config
+with such a line and puts the modules on the transfer disk, `boot.vm`
+copies them next to the kernel under test. The copies go through
+`tools/vmtest/relaxko.py`: the host's clang 18 reads
+`__stack_chk_guard` through the GOT (`R_X86_64_REX_GOTPCRELX`), which
+the kernel's module loader refuses ("unexpected relocation type 42");
+the script rewrites those references as direct ones, as the tool does
+in a patch module. Symbols and sizes stay, so a patch built against
+the module in the build directory fits the copy.
+
 `fuzz.vm` gives 300 damaged copies of each test module to `kldload`
-(8 minutes on the debug kernel). `KPB_FUZZ_N` and `KPB_FUZZ_SEED` in the
+(three modules, one of them a patch for `cc_dctcp.ko`). `KPB_FUZZ_N` and `KPB_FUZZ_SEED` in the
 environment change the count and the seed (default 1); the copies and
 an `index` that says what was changed in each stay in `$WORK/xfer/fuzz/`.
 Run it after a change to what `kernel/` reads from a module

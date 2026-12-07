@@ -430,3 +430,73 @@ kernel's doing:
 Not tested: a replace that fails as busy (no thread can be made to
 stay in the replaced code with these patches; the path is the one of
 a busy enable, nothing is written), and more than two replaced sets.
+
+### 2026-12-07: patches for kernel modules in kernel/
+
+A third thing the upstream branch does not have: a patch for a
+function of a loaded module (DESIGN.md 4.8). The records name the
+module's file as their object, a field the format has and the branch
+accepts only as `kernel`; the list of the modules a patch changes
+(`livepatch_objs`) is new. The tool refuses such a patch for a kernel
+without `kernel/`.
+
+The test module is `cc_dctcp.ko`, built with the kernel
+(`MODULES_OVERRIDE` in the `LIVEPATCH-*` configs). `module.patch`
+changes `dctcp_shift_g_handler()`, a static function that reads a
+per-vnet variable of the module: the sysctl shows the value 4000
+larger. The tool finds the object through `make -n modules-all`, reads
+`cc_dctcp.ko` (12 functions) and writes one function record and one
+reloc, both with the module as their object. `module-kernel.patch`
+changes two files, `cc_dctcp.c` of the module (another handler) and
+`cc.c` of the kernel (the heading of `net.inet.tcp.cc.available`): one
+set with a function record for each object.
+
+Stock tree with `kernel/`, `LIVEPATCH-DEBUG`, QEMU with 4 CPUs:
+
+| Check | Result |
+|---|---|
+| patch loaded before its module | refused, `ENOENT`: `cc_dctcp.ko is not loaded; load it first` |
+| module, then patch; enable | `net.inet.tcp.cc.dctcp.shift_g` reads 4004 instead of 4; `kern.patch.trampolines` lists `dctcp_shift_g_handler` |
+| write 5 through the patched handler | reads 4005: the new code reaches the module's per-vnet variable by position |
+| `kldunload cc_dctcp`, `kldunload -f cc_dctcp` while the patch is loaded (enabled, and disabled) | refused: `cc_dctcp.ko is patched by dctcp_shift.ko; unload that first` |
+| disable | reads 5; then the patch unloads, then the module |
+| module and patch loaded again | 4004 again: the addresses are resolved anew for each load |
+| a second patch for the same module, with a function of the kernel in its set, enabled next to the first | one switch: the heading reads `CCpatched`, `dctcp.slowstart` 7000 instead of 0, `shift_g` still 4004 |
+| the first patch disabled and unloaded | the module still cannot be unloaded (`is patched by cc_both.ko`); `slowstart` 7000, `shift_g` 4 |
+| the second disabled | heading and `slowstart` as before; patch and module unload |
+| `--suite` (hostname, nanosleep, shadow, replace, module, stress; one boot, 8 min 28 s with the build) | 88 checks pass; the reports of the debug kernel are the `vtnet` driver's, none names the code |
+| `fuzz.vm`, 900 damaged modules | 696 refused, 204 loaded and unloaded, 127 with only ignored fields changed work when enabled, all 35 with a replacement or hook off a function refused; of the 300 copies of the module patch 230 are refused (22 for a damaged list of modules, others for a record that names an object the list lacks or a module that is not loaded), 40 of 40 work when enabled; no panic, nothing left loaded, malloc type `livepatch` 0 in use after 2823 requests; 4 min 12 s, the mutants 80 seconds of it |
+| `--suite` on `LIVEPATCH-GENERIC`, 4 CPUs | 88 checks pass |
+| `--suite` on `LIVEPATCH-MINI`, 2 CPUs | 88 checks pass |
+
+Found on the way:
+
+- A forced unload cannot take a module away under its patch.
+  `linker_file_unload()` invokes the `kld_unload_try` handlers for
+  `kldunload -f` as well, and a handler's refusal stands. The first
+  version of the kernel code also handled a target that was gone
+  (marked the patch stale); the VM showed that this cannot happen, and
+  the code was removed.
+- A message of the new code named the symbol `livepatch_objs`; the
+  fuzz script takes a console line with `livepatch_` in it for a report
+  of the debug kernel about the code and failed. The message now does
+  without the name.
+
+One observation outside this project, about the toolchain of the cloud
+host (not sent anywhere): its clang 18.1.3 reads `__stack_chk_guard`
+through the GOT (`R_X86_64_REX_GOTPCRELX`) when the translation unit
+does not declare the symbol, `ld -r` leaves the relocation as it is,
+and the kernel's module loader refuses the module ("kldload: unexpected
+relocation type 42"). So a stock module cross-built on this host does
+not load, whatever `kernel/` does; the first run of `module.vm` failed
+at `kldload cc_dctcp` for it. The modules of a release are built with
+the base compiler and load. For the test rig `tools/vmtest/relaxko.py`
+rewrites the references in the copies that go to the guest (3 in
+`cc_dctcp.ko`), as the tool has done for patch modules since
+2026-12-05.
+
+Not tested in a real kernel: a patch that changes two modules, a
+module of several files with statics of one name (both only in the
+unit tests of the tool, the first in pieces), a patch module preloaded
+by the loader together with its target, and a module built outside the
+kernel build.

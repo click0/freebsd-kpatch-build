@@ -72,6 +72,15 @@ newer than its meta file, no dependency data for a header), `make -n`
 on the patched tree is asked, as for a kernel built without meta mode
 (`--commands auto|meta|make`).
 
+The modules built with the kernel have build directories of their own
+(`modules/` in the kernel's). Their objects are found by asking make
+too: `make -n modules-all` in the kernel build directory prints the
+make it would run in `sys/modules`; that one is run with `-n` and names
+each directory (`===> cc/cc_dctcp (all)`) before the commands it would
+run there. An object found this way belongs to the one `.ko` of its
+directory and is patched there (4.8); `--only kernel` leaves the
+modules out, `--only foo.ko` everything else.
+
 `kpatch-build` writes modules for either kernel side: the upstream
 branch or `kernel/`. With `--buildpatch` it can still hand the last step
 to the branch's `buildpatch(8)`; both produce the same records (checked
@@ -80,14 +89,15 @@ by the test suite).
 ## 3. Module format
 
 A live patch is an ordinary `.ko` with a global symbol `kpatch_info` and
-four sections:
+four sections (a fifth for a patch that changes a module):
 
 | Record | Section | Contents |
 |---|---|---|
 | `struct livepatch_md` (80 bytes) | `.kpatch.info` | version 0, kernel build-id (up to 32 bytes), sets, relocs |
 | `struct livepatch_md_set` (64) | `.kpatch.sets` | name (`kern.patch.<name>`), functions, four optional hooks |
-| `struct livepatch_md_func` (32) | `.kpatch.funcs` | new function, old symbol name, object (`kernel`), sympos, flags |
-| `struct livepatch_md_reloc` (24) | `.kpatch.relocs` | kernel symbol the patch uses by position: name, object, sympos, flags |
+| `struct livepatch_md_func` (32) | `.kpatch.funcs` | new function, old symbol name, object (`kernel`, or the file name of a module), sympos, flags |
+| `struct livepatch_md_reloc` (24) | `.kpatch.relocs` | symbol the patch uses by position: name, object, sympos, flags |
+| `struct livepatch_md_obj` (16) | `.kpatch.objs` | `kernel/` only, behind the global symbol `livepatch_objs`: a module the patch changes and what identifies its build (4.8) |
 
 A new function usually refers to static functions and variables of the
 running kernel, which the module linker cannot find by name (they are
@@ -100,7 +110,9 @@ the module is linked; `kpatch-build inspect` prints and checks the result.
 Symbol positions (`sympos`): among the kernel's symbols with that name
 and a non-zero value, in symbol table order, the zero-based index. The
 tool computes it from `kernel.full`; the kernel counts the same way
-(finding C1 is about the upstream tool counting differently).
+(finding C1 is about the upstream tool counting differently). In a
+module the symbols with that name that the module defines are counted
+(4.8).
 
 ## 4. Kernel side
 
@@ -111,7 +123,7 @@ linker, all under `#ifdef LIVEPATCH`:
 
 | Hook | When | Does |
 |---|---|---|
-| `livepatch_link_prepare()` | after the module's local relocations, before its dependencies and external relocations (load and preload paths) | finds `kpatch_info`; checks version, build-id, every pointer and string (must lie in the module; names are printable ASCII without spaces), set names (unique, `[A-Za-z0-9_]`), limits; resolves every reloc and old function; checks the old functions |
+| `livepatch_link_prepare()` | after the module's local relocations, before its dependencies and external relocations (load and preload paths) | finds `kpatch_info`; checks version, build-id, every pointer and string (must lie in the module; names are printable ASCII without spaces), set names (unique, `[A-Za-z0-9_]`), limits; finds the modules the patch names and checks that they are the builds it was made for (4.8); resolves every reloc and old function; checks the old functions |
 | `livepatch_link_lookup()` | from `elf_obj_lookup()` for `SHN_FREEBSD_KPATCH` symbols | returns the address resolved in prepare |
 | `livepatch_link_finish()` | after all relocations, before constructors and SYSINITs | checks that every new function and hook is the start of a function of the module (a function symbol with that address), builds the `jmp` for each function (range check) |
 | `livepatch_link_unload()` | start of `link_elf_unload_file()` | removes the sysctls and frees the state |
@@ -129,8 +141,9 @@ Nothing else in the kernel changes: no fields in `struct linker_file` or
 `struct thread`, no change to `kern_linker.c` or the trap path. The rest
 uses existing interfaces: the `kld_load` event (sysctls appear once the
 module is fully loaded), the `kld_unload_try` event (veto while a set is
-enabled), a SYSINIT for modules preloaded by the loader, the kernel's
-symbol table through the linker methods.
+enabled, and for a module that a loaded patch changes), a SYSINIT for
+modules preloaded by the loader, the symbol tables of the kernel and of
+loaded modules through the linker methods.
 
 ### 4.2 Interface
 
@@ -300,6 +313,63 @@ and the malloc type `livepatch_shadow` show what is in use; variables
 left behind by an unloaded patch stay allocated, and a later patch
 that uses the same id finds them.
 
+### 4.8 Modules as targets
+
+A function of a loaded module is patched like a function of the kernel;
+the record names the module's file (`cc_dctcp.ko`) as its object
+instead of `kernel`. This is an extension: the upstream side accepts
+only `kernel`. What is different about a module:
+
+- **Symbols.** A module is a relocatable object. The linker keeps its
+  symbol table and writes into it where each symbol was loaded, so the
+  kernel side finds static functions and data there as it does in the
+  kernel. `sympos` counts the symbols with the name that the module
+  defines (`st_shndx` names a section); a non-zero value is no test,
+  since the first function of a section has the value 0 in the file,
+  where the tool counts.
+- **Everything of the module is reached by position.** The linker of a
+  patch module looks names up in the kernel and in the modules the
+  patch depends on, not in any loaded module; and the build of a module
+  makes its global symbols local unless they are exported
+  (`EXPORT_SYMS`). So the new code refers to the functions and data of
+  its own module, static in the source or not, through relocs with the
+  module as their object. What the module itself takes from the kernel
+  stays an ordinary undefined symbol. Per-vnet and per-CPU variables of
+  the module need nothing special: the linker gives their symbols the
+  address in the vnet or DPCPU area, which is what the code expects.
+- **Which build.** The kernel keeps no build-id of a module. The patch
+  lists the modules it changes: `livepatch_objs`, an array of `struct
+  livepatch_md_obj` that ends with an entry without a name. Each entry
+  holds the file name, the number of function symbols the module
+  defines and a CRC-32 over their names and sizes in symbol table
+  order. `livepatch_link_prepare()` computes the same from the loaded
+  module and refuses the patch when they differ (`EFTYPE`: `built for
+  another cc_dctcp.ko`). The kernel's build-id is checked as always;
+  the list tells apart builds of a module for the same kernel.
+- **Order.** The module must be loaded when the patch is: otherwise
+  `kldload` fails with `ENOENT` and `cc_dctcp.ko is not loaded; load it
+  first`. A module cannot be unloaded while a patch that names it is
+  loaded, enabled or not (`cc_dctcp.ko is patched by fix.ko; unload
+  that first`): the patch holds addresses of the module and its jumps
+  are in the module's text. The linker asks the `kld_unload_try`
+  handlers before any unload, also with `kldunload -f`, so the module
+  cannot go away under the patch. A live patch is not a target itself.
+
+The transition is the one of 4.3: the old functions are ranges of text
+like any other, and the jump from a module to the patch is as short as
+one from the kernel (both lie within 2 GB).
+
+On the tool's side `kernel.ModuleImage` stands for the module as
+`KernelImage` does for the kernel. It reads `foo.ko` for the symbols
+and the identity (the file that is loaded), `foo.ko.full` for the files
+of the static symbols (the module's build strips the file symbols), and
+the objects next to the module for the names that were global before
+the build made them local: such a symbol is the last local one with its
+name, since the build moves it behind the others. `inspect` resolves
+the records of a module with `--target foo.ko`, or finds the module in
+the build directory of `--kernel`. A patch with a module in it is
+refused with `--buildpatch` and for a kernel without `kernel/`.
+
 ## 5. Why not the upstream branch's approach
 
 | Branch / D59491 | Here | Reason |
@@ -348,7 +418,19 @@ safe trap handling first (A1, B1, B2); see the roadmap.
   new set or is left behind.
 - **Shadow variables are not freed with their object** unless the patch
   does it (4.7).
-- **Only the kernel.** Functions of loaded modules are not targets yet.
+- **A module is patched only while it is loaded, and only if it was
+  loaded first** (4.8). A module loaded after the patch is not patched,
+  and a patch for a file that is part of the kernel and of a module, or
+  of several modules, needs all of them loaded (`build --only` limits
+  the patch to some). Preloading such a patch from the loader has not
+  been tried: load it with `kldload` once its modules are there.
+- **The build of a module is told by the names and sizes of its
+  functions**, not by its code: a rebuild that changes neither passes
+  the check.
+- **The commands of a module's objects come from make**, also for a
+  kernel built in meta mode; the tool needs the module's build
+  directory as the kernel's make left it (`foo.ko`, `foo.ko.full`, the
+  objects).
 - **A vetoed unload.** If an unload is refused after the `kld_unload_try`
   event (a module in the file vetoes it), the sets stay unusable until the
   file is unloaded.
@@ -369,13 +451,16 @@ safe trap handling first (A1, B1, B2); see the roadmap.
 5. Text ownership shared with DTrace FBT and kinst.
 6. Atomic replace (a cumulative patch replaces all earlier ones), shadow
    variables for new data (done: 4.6, 4.7).
-7. Functions of modules as targets; arm64.
+7. Functions of modules as targets (done: 4.8); arm64.
 
 ## 8. How it is tested
 
 - `python3 -m unittest discover -s tests`: the tool, the module format
   (also against the upstream `buildpatch(8)`), the x86 decoder against
-  llvm-objdump; `tests/test_units.py` takes the error paths one by one
+  llvm-objdump; `tests/test_modules.py` builds a module the way the
+  kernel's make does (objects in a directory of their own, global
+  symbols made local, file symbols stripped) and patches it;
+  `tests/test_units.py` takes the error paths one by one
   (99% of the lines of `kpb/` run in the suite), `tests/test_bmeta.py`
   builds from meta files (hand-written, those of a real bmake, and
   those a bmake with filemon(4) wrote on FreeBSD),
@@ -404,10 +489,21 @@ safe trap handling first (A1, B1, B2); see the roadmap.
     unload, a plain set cannot take a function the cumulative set has;
     then 60 enable-replace-disable rounds while two processes read the
     patched sysctl;
+  - `tests/realkernel/module.vm`: a patch for `cc_dctcp.ko`, the one
+    module the test kernels are built with (a static sysctl handler
+    that reads and writes a per-vnet variable of the module): refused
+    while the module is not loaded; enabled, the new code runs and
+    writes the module's variable; the module cannot be unloaded while
+    the patch is loaded (also not with `-f`); after both are unloaded
+    and loaded again the patch finds the module anew; a second patch
+    with a function of the module and one of the kernel in one set
+    (`module-kernel.patch`) switches both, and the module stays for
+    the patch that is left;
   - `--suite` (`tests/realkernel/suite.vm`): all of them in one boot; also
     on `LIVEPATCH-GENERIC` (`GENERIC`: every driver, DTrace hooks);
   - `tests/fuzz/fuzz.vm` on `LIVEPATCH-DEBUG`: 300 damaged copies
-    of each of the two modules (`tests/fuzz/fuzzmod.py`: record fields,
+    of each of three modules, one of them the patch for `cc_dctcp.ko`
+    with its list of modules (`tests/fuzz/fuzzmod.py`: record fields,
     counters, build-id, the relocations and symbols of the records,
     strings; the file stays a well-formed object, so the checks of
     `kernel/` are tested and not the stock linker's trust in section

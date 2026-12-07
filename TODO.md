@@ -63,8 +63,17 @@ on the kernel side and are tracked, not implemented, here.
       to add without touching existing structures): `kpatch-build
       hooks-template [--shadow]`, `livepatch_shadow_*()` in `kernel/`
       (2026-12-07; `tests/realkernel/shadow.vm`; docs/DESIGN.md 4.7).
-- [ ] Patches for kernel modules (`.ko`) *(kernel: only the `kernel`
-      object is a supported target today)*.
+- [x] Patches for kernel modules (`.ko`): on `kernel/` a patch can
+      change functions of a loaded module (2026-12-07;
+      `tests/realkernel/module.vm`; docs/DESIGN.md 4.8). *(The upstream
+      kernel side takes only the `kernel` object; the tool refuses such
+      a patch for it.)*
+- [ ] Module targets, what is left: the compile commands of a module's
+      objects from meta files (today always from `make -n modules-all`);
+      a patch for a module that is loaded later (today the module must
+      be loaded first); a patch module preloaded by the loader together
+      with its target (not tried); modules built outside the kernel
+      build (ports).
 - [x] Cumulative patches that replace a previous set atomically: `build
       --replace`, `LIVEPATCH_SET_REPLACE` in `kernel/` (2026-12-07;
       `tests/realkernel/replace.vm`; docs/DESIGN.md 4.6). *(The upstream
@@ -90,7 +99,8 @@ on the kernel side and are tracked, not implemented, here.
       variables with their object without a patched destructor; a VM
       test of a replace that fails as busy (needs a patch whose new
       code a thread can be kept in).
-- [ ] Module targets, arm64.
+- [x] Module targets (see above).
+- [ ] arm64.
 
 ## Upstream items worth tracking
 

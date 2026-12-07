@@ -33,7 +33,8 @@ README.uk.md is the Ukrainian README.
 kpatch-build          launcher script (python3)
 kpb/elf.py            ELF64 reader/writer, stdlib only
 kpb/x86.py            x86-64 instruction length decoder (PC-relative bias)
-kpb/kernel.py         kernel.full: build-id, compiler, sympos (kernel rules)
+kpb/kernel.py         kernel.full: build-id, compiler, sympos (kernel rules);
+                      ModuleImage: a foo.ko as the target of a patch
 kpb/diff.py           per-function object comparison, normalized relocations
 kpb/patchmap.py       line maps of a patch + function extents (__LINE__-only
                       differences of debug kernels)
@@ -42,7 +43,8 @@ kpb/module.py         module records (kpatch_info), Makefile, finalize, reader
 kpb/meta.py           kpb_meta.c + Makefile for buildpatch.mk (--buildpatch)
 kpb/bmeta.py          bmake meta files (META_MODE): commands, files read
 kpb/hooks.py          template of a hooks file (callbacks, shadow variable)
-kpb/build.py          FreeBSD pipeline: patch, meta files or make -n,
+kpb/build.py          FreeBSD pipeline: patch, meta files or make -n
+                      (the modules' objects: make -n modules-all),
                       compile x2, revert
 kpb/cli.py            subcommands: build, diff, extract, finalize, inspect,
                       kernel-info, hooks-template
@@ -51,21 +53,27 @@ tests/                unittest suite, fixtures (filemon/: meta files
                       from a FreeBSD host), stubs, fetch_upstream.sh
                       (test_pipeline: the good path; test_units: error
                       paths one by one; test_bmeta: builds from meta
-                      files)
+                      files; test_modules: a patch for a module)
 tests/fuzz/           fuzz tests (README.md there): test_fuzz_*.py, one
                       per reader, with fuzzlib.py; and the VM run
                       against kernel/: fuzz.vm, fuzzmod.py (damaged
                       copies of a module), fuzz-guest.sh (loads them)
 tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       LIVEPATCH-DEBUG, LIVEPATCH-GENERIC configs; patches
-                      (hostname, nanosleep, shadow, cumulative) + .vm
-                      scripts (shadow.vm: shadow variables and a callback,
-                      shadow-hooks.c; replace.vm: a cumulative patch;
+                      (hostname, nanosleep, shadow, cumulative, module,
+                      module-kernel)
+                      + .vm scripts (shadow.vm: shadow variables and a
+                      callback, shadow-hooks.c; replace.vm: a cumulative
+                      patch; module.vm: patches for cc_dctcp.ko, the
+                      module the LIVEPATCH-* configs are built with,
+                      one of them also for a function of the kernel;
                       stress.vm: switching and load cycles under load;
                       stress-upstream.vm: the same for the upstream branch;
                       boot.vm, included by all; suite*.vm: all in one boot)
 tools/vmtest/vm.py    drives a FreeBSD VM in QEMU over the serial console
 tools/vmtest/run-cycle.sh  kernel + live patch + VM test in one command
+tools/vmtest/relaxko.py  copies a module for the transfer disk without
+                      the GOT references of the host's clang 18
 tools/cloud-setup.sh  setup script for cloud sessions (Ubuntu 24.04)
 tools/b10-workaround.sh  boot panic B10 of the upstream branch: check a
                       kern_kpatch.c, or work around it in a local checkout
@@ -175,9 +183,10 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   return addresses (call-preceded) and trap-frame PCs in the affected
   code; disable checks the module's functions. Test changes there with
   `run-cycle.sh --overlay -k LIVEPATCH-DEBUG --suite` (`SMP=4`): hostname,
-  nanosleep, shadow, replace and stress in one boot. After a change to what it reads from
-  a module (`livepatch_read()`, the link hooks), also run
-  `-s tests/fuzz/fuzz.vm`: 600 damaged modules, none may panic,
+  nanosleep, shadow, replace, module and stress in one boot. After a
+  change to what it reads from a module (`livepatch_read()`, the link
+  hooks), also run
+  `-s tests/fuzz/fuzz.vm`: 900 damaged modules, none may panic,
   stay loaded or leak, and one whose replacement or hook is not the
   start of a function must be refused. Its checks guard against
   malformed records, not against a hostile module (a module is kernel
@@ -194,8 +203,24 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   compares them): change `kpb/hooks.py` and the file together.
 - Patches must be compiled with the same compiler as the kernel (checked
   against `.comment`); run `build` inside `make buildenv` of the same tree.
-- Only the `kernel` object is a valid target; modules are not supported by
-  the kernel side yet.
+- Targets: the `kernel` object on every side; on `kernel/` also a
+  loaded module, named by its file (`cc_dctcp.ko`; docs/DESIGN.md 4.8).
+  There `sympos` counts the symbols the module defines (`st_shndx`, not
+  `st_value`), everything of the module is reached by position
+  (`PATCH_RELOC` with the module as object; the module's build makes
+  its globals local, and such a symbol is the last local one of its
+  name), and the patch lists the module with the number of its function
+  symbols and a CRC-32 of their names and sizes (`livepatch_objs`,
+  `struct livepatch_md_obj`; `ModuleImage.func_id()` and
+  `livepatch_obj_id()` must agree). The module must be loaded before
+  the patch and cannot be unloaded while the patch is. The tool needs
+  the module's build directory (`foo.ko`, `foo.ko.full`, the objects)
+  and refuses such a patch with `--buildpatch` or another kernel side;
+  `build --only kernel` leaves modules out.
+- The cloud host's clang 18 reads `__stack_chk_guard` through the GOT;
+  the kernel's module loader refuses that relocation in a stock module
+  (not in a patch module: `extract.relax_gotpcrel`). `run-cycle.sh`
+  puts copies without it on the transfer disk (`relaxko.py`).
 - STT_FILE scoping applies to local symbols only; globals ignore the file.
 - Everything the tool reads comes from outside. A damaged file must end
   in one of the tool's own errors (`ElfError`, `KernelError`,

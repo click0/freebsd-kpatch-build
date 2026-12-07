@@ -172,6 +172,7 @@ kldunload fix_foo
 | `--buildpatch PATH\|auto` | pack the module with `buildpatch(8)` of the author's branch (`auto`: from `$PATH` or built from the tree) instead of writing the records itself |
 | `--hooks FILE.c` + `--pre-patch/--post-patch/--pre-unpatch/--post-unpatch FUNC` | callbacks run around enabling and disabling (`hooks-template` writes a file to start from) |
 | `--replace` | a cumulative patch: enabling it disables every other enabled patch in the same switch (`kernel/` only) |
+| `--only OBJECT` | patch only this object: `kernel`, or a module by its file name (`cc_dctcp.ko`); can be repeated (default: the kernel and every module built with it that the patch changes) |
 | `--check-running` | require the running kernel to have the same build-id |
 | `--skip-compiler-check` | do not compare compiler versions (not recommended) |
 | `--no-module` | stop after writing the module sources (debugging) |
@@ -194,6 +195,18 @@ is enabled, without a moment in which a function runs unpatched; the
 older modules can then be unloaded. Functions the older patches changed
 and the new one does not get their original code back.
 
+Kernel modules. When the modules were built with the kernel (their
+build directories are under `modules/` of the kernel's), `build` also
+finds the objects of the modules that the patch changes, and the patch
+then changes those functions in the loaded modules. This needs
+`kernel/`. Such a patch says at the end which modules it needs: they
+must be loaded before it (`kldload` refuses it otherwise and names the
+module), must be the build the patch was made against, and cannot be
+unloaded while the patch is loaded. A module loaded later is not
+patched. For a file that is compiled into the kernel and into modules,
+`--only kernel` (or `--only foo.ko`) picks what the patch is for
+([docs/DESIGN.md](docs/DESIGN.md#48-modules-as-targets)).
+
 Lower-level subcommands, useful for debugging and on non-FreeBSD hosts:
 
 ```sh
@@ -210,8 +223,10 @@ kpatch-build inspect --kernel kernel.full fix.ko             # records, checked
 * changes to existing static/global data, initializers or structure layouts;
 * new or changed `SYSINIT`, `SYSCTL`, `MODULE`, `DPCPU`, `VNET` entries
   (linker sets);
-* assembly files; code in kernel modules (`.ko`), since the kernel side
-  supports only the kernel itself as a target;
+* assembly files;
+* code in kernel modules (`.ko`) on the upstream kernel side, which
+  supports only the kernel itself as a target (`kernel/` patches loaded
+  modules too); a module that is loaded after the patch;
 * functions the kernel side refuses (see above), and functions that are
   always on some thread's stack (the scheduler, sleep queues, idle loops),
   until a per-task consistency model is finished; functions called from NMI
@@ -273,10 +288,12 @@ static at the right address; `tests/realkernel/stress.vm` switches a set
 `LIVEPATCH-DEBUG` kernel (`WITNESS`, `INVARIANTS`) with `SMP=4`;
 `shadow.vm` keeps a counter in a shadow variable of each jail's prison
 and frees it from a callback; `replace.vm` lets a cumulative patch take
-the place of two enabled ones (and 60 times under load).
+the place of two enabled ones (and 60 times under load); `module.vm`
+patches functions of a loaded module (`cc_dctcp.ko`), alone and
+together with a function of the kernel.
 `run-cycle.sh --suite` runs all of them in one boot of the VM; they also
 pass on `LIVEPATCH-GENERIC` (`GENERIC` with `options LIVEPATCH`).
-`tests/fuzz/fuzz.vm` gives 600 damaged copies of the test modules
+`tests/fuzz/fuzz.vm` gives 900 damaged copies of the test modules
 to `kldload` on the debug kernel: none may panic it, stay loaded or leak,
 and those that must be refused are.
 

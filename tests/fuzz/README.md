@@ -21,7 +21,7 @@ input in a directory it prints.
 
 | File | Target | Must hold |
 |---|---|---|
-| `test_fuzz_elf.py` | objects, kernel image and patch module, damaged: `ElfFile`, `KernelImage`, `PatchModule`, `finalize`, `diff`, `extract`, the command line | ends in one of the tool's own errors, printed as one line |
+| `test_fuzz_elf.py` | objects, kernel image and patch module, damaged: `ElfFile`, `KernelImage`, `ModuleImage`, `PatchModule`, `finalize`, `diff`, `extract`, the command line | ends in one of the tool's own errors, printed as one line |
 | `test_fuzz_elfwriter.py` | `ElfWriter` on random objects | what is written reads back the same |
 | `test_fuzz_x86.py` | the instruction length decoder on random bytes and random encodings | contiguous instructions of 1 to 15 bytes or `DecodeError`; the lengths of llvm-objdump |
 | `test_fuzz_patchmap.py` | line maps of random edits; damaged diffs and sources | the map of `difflib`; nothing but `ValueError` |
@@ -35,8 +35,10 @@ new reader of the tool gets a target here.
 
 ## In a VM: the kernel side
 
-`fuzz.vm` gives damaged copies of two test modules to `kldload` on a
-kernel with `kernel/` of this repository (best a debug kernel):
+`fuzz.vm` gives damaged copies of three test modules to `kldload` on a
+kernel with `kernel/` of this repository (best a debug kernel); one of
+the three patches a kernel module (`cc_dctcp.ko`), so the list of
+target objects and the records that name a module are damaged too:
 
 ```sh
 SRC=$WORK/src-lp SMP=4 tools/vmtest/run-cycle.sh --overlay \
@@ -49,7 +51,7 @@ transfer disk with `fuzz-guest.sh`, which loads them in the guest.
 
 `fuzzmod.py` keeps a copy a well-formed relocatable object and changes
 only what the kernel side itself reads (record fields, counters,
-build-id, the relocations and symbols of the record sections, strings):
+build-id, the list of target objects, the relocations and symbols of the record sections, strings):
 the stock module linker trusts section headers and relocation offsets of
 any module. Each copy is of one of three kinds, the first letter of its
 file name:
