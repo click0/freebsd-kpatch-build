@@ -41,8 +41,11 @@ if [ -f "$SYS/kern/kern_kpatch.c" ]; then
 fi
 
 DIFF=$HERE/patches/link_elf_obj.c.diff
-if grep -q livepatch_link_prepare "$SYS/kern/link_elf_obj.c"; then
+if grep -q link_elf_obj_livepatch_relocate "$SYS/kern/link_elf_obj.c"; then
 	HOOKS=done
+elif grep -q livepatch_link_prepare "$SYS/kern/link_elf_obj.c"; then
+	die "sys/kern/link_elf_obj.c has the hooks of an older version;" \
+	    "restore the file (git checkout) and run this again"
 else
 	HOOKS=todo
 	(cd "$1" && patch -p1 -N -s --dry-run < "$DIFF") > /dev/null ||

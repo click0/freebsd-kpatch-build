@@ -3,8 +3,11 @@
 # Applied by kernel/apply.sh to sys/kern/link_elf_obj.c of a FreeBSD
 # source tree (made against main, 2026).  Calls the live-patching code
 # after a module's local relocations, for SHN_FREEBSD_KPATCH symbols, after
-# all relocations and at unload; everything is under #ifdef LIVEPATCH
-# except that a SHN_FREEBSD_KPATCH symbol never resolves to its index.
+# all relocations and at unload, and adds one function for that code,
+# which applies the relocations against those symbols once more (a module
+# they point into was loaded after the patch).  Everything is under
+# #ifdef LIVEPATCH except that a SHN_FREEBSD_KPATCH symbol never resolves
+# to its index.
 #
 # License: the changed file is BSD-2-Clause (Doug Rabson et al.); these
 # changes are contributed under the same terms, as the FreeBSD license
@@ -17,7 +20,7 @@
 # Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 #
 diff --git a/sys/kern/link_elf_obj.c b/sys/kern/link_elf_obj.c
-index 511a44006..75feee2dd 100644
+index 511a44006..74bf7dd1f 100644
 --- a/sys/kern/link_elf_obj.c
 +++ b/sys/kern/link_elf_obj.c
 @@ -28,6 +28,7 @@
@@ -99,7 +102,73 @@ index 511a44006..75feee2dd 100644
  	link_elf_invoke_dtors(file);
  
  	/* Notify MD code that a module is being unloaded. */
-@@ -1494,7 +1524,9 @@ link_elf_lookup_symbol1(linker_file_t lf, const char *name, c_linker_sym_t *sym,
+@@ -1483,6 +1513,65 @@ relocate_file(elf_file_t ef)
+ 	return (error);
+ }
+ 
++#ifdef LIVEPATCH
++/*
++ * Apply once more the relocations of a live patch against its references
++ * by position: a module they point into has been loaded after the patch.
++ * livepatch_link_lookup() gives the addresses, as it did the first time.
++ */
++int
++link_elf_obj_livepatch_relocate(linker_file_t lf)
++{
++	elf_file_t ef = (elf_file_t)lf;
++	const Elf_Rel *rel, *rellim;
++	const Elf_Rela *rela, *relalim;
++	Elf_Addr base;
++	Elf_Size symidx;
++	int error, i;
++
++	/* The text is read-only by now. */
++	error = 0;
++	link_elf_protect_range(ef, (vm_offset_t)ef->address,
++	    round_page((vm_offset_t)ef->address + lf->size), VM_PROT_ALL);
++	for (i = 0; i < ef->nreltab && error == 0; i++) {
++		rel = ef->reltab[i].rel;
++		base = findbase(ef, ef->reltab[i].sec);
++		if (rel == NULL || base == 0)
++			continue;
++		rellim = rel + ef->reltab[i].nrel;
++		for ( ; rel < rellim && error == 0; rel++) {
++			symidx = ELF_R_SYM(rel->r_info);
++			if (symidx >= ef->ddbsymcnt ||
++			    ef->ddbsymtab[symidx].st_shndx !=
++			    SHN_FREEBSD_KPATCH)
++				continue;
++			if (elf_reloc(lf, base, rel, ELF_RELOC_REL,
++			    elf_obj_lookup) != 0)
++				error = ENOEXEC;
++		}
++	}
++	for (i = 0; i < ef->nrelatab && error == 0; i++) {
++		rela = ef->relatab[i].rela;
++		base = findbase(ef, ef->relatab[i].sec);
++		if (rela == NULL || base == 0)
++			continue;
++		relalim = rela + ef->relatab[i].nrela;
++		for ( ; rela < relalim && error == 0; rela++) {
++			symidx = ELF_R_SYM(rela->r_info);
++			if (symidx >= ef->ddbsymcnt ||
++			    ef->ddbsymtab[symidx].st_shndx !=
++			    SHN_FREEBSD_KPATCH)
++				continue;
++			if (elf_reloc(lf, base, rela, ELF_RELOC_RELA,
++			    elf_obj_lookup) != 0)
++				error = ENOEXEC;
++		}
++	}
++	link_elf_protect(ef);
++	return (error);
++}
++#endif
++
+ static int
+ link_elf_lookup_symbol1(linker_file_t lf, const char *name, c_linker_sym_t *sym,
+     bool see_local)
+@@ -1494,7 +1583,9 @@ link_elf_lookup_symbol1(linker_file_t lf, const char *name, c_linker_sym_t *sym,
  
  	for (i = 0, symp = ef->ddbsymtab; i < ef->ddbsymcnt; i++, symp++) {
  		strp = ef->ddbstrtab + symp->st_name;
@@ -110,7 +179,7 @@ index 511a44006..75feee2dd 100644
  			if (see_local ||
  			    ELF_ST_BIND(symp->st_info) == STB_GLOBAL) {
  				*sym = (c_linker_sym_t) symp;
-@@ -1746,6 +1778,19 @@ elf_obj_lookup(linker_file_t lf, Elf_Size symidx, int deps, Elf_Addr *res)
+@@ -1746,6 +1837,19 @@ elf_obj_lookup(linker_file_t lf, Elf_Size symidx, int deps, Elf_Addr *res)
  
  	sym = ef->ddbsymtab + symidx;
  

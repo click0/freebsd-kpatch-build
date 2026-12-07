@@ -15,7 +15,7 @@ design, its reasons and its limits are in [../docs/DESIGN.md](../docs/DESIGN.md)
 | `sys/sys/livepatch.h` | `sys/sys/` | record layout, hooks for the module linker, MD interface, shadow variables |
 | `sys/kern/kern_livepatch.c` | `sys/kern/` | records, sysctls, transitions (rendezvous + stack scan), cumulative sets, modules as targets, shadow variables |
 | `sys/amd64/amd64/livepatch_machdep.c` | `sys/amd64/amd64/` | `jmp rel32`, text write, stack bounds |
-| `patches/link_elf_obj.c.diff` | `sys/kern/link_elf_obj.c` | four hooks in the module linker |
+| `patches/link_elf_obj.c.diff` | `sys/kern/link_elf_obj.c` | four hooks in the module linker, one function for the live-patching code |
 | `apply.sh` | | puts all of the above in place |
 
 `apply.sh` also declares `options LIVEPATCH` (`sys/conf/options`,
@@ -75,22 +75,25 @@ state over.
 
 ### Patches for modules
 
-A patch can change functions of a loaded module as well as of the
-kernel; `kpatch-build build` finds the module's objects when the modules
-were built with the kernel. The module must be there first and stays
-while the patch is loaded:
+A patch can change functions of a module as well as of the kernel;
+`kpatch-build build` finds the module's objects when the modules were
+built with the kernel. The module may be loaded before or after the
+patch, and may come and go while the patch is loaded: it is patched
+each time it is linked, before its code runs.
 
 ```sh
-kldload ./fix_dctcp.ko                  # cc_dctcp.ko is not loaded; load it first
-kldload cc_dctcp
-kldload ./fix_dctcp.ko                  # also checks that it is the same build
+kldload ./fix_dctcp.ko                  # cc_dctcp.ko is not loaded; its functions
+                                        # are patched when it is
 sysctl kern.patch.fix_dctcp.enable=1
-kldunload cc_dctcp                      # cc_dctcp.ko is patched by fix_dctcp.ko;
-                                        # unload that first
+sysctl kern.patch.fix_dctcp.pending     # 1: functions that wait for their module
+kldload cc_dctcp                        # cc_dctcp.ko is loaded, 1 function(s)
+                                        # redirected
+kldunload cc_dctcp                      # the set stays enabled for the next load
 ```
 
-A module loaded after the patch is not patched. Details:
-../docs/DESIGN.md, 4.8.
+Module and patch must be the same build: of two that do not fit, the
+one loaded second is refused. The boot loader may load the patch, with
+its modules or without. Details: ../docs/DESIGN.md, 4.8.
 
 ### Shadow variables
 

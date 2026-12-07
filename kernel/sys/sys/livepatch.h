@@ -38,13 +38,15 @@
  * zero-based index of the one meant.
  *
  * Targets other than the kernel are an extension of this kernel side.
- * old_obj and obj then hold the file name of a loaded module ("foo.ko"),
- * and sympos counts the symbols with that name that the module defines
+ * old_obj and obj then hold the file name of a module ("foo.ko"), and
+ * sympos counts the symbols with that name that the module defines
  * (st_shndx names a section; in a relocatable object st_value can be 0).
  * A module has no build-id the kernel could read, so the patch says which
  * build of it is meant: the global symbol LIVEPATCH_OBJS_SYMBOL points to
  * an array of struct livepatch_md_obj that ends with an entry without a
- * name, with one entry for each such object.
+ * name, with one entry for each such object.  The module need not be
+ * loaded when the patch is: the records that name it are resolved, and
+ * the patch's references to it applied, each time it is loaded.
  */
 #define	LIVEPATCH_MD_SYMBOL	"kpatch_info"
 #define	LIVEPATCH_MD_VERSION	0
@@ -119,8 +121,16 @@ struct livepatch_md {
  *	them.
  * livepatch_link_lookup(): resolves a SHN_FREEBSD_KPATCH symbol.
  * livepatch_link_finish(): every relocation is applied; checks that the
- *	replacement functions and hooks are functions of the module.
+ *	replacement functions and hooks are functions of the module.  For
+ *	any other module: binds the records of the loaded patches that name
+ *	it, before its code runs; an error keeps the module from loading.
  * livepatch_link_unload(): the module is going away (or failed to load).
+ *
+ * And one function of the module linker for this code:
+ *
+ * link_elf_obj_livepatch_relocate(): applies once more the relocations of
+ *	a loaded live patch against SHN_FREEBSD_KPATCH symbols, after a
+ *	module they refer to has been loaded.
  *
  * The sets become visible under kern.patch once the module is fully
  * loaded (kld_load event, or at boot for preloaded modules).
@@ -129,6 +139,7 @@ int	livepatch_link_prepare(linker_file_t lf);
 int	livepatch_link_lookup(linker_file_t lf, Elf_Size index, Elf_Addr *res);
 int	livepatch_link_finish(linker_file_t lf);
 void	livepatch_link_unload(linker_file_t lf);
+int	link_elf_obj_livepatch_relocate(linker_file_t lf);
 
 /*
  * Shadow variables, for the code of a patch: data that a fix has to add

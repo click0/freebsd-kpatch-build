@@ -34,10 +34,12 @@
  * neither or both in effect.  Shadow variables (the end of this file) let
  * a patch keep data of its own for an existing object.
  *
- * The functions of a loaded module can be patched too (old_obj names its
- * file).  The patch lists such modules with what identifies their build
- * (LIVEPATCH_OBJS_SYMBOL); they must be loaded before the patch and
- * cannot be unloaded while it is.
+ * The functions of a module can be patched too (old_obj names its file).
+ * The patch lists such modules with what identifies their build
+ * (LIVEPATCH_OBJS_SYMBOL).  A module may come and go while the patch is
+ * loaded: its records are bound when the module is linked, before any of
+ * its code runs (the functions of an enabled set are redirected then),
+ * and unbound when it is unloaded.
  *
  * Not covered: NMI and other IST stacks are not scanned (do not patch
  * functions called from NMI or machine-check handlers); a DTrace FBT
@@ -97,19 +99,23 @@ static MALLOC_DEFINE(M_LIVEPATCH, "livepatch", "Kernel live patches");
 struct livepatch_file;
 
 /*
- * A loaded module that a patch changes or refers to.  It stays loaded
- * as long as the patch is (livepatch_kld_unload_try()).
+ * A module that a patch changes.  While it is not loaded (lf is NULL),
+ * the records that name it are unbound: they have no addresses, and the
+ * code of the patch that refers to it cannot be reached.
  */
 struct livepatch_target {
 	linker_file_t	lf;
 	const char	*name;		/* file name (patch module memory) */
+	uint32_t	funcs;		/* the build the patch was made for */
+	uint32_t	id;
 };
 
 struct livepatch_func {
 	const char	*name;		/* old_sym (module memory) */
 	struct livepatch_target *target;	/* NULL: the kernel */
 	int		sympos;
-	uintptr_t	old_addr;
+	bool		usepos;
+	uintptr_t	old_addr;	/* 0: not bound */
 	size_t		old_size;
 	uintptr_t	new_addr;
 	size_t		len;		/* bytes replaced */
@@ -131,7 +137,8 @@ struct livepatch_file {
 	TAILQ_ENTRY(livepatch_file) link;
 	linker_file_t		lf;
 	struct livepatch_md	*md;
-	uintptr_t		*reloc_addr;	/* resolved relocs */
+	uintptr_t		*reloc_addr;	/* resolved relocs; 0: not bound */
+	struct livepatch_target	**reloc_target;	/* NULL: the kernel */
 	uintptr_t		code_lo;	/* the module's functions, */
 	uintptr_t		code_hi;	/* [code_lo, code_hi) */
 	struct livepatch_set	*sets;
@@ -395,6 +402,22 @@ livepatch_loaded(const char *name)
 	return (NULL);
 }
 
+/* Is tlf the build of t that the patch lf was made for? */
+static bool
+livepatch_obj_same(linker_file_t lf, const struct livepatch_target *t,
+    linker_file_t tlf)
+{
+	uint32_t funcs, id;
+
+	livepatch_obj_id(tlf, &funcs, &id);
+	if (funcs == t->funcs && id == t->id)
+		return (true);
+	printf("livepatch: %s: built for another %s (%u functions, id %08x; "
+	    "this one: %u, %08x)\n", lf->filename, t->name, t->funcs, t->id,
+	    funcs, id);
+	return (false);
+}
+
 static bool
 livepatch_build_id_ok(const struct livepatch_md *md)
 {
@@ -457,12 +480,14 @@ livepatch_file_free(struct livepatch_file *f)
 		free(f->sets, M_LIVEPATCH);
 	}
 	free(f->reloc_addr, M_LIVEPATCH);
+	free(f->reloc_target, M_LIVEPATCH);
 	free(f, M_LIVEPATCH);
 }
 
 /*
- * The modules a patch names (LIVEPATCH_OBJS_SYMBOL): each must be loaded
- * and be the build the patch was made for.
+ * The modules a patch names (LIVEPATCH_OBJS_SYMBOL).  One that is loaded
+ * must be the build the patch was made for; the others are bound when
+ * they are loaded (livepatch_coming()).
  */
 static int
 livepatch_read_objs(struct livepatch_file *f)
@@ -472,7 +497,6 @@ livepatch_read_objs(struct livepatch_file *f)
 	c_linker_sym_t sym;
 	linker_symval_t val;
 	linker_file_t lf, tlf;
-	uint32_t funcs, id;
 	size_t i, j;
 
 	lf = f->lf;
@@ -503,29 +527,22 @@ livepatch_read_objs(struct livepatch_file *f)
 				return (EINVAL);
 			}
 		}
-		tlf = livepatch_loaded(mo[i].name);
-		if (tlf == NULL) {
-			printf("livepatch: %s: %s is not loaded; load it "
-			    "first\n", lf->filename, mo[i].name);
-			return (ENOENT);
-		}
+		t = &f->targets[i];
+		t->name = mo[i].name;
+		t->funcs = mo[i].funcs;
+		t->id = mo[i].id;
+		f->ntargets = i + 1;
+		tlf = livepatch_loaded(t->name);
+		if (tlf == NULL)
+			continue;
 		if (tlf == lf || livepatch_file_find(tlf) != NULL) {
 			printf("livepatch: %s: %s is a live patch and cannot "
-			    "be patched\n", lf->filename, mo[i].name);
+			    "be patched\n", lf->filename, t->name);
 			return (EINVAL);
 		}
-		livepatch_obj_id(tlf, &funcs, &id);
-		if (funcs != mo[i].funcs || id != mo[i].id) {
-			printf("livepatch: %s: built for another %s (%u "
-			    "functions, id %08x; loaded: %u, %08x)\n",
-			    lf->filename, mo[i].name, mo[i].funcs, mo[i].id,
-			    funcs, id);
+		if (!livepatch_obj_same(lf, t, tlf))
 			return (EFTYPE);
-		}
-		t = &f->targets[i];
 		t->lf = tlf;
-		t->name = mo[i].name;
-		f->ntargets = i + 1;
 	}
 	return (0);
 }
@@ -551,10 +568,145 @@ livepatch_target(struct livepatch_file *f, const char *obj,
 	return (EINVAL);
 }
 
+static const char *
+livepatch_target_name(const struct livepatch_target *t)
+{
+	return (t != NULL ? t->name : "the kernel");
+}
+
+/*
+ * Do two records name the same function?  Bound ones by its address,
+ * unbound ones by its module, name and position.
+ */
+static bool
+livepatch_same_func(const struct livepatch_func *a,
+    const struct livepatch_func *b)
+{
+	if (a->old_addr != 0 || b->old_addr != 0)
+		return (a->old_addr == b->old_addr);
+	return (a->sympos == b->sympos && a->usepos == b->usepos &&
+	    strcmp(a->name, b->name) == 0 &&
+	    strcmp(a->target->name, b->target->name) == 0);
+}
+
+/* The jump from a bound function to its replacement. */
+static int
+livepatch_redirect(struct livepatch_set *s, struct livepatch_func *fn)
+{
+	fn->len = livepatch_md_redirect(fn->insn, fn->old_addr, fn->new_addr);
+	if (fn->len == 0 || fn->len > fn->old_size) {
+		printf("livepatch: %s: set %s: cannot redirect %s\n",
+		    s->file->lf->filename, s->name, fn->name);
+		return (ERANGE);
+	}
+	return (0);
+}
+
+/*
+ * Forget the addresses of the records that name t.  What the code of the
+ * patch holds of them is no longer used: it is reached only from the
+ * functions of t.
+ */
+static void
+livepatch_unbind(struct livepatch_file *f, struct livepatch_target *t)
+{
+	struct livepatch_func *fn;
+	size_t i, j;
+
+	for (i = 0; i < f->md->relocs_count; i++) {
+		if (f->reloc_target[i] == t)
+			f->reloc_addr[i] = 0;
+	}
+	for (i = 0; i < f->nsets; i++) {
+		for (j = 0; j < f->sets[i].nfuncs; j++) {
+			fn = &f->sets[i].funcs[j];
+			if (fn->target == t) {
+				fn->old_addr = 0;
+				fn->old_size = 0;
+				fn->len = 0;
+			}
+		}
+	}
+}
+
+/*
+ * Resolve the records that name t (NULL: the kernel) in tlf, which is t
+ * loaded or being loaded.
+ */
+static int
+livepatch_bind(struct livepatch_file *f, struct livepatch_target *t,
+    linker_file_t tlf)
+{
+	struct livepatch_md_reloc *r;
+	struct livepatch_set *s;
+	struct livepatch_func *fn;
+	linker_file_t lf;
+	const char *why;
+	size_t i, j, k;
+	int error;
+
+	lf = f->lf;
+	for (i = 0; i < f->md->relocs_count; i++) {
+		if (f->reloc_target[i] != t)
+			continue;
+		r = &f->md->relocs[i];
+		error = livepatch_sym(tlf, r->sym, r->sympos,
+		    (r->flags & LIVEPATCH_USING_SYMPOS) != 0, false,
+		    &f->reloc_addr[i], NULL);
+		if (error != 0) {
+			printf("livepatch: %s: cannot resolve %s (sympos %d) "
+			    "in %s: error %d\n", lf->filename, r->sym,
+			    r->sympos, livepatch_target_name(t), error);
+			return (error == EEXIST ? EINVAL : ENOENT);
+		}
+	}
+	for (i = 0; i < f->nsets; i++) {
+		s = &f->sets[i];
+		for (j = 0; j < s->nfuncs; j++) {
+			fn = &s->funcs[j];
+			if (fn->target != t)
+				continue;
+			error = livepatch_sym(tlf, fn->name, fn->sympos,
+			    fn->usepos, true, &fn->old_addr, &fn->old_size);
+			if (error != 0) {
+				fn->old_addr = 0;
+				printf("livepatch: %s: set %s: no function %s "
+				    "(sympos %d) in %s: error %d\n",
+				    lf->filename, s->name, fn->name,
+				    fn->sympos, livepatch_target_name(t),
+				    error);
+				return (error == ENOENT ? ENOENT : EINVAL);
+			}
+			error = livepatch_md_check(fn->old_addr, fn->old_size,
+			    &why);
+			if (error != 0) {
+				printf("livepatch: %s: set %s: %s: %s\n",
+				    lf->filename, s->name, fn->name, why);
+				return (error);
+			}
+			for (k = 0; k < j; k++) {
+				if (s->funcs[k].old_addr == fn->old_addr) {
+					printf("livepatch: %s: set %s: %s "
+					    "listed twice\n", lf->filename,
+					    s->name, fn->name);
+					return (EINVAL);
+				}
+			}
+			/* Before that, livepatch_link_finish() does it. */
+			if (f->linked) {
+				error = livepatch_redirect(s, fn);
+				if (error != 0)
+					return (error);
+			}
+		}
+	}
+	return (0);
+}
+
 /*
  * Read the records once the module's own relocations are applied: check
- * them, resolve every reloc and every old function.  Called with the lock
- * held, before the file is on the list.
+ * them, then resolve those that name the kernel or a loaded module.
+ * Called with the lock held, before the file is on the list.
  */
 static int
 livepatch_read(struct livepatch_file *f)
@@ -565,9 +717,7 @@ livepatch_read(struct livepatch_file *f)
 	struct livepatch_md_func *mf;
 	struct livepatch_set *s;
 	struct livepatch_func *fn;
-	struct livepatch_target *t;
 	linker_file_t lf;
-	const char *why;
 	size_t i, j, k;
 	int error;
 
@@ -596,9 +746,12 @@ livepatch_read(struct livepatch_file *f)
 	if (error != 0)
 		return (error);
 
-	if (md->relocs_count > 0)
+	if (md->relocs_count > 0) {
 		f->reloc_addr = mallocarray(md->relocs_count,
 		    sizeof(*f->reloc_addr), M_LIVEPATCH, M_WAITOK | M_ZERO);
+		f->reloc_target = mallocarray(md->relocs_count,
+		    sizeof(*f->reloc_target), M_LIVEPATCH, M_WAITOK | M_ZERO);
+	}
 	for (i = 0; i < md->relocs_count; i++) {
 		r = &md->relocs[i];
 		if (!livepatch_str_ok(lf, r->sym, LIVEPATCH_MAX_SYM) ||
@@ -607,20 +760,9 @@ livepatch_read(struct livepatch_file *f)
 			    lf->filename, i);
 			return (EINVAL);
 		}
-		error = livepatch_target(f, r->obj, &t);
+		error = livepatch_target(f, r->obj, &f->reloc_target[i]);
 		if (error != 0)
 			return (error);
-		error = livepatch_sym(t != NULL ? t->lf : linker_kernel_file,
-		    r->sym, r->sympos,
-		    (r->flags & LIVEPATCH_USING_SYMPOS) != 0, false,
-		    &f->reloc_addr[i], NULL);
-		if (error != 0) {
-			printf("livepatch: %s: cannot resolve %s (sympos %d) "
-			    "in %s: error %d\n", lf->filename, r->sym,
-			    r->sympos, t != NULL ? t->name : "the kernel",
-			    error);
-			return (error == EEXIST ? EINVAL : ENOENT);
-		}
 	}
 
 	f->sets = mallocarray(md->sets_count, sizeof(*f->sets), M_LIVEPATCH,
@@ -670,6 +812,7 @@ livepatch_read(struct livepatch_file *f)
 				return (error);
 			fn->name = mf->old_sym;
 			fn->sympos = mf->sympos;
+			fn->usepos = (mf->flags & LIVEPATCH_USING_SYMPOS) != 0;
 			if (strncmp(fn->name, LIVEPATCH_PREFIX,
 			    sizeof(LIVEPATCH_PREFIX) - 1) == 0) {
 				printf("livepatch: %s: set %s: %s cannot be "
@@ -677,28 +820,11 @@ livepatch_read(struct livepatch_file *f)
 				    fn->name);
 				return (EINVAL);
 			}
-			error = livepatch_sym(fn->target != NULL ?
-			    fn->target->lf : linker_kernel_file, fn->name,
-			    fn->sympos,
-			    (mf->flags & LIVEPATCH_USING_SYMPOS) != 0, true,
-			    &fn->old_addr, &fn->old_size);
-			if (error != 0) {
-				printf("livepatch: %s: set %s: no function %s "
-				    "(sympos %d) in %s: error %d\n",
-				    lf->filename, ms->name, fn->name,
-				    fn->sympos, fn->target != NULL ?
-				    fn->target->name : "the kernel", error);
-				return (error == ENOENT ? ENOENT : EINVAL);
-			}
-			error = livepatch_md_check(fn->old_addr, fn->old_size,
-			    &why);
-			if (error != 0) {
-				printf("livepatch: %s: set %s: %s: %s\n",
-				    lf->filename, ms->name, fn->name, why);
-				return (error);
-			}
+			/* Bound, the addresses tell; this is for the rest. */
 			for (k = 0; k < j; k++) {
-				if (s->funcs[k].old_addr == fn->old_addr) {
+				if (fn->target != NULL &&
+				    s->funcs[k].target == fn->target &&
+				    livepatch_same_func(&s->funcs[k], fn)) {
 					printf("livepatch: %s: set %s: %s "
 					    "listed twice\n", lf->filename,
 					    ms->name, fn->name);
@@ -707,7 +833,18 @@ livepatch_read(struct livepatch_file *f)
 			}
 		}
 	}
-	return (0);
+
+	error = livepatch_bind(f, NULL, linker_kernel_file);
+	for (i = 0; error == 0 && i < f->ntargets; i++) {
+		if (f->targets[i].lf != NULL)
+			error = livepatch_bind(f, &f->targets[i],
+			    f->targets[i].lf);
+		else
+			printf("livepatch: %s: %s is not loaded; its functions "
+			    "are patched when it is\n", lf->filename,
+			    f->targets[i].name);
+	}
+	return (error);
 }
 
 int
@@ -745,9 +882,17 @@ livepatch_link_lookup(linker_file_t lf, Elf_Size index, Elf_Addr *res)
 {
 	struct livepatch_file *f;
 	int error;
+	bool locked;
 
+	/*
+	 * Under livepatch_coming() the lock is ours already.  An unbound
+	 * record gives 0: the code that refers to it is not reached before
+	 * the module is there and the relocation is applied again.
+	 */
 	error = 0;
-	sx_slock(&livepatch_lock);
+	locked = sx_xlocked(&livepatch_lock);
+	if (!locked)
+		sx_slock(&livepatch_lock);
 	f = livepatch_file_find(lf);
 	if (f == NULL) {
 		printf("livepatch: %s: live patch symbol without %s\n",
@@ -759,7 +904,8 @@ livepatch_link_lookup(linker_file_t lf, Elf_Size index, Elf_Addr *res)
 		error = EINVAL;
 	} else
 		*res = f->reloc_addr[index];
-	sx_sunlock(&livepatch_lock);
+	if (!locked)
+		sx_sunlock(&livepatch_lock);
 	if (error != 0)
 		*res = 0;
 	return (error);
@@ -812,6 +958,93 @@ livepatch_code_range(struct livepatch_file *f)
 	f->code_hi = hi;
 }
 
+/*
+ * A module has been linked and none of its code has run yet: bind the
+ * records of every loaded patch that names it, and give the code of the
+ * patch the addresses.  What an enabled set patches is redirected here,
+ * so the module never runs it unpatched; nobody is inside, and no CPU has
+ * to stop.  A module that is not the build a patch was made for is not
+ * loaded.
+ */
+static int
+livepatch_coming(linker_file_t lf)
+{
+	struct livepatch_file *f;
+	struct livepatch_target *t;
+	struct livepatch_set *s;
+	struct livepatch_func *fn;
+	size_t i, j, n;
+	int error;
+
+	sx_assert(&livepatch_lock, SA_XLOCKED);
+	TAILQ_FOREACH(f, &livepatch_files, link) {
+		t = NULL;
+		for (i = 0; i < f->ntargets; i++) {
+			if (f->targets[i].lf == NULL &&
+			    strcmp(f->targets[i].name, lf->filename) == 0)
+				t = &f->targets[i];
+		}
+		if (t == NULL || f->dying)
+			continue;
+		if (!livepatch_obj_same(f->lf, t, lf))
+			error = EFTYPE;
+		else
+			error = livepatch_bind(f, t, lf);
+		/* A patch that is being loaded itself is relocated later. */
+		if (error == 0 && f->linked)
+			error = link_elf_obj_livepatch_relocate(f->lf);
+		if (error != 0) {
+			livepatch_unbind(f, t);
+			printf("livepatch: %s does not fit the loaded patch %s "
+			    "and is not loaded; unload the patch first\n",
+			    lf->filename, f->lf->filename);
+			return (error);
+		}
+		t->lf = lf;
+		n = 0;
+		for (i = 0; i < f->nsets; i++) {
+			s = &f->sets[i];
+			for (j = 0; s->enabled && j < s->nfuncs; j++) {
+				fn = &s->funcs[j];
+				if (fn->target != t)
+					continue;
+				spinlock_enter();
+				memcpy(fn->saved, (void *)fn->old_addr, fn->len);
+				livepatch_md_write(fn->old_addr, fn->insn,
+				    fn->len);
+				spinlock_exit();
+				n++;
+			}
+		}
+		printf("livepatch: %s: %s is loaded, %zu function(s) "
+		    "redirected\n", f->lf->filename, lf->filename, n);
+	}
+	return (0);
+}
+
+/*
+ * A module is unloaded and none of its code runs any more: its records
+ * wait for the next load.  The jumps go with its text.
+ */
+static void
+livepatch_going(linker_file_t lf)
+{
+	struct livepatch_file *f;
+	size_t i;
+
+	sx_assert(&livepatch_lock, SA_XLOCKED);
+	TAILQ_FOREACH(f, &livepatch_files, link) {
+		for (i = 0; i < f->ntargets; i++) {
+			if (f->targets[i].lf != lf)
+				continue;
+			livepatch_unbind(f, &f->targets[i]);
+			f->targets[i].lf = NULL;
+			printf("livepatch: %s: %s is unloaded\n",
+			    f->lf->filename, lf->filename);
+		}
+	}
+}
+
 int
 livepatch_link_finish(linker_file_t lf)
 {
@@ -851,20 +1084,19 @@ livepatch_link_finish(linker_file_t lf)
 				error = EINVAL;
 				break;
 			}
-			fn->len = livepatch_md_redirect(fn->insn,
-			    fn->old_addr, fn->new_addr);
-			if (fn->len == 0 || fn->len > fn->old_size) {
-				printf("livepatch: %s: set %s: cannot redirect "
-				    "%s\n", lf->filename, s->name, fn->name);
-				error = ERANGE;
+			if (fn->old_addr == 0)
+				continue;
+			error = livepatch_redirect(s, fn);
+			if (error != 0)
 				break;
-			}
 		}
 	}
 	if (f != NULL && error == 0) {
 		livepatch_code_range(f);
 		f->linked = true;
 	}
+	if (f == NULL)
+		error = livepatch_coming(lf);
 	sx_xunlock(&livepatch_lock);
 	return (error);
 }
@@ -1042,6 +1274,8 @@ livepatch_rv_master(struct livepatch_rv *rv)
 	s = rv->set;
 	for (i = 0; i < s->nfuncs; i++) {
 		fn = &s->funcs[i];
+		if (fn->old_addr == 0)
+			continue;
 		if (!rv->enable)
 			ok = livepatch_text_is(fn, fn->insn);
 		else if ((o = livepatch_replaced_func(rv, fn->old_addr)) != NULL)
@@ -1057,7 +1291,8 @@ livepatch_rv_master(struct livepatch_rv *rv)
 	for (j = 0; j < rv->nreplaced; j++) {
 		for (i = 0; i < rv->replaced[j]->nfuncs; i++) {
 			fn = &rv->replaced[j]->funcs[i];
-			if (!livepatch_text_is(fn, fn->insn)) {
+			if (fn->old_addr != 0 &&
+			    !livepatch_text_is(fn, fn->insn)) {
 				rv->busy_what = fn->name;
 				return (EIO);
 			}
@@ -1066,6 +1301,8 @@ livepatch_rv_master(struct livepatch_rv *rv)
 
 	for (i = 0; i < s->nfuncs; i++) {
 		fn = &s->funcs[i];
+		if (fn->old_addr == 0)
+			continue;
 		if (!rv->enable) {
 			livepatch_md_write(fn->old_addr, fn->saved, fn->len);
 			continue;
@@ -1080,7 +1317,8 @@ livepatch_rv_master(struct livepatch_rv *rv)
 	for (j = 0; j < rv->nreplaced; j++) {
 		for (i = 0; i < rv->replaced[j]->nfuncs; i++) {
 			fn = &rv->replaced[j]->funcs[i];
-			if (livepatch_set_func(s, fn->old_addr) == NULL)
+			if (fn->old_addr != 0 &&
+			    livepatch_set_func(s, fn->old_addr) == NULL)
 				livepatch_md_write(fn->old_addr, fn->saved,
 				    fn->len);
 		}
@@ -1184,12 +1422,14 @@ livepatch_transition(struct livepatch_set *s, bool enable, bool replace,
 	    sizeof(*rv->ranges), M_LIVEPATCH, M_WAITOK | M_ZERO);
 	if (enable) {
 		for (i = 0; i < s->nfuncs; i++) {
-			rv->ranges[i].lo = s->funcs[i].old_addr;
-			rv->ranges[i].hi = s->funcs[i].old_addr +
+			if (s->funcs[i].old_addr == 0)
+				continue;
+			rv->ranges[rv->nranges].lo = s->funcs[i].old_addr;
+			rv->ranges[rv->nranges].hi = s->funcs[i].old_addr +
 			    s->funcs[i].old_size;
-			rv->ranges[i].name = s->funcs[i].name;
+			rv->ranges[rv->nranges].name = s->funcs[i].name;
+			rv->nranges++;
 		}
-		rv->nranges = s->nfuncs;
 		for (i = 0; i < rv->nreplaced; i++)
 			livepatch_range_module(rv, rv->replaced[i]->file);
 	} else
@@ -1258,8 +1498,8 @@ livepatch_conflict(struct livepatch_set *s, const char **name)
 				continue;
 			for (j = 0; j < s->nfuncs; j++) {
 				for (k = 0; k < o->nfuncs; k++) {
-					if (s->funcs[j].old_addr ==
-					    o->funcs[k].old_addr) {
+					if (livepatch_same_func(&s->funcs[j],
+					    &o->funcs[k])) {
 						*name = s->funcs[j].name;
 						return (o);
 					}
@@ -1377,6 +1617,23 @@ livepatch_sysctl_syms(SYSCTL_HANDLER_ARGS)
 	return (error);
 }
 
+/* Functions of the set whose module is not loaded. */
+static int
+livepatch_sysctl_pending(SYSCTL_HANDLER_ARGS)
+{
+	struct livepatch_set *s;
+	size_t i;
+	int n;
+
+	s = arg1;
+	n = 0;
+	sx_slock(&livepatch_lock);
+	for (i = 0; !s->file->dying && i < s->nfuncs; i++)
+		n += s->funcs[i].old_addr == 0;
+	sx_sunlock(&livepatch_lock);
+	return (sysctl_handle_int(oidp, &n, 0, req));
+}
+
 static int
 livepatch_sysctl_trampolines(SYSCTL_HANDLER_ARGS)
 {
@@ -1397,6 +1654,8 @@ livepatch_sysctl_trampolines(SYSCTL_HANDLER_ARGS)
 				continue;
 			for (j = 0; j < s->nfuncs; j++) {
 				fn = &s->funcs[j];
+				if (fn->old_addr == 0)
+					continue;
 				sbuf_printf(&sb, "%s:%d %#jx -> %#jx (%s)\n",
 				    fn->name, fn->sympos,
 				    (uintmax_t)fn->old_addr,
@@ -1448,6 +1707,10 @@ livepatch_register(struct livepatch_file *f)
 		SYSCTL_ADD_STRING(&f->ctx, SYSCTL_CHILDREN(node), OID_AUTO,
 		    "file", CTLFLAG_RD | CTLFLAG_MPSAFE, f->lf->filename, 0,
 		    "Module that holds the set");
+		SYSCTL_ADD_PROC(&f->ctx, SYSCTL_CHILDREN(node), OID_AUTO,
+		    "pending", CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MPSAFE, s, 0,
+		    livepatch_sysctl_pending, "I",
+		    "Functions that wait for their module to be loaded");
 		SYSCTL_ADD_INT(&f->ctx, SYSCTL_CHILDREN(node), OID_AUTO,
 		    "replace", CTLFLAG_RD | CTLFLAG_MPSAFE, &s->replace, 0,
 		    "Enabling the set disables every other enabled set");
@@ -1476,22 +1739,6 @@ livepatch_kld_unload_try(void *arg __unused, linker_file_t lf, int *error)
 	if (*error != 0)
 		return;
 	sx_xlock(&livepatch_lock);
-	/*
-	 * A patch holds addresses of the module, and its jumps are in the
-	 * module's text: the patch goes first.  The linker asks before any
-	 * unload, a forced one too, so a target cannot go away under us.
-	 */
-	TAILQ_FOREACH(f, &livepatch_files, link) {
-		for (i = 0; i < f->ntargets; i++) {
-			if (f->targets[i].lf != lf)
-				continue;
-			printf("livepatch: %s is patched by %s; unload that "
-			    "first\n", lf->filename, f->lf->filename);
-			*error = EBUSY;
-			sx_xunlock(&livepatch_lock);
-			return;
-		}
-	}
 	f = livepatch_file_find(lf);
 	for (i = 0; f != NULL && i < f->nsets; i++) {
 		if (f->sets[i].enabled) {
@@ -1524,7 +1771,8 @@ livepatch_link_unload(linker_file_t lf)
 		}
 		f->dying = true;
 		TAILQ_REMOVE(&livepatch_files, f, link);
-	}
+	} else
+		livepatch_going(lf);
 	sx_xunlock(&livepatch_lock);
 	if (f == NULL)
 		return;
