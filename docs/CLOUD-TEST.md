@@ -24,7 +24,9 @@ tools/vmtest/run-cycle.sh --suite                        # every script, one boo
 tools/vmtest/run-cycle.sh -k KPATCH -p my.patch -n my_fix -s my.vm
 ```
 
-A script names the modules it loads (`@module NAME PATCH`) and starts
+A script names the modules it loads (`@module NAME PATCH`, then any
+arguments for `kpatch-build build`, such as `--replace` or `--hooks
+FILE.c`) and starts
 with `@include boot.vm`, which boots the kernel under test; `vm.py` runs
 an included file once per run, so `tests/realkernel/suite.vm` (kernel/)
 and `suite-upstream.vm` (upstream branch) run several scripts in one boot,

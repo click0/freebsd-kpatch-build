@@ -17,7 +17,8 @@
 # buildpatch(8) of the upstream branch (built for Linux on first use)
 # instead of kpatch-build's own writer.  On an upstream checkout it applies
 # tools/b10-workaround.sh (boot panic B10) first.  The modules to build
-# come from the script's @module lines (tools/vmtest/vm.py), or from -p
+# come from the script's @module lines (tools/vmtest/vm.py; a line can add
+# arguments for 'kpatch-build build'), or from -p
 # PATCH (named -n NAME, default <patch>_tag).  For the script's @fuzz lines
 # (tests/fuzz/fuzz.vm) the transfer disk also gets damaged copies of
 # those modules (tests/fuzz/fuzzmod.py) in fuzz/NAME, and
@@ -175,12 +176,12 @@ set -eu
 PATH=\$PATH:/usr/local/bin:/usr/bin:/bin
 export PATH
 rm -rf '$WORK/kpb' '$WORK/out'
-while read -r name patch; do
-	echo "== \$name (\$(basename "\$patch"))"
+while read -r name patch more; do
+	echo "== \$name (\$(basename "\$patch")\${more:+ \$more})"
 	python3 '$KPB/kpatch-build' build \\
 	    --make '$MAKEOBJDIRPREFIX/bmake-install/bin/bmake -m $SRC/share/mk' \\
 	    -s '$SRC' -d '$KOBJ' -n "\$name" -O '$WORK/out' \\
-	    -w "$WORK/kpb/\$name" $BPARG ${KPB_BUILD_ARGS:-} "\$patch"
+	    -w "$WORK/kpb/\$name" $BPARG ${KPB_BUILD_ARGS:-} \$more "\$patch"
 	python3 '$KPB/kpatch-build' inspect --kernel '$KOBJ/kernel.full' \\
 	    "$WORK/out/\$name.ko"
 done < '$WORK/modules.txt'

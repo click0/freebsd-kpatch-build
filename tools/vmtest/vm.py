@@ -15,8 +15,12 @@ Script format (one item per line):
     @include FILE       the items of FILE (relative to this script); a file
                         included again in the same run is skipped, so
                         several scripts can share one boot (boot.vm)
-    @module NAME PATCH  the script loads NAME.ko built from PATCH (relative
-                        to the script); read by run-cycle.sh (--modules),
+    @module NAME PATCH [ARG...]
+                        the script loads NAME.ko built from PATCH (relative
+                        to the script) with the further arguments for
+                        'kpatch-build build' (one that names a file next
+                        to the script, as in '--hooks hooks.c', is taken
+                        as that file); read by run-cycle.sh (--modules),
                         skipped when running
     @fuzz NAME COUNT [SEED]
                         the script wants COUNT damaged copies of NAME.ko
@@ -160,9 +164,9 @@ class VM:
 
 
 def parse_script(path, seen=None, modules=None, fuzz=None):
-    """([(label, line), ...], [(name, patch path), ...]) of a script, with
-    @include expanded (each file once) and @module collected; @fuzz lines
-    go to the list fuzz as (name, count, seed)."""
+    """([(label, line), ...], [(name, patch path, argument...), ...]) of
+    a script, with @include expanded (each file once) and @module
+    collected; @fuzz lines go to the list fuzz as (name, count, seed)."""
     seen = set() if seen is None else seen
     modules = [] if modules is None else modules
     fuzz = [] if fuzz is None else fuzz
@@ -185,11 +189,18 @@ def parse_script(path, seen=None, modules=None, fuzz=None):
                 continue
             if s.startswith("@module"):
                 parts = s.split()
-                if len(parts) != 3:
-                    sys.exit("vm.py: %s:%d: expected @module NAME PATCH" %
-                             (name, n))
-                mod = (parts[1], os.path.join(base, parts[2]))
-                if mod not in modules:
+                if len(parts) < 3:
+                    sys.exit("vm.py: %s:%d: expected @module NAME PATCH "
+                             "[ARG...]" % (name, n))
+                more = [os.path.join(base, a)
+                        if os.path.isfile(os.path.join(base, a)) else a
+                        for a in parts[3:]]
+                mod = (parts[1], os.path.join(base, parts[2])) + tuple(more)
+                same = [m for m in modules if m[0] == mod[0]]
+                if same and same[0] != mod:
+                    sys.exit("vm.py: %s:%d: module %s is declared "
+                             "differently elsewhere" % (name, n, mod[0]))
+                if not same:
                     modules.append(mod)
                 continue
             if s.startswith("@fuzz"):
@@ -225,8 +236,8 @@ def main(argv=None):
     p.add_argument("--no-reboot", action="store_true",
                    help="pass -no-reboot to QEMU (a reboot ends the run)")
     p.add_argument("--modules", action="store_true",
-                   help="print the script's @module lines (NAME PATCH) and "
-                        "exit")
+                   help="print the script's @module lines (NAME PATCH "
+                        "[ARG...]) and exit")
     p.add_argument("--fuzz", action="store_true",
                    help="print the script's @fuzz lines (NAME COUNT SEED) "
                         "and exit")
@@ -236,8 +247,8 @@ def main(argv=None):
     fuzz = []
     items, modules = parse_script(a.script, fuzz=fuzz)
     if a.modules:
-        for name, patch in modules:
-            print(name, patch)
+        for mod in modules:
+            print(*mod)
         return 0
     if a.fuzz:
         for entry in fuzz:
