@@ -38,7 +38,11 @@ new reader of the tool gets a target here.
 `fuzz.vm` gives damaged copies of three test modules to `kldload` on a
 kernel with `kernel/` of this repository (best a debug kernel); one of
 the three patches a kernel module (`cc_dctcp.ko`), so the list of
-target objects and the records that name a module are damaged too:
+target objects and the records that name a module are damaged too.
+The copies of that one are tried twice: with the module loaded before
+them, and with the module loaded after each of them (`fuzz-guest.sh
+DIR SET CHECK MODULE`), which is when the kernel binds the records and
+applies the relocations of an already loaded patch:
 
 ```sh
 SRC=$WORK/src-lp SMP=4 tools/vmtest/run-cycle.sh --overlay \
@@ -64,6 +68,10 @@ file name:
   a function. It must be refused.
 - `l`: anything else. Loaded when the kernel takes it, its sysctls are
   read, and it is unloaded; never enabled.
+
+In the second run a copy may also keep the module out (the load of
+`cc_dctcp.ko` fails with the kernel's message), except one of kind
+`e`, whose target must load and work patched.
 
 No copy may panic the kernel, fail a check, stay loaded or leave memory
 behind, and the undamaged modules must still work afterwards. Results

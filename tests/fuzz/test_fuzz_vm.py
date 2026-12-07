@@ -265,11 +265,17 @@ class FuzzScriptTest(unittest.TestCase):
             # the mutants of each module are run, with room to finish
             run = [i for i, line in enumerate(lines)
                    if "fuzz-guest.sh /mnt/fuzz/%s %s " % (name, name) in line]
-            self.assertEqual(len(run), 1, name)
-            self.assertRegex(lines[run[0] - 1], r"^@timeout \d{4}$")
-            self.assertEqual(lines[run[0] + 1], "@expect-rc 0")
-            self.assertRegex(lines[run[0] + 2],
-                             r"^@expect FUZZ: %s: .* 0 bad$" % name)
+            # (those of the module patch twice: the module loaded before
+            # them, and after each of them)
+            self.assertEqual(len(run), 2 if name == "dctcp_shift" else 1,
+                             name)
+            for i in run:
+                self.assertRegex(lines[i - 1], r"^@timeout \d{4}$")
+                self.assertEqual(lines[i + 1], "@expect-rc 0")
+                self.assertRegex(lines[i + 2],
+                                 r"^@expect FUZZ: %s: .* 0 bad$" % name)
+            self.assertEqual([lines[i].endswith(" cc_dctcp") for i in run],
+                             [False, True][:len(run)])
         # No other script asks for mutants: the suites stay short.
         for name in sorted(os.listdir(RK)):
             if name.endswith(".vm"):
@@ -281,11 +287,21 @@ class FuzzScriptTest(unittest.TestCase):
 STUBS = {
     "kldload": """#!/bin/sh
 echo "kldload $(basename "$1")" >> "$STATE/log"
+if [ "$1" = target ]; then	# the module a patch is for
+	grep -q keepout "$STATE/current" && exit 1
+	touch "$STATE/target"
+	exit 0
+fi
 grep -q refuse "$1" && { echo "kldload: cannot load $1" >&2; exit 1; }
 cp "$1" "$STATE/current"
 """,
     "kldunload": """#!/bin/sh
 echo "kldunload $1" >> "$STATE/log"
+if [ "$1" = target ]; then
+	grep -q holds "$STATE/current" && exit 1
+	rm -f "$STATE/target"
+	exit 0
+fi
 grep -q stuck "$STATE/current" && exit 1
 rm -f "$STATE/current"
 """,
@@ -320,7 +336,7 @@ class FuzzGuestTest(unittest.TestCase):
                 f.write(text)
             os.chmod(p, 0o755)
 
-    def run_guest(self, mutants, check=None):
+    def run_guest(self, mutants, check=None, module=None):
         """mutants: (file, kind, behaviour words).  Returns (exit status,
         output lines, what the stand-ins were asked to do)."""
         with open(os.path.join(self.dir, "index"), "w") as index:
@@ -333,7 +349,8 @@ class FuzzGuestTest(unittest.TestCase):
         if os.path.exists(log):
             os.unlink(log)
         argv = ["sh", os.path.join(HERE, "fuzz-guest.sh"),
-                self.dir, "demo"] + ([check] if check else [])
+                self.dir, "demo"] + ([check] if check else []) + (
+                    [module] if module else [])
         env = dict(os.environ, STATE=self.state,
                    PATH=self.bin + os.pathsep + os.environ["PATH"])
         res = subprocess.run(argv, env=env, stdout=subprocess.PIPE,
@@ -390,6 +407,43 @@ class FuzzGuestTest(unittest.TestCase):
             "more)",
             "FUZZ: demo: 4 mutants, 4 loaded, 0 refused, 2 enabled, 0 busy, "
             "5 bad"])
+
+    def test_module_after_the_patch(self):
+        rc, out, log = self.run_guest([
+            ("e0001.ko", "e", "fine"),
+            ("l0002.ko", "l", "keepout"),
+            ("l0003.ko", "l", "fine"),
+            ("e0004.ko", "e", "refuse"),
+        ], 'test -f "$STATE/enabled" && test -f "$STATE/target"', "target")
+        self.assertEqual(out, ["FUZZ: demo: 4 mutants, 3 loaded, 1 refused, "
+                               "1 enabled, 0 busy, 1 times target kept out, "
+                               "0 bad"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(log.splitlines(), [
+            # enabled before the module comes, disabled after it has gone
+            "kldload e0001.ko", "sysctl kern.patch",
+            "sysctl kern.patch.demo.enable=1", "kldload target",
+            "kldunload target", "sysctl kern.patch.demo.enable=0",
+            "kldunload e0001.ko",
+            "kldload l0002.ko", "sysctl kern.patch", "kldload target",
+            "kldunload l0002.ko",
+            "kldload l0003.ko", "sysctl kern.patch", "kldload target",
+            "kldunload target", "kldunload l0003.ko",
+            "kldload e0004.ko"])
+        self.assertFalse(os.path.exists(os.path.join(self.state, "target")))
+
+    def test_module_and_misbehaving_mutants(self):
+        rc, out, _log = self.run_guest([
+            ("e0001.ko", "e", "keepout"),
+            ("e0002.ko", "e", "holds"),
+        ], 'test -f "$STATE/target"', "target")
+        self.assertEqual(rc, 1)
+        self.assertEqual(out, [
+            "FUZZ: e0001.ko: target kept out (changed keepout; and more)",
+            "FUZZ: e0002.ko: cannot unload target (changed holds; and more)",
+            "FUZZ: demo: 2 mutants, 2 loaded, 0 refused, 2 enabled, 0 busy, "
+            "1 times target kept out, 2 bad"])
+
 
 if __name__ == "__main__":
     unittest.main()

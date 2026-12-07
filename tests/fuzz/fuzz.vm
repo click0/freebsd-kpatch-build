@@ -6,8 +6,9 @@
 # run-cycle.sh write mutants of the three modules (fuzzmod.py in this
 # directory: what is changed and why) to /mnt/fuzz/NAME on the transfer
 # disk, with fuzz-guest.sh, which loads each of them.  The third is a
-# patch for a kernel module (cc_dctcp.ko, loaded for it): its mutants also
-# damage the list of the modules it changes.  KPB_FUZZ_N and
+# patch for a kernel module (cc_dctcp.ko): its mutants also damage the
+# list of the modules it changes, and they are loaded twice, with the
+# module there before them and with the module coming after each.  KPB_FUZZ_N and
 # KPB_FUZZ_SEED in the environment of run-cycle.sh override the count and
 # the seed.  No mutant may panic the kernel, stay loaded or leave memory
 # behind; the modules themselves must still work afterwards.
@@ -52,6 +53,14 @@ sysctl -n net.inet.tcp.cc.dctcp.shift_g
 # No mutant left a hold on the module.
 kldunload cc_dctcp
 @expect-rc 0
+# The same mutants once more, the module loaded after each of them: its
+# records are bound then, or the module is kept out.
+@timeout 3600
+sh /mnt/fuzz-guest.sh /mnt/fuzz/dctcp_shift dctcp_shift 'test "$(sysctl -n net.inet.tcp.cc.dctcp.shift_g)" = 4004' cc_dctcp
+@expect-rc 0
+@expect FUZZ: dctcp_shift: \d+ mutants, .* [1-9]\d* enabled, \d+ busy, \d+ times cc_dctcp kept out, 0 bad
+kldstat -q -n cc_dctcp.ko
+@expect-rc 1
 
 # Nothing stays behind: no module, no set, no memory.
 kldstat
