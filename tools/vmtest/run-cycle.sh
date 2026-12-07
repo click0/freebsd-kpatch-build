@@ -23,7 +23,9 @@
 # (tests/fuzz/fuzz.vm) the transfer disk also gets damaged copies of
 # those modules (tests/fuzz/fuzzmod.py) in fuzz/NAME, and
 # tests/fuzz/fuzz-guest.sh; KPB_FUZZ_N and KPB_FUZZ_SEED override the
-# count and the seed of the lines.  --suite runs every script
+# count and the seed of the lines.  A kernel is built without modules,
+# unless its configuration names them (makeoptions MODULES_OVERRIDE);
+# those go to kmod/ of the transfer disk.  --suite runs every script
 # that applies to the tree in one boot (tests/realkernel/suite.vm, or
 # suite-upstream.vm).  Defaults: LIVEPATCH-MINI for a tree with kernel/,
 # else KPATCH-MINI; tests/realkernel/hostname.vm.
@@ -141,10 +143,17 @@ if [ -f "$KPB/tests/realkernel/$KERNCONF" ]; then
 	cp "$KPB/tests/realkernel/$KERNCONF" "$SRC/sys/amd64/conf/$KERNCONF"
 fi
 KOBJ=$MAKEOBJDIRPREFIX$SRC/amd64.amd64/sys/$KERNCONF
+# No modules, but for a configuration that names the ones it wants (the
+# LIVEPATCH-* ones: a module for tests/realkernel/module.vm).
+MODARG=NO_MODULES=yes
+if grep -q '^makeoptions[[:space:]]*MODULES_OVERRIDE=' \
+    "$SRC/sys/amd64/conf/$KERNCONF"; then
+	MODARG=
+fi
 if [ "$DO_KERNEL" = 1 ] || [ ! -f "$KOBJ/kernel.full" ]; then
 	log "building kernel $KERNCONF (incremental)"
 	# shellcheck disable=SC2086
-	mk KERNCONF="$KERNCONF" NO_MODULES=yes -DNO_KERNELCLEAN \
+	mk KERNCONF="$KERNCONF" $MODARG -DNO_KERNELCLEAN \
 	    ${KERNEL_MAKE_ARGS:-} buildkernel \
 	    -s -j"$(nproc)" > "$WORK/kernel.log" 2>&1 ||
 	    fail "buildkernel, see $WORK/kernel.log"
@@ -202,6 +211,16 @@ rm -rf "$WORK/xfer" "$WORK/xfer.img"
 mkdir "$WORK/xfer"
 cp "$KOBJ/kernel" "$WORK/xfer/kernel"
 cp "$WORK"/out/*.ko "$WORK/xfer/"
+if [ -z "$MODARG" ] && [ -d "$KOBJ/modules" ]; then
+	# As the kernel loads them: without the GOT references of the
+	# host's clang (tools/vmtest/relaxko.py).
+	mkdir "$WORK/xfer/kmod"
+	find "$KOBJ/modules" -name '*.ko' | while read -r ko; do
+		python3 "$KPB/tools/vmtest/relaxko.py" "$ko" \
+		    "$WORK/xfer/kmod/$(basename "$ko")" ||
+		    fail "relaxko.py $ko"
+	done
+fi
 if [ -z "$PATCH" ]; then
 	python3 "$KPB/tools/vmtest/vm.py" --fuzz "$SCRIPT" |
 	    while read -r name count seed; do

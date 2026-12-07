@@ -26,6 +26,7 @@ ROOT = os.path.dirname(HERE)
 RK = os.path.join(HERE, "realkernel")
 sys.path.insert(0, os.path.join(ROOT, "tools", "vmtest"))
 
+import relaxko  # noqa: E402
 import vm  # noqa: E402
 
 
@@ -157,6 +158,85 @@ class VmScriptsTest(unittest.TestCase):
         files = {label.split(":")[0] for label, _ in items}
         self.assertEqual(files, {"boot.vm", "hostname.vm",
                                  "stress-upstream.vm"})
+
+
+@unittest.skipUnless(shutil.which("clang"), "needs clang")
+class RelaxModuleTest(unittest.TestCase):
+    """tools/vmtest/relaxko.py: a module the kernel loads, from one with
+    GOT references."""
+
+    ASM = "\n".join([
+        "\t.text", "\t.globl\tf", "\t.type\tf,@function", "f:",
+        "\tmovq\tguard@GOTPCREL(%rip), %r14",
+        "\tcallq\t*helper@GOTPCREL(%rip)",
+        "\tmovq\tother(%rip), %rax",
+        "\tretq", "\t.size\tf, .-f", ""])
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="kpb-relax.")
+        self.addCleanup(shutil.rmtree, self.tmp)
+
+    def build(self, text):
+        src = os.path.join(self.tmp, "m.s")
+        with open(src, "w") as fh:
+            fh.write(text)
+        obj = os.path.join(self.tmp, "m.ko")
+        subprocess.check_call(["clang", "--target=x86_64-unknown-freebsd14.0",
+                               "-c", src, "-o", obj])
+        return obj
+
+    def test_got_references_become_direct(self):
+        from kpb import elf
+        ko = self.build(self.ASM)
+        before = elf.ElfFile(ko)
+        text = before.section(".text")
+        self.assertEqual([r.type for r in before.relas_for(text.index)],
+                         [elf.R_X86_64_REX_GOTPCRELX, elf.R_X86_64_GOTPCRELX,
+                          elf.R_X86_64_PC32])
+        out = os.path.join(self.tmp, "out.ko")
+        res = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "tools", "vmtest",
+                                          "relaxko.py"), ko, out],
+            stderr=subprocess.PIPE, universal_newlines=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("m.ko: 2 GOT reference(s) rewritten", res.stderr)
+        after = elf.ElfFile(out)
+        relas = after.relas_for(after.section(".text").index)
+        self.assertEqual([r.type for r in relas], [elf.R_X86_64_PC32] * 3)
+        self.assertEqual([(r.offset, r.sym, r.addend) for r in relas],
+                         [(r.offset, r.sym, r.addend)
+                          for r in before.relas_for(text.index)])
+        code = bytes(after.section(".text").data)
+        # mov -> lea into the same register; call *GOT -> addr32 call.
+        self.assertEqual(code[:3], b"\x4c\x8d\x35")
+        self.assertEqual(code[7:9], b"\x67\xe8")
+        self.assertEqual(len(code), text.size)
+        self.assertEqual([(s.name, s.value, s.size) for s in after.symbols],
+                         [(s.name, s.value, s.size) for s in before.symbols])
+        # Nothing else in the file moved.
+        with open(ko, "rb") as a, open(out, "rb") as b:
+            a, b = a.read(), b.read()
+        self.assertEqual(len(a), len(b))
+        self.assertEqual(sum(x != y for x, y in zip(a, b)), 5)
+
+    def test_other_modules_are_copied(self):
+        ko = self.build("\t.text\n\t.globl\tf\nf:\n\tcallq\thelper\n"
+                        "\tretq\n")
+        data, count = relaxko.relax(ko)
+        with open(ko, "rb") as fh:
+            self.assertEqual((data, count), (fh.read(), 0))
+
+    def test_what_it_cannot_do(self):
+        # A GOT reference no static linker rewrites either.
+        ko = self.build("\t.text\nf:\n\taddq\tguard@GOTPCREL(%rip), "
+                        "%rax\n\tretq\n")
+        out = os.path.join(self.tmp, "out.ko")
+        self.assertEqual(relaxko.main([ko, out]), 1)
+        self.assertFalse(os.path.exists(out))
+        with open(ko, "w") as fh:
+            fh.write("not a module\n")
+        self.assertEqual(relaxko.main([ko, out]), 1)
+        self.assertEqual(relaxko.main([ko]), 2)
 
 
 if __name__ == "__main__":

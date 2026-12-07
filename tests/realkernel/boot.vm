@@ -2,9 +2,10 @@
 #
 # Included by the other scripts (@include boot.vm); tools/vmtest/vm.py runs
 # an included file once per VM run, so a suite of scripts boots once.  The
-# transfer disk (vtbd1, FAT) holds the kernel under test and the patch
-# modules; KPB_BUILD_ID is set by run-cycle.sh.  Leaves the transfer disk
-# mounted on /mnt.
+# transfer disk (vtbd1, FAT) holds the kernel under test, the modules
+# built with it (kmod/, when the kernel configuration has any) and the
+# patch modules; KPB_BUILD_ID is set by run-cycle.sh.  Leaves the transfer
+# disk mounted on /mnt.
 #
 # Author: Vladyslav V. Prodan
 # Contact: github.com/click0
@@ -14,6 +15,9 @@
 mount -t msdosfs /dev/vtbd1 /mnt
 @expect-rc 0
 mkdir -p /boot/kernel.kpatch && cp /mnt/kernel /boot/kernel.kpatch/kernel
+@expect-rc 0
+# Only the modules of this kernel: kldload looks here first.
+rm -f /boot/kernel.kpatch/*.ko; [ ! -d /mnt/kmod ] || cp /mnt/kmod/*.ko /boot/kernel.kpatch/
 @expect-rc 0
 nextboot -k kernel.kpatch
 @expect-rc 0

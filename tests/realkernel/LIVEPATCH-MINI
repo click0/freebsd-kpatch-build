@@ -3,9 +3,10 @@
 #
 # MINIMAL-NODEBUG plus 'options LIVEPATCH' from kernel/ (apply it to a stock
 # source tree with kernel/apply.sh first), for quick builds and boots under
-# QEMU without KVM.  Built with NO_MODULES, so everything needed to boot the
-# BASIC-CI image and read the transfer disk is compiled in.  NODEBUG keeps
-# lock macros from embedding __LINE__.  No compiler flags are needed: the
+# QEMU without KVM.  Everything needed to boot the BASIC-CI image and read
+# the transfer disk is compiled in; the one module built with it
+# (MODULES_OVERRIDE) is what tests/realkernel/module.vm patches.  NODEBUG
+# keeps lock macros from embedding __LINE__.  No compiler flags are needed: the
 # kernel side redirects any function of at least 5 bytes.
 #
 # Author: Vladyslav V. Prodan
@@ -18,6 +19,7 @@ include		MINIMAL-NODEBUG
 ident		LIVEPATCH-MINI
 
 nomakeoptions	WITH_CTF		# no ctfconvert pass: faster builds
+makeoptions	MODULES_OVERRIDE="cc/cc_dctcp"	# the module of module.vm
 
 options 	LIVEPATCH		# kernel live patching (kernel/)
 options 	FFS			# root of the BASIC-CI image (ufs.ko in MINIMAL)
