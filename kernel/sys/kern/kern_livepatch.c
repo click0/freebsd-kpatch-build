@@ -31,7 +31,8 @@
  * A set with LIVEPATCH_SET_REPLACE is a cumulative patch: enabling it
  * disables every other enabled set in the same transition (the code of
  * their modules is checked as for a disable), so there is no moment with
- * neither or both in effect.  Shadow variables (the end of this file) let
+ * neither or both in effect.  A patch can name the sets it replaces
+ * (LIVEPATCH_REPLACES_SYMBOL); the others then stay as they are.  Shadow variables (the end of this file) let
  * a patch keep data of its own for an existing object.
  *
  * The functions of a module can be patched too (old_obj names its file).
@@ -78,12 +79,15 @@ _Static_assert(sizeof(struct livepatch_md_set) == 64, "livepatch_md_set");
 _Static_assert(sizeof(struct livepatch_md_func) == 32, "livepatch_md_func");
 _Static_assert(sizeof(struct livepatch_md_reloc) == 24, "livepatch_md_reloc");
 _Static_assert(sizeof(struct livepatch_md_obj) == 16, "livepatch_md_obj");
+_Static_assert(sizeof(struct livepatch_md_replace) == 16,
+    "livepatch_md_replace");
 #endif
 
 #define	LIVEPATCH_MAX_SETS	32
 #define	LIVEPATCH_MAX_FUNCS	256
 #define	LIVEPATCH_MAX_RELOCS	4096
 #define	LIVEPATCH_MAX_OBJS	16	/* modules a patch changes */
+#define	LIVEPATCH_MAX_REPLACES	64	/* sets a patch names to replace */
 #define	LIVEPATCH_MAX_SYM	256	/* longest symbol name */
 #define	LIVEPATCH_MAX_NAME	64	/* longest set name */
 #define	LIVEPATCH_PREFIX	"livepatch_"
@@ -131,6 +135,7 @@ struct livepatch_set {
 	size_t			nfuncs;
 	bool			enabled;
 	int			replace;	/* LIVEPATCH_SET_REPLACE (sysctl) */
+	size_t			nreplaces;	/* sets named; 0: every one */
 };
 
 struct livepatch_file {
@@ -145,6 +150,8 @@ struct livepatch_file {
 	size_t			nsets;
 	struct livepatch_target	targets[LIVEPATCH_MAX_OBJS];
 	size_t			ntargets;
+	const struct livepatch_md_replace *replaces;	/* module memory */
+	size_t			nreplaces;
 	bool			linked;		/* livepatch_link_finish() passed */
 	bool			registered;	/* sysctls exist */
 	bool			dying;		/* unload under way */
@@ -547,6 +554,87 @@ livepatch_read_objs(struct livepatch_file *f)
 	return (0);
 }
 
+/*
+ * The sets that the cumulative sets of a patch replace
+ * (LIVEPATCH_REPLACES_SYMBOL), read after the sets.  The sets named need
+ * not be loaded, now or ever.
+ */
+static int
+livepatch_read_replaces(struct livepatch_file *f)
+{
+	const struct livepatch_md_replace *mr;
+	struct livepatch_set *s;
+	c_linker_sym_t sym;
+	linker_symval_t val;
+	linker_file_t lf;
+	size_t i, j;
+
+	lf = f->lf;
+	if (LINKER_LOOKUP_SYMBOL(lf, LIVEPATCH_REPLACES_SYMBOL, &sym) != 0 ||
+	    LINKER_DEBUG_SYMBOL_VALUES(lf, sym, &val) != 0)
+		return (0);
+	mr = (const struct livepatch_md_replace *)val.value;
+	for (i = 0;; i++) {
+		if (i > LIVEPATCH_MAX_REPLACES ||
+		    !livepatch_in_file(lf, &mr[i], sizeof(*mr))) {
+			printf("livepatch: %s: bad list of replaced sets\n",
+			    lf->filename);
+			return (EINVAL);
+		}
+		if (mr[i].set == NULL)
+			break;
+		s = NULL;
+		if (i < LIVEPATCH_MAX_REPLACES &&
+		    livepatch_set_name_ok(lf, mr[i].set) &&
+		    livepatch_set_name_ok(lf, mr[i].old)) {
+			for (j = 0; j < f->nsets; j++) {
+				if (strcmp(f->sets[j].name, mr[i].set) == 0)
+					s = &f->sets[j];
+			}
+		}
+		if (s == NULL || s->replace == 0 ||
+		    strcmp(mr[i].set, mr[i].old) == 0) {
+			printf("livepatch: %s: bad replace record %zu\n",
+			    lf->filename, i);
+			return (EINVAL);
+		}
+		for (j = 0; j < i; j++) {
+			if (strcmp(mr[j].set, mr[i].set) == 0 &&
+			    strcmp(mr[j].old, mr[i].old) == 0) {
+				printf("livepatch: %s: set %s: %s listed "
+				    "twice\n", lf->filename, mr[i].set,
+				    mr[i].old);
+				return (EINVAL);
+			}
+		}
+		s->nreplaces++;
+	}
+	f->replaces = mr;
+	f->nreplaces = i;
+	return (0);
+}
+
+/* Would enabling s, a cumulative set, replace o? */
+static bool
+livepatch_replaces(const struct livepatch_set *s,
+    const struct livepatch_set *o)
+{
+	const struct livepatch_md_replace *mr;
+	size_t i;
+
+	if (s->replace == 0 || o == s)
+		return (false);
+	if (s->nreplaces == 0)
+		return (true);
+	for (i = 0; i < s->file->nreplaces; i++) {
+		mr = &s->file->replaces[i];
+		if (strcmp(mr->set, s->name) == 0 &&
+		    strcmp(mr->old, o->name) == 0)
+			return (true);
+	}
+	return (false);
+}
+
 /* The object a record names: NULL for the kernel. */
 static int
 livepatch_target(struct livepatch_file *f, const char *obj,
@@ -833,6 +921,10 @@ livepatch_read(struct livepatch_file *f)
 			}
 		}
 	}
+
+	error = livepatch_read_replaces(f);
+	if (error != 0)
+		return (error);
 
 	error = livepatch_bind(f, NULL, linker_kernel_file);
 	for (i = 0; error == 0 && i < f->ntargets; i++) {
@@ -1364,7 +1456,8 @@ livepatch_replaced(struct livepatch_set *s, size_t *np)
 	n = 0;
 	TAILQ_FOREACH(f, &livepatch_files, link) {
 		for (i = 0; i < f->nsets; i++)
-			n += (&f->sets[i] != s && f->sets[i].enabled);
+			n += (f->sets[i].enabled &&
+			    livepatch_replaces(s, &f->sets[i]));
 	}
 	*np = n;
 	if (n == 0)
@@ -1373,7 +1466,8 @@ livepatch_replaced(struct livepatch_set *s, size_t *np)
 	n = 0;
 	TAILQ_FOREACH(f, &livepatch_files, link) {
 		for (i = 0; i < f->nsets; i++) {
-			if (&f->sets[i] != s && f->sets[i].enabled)
+			if (f->sets[i].enabled &&
+			    livepatch_replaces(s, &f->sets[i]))
 				v[n++] = &f->sets[i];
 		}
 	}
@@ -1399,8 +1493,8 @@ livepatch_range_module(struct livepatch_rv *rv, struct livepatch_file *f)
 }
 
 /*
- * Enable or disable s.  With replace, enabling also disables every other
- * enabled set, in the same stop of the CPUs.
+ * Enable or disable s.  With replace, enabling also disables the enabled
+ * sets that s replaces, in the same stop of the CPUs.
  */
 static int
 livepatch_transition(struct livepatch_set *s, bool enable, bool replace,
@@ -1483,7 +1577,10 @@ livepatch_hook_error(int error)
 	return (error > 0 && error <= ELAST ? error : ECANCELED);
 }
 
-/* Is one of the set's functions patched by another enabled set? */
+/*
+ * Is one of the set's functions patched by another enabled set, which
+ * enabling the set would not replace?
+ */
 static struct livepatch_set *
 livepatch_conflict(struct livepatch_set *s, const char **name)
 {
@@ -1494,7 +1591,7 @@ livepatch_conflict(struct livepatch_set *s, const char **name)
 	TAILQ_FOREACH(f, &livepatch_files, link) {
 		for (i = 0; i < f->nsets; i++) {
 			o = &f->sets[i];
-			if (o == s || !o->enabled)
+			if (o == s || !o->enabled || livepatch_replaces(s, o))
 				continue;
 			for (j = 0; j < s->nfuncs; j++) {
 				for (k = 0; k < o->nfuncs; k++) {
@@ -1530,7 +1627,7 @@ livepatch_set_enable(struct livepatch_set *s, bool enable, uintptr_t self_sp)
 		error = 0;
 		goto out;
 	}
-	if (enable && !replace && (o = livepatch_conflict(s, &name)) != NULL) {
+	if (enable && (o = livepatch_conflict(s, &name)) != NULL) {
 		printf("livepatch: %s: %s is already patched by %s\n",
 		    s->name, name, o->name);
 		error = EBUSY;
@@ -1610,6 +1707,33 @@ livepatch_sysctl_syms(SYSCTL_HANDLER_ARGS)
 		fn = &s->funcs[i];
 		sbuf_printf(&sb, "%s%s:%d", i == 0 ? "" : " ", fn->name,
 		    fn->sympos);
+	}
+	sx_sunlock(&livepatch_lock);
+	error = sbuf_finish(&sb);
+	sbuf_delete(&sb);
+	return (error);
+}
+
+/* The sets a cumulative set replaces: their names, or "*" for every one. */
+static int
+livepatch_sysctl_replaces(SYSCTL_HANDLER_ARGS)
+{
+	const struct livepatch_md_replace *mr;
+	struct livepatch_set *s;
+	struct sbuf sb;
+	size_t i, n;
+	int error;
+
+	s = arg1;
+	sbuf_new_for_sysctl(&sb, NULL, 128, req);
+	sx_slock(&livepatch_lock);
+	if (!s->file->dying && s->replace != 0 && s->nreplaces == 0)
+		sbuf_cat(&sb, "*");
+	for (i = n = 0; !s->file->dying && s->replace != 0 &&
+	    i < s->file->nreplaces; i++) {
+		mr = &s->file->replaces[i];
+		if (strcmp(mr->set, s->name) == 0)
+			sbuf_printf(&sb, "%s%s", n++ == 0 ? "" : " ", mr->old);
 	}
 	sx_sunlock(&livepatch_lock);
 	error = sbuf_finish(&sb);
@@ -1713,7 +1837,11 @@ livepatch_register(struct livepatch_file *f)
 		    "Functions that wait for their module to be loaded");
 		SYSCTL_ADD_INT(&f->ctx, SYSCTL_CHILDREN(node), OID_AUTO,
 		    "replace", CTLFLAG_RD | CTLFLAG_MPSAFE, &s->replace, 0,
-		    "Enabling the set disables every other enabled set");
+		    "Enabling the set disables other enabled sets");
+		SYSCTL_ADD_PROC(&f->ctx, SYSCTL_CHILDREN(node), OID_AUTO,
+		    "replaces", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE,
+		    s, 0, livepatch_sysctl_replaces, "A",
+		    "Sets that enabling the set disables (*: every one)");
 	}
 	f->registered = true;
 }

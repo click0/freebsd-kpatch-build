@@ -47,6 +47,12 @@
  * name, with one entry for each such object.  The module need not be
  * loaded when the patch is: the records that name it are resolved, and
  * the patch's references to it applied, each time it is loaded.
+ *
+ * A cumulative set (LIVEPATCH_SET_REPLACE) replaces every other enabled
+ * set, unless the patch says which: the global symbol
+ * LIVEPATCH_REPLACES_SYMBOL, another extension, points to an array of
+ * struct livepatch_md_replace that ends with an entry without a set.  A
+ * set with entries there replaces the sets they name and no other.
  */
 #define	LIVEPATCH_MD_SYMBOL	"kpatch_info"
 #define	LIVEPATCH_MD_VERSION	0
@@ -55,10 +61,12 @@
 /*
  * Set flag, an extension of this kernel side (the branch has no set flags
  * and ignores the field): a cumulative patch.  Enabling the set disables
- * every other enabled set in the same transition.
+ * every other enabled set, or the ones the patch names, in the same
+ * transition.
  */
 #define	LIVEPATCH_SET_REPLACE	0x1
 #define	LIVEPATCH_OBJS_SYMBOL	"livepatch_objs"
+#define	LIVEPATCH_REPLACES_SYMBOL "livepatch_replaces"
 
 struct livepatch_md_func {
 	void		*new_addr;	/* replacement, inside the module */
@@ -96,6 +104,12 @@ struct livepatch_md_obj {
 	const char	*name;		/* "foo.ko" */
 	uint32_t	funcs;
 	uint32_t	id;
+};
+
+/* A set that a cumulative set of the patch replaces. */
+struct livepatch_md_replace {
+	const char	*set;		/* a set of this patch */
+	const char	*old;		/* the set it replaces */
 };
 
 struct livepatch_md {
