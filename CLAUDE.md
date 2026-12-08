@@ -72,14 +72,19 @@ tests/fuzz/           fuzz tests (README.md there): test_fuzz_*.py, one
 tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       LIVEPATCH-DEBUG, LIVEPATCH-GENERIC configs; patches
                       (hostname, nanosleep, shadow, cumulative, module,
-                      module-kernel)
+                      module-kernel, module-two, module-statics);
+                      kpbmod/: a test module of two files with the
+                      same static names, which run-cycle.sh copies to
+                      sys/modules/kpbmod of the tree
                       + .vm scripts (shadow.vm: shadow variables and a
                       callback, shadow-hooks.c; replace.vm: a cumulative
                       patch; module.vm: patches for cc_dctcp.ko, a
                       module the LIVEPATCH-* configs are built with,
                       which comes and goes, one of them also for a
-                      function of the kernel; preload.vm: the patch
-                      loaded by the boot loader;
+                      function of the kernel; twomodules.vm: one
+                      patch for cc_dctcp.ko and kpbmod.ko, one for the
+                      second of two statics of a name; preload.vm: the
+                      patch loaded by the boot loader;
                       stress.vm: switching and load cycles under load;
                       stress-upstream.vm: the same for the upstream branch;
                       boot.vm, included by all; suite*.vm: all in one boot)
@@ -192,7 +197,8 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
 - Symbol positions (`sympos`) must follow the kernel's rule: count every
   symbol with the same name and `st_value != 0`, any type, in symbol table
   order. Upstream `buildpatch` counts only `STT_FUNC` (C1); we always pass
-  `PATCH_USING_SYMPOS`.
+  `PATCH_USING_SYMPOS`. Positions count from 0 (`kpbmod_show:1` in
+  `kern.patch.trampolines` is the second symbol of that name).
 - Target rules depend on the kernel side (`KernelImage.live_patch_side`,
   `kpb/kernel.py` `SIDES`): `livepatch` (`kernel/`) takes any `STT_FUNC`
   of 5+ bytes; `kpatch-jmp` (D59491, branch `kpatch-backup`, no
@@ -206,8 +212,8 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   return addresses (call-preceded) and trap-frame PCs in the affected
   code; disable checks the module's functions. Test changes there with
   `run-cycle.sh --overlay -k LIVEPATCH-DEBUG --suite` (`SMP=4`): hostname,
-  nanosleep, shadow, replace, module and stress in one boot, then
-  preload with two more. After a
+  nanosleep, shadow, replace, module, twomodules and stress in one boot,
+  then preload with two more. After a
   change to what it reads from a module (`livepatch_read()`, the link
   hooks), also run
   `-s tests/fuzz/fuzz.vm`: 900 damaged modules (those of the module

@@ -607,3 +607,41 @@ have no compile command and are passed over.
 Not tested: a module built outside the kernel build (a port), whose
 meta files, if any, are in a build directory the tool is not told
 about.
+
+### 2026-12-08: one patch for two modules; statics of one name
+
+Two cases of module targets that only the unit tests of the tool had
+(entries of 2026-12-07) are now tried in real kernels. No stock module
+that loads in the test VM has two static functions of one name with an
+effect a script can read, so the test kernels are built with a module
+of this repository, `kpbmod.ko` (`tests/realkernel/kpbmod`, which
+`run-cycle.sh` copies to `sys/modules/kpbmod` of the tree): two source
+files, each with a static variable `kpbmod_value`, a static function
+`kpbmod_add()` and a static sysctl handler `kpbmod_show()`, and a
+global of the first file that the second calls and the module's build
+makes local.
+
+`tests/realkernel/twomodules.vm`, part of `--suite`:
+
+| Check | Result |
+|---|---|
+| `module-statics.patch` changes `kpbmod_show()` of the second file | bound to the second symbol of that name (`kpbmod_show:1` in `kern.patch.trampolines`; positions count from 0); `debug.kpbmod.b` changes, `debug.kpbmod.a` does not |
+| Its new code reads `kpbmod_value` and calls `kpbmod_add()`, both by position, and the global the build made local | the values are those of the second file, also after a write to that file's variable; a write to the first file's variable changes nothing in it |
+| The module is unloaded and loaded again under the enabled set | patched again, with the module's first values |
+| `module-two.patch`: `kpbmod_show()` of the first file and a function of `cc_dctcp.ko`, loaded and enabled before either module | `pending` 2; each half works when its module comes (`pending` 1, then 0) and stays when the other module goes |
+| Both patches enabled | both functions of the name are redirected, each by its own set |
+| The two-module set is disabled with both modules loaded | one switch restores both modules; the other set stays |
+
+The suite with it passes with 151 checks on `LIVEPATCH-DEBUG` (4
+CPUs), `LIVEPATCH-GENERIC` (4 CPUs) and `LIVEPATCH-META`
+(`LIVEPATCH-MINI` built in meta mode, 2 CPUs, `--commands meta`: all
+eight patch modules built from the meta files, those of `kpbmod`'s
+build directory included).
+
+Found on the way: `kpatch-build inspect` showed a symbol the module's
+build made local as a symbol of the module's last source file (the
+build puts such symbols after those of the last file). It is shown as
+global now; what the tool resolves was right before.
+
+Not tested in a real kernel: a module built outside the kernel build,
+and a module loaded by `link_elf.c` (none on amd64).

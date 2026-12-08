@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- `tests/realkernel/twomodules.vm` (in `--suite`): one patch that
+  changes two modules, and a patch for the second of two static
+  functions of one name in a module of two source files, whose new code
+  uses that file's statics. The module is `tests/realkernel/kpbmod`, a
+  test module the `LIVEPATCH-*` configs now build with the kernel
+  (`run-cycle.sh` copies it to `sys/modules/kpbmod` of the tree).
+- `inspect` shows a symbol that the module's build made local as
+  global, not as a symbol of the module's last source file.
+
 ## 0.2.0 (2026-12-08)
 
 - Version 0.2.0 (`kpb/__init__.py`, file headers, READMEs).

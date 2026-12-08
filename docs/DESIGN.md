@@ -539,6 +539,18 @@ safe trap handling first (A1, B1, B2); see the roadmap.
     stays in effect without the module; another module under the
     name of the first (`cc_htcp.ko`) and the patch do not load
     together, in either order;
+  - `tests/realkernel/twomodules.vm`: `kpbmod.ko`, a test module of
+    two source files that `run-cycle.sh` puts into the tree
+    (`tests/realkernel/kpbmod`); each file has a static variable, a
+    static function and a static sysctl handler of the same names, and
+    the second calls a global of the first that the build made local.
+    A patch for the second file's handler is bound to the second
+    symbol of that name, and its new code reads and calls that file's
+    statics; a patch for the first file's handler and for a function
+    of `cc_dctcp.ko` is one set with records for two modules, loaded
+    and enabled before either: each half works when its module comes,
+    stays when the other goes, and one switch takes the set out of
+    both;
   - `tests/realkernel/preload.vm`: the boot loader loads the patch,
     alone (the module comes later) and together with its module;
   - `--suite` (`tests/realkernel/suite.vm`): all of them in one run of the VM

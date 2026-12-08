@@ -298,6 +298,8 @@ and frees it from a callback; `replace.vm` lets a cumulative patch take
 the place of two enabled ones (and 60 times under load); `module.vm`
 patches functions of a module (`cc_dctcp.ko`) that comes and goes while
 the patch is loaded, alone and together with a function of the kernel;
+`twomodules.vm` has one patch for two modules and one for a module of
+two files with statics of the same name (`tests/realkernel/kpbmod`);
 `preload.vm` has the boot loader load the patch.
 `run-cycle.sh --suite` runs all of them in one run of the VM (one boot,
 and two more for `preload.vm`); they also

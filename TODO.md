@@ -84,10 +84,10 @@ here; the work on this repository's own kernel side has a section below.
 - [ ] Module targets, what is left: modules built outside the kernel
       build (ports); modules the kernel loads with `link_elf.c` (shared
       objects: none on amd64).
-- [ ] Module targets, not yet tried in a real kernel: one patch that
-      changes two modules; a module of several source files with
-      statics of one name (both only in the tool's unit tests, the
-      first in pieces; docs/UPSTREAM.md).
+- [x] Module targets in a real kernel: one patch that changes two
+      modules; a module of several source files with statics of one
+      name (2026-12-08; `tests/realkernel/twomodules.vm` with the test
+      module `tests/realkernel/kpbmod`; docs/UPSTREAM.md).
 - [x] Cumulative patches that replace a previous set atomically: `build
       --replace`, `LIVEPATCH_SET_REPLACE` in `kernel/` (2026-12-07;
       `tests/realkernel/replace.vm`; docs/DESIGN.md 4.6). *(The upstream
