@@ -63,7 +63,8 @@ tests/                unittest suite, fixtures (filemon/: meta files
                       (test_pipeline: the good path; test_units: error
                       paths one by one; test_bmeta: builds from meta
                       files; test_modules: a patch for a module;
-                      test_docs: the three forms of HOW-IT-WORKS)
+                      test_docs: the three forms of HOW-IT-WORKS;
+                      test_release: the release script)
 tests/fuzz/           fuzz tests (README.md there): test_fuzz_*.py, one
                       per reader, with fuzzlib.py; and the VM run
                       against kernel/: fuzz.vm, fuzzmod.py (damaged
@@ -91,6 +92,10 @@ tools/b10-workaround.sh  boot panic B10 of the upstream branch: check a
                       kern_kpatch.c, or work around it in a local checkout
 docs/CLOUD-TEST.md    real-kernel test plan: cross-build + QEMU
 tools/check-upstream.sh  compares docs/upstream.lock with upstream
+tools/release-notes.py  checks a version and prints the text of its
+                      release (for .github/workflows/release.yml)
+docs/releases/        X.Y.Z.md: the text of a release, when it has one
+                      of its own (else the section of CHANGELOG.md)
 docs/ANALYSIS.md      review of D59491 / gsoc-livepatch (findings A1-D2)
 docs/DESIGN.md        design of the tool + kernel/, limits, roadmap
 docs/HOW-IT-WORKS.md  what the tool and kernel/ do, in pictures (Mermaid);
@@ -290,6 +295,27 @@ Open items are in TODO.md. On a FreeBSD host the short version is:
 4. Record results (what worked, panics, dmesg) in TODO.md and
    docs/UPSTREAM.md. Use a VM: the kernel side is WIP and can panic
    (see docs/ANALYSIS.md, A1-A3, B1-B2).
+
+## Releases
+
+Nobody creates the tag by hand, and a cloud session cannot (tags and
+releases are refused there; starting a workflow is not). The workflow
+`.github/workflows/release.yml` does it, started by hand on `main`:
+
+1. An ordinary PR prepares the release: the version in
+   `kpb/__init__.py` and the headers (see Conventions), the section of
+   CHANGELOG.md renamed from `(unreleased)` to its date, optionally
+   `docs/releases/X.Y.Z.md` (absolute links only: a release page does
+   not resolve relative ones). Merge it when CI is green.
+2. Start the workflow on `main` (Actions tab, "Run workflow", or
+   `gh api -X POST repos/click0/freebsd-kpatch-build/actions/workflows/release.yml/dispatches
+   -f ref=main -f 'inputs[version]=X.Y.Z' -F 'inputs[prerelease]=true'`).
+   It runs the tests, checks the version and that the tag is new
+   (`tools/release-notes.py`), then creates the tag `vX.Y.Z` on that
+   commit and the release.
+3. Wait for the run and look at the release.
+
+Only when the owner asks for a release.
 
 ## Commits
 

@@ -1,0 +1,77 @@
+name: release
+
+# release.yml — make a release from main, started by hand (kpatch-build)
+#
+# Runs the tests, checks that the version asked for is the one in
+# kpb/__init__.py with a dated section in CHANGELOG.md and that its tag
+# does not exist yet, then creates the tag vX.Y.Z on the commit of main
+# and the release, with the text tools/release-notes.py prints
+# (docs/releases/X.Y.Z.md, else the section of the changelog).
+#
+# Start it from the Actions tab ("Run workflow", on main), or:
+#
+#   gh api -X POST repos/OWNER/REPO/actions/workflows/release.yml/dispatches \
+#       -f ref=main -f 'inputs[version]=X.Y.Z' -F 'inputs[prerelease]=true'
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.2.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, as in kpb/__init__.py (x.y.z)"
+        required: true
+        type: string
+      prerelease:
+        description: "Mark the release as a pre-release"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ inputs.version }}
+      PRERELEASE: ${{ inputs.prerelease }}
+    steps:
+      - name: Only from main
+        run: |
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+              echo "::error::run this workflow on main, not on $GITHUB_REF"
+              exit 1
+          fi
+      - uses: actions/checkout@v4
+      - name: Check the version and write the text of the release
+        run: python3 tools/release-notes.py "$VERSION" > "$RUNNER_TEMP/notes.md"
+      - name: The tag must be new
+        run: |
+          if git ls-remote --exit-code --tags origin "refs/tags/v$VERSION" \
+              > /dev/null; then
+              echo "::error::tag v$VERSION exists already"
+              exit 1
+          fi
+      - name: Install clang, lld and libelf
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q clang lld llvm libelf-dev bmake
+      - name: Run tests
+        run: python3 -m unittest discover -s tests -v
+      - name: Create the tag and the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flag=""
+          if [ "$PRERELEASE" = true ]; then flag="--prerelease"; fi
+          gh release create "v$VERSION" --target "$GITHUB_SHA" \
+              --title "kpatch-build $VERSION" \
+              --notes-file "$RUNNER_TEMP/notes.md" $flag
