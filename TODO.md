@@ -1,7 +1,8 @@
 # Roadmap
 
-Idea and kernel subsystem: Federico Angelilli. Items marked *(kernel)* depend
-on the kernel side and are tracked, not implemented, here.
+Idea and kernel subsystem: Federico Angelilli. Items marked *(upstream)*
+depend on the author's kernel side and are tracked, not implemented,
+here; the work on this repository's own kernel side has a section below.
 
 ## Next
 
@@ -44,6 +45,8 @@ on the kernel side and are tracked, not implemented, here.
       docs/UPSTREAM.md).
 - [ ] Send findings C1–C5 of `docs/ANALYSIS.md` upstream with patches;
       offer A1/B3 (`-fpatchable-function-entry=5`) as a design proposal.
+      *(The owner's to send; nothing has been sent. The one text
+      written so far is `docs/drafts/B10-note.md`.)*
 - [x] Read compile commands from META_MODE `.meta` files when present
       (exact commands, no dependence on file timestamps): `kpb/bmeta.py`,
       `build --commands` (2026-12-06; checked on a kernel built in meta
@@ -81,12 +84,16 @@ on the kernel side and are tracked, not implemented, here.
 - [ ] Module targets, what is left: modules built outside the kernel
       build (ports); modules the kernel loads with `link_elf.c` (shared
       objects: none on amd64).
+- [ ] Module targets, not yet tried in a real kernel: one patch that
+      changes two modules; a module of several source files with
+      statics of one name (both only in the tool's unit tests, the
+      first in pieces; docs/UPSTREAM.md).
 - [x] Cumulative patches that replace a previous set atomically: `build
       --replace`, `LIVEPATCH_SET_REPLACE` in `kernel/` (2026-12-07;
       `tests/realkernel/replace.vm`; docs/DESIGN.md 4.6). *(The upstream
       kernel side has no such flag and treats the module as a plain
       set.)*
-- [ ] arm64 *(kernel)*.
+- [ ] arm64 *(upstream; for `kernel/` see below)*.
 - [ ] Integration with release builds: keep the kernel build directory of
       every published kernel, publish patches as release assets next to it.
 - [ ] FreeBSD port (`sysutils/kpatch-build`).
@@ -107,6 +114,9 @@ on the kernel side and are tracked, not implemented, here.
       test of a replace that fails as busy (needs a patch whose new
       code a thread can be kept in).
 - [x] Module targets (see above).
+- [ ] Hooks for a module that comes and goes: today the hooks belong
+      to the set, and a module that is loaded later is patched without
+      any of them running (docs/DESIGN.md 6).
 - [ ] arm64.
 
 ## Upstream items worth tracking
