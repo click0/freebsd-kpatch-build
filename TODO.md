@@ -100,6 +100,10 @@ here; the work on this repository's own kernel side has a section below.
 
 ## Kernel side (`kernel/`)
 
+`kernel/` is an experimental reference implementation: the items here
+are design changes to try out on a kernel side this project controls,
+not a plan to replace the author's subsystem.
+
 - [ ] `-fpatchable-function-entry` NOPs and the `int3`-first protocol:
       patch without stopping every CPU.
 - [ ] Per-task consistency model with asynchronous transitions, for
