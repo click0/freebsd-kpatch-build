@@ -1,7 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (unreleased)
 
+- Version 0.2.0 (`kpb/__init__.py`, file headers, READMEs); the date
+  goes in when it reaches `main`.
 - An overview in pictures of what the tool and `kernel/` do:
   docs/HOW-IT-WORKS.md (Mermaid diagrams), docs/HOW-IT-WORKS.uk.md
   (Ukrainian) and docs/how-it-works.html (one web page with both
