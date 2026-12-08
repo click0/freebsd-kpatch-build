@@ -259,6 +259,28 @@ class ModuleWriterTest(TmpCase):
         self.assertIn('{ "p", kpb_funcs, 1, 1, 0, 0, 0, 0 },',
                       module.render_meta_c("p", [fake_extraction()],
                                            bytes(20), replace=True))
+        self.assertNotIn(module.REPLACES_SYMBOL, text)
+        # A cumulative patch that names the sets it replaces.
+        named = module.render_meta_c("p", [fake_extraction()], bytes(20),
+                                     replace=True, replaces=["a", "b_2"])
+        self.assertIn('{ "p", kpb_funcs, 1, 1, 0, 0, 0, 0 },', named)
+        self.assertRegex(named, r'struct kpb_replace livepatch_replaces\[\] '
+                                r'.*"\.kpatch\.replaces".* = \{\n'
+                                r'\t\{ "p", "a" \},\n\t\{ "p", "b_2" \},\n'
+                                r'\t\{ 0, 0 \},\n\};\n')
+        for replaces, kw, why in (
+                (["a"], {}, "only a cumulative patch names sets"),
+                (["p"], {"replace": True}, "the set p cannot replace itself"),
+                (["a", "b", "a"], {"replace": True},
+                 "the set a is named twice"),
+                (["a-b"], {"replace": True},
+                 "invalid name of a set to replace: 'a-b'"),
+                (["s%d" % i for i in range(module.MAX_REPLACES + 1)],
+                 {"replace": True}, "replaces 65 sets by name; the kernel "
+                 "side takes 64")):
+            with self.assertRaisesRegex(module.ModuleError, why):
+                module.render_meta_c("p", [fake_extraction()], bytes(20),
+                                     replaces=replaces, **kw)
         self.assertIn("kpb_relocs, 1,", text)
         self.assertIn("0x00, 0x01, 0x02", text)
         self.assertEqual(module.render_relocs_list(
@@ -270,6 +292,11 @@ class ModuleWriterTest(TmpCase):
         self.assertIn("OBJS+=\tkpb_tu0.o\n", mk)
         self.assertIn("SYSDIR=\t/usr/src/sys\n", mk)
         self.assertIn("\t${KPB_FINALIZE} ${KMOD}.ko kpb_relocs.txt\n", mk)
+        self.assertIn("EXPORT_SYMS=\tkpatch_info\n", mk)
+        self.assertIn("EXPORT_SYMS=\tkpatch_info livepatch_replaces\n",
+                      module.render_makefile("p", ["/w/kpb_tu0.o"],
+                                             "/usr/src", "py tool finalize",
+                                             replaces=True))
 
     def ko(self, name, syms, etype=elf.ET_REL):
         return image(self.path(name), syms, etype=etype)
@@ -805,9 +832,70 @@ class BuildTest(BuildCase):
         rc, out, _err = main("inspect", ko)
         self.assertEqual(rc, 0)
         self.assertIn("set all_fixes: replace\n", out)
+        self.assertEqual(pm.replaces, [])
         # Without it the flags stay 0, as the upstream side expects.
         ko, _log = self.build()
         self.assertEqual(module.PatchModule(ko).sets[0]["flags"], 0)
+
+    def test_cumulative_patch_for_chosen_sets(self):
+        # --replace-set makes a cumulative patch too, and asks of the
+        # kernel what --replace does.
+        with self.assertRaisesRegex(build.BuildError,
+                                    "--replace needs a kernel with"):
+            self.build(replace_set=["fix_a"])
+        side = mock.patch.object(KernelImage, "live_patch_side",
+                                 new_callable=mock.PropertyMock)
+        with side as prop:
+            prop.return_value = "livepatch"
+            with self.assertRaisesRegex(build.BuildError,
+                                        "cannot be used with --buildpatch"):
+                self.build(replace_set=["fix_a"], buildpatch="auto")
+            for names, why in ((["all_fixes"], "cannot replace itself"),
+                               (["fix_a", "fix_a"], "named twice"),
+                               (["9lives"], "invalid name of a set")):
+                with self.assertRaisesRegex(module.ModuleError, why):
+                    self.build(replace_set=names, name="all_fixes")
+            ko, _log = self.build(replace_set=["fix_a", "fix_b"],
+                                  name="all_fixes")
+        pm = module.PatchModule(ko)
+        self.assertEqual(pm.sets[0]["flags"], module.SET_REPLACE)
+        self.assertEqual(pm.replaces, [{"set": "all_fixes", "old": "fix_a"},
+                                       {"set": "all_fixes", "old": "fix_b"}])
+        rc, out, _err = main("inspect", ko)
+        self.assertEqual(rc, 0)
+        self.assertIn("set all_fixes: replace=fix_a,fix_b\n", out)
+        rc, out, _err = main("inspect", "--json", ko)
+        self.assertEqual(json.loads(out)["replaces"],
+                         [{"set": "all_fixes", "old": "fix_a"},
+                          {"set": "all_fixes", "old": "fix_b"}])
+        # inspect names what the kernel side would refuse: here the set
+        # is no longer a cumulative one.
+        self.assertEqual(json.loads(out)["problems"], [])
+        _kind, sec, off = [s for s in pm.spans if s[0] == "set"][0]
+        at = sec.offset + off + module.LAYOUT["set"][1]["flags"]
+        pm.elf.close()
+        with open(ko, "r+b") as fh:
+            fh.seek(at)
+            fh.write(struct.pack("<i", 0))
+        rc, out, _err = main("inspect", ko)
+        self.assertEqual(rc, 1)
+        for i in (0, 1):
+            self.assertIn("problem: replace record %d: all_fixes is not a "
+                          "cumulative set of the patch\n" % i, out)
+        # On the command line: repeatable, with or without --replace.
+        w = self.work()
+        with side as prop, \
+                mock.patch.object(tempfile, "tempdir", self.tmp):
+            prop.return_value = "livepatch"
+            rc, _out, err = main("build", "-s", self.srcdir, "-d",
+                                 self.objdir, "-O", w, "--make", FAKEMAKE,
+                                 "--replace-set", "fix_a", "--replace-set",
+                                 "fix_b", self.patch)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(
+            [r["old"] for r in module.PatchModule(
+                os.path.join(w, "fix_demo.ko")).replaces],
+            ["fix_a", "fix_b"])
 
     def test_command_line_build_defaults(self):
         w = self.work()

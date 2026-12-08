@@ -40,7 +40,8 @@ class ModuleMutantTest(unittest.TestCase):
         tp.PipelineTest.setUpClass()
         cls.tmp = tp.PipelineTest.tmp
         helper = tp.PipelineTest("test_native_module")
-        ex, cls.ko = helper.build_native_module("mutants")
+        ex, cls.ko = helper.build_native_module("mutants",
+                                                ["fix_a", "fix_b"])
         module.finalize(cls.ko, [r.local_name
                                  for r in module.reloc_order([ex])])
         cls.out = os.path.join(cls.tmp, "mutants-out")
@@ -142,7 +143,7 @@ class ModuleMutantTest(unittest.TestCase):
                         f["new_sym"]) for f in s["funcs"]])
                      for s in pm.sets],
                     [(r["sym"], r["obj"], r["sympos"]) for r in pm.relocs],
-                    pm.marked, pm.version, pm.build_id)
+                    pm.marked, pm.version, pm.build_id, pm.replaces)
         ref = module.PatchModule(self.ko)
         self.addCleanup(ref.elf.close)
         seed = fuzzmod.Seed(self.ko)
@@ -256,9 +257,14 @@ class FuzzScriptTest(unittest.TestCase):
     def test_fuzz_script(self):
         fuzz = []
         items, mods = vm.parse_script(os.path.join(HERE, "fuzz.vm"), fuzz=fuzz)
-        declared = [m for m, _p in mods]
+        declared = [m[0] for m in mods]
         self.assertEqual(declared, ["hostname_tag", "nanosleep_edom",
                                     "dctcp_shift"])
+        # One of them names the sets it replaces: that list is read by
+        # the kernel side too, and damaged with the rest.
+        self.assertEqual([m[2:] for m in mods if "--replace-set" in m],
+                         [("--replace-set", "hostname_tag", "--replace-set",
+                           "no_such_set")])
         self.assertEqual([f[0] for f in fuzz], declared)
         lines = [line for _label, line in items]
         for name, _count, _seed in fuzz:

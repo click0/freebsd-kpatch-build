@@ -41,7 +41,7 @@ CC = os.environ.get("CC", "clang")
 # Tool name (kpb/module.py) -> kernel struct.
 STRUCTS = {"info": "livepatch_md", "set": "livepatch_md_set",
            "func": "livepatch_md_func", "reloc": "livepatch_md_reloc",
-           "obj": "livepatch_md_obj"}
+           "obj": "livepatch_md_obj", "replace": "livepatch_md_replace"}
 
 
 def read(path):
@@ -67,6 +67,10 @@ class KernelSideTest(unittest.TestCase):
                      'sizeof("%s"), "symbol");' % module.METADATA_SYMBOL)
         lines.append('_Static_assert(sizeof(LIVEPATCH_OBJS_SYMBOL) == '
                      'sizeof("%s"), "objs");' % module.OBJS_SYMBOL)
+        lines.append('_Static_assert(sizeof(LIVEPATCH_REPLACES_SYMBOL) == '
+                     'sizeof("%s"), "replaces");' % module.REPLACES_SYMBOL)
+        lines.append("_Static_assert(LIVEPATCH_SET_REPLACE == %d, \"r\");"
+                     % module.SET_REPLACE)
         lines.append("_Static_assert(LIVEPATCH_MD_VERSION == %d, \"v\");" %
                      module.FORMAT_VERSION)
         lines.append("_Static_assert(LIVEPATCH_BUILD_ID_MAX == %d, \"id\");"
@@ -90,6 +94,9 @@ class KernelSideTest(unittest.TestCase):
         self.assertIn('"%s"' % module.OBJS_SYMBOL, read(HEADER))
         self.assertRegex(read(MI), r"#define\tLIVEPATCH_MAX_OBJS\t+%d\s" %
                          module.MAX_OBJS)
+        self.assertIn('"%s"' % module.REPLACES_SYMBOL, read(HEADER))
+        self.assertRegex(read(MI), r"#define\tLIVEPATCH_MAX_REPLACES\t+%d\s"
+                         % module.MAX_REPLACES)
 
     def test_hooks_declared_and_defined(self):
         diff = read(DIFF)
@@ -136,6 +143,8 @@ class KernelSideTest(unittest.TestCase):
                      os.path.join(rk, "stress.vm"),
                      os.path.join(rk, "shadow.vm"),
                      os.path.join(rk, "replace.vm"),
+                     os.path.join(rk, "replace-set.vm"),
+                     os.path.join(rk, "busy.vm"),
                      os.path.join(rk, "shadow-hooks.c"),
                      os.path.join(rk, "stress-upstream.vm")):
             text = read(path)[:3000]

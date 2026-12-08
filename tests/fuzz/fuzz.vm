@@ -5,7 +5,9 @@
 # kernel (--overlay -k LIVEPATCH-DEBUG, SMP=4).  The @fuzz lines make
 # run-cycle.sh write mutants of the three modules (fuzzmod.py in this
 # directory: what is changed and why) to /mnt/fuzz/NAME on the transfer
-# disk, with fuzz-guest.sh, which loads each of them.  The third is a
+# disk, with fuzz-guest.sh, which loads each of them.  The second is a
+# cumulative patch that names the sets it replaces (one of them a set
+# that does not exist): its mutants also damage that list.  The third is a
 # patch for a kernel module (cc_dctcp.ko): its mutants also damage the
 # list of the modules it changes, and they are loaded twice, with the
 # module there before them and with the module coming after each.  KPB_FUZZ_N and
@@ -19,7 +21,7 @@
 # Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 
 @module hostname_tag ../realkernel/hostname.patch
-@module nanosleep_edom ../realkernel/nanosleep.patch
+@module nanosleep_edom ../realkernel/nanosleep.patch --replace-set hostname_tag --replace-set no_such_set
 @module dctcp_shift ../realkernel/module.patch
 @fuzz hostname_tag 300
 @fuzz nanosleep_edom 300

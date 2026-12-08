@@ -568,7 +568,7 @@ def check_targets(kimg, buildpatch):
 
 def write_module_sources(kmoddir, name, extractions, kimg, hooks, sources,
                          srcdir, objdir, kpath, extra, buildpatch=None,
-                         replace=False):
+                         replace=False, replaces=None):
     """kpb_meta.c and Makefile; the kernel's record format unless
     buildpatch names buildpatch(8) (then buildpatch.h records)."""
     objs = [x.out_path for x in extractions]
@@ -587,12 +587,14 @@ def write_module_sources(kmoddir, name, extractions, kimg, hooks, sources,
         return
     with open(os.path.join(kmoddir, "kpb_meta.c"), "w") as fh:
         fh.write(module.render_meta_c(name, extractions, kimg.build_id,
-                                      hooks, sources, replace))
+                                      hooks, sources, replace,
+                                      replaces or ()))
     with open(os.path.join(kmoddir, module.RELOCS_LIST), "w") as fh:
         fh.write(module.render_relocs_list(extractions))
     with open(os.path.join(kmoddir, "Makefile"), "w") as fh:
         fh.write(module.render_makefile(name, objs, srcdir,
-                                        finalize_command(), extra, targets))
+                                        finalize_command(), extra, targets,
+                                        bool(replaces)))
 
 
 def check_module(ko, name, extractions, kimg):
@@ -755,9 +757,11 @@ def build(args):
             raise BuildError("running kernel build-id %s differs from %s" %
                              (rid, kimg.build_id_hex))
     target = args.make_target or os.path.basename(kpath)
-    replace = bool(getattr(args, "replace", False))
+    replaces = list(getattr(args, "replace_set", None) or ())
+    replace = bool(getattr(args, "replace", False)) or bool(replaces)
     if replace:
         check_replace(kimg, args.buildpatch)
+        module.check_replaces(args.name, replaces)
     only = set(getattr(args, "only", None) or ())
 
     sp = SourcePatch(srcdir, args.patches, args.strip)
@@ -864,7 +868,8 @@ def build(args):
     native = not args.buildpatch
     write_module_sources(kmoddir, args.name, extractions, kimg, hooks,
                          args.patches, srcdir, objdir, kpath, extra,
-                         None if native else args.buildpatch, replace)
+                         None if native else args.buildpatch, replace,
+                         replaces)
     if args.no_module:
         log("module sources left in %s (--no-module)" % kmoddir)
         return kmoddir

@@ -16,6 +16,7 @@
 @include nanosleep.vm
 @include shadow.vm
 @include replace.vm
+@include replace-set.vm
 @include module.vm
 @include twomodules.vm
 @include busy.vm

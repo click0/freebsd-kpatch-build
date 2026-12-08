@@ -505,14 +505,16 @@ class PipelineTest(unittest.TestCase):
 
     # -- module in the kernel's record format (no buildpatch) ---------------
 
-    def build_native_module(self, tag="native"):
+    def build_native_module(self, tag="native", replaces=()):
         ex = self.run_extract()
         d = os.path.join(self.tmp, tag)
         os.makedirs(d, exist_ok=True)
         mc = os.path.join(d, "kpb_meta.c")
         with open(mc, "w") as fh:
             fh.write(module.render_meta_c("kpb_demo", [ex],
-                                          self.kimg.build_id))
+                                          self.kimg.build_id,
+                                          replace=bool(replaces),
+                                          replaces=replaces))
         mo = os.path.join(d, "kpb_meta.o")
         sh([CC, "-c"] + KFLAGS + ["-I", os.path.join(HERE, "stubs"), mc,
                                   "-o", mo])
@@ -535,8 +537,22 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual({f["flags"] for f in pm.sets[0]["funcs"]},
                          {module.PATCH_USING_SYMPOS})
         self.assertEqual(pm.marked, {n: i for i, n in enumerate(names)})
+        self.assertEqual(pm.replaces, [])
         with self.assertRaises(module.ModuleError):
             module.finalize(ko, names + ["no_such_symbol"])
+
+    def test_native_module_names_the_sets_it_replaces(self):
+        _ex, ko = self.build_native_module("native_replaces",
+                                           ["fix_a", "fix_b"])
+        pm = module.PatchModule(ko)
+        self.assertEqual(pm.sets[0]["flags"], module.SET_REPLACE)
+        self.assertEqual(pm.replaces, [{"set": "kpb_demo", "old": "fix_a"},
+                                       {"set": "kpb_demo", "old": "fix_b"}])
+        self.assertEqual([k for k, _s, _o in pm.spans].count("replace"), 2)
+        syms = {s.name: s for s in pm.elf.symbols}
+        self.assertEqual(syms[module.REPLACES_SYMBOL].bind, elf.STB_GLOBAL)
+        self.assertEqual(pm.elf.sec(syms[module.REPLACES_SYMBOL].shndx).name,
+                         ".kpatch.replaces")
 
     def test_finalize_refuses_local_symbols(self):
         ex, ko = self.build_native_module("native_local")

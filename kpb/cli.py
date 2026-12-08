@@ -55,6 +55,10 @@ def add_hook_args(p):
                    help="a cumulative patch: enabling it disables every "
                         "other enabled set in the same transition (kernel "
                         "with 'options LIVEPATCH' of kernel/ only)")
+    p.add_argument("--replace-set", action="append", metavar="SET",
+                   dest="replace_set",
+                   help="a cumulative patch that replaces only the set "
+                        "SET (repeatable); the other enabled sets stay")
 
 
 def add_patch_args(p):
@@ -276,7 +280,8 @@ def cmd_extract(args):
         build.write_module_sources(
             args.out, args.name, exs, kimg, hooks, None, args.srcdir, objdir,
             os.path.abspath(args.kernel), [args.hooks] if args.hooks else [],
-            args.buildpatch, args.replace)
+            args.buildpatch, args.replace or bool(args.replace_set),
+            args.replace_set)
     with open(os.path.join(args.out, "report.json"), "w") as fh:
         json.dump(build.report_json(diffs, exs, kimg), fh, indent=2)
     bad = [e for d in diffs for e in d.errors] + \
@@ -305,12 +310,29 @@ def cmd_inspect(args):
     pm = module.PatchModule(args.module)
     res = {"module": args.module, "version": pm.version,
            "build_id": pm.build_id.hex(), "sets": pm.sets,
-           "relocs": pm.relocs, "marked": pm.marked, "objs": pm.objs}
+           "relocs": pm.relocs, "marked": pm.marked, "objs": pm.objs,
+           "replaces": pm.replaces}
     problems, notes = [], []
     recs = [("func", f["old_sym"], f["sympos"], f["old_obj"])
             for st in pm.sets for f in st["funcs"]] + \
            [("reloc", r["sym"], r["sympos"], r["obj"]) for r in pm.relocs]
     listed = {o["name"]: o for o in pm.objs}
+    # The kernel side refuses a list of replaced sets like these.
+    cumulative = {st["name"] for st in pm.sets
+                  if st["flags"] & module.SET_REPLACE}
+    for i, r in enumerate(pm.replaces):
+        if r["set"] not in cumulative:
+            problems.append("replace record %d: %s is not a cumulative set "
+                            "of the patch" % (i, r["set"]))
+        if not r["old"] or not meta.SET_NAME_RE.match(r["old"]):
+            problems.append("replace record %d: bad name of the set to "
+                            "replace (%r)" % (i, r["old"]))
+        elif r["old"] == r["set"]:
+            problems.append("replace record %d: %s replaces itself" %
+                            (i, r["set"]))
+        elif r in pm.replaces[:i]:
+            problems.append("replace record %d: %s listed twice" %
+                            (i, r["old"]))
     # What stands for each object of the records: the kernel, a module.
     images = {}
     if args.kernel:
@@ -381,9 +403,12 @@ def cmd_inspect(args):
         print("changes:   %s (%d functions, id %08x)" % (
             o["name"], o["funcs"], o["id"]))
     for st in pm.sets:
+        olds = [r["old"] or "?" for r in pm.replaces
+                if r["set"] == st["name"]]
         print("set %s:%s%s" % (
             st["name"],
-            " replace" if st["flags"] & module.SET_REPLACE else "",
+            (" replace" + ("=" + ",".join(olds) if olds else ""))
+            if st["flags"] & module.SET_REPLACE else "",
             "".join(" %s=%s" % kv for kv in sorted(st["hooks"].items()))))
         for f in st["funcs"]:
             print("  func  %s #%d (%s) -> %s" % (f["old_sym"], f["sympos"],

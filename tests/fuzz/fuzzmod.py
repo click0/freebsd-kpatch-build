@@ -17,7 +17,8 @@ One or two changes per mutant, of these kinds:
     count    one of the counters (sets, functions, relocs)
     flags    a flags or padding field (the kernel side ignores all but
              USING_SYMPOS and, in the flags of a set, REPLACE, which
-             changes nothing while no other set is enabled)
+             changes nothing while no other set is enabled; a patch
+             that names the sets it replaces is refused without it)
     buildid  the build-id or its length
     addend, symbol, offset, type
              a relocation of a record section: another addend, another
@@ -61,7 +62,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
 from kpb import elf, module  # noqa: E402
 
 RECORD_SECTIONS = (".kpatch.info", ".kpatch.sets", ".kpatch.funcs",
-                   ".kpatch.relocs", ".kpatch.objs")
+                   ".kpatch.relocs", ".kpatch.objs", ".kpatch.replaces")
 SYM_SIZE = 24                   # Elf64_Sym: name, info, other, shndx, value,
 SYM_INFO, SYM_SHNDX, SYM_VALUE, SYM_SIZE_OFF = 4, 6, 8, 16      # size
 RELA_SIZE = 24                  # Elf64_Rela: offset, info, addend
@@ -177,7 +178,8 @@ class Seed:
         # Strings the records point to: (file offset, length without NUL).
         self.strings = []
         for kind, sec, off in pm.spans:
-            for name in ("name", "old_sym", "old_obj", "sym", "obj"):
+            for name in ("name", "old_sym", "old_obj", "sym", "obj", "set",
+                         "old"):
                 foff = module.LAYOUT[kind][1].get(name)
                 if foff is None or pm._rela(sec, off + foff) is None:
                     continue

@@ -41,7 +41,8 @@ class ElfFuzzTest(fuzzlib.FuzzCase):
         tp.PipelineTest.setUpClass()
         cls.tmp = tp.PipelineTest.tmp
         helper = tp.PipelineTest("test_native_module")
-        ex, ko = helper.build_native_module("fuzz")
+        # A cumulative patch that names two sets: one more list to read.
+        ex, ko = helper.build_native_module("fuzz", ["fix_a", "fix_b"])
         cls.names = [r.local_name for r in module.reloc_order([ex])]
         module.finalize(ko, cls.names)
         cls.kernel = tp.PipelineTest.kernel
@@ -229,7 +230,7 @@ class ElfFuzzTest(fuzzlib.FuzzCase):
         def run(_m):
             pm = module.PatchModule(path)
             repr((pm.version, pm.build_id, pm.sets, pm.relocs, pm.marked,
-                  pm.objs))
+                  pm.objs, pm.replaces))
         self.campaign("patch module", gen, run,
                       (elf.ElfError, module.ModuleError))
 
