@@ -1,0 +1,214 @@
+/*
+ * Copyright (c) 2026 Vladyslav V. Prodan
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+/*
+ * livepatch.h — kernel live patching: module format and kernel interface (kpatch-build)
+ *
+ * Author: Vladyslav V. Prodan
+ * Contact: github.com/click0
+ * Version: 0.2.0
+ * Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+ */
+
+#ifndef _SYS_LIVEPATCH_H_
+#define	_SYS_LIVEPATCH_H_
+
+#include <sys/types.h>
+
+/*
+ * Module format.
+ *
+ * A live patch is an ordinary kernel module that carries the records
+ * below.  The layout is the one of the live-patching branch by Federico
+ * Angelilli (struct kpatch_metadata and friends), so modules built for
+ * either kernel side load on both.  kpatch-build writes these records
+ * itself; buildpatch(8) of that branch writes the same.
+ *
+ * The global symbol LIVEPATCH_MD_SYMBOL points to struct livepatch_md.
+ * A reference from the patch to a symbol of the running kernel that the
+ * module linker cannot resolve by name (a static function or variable) is
+ * an undefined symbol with st_shndx == SHN_FREEBSD_KPATCH and st_value
+ * set to its index in the relocs array.
+ *
+ * Symbol positions (sympos): among all symbols of the target object whose
+ * name matches and whose st_value is not 0, in symbol table order, the
+ * zero-based index of the one meant.
+ *
+ * Targets other than the kernel are an extension of this kernel side.
+ * old_obj and obj then hold the file name of a module ("foo.ko"), and
+ * sympos counts the symbols with that name that the module defines
+ * (st_shndx names a section; in a relocatable object st_value can be 0).
+ * A module has no build-id the kernel could read, so the patch says which
+ * build of it is meant: the global symbol LIVEPATCH_OBJS_SYMBOL points to
+ * an array of struct livepatch_md_obj that ends with an entry without a
+ * name, with one entry for each such object.  The module need not be
+ * loaded when the patch is: the records that name it are resolved, and
+ * the patch's references to it applied, each time it is loaded.
+ */
+#define	LIVEPATCH_MD_SYMBOL	"kpatch_info"
+#define	LIVEPATCH_MD_VERSION	0
+#define	LIVEPATCH_BUILD_ID_MAX	32
+#define	LIVEPATCH_USING_SYMPOS	0x1	/* func/reloc flag; always set */
+/*
+ * Set flag, an extension of this kernel side (the branch has no set flags
+ * and ignores the field): a cumulative patch.  Enabling the set disables
+ * every other enabled set in the same transition.
+ */
+#define	LIVEPATCH_SET_REPLACE	0x1
+#define	LIVEPATCH_OBJS_SYMBOL	"livepatch_objs"
+
+struct livepatch_md_func {
+	void		*new_addr;	/* replacement, inside the module */
+	const char	*old_sym;	/* function to replace */
+	const char	*old_obj;	/* "kernel" (or NULL), or "foo.ko" */
+	int		sympos;
+	int		flags;
+};
+
+struct livepatch_md_set {
+	const char	*name;		/* kern.patch.<name> */
+	struct livepatch_md_func *funcs;
+	size_t		funcs_count;
+	int		flags;		/* LIVEPATCH_SET_* */
+	int		(*pre_patch)(void);
+	void		(*post_patch)(int);
+	int		(*pre_unpatch)(void);
+	void		(*post_unpatch)(int);
+};
+
+struct livepatch_md_reloc {
+	const char	*sym;
+	const char	*obj;		/* "kernel" (or NULL), or "foo.ko" */
+	int		sympos;
+	int		flags;
+};
+
+/*
+ * A module that the patch changes or refers to, as the patch was built
+ * against it: the number of function symbols it defines, and the CRC-32
+ * (as crc32()) of their names, each with its NUL, and sizes (8 bytes,
+ * little endian), in symbol table order.
+ */
+struct livepatch_md_obj {
+	const char	*name;		/* "foo.ko" */
+	uint32_t	funcs;
+	uint32_t	id;
+};
+
+struct livepatch_md {
+	int		version;	/* LIVEPATCH_MD_VERSION */
+	size_t		build_id_len;
+	uint8_t		build_id[LIVEPATCH_BUILD_ID_MAX];
+	struct livepatch_md_set *sets;
+	size_t		sets_count;
+	struct livepatch_md_reloc *relocs;
+	size_t		relocs_count;
+};
+
+#ifdef _KERNEL
+
+#include <sys/linker.h>
+
+/*
+ * Hooks for the module linker (sys/kern/link_elf_obj.c).
+ *
+ * livepatch_link_prepare(): after the module's local relocations (the
+ *	records are readable then) and before its references to the kernel
+ *	are resolved.  Reads and checks the records; 0 for modules without
+ *	them.
+ * livepatch_link_lookup(): resolves a SHN_FREEBSD_KPATCH symbol.
+ * livepatch_link_finish(): every relocation is applied; checks that the
+ *	replacement functions and hooks are functions of the module.  For
+ *	any other module: binds the records of the loaded patches that name
+ *	it, before its code runs; an error keeps the module from loading.
+ * livepatch_link_unload(): the module is going away (or failed to load).
+ *
+ * And one function of the module linker for this code:
+ *
+ * link_elf_obj_livepatch_relocate(): applies once more the relocations of
+ *	a loaded live patch against SHN_FREEBSD_KPATCH symbols, after a
+ *	module they refer to has been loaded.  Those with an addend only:
+ *	one that keeps its addend in place cannot be applied twice.
+ *
+ * The sets become visible under kern.patch once the module is fully
+ * loaded (kld_load event, or at boot for preloaded modules).
+ */
+int	livepatch_link_prepare(linker_file_t lf);
+int	livepatch_link_lookup(linker_file_t lf, Elf_Size index, Elf_Addr *res);
+int	livepatch_link_finish(linker_file_t lf);
+void	livepatch_link_unload(linker_file_t lf);
+int	link_elf_obj_livepatch_relocate(linker_file_t lf);
+
+/*
+ * Shadow variables, for the code of a patch: data that a fix has to add
+ * to an object whose structure it cannot change.  A variable is found by
+ * the address of its object and an id that the patches using it agree on
+ * (a cumulative patch takes the variables of the patches it replaces
+ * over by using their ids).
+ *
+ * livepatch_shadow_get(): the variable's data, or NULL.
+ * livepatch_shadow_alloc(): a new variable of size bytes, zeroed; NULL
+ *	if the object already has one with this id, or without memory.
+ *	mflags is M_WAITOK or M_NOWAIT, as for malloc(9).
+ * livepatch_shadow_get_or_alloc(): the existing variable, else a new one.
+ * livepatch_shadow_free(): forget the variable of one object; dtor, if
+ *	not NULL, sees it first.  Call it where the object dies.
+ * livepatch_shadow_free_all(): the same for every object's variable with
+ *	this id, e.g. in a post_unpatch hook.
+ *
+ * The lookups take a spin mutex for a short time and can be called from
+ * any context but an NMI; the allocating calls follow malloc(9).  The
+ * data stays where it is until it is freed: freeing it while another
+ * thread may still use it is the patch's business to prevent.
+ */
+typedef void livepatch_shadow_dtor_t(void *obj, void *data);
+
+void	*livepatch_shadow_get(const void *obj, uintptr_t id);
+void	*livepatch_shadow_alloc(const void *obj, uintptr_t id, size_t size,
+	    int mflags);
+void	*livepatch_shadow_get_or_alloc(const void *obj, uintptr_t id,
+	    size_t size, int mflags);
+void	livepatch_shadow_free(const void *obj, uintptr_t id,
+	    livepatch_shadow_dtor_t *dtor);
+void	livepatch_shadow_free_all(uintptr_t id, livepatch_shadow_dtor_t *dtor);
+
+/*
+ * Machine-dependent part (e.g. sys/amd64/amd64/livepatch_machdep.c).
+ */
+#define	LIVEPATCH_TEXT_MAX	16
+
+/*
+ * Can the function at addr (size bytes) be redirected?  0, or an errno
+ * and a reason.  Reads the function's first bytes.
+ */
+int	livepatch_md_check(uintptr_t addr, size_t size, const char **why);
+/* Instruction that redirects from to to; returns its length or 0. */
+size_t	livepatch_md_redirect(uint8_t *insn, uintptr_t from, uintptr_t to);
+/* Write text; called with every CPU stopped and interrupts disabled. */
+void	livepatch_md_write(uintptr_t addr, const uint8_t *bytes, size_t len);
+/* Make this CPU see modified text (serializing instruction). */
+void	livepatch_md_sync(void);
+/* Current stack pointer of this CPU. */
+uintptr_t livepatch_md_sp(void);
+/*
+ * Live part of a thread's kernel stack, [*lo, *hi).  running_sp is the
+ * stack pointer recorded for a thread on a CPU, or 0 for one that is
+ * switched out.
+ */
+void	livepatch_md_stack(struct thread *td, uintptr_t running_sp,
+	    uintptr_t *lo, uintptr_t *hi);
+/*
+ * Does a word found on a stack place the thread in code?  v (> lo) is a
+ * return address after a call that lies in [lo, v); the word at w, on a
+ * stack ending at top, is the program counter of an interrupted kernel
+ * context.  Other values (stale data, function pointers) are neither.
+ */
+bool	livepatch_md_retaddr(uintptr_t v, uintptr_t lo);
+bool	livepatch_md_trappc(const uintptr_t *w, uintptr_t top);
+
+#endif /* _KERNEL */
+
+#endif /* !_SYS_LIVEPATCH_H_ */

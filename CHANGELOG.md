@@ -1,7 +1,265 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (2026-12-08)
 
+- Version 0.2.0 (`kpb/__init__.py`, file headers, READMEs).
+- `kernel/` is labelled an experimental reference implementation
+  (README.md, README.uk.md, kernel/README.md, docs/DESIGN.md, CLAUDE.md):
+  for testing the tool and trying out the review's design changes, not a
+  replacement for the author's subsystem, which stays the primary target.
+- An overview in pictures of what the tool and `kernel/` do:
+  docs/HOW-IT-WORKS.md (Mermaid diagrams), docs/HOW-IT-WORKS.uk.md
+  (Ukrainian) and docs/how-it-works.html (one web page with both
+  languages and a step-by-step picture of a switch; it loads nothing
+  from the network). `tests/test_docs.py` keeps the three in step.
+- Patches for kernel modules, on `kernel/`. A patch may change
+  functions of a module (`cc_dctcp.ko`), alone or
+  together with functions of the kernel. The records name the module as
+  their object, `sympos` counts the symbols the module defines, and the
+  patch lists each module it changes with the number of its functions
+  and a checksum of their names and sizes (`livepatch_objs`, section
+  `.kpatch.objs`, `struct livepatch_md_obj`; an extension of the
+  format). docs/DESIGN.md 4.8, `tests/realkernel/module.vm`.
+- The module of such a patch may come and go while the patch is
+  loaded. A patch loads without it ("its functions are patched when it
+  is"; `kern.patch.<set>.pending` counts the functions that wait), and
+  each time the module is loaded `kernel/` binds the records, applies
+  the patch's relocations again and redirects the functions of enabled
+  sets before the module's code runs
+  (`link_elf_obj_livepatch_relocate()`, a function the diff for
+  `link_elf_obj.c` adds next to the four hooks; `kernel/apply.sh` asks
+  for a restored file when it finds the hooks of an older version).
+  Unloading the module unbinds them. Of a module and a patch of
+  different builds the one loaded second is refused. The boot loader
+  may load the patch, alone or with its module
+  (`tests/realkernel/preload.vm`). `build` says so at the end ("is
+  patched while it is loaded, and each time it is loaded").
+- `build` finds the objects of the modules built with the kernel
+  (from the meta files of their build directories when the kernel was
+  built in meta mode, else `make -n modules-all` in the kernel build
+  directory) and reads the
+  module itself (`kernel.ModuleImage`: `foo.ko`, `foo.ko.full` and the
+  objects next to it, which tell the symbols the module's build made
+  local from the statics). Everything of the module a patched function
+  uses is reached by position. `build --only OBJECT` (`kernel`,
+  `foo.ko`) keeps the patch to the named objects; such a patch is
+  refused with `--buildpatch` and for a kernel without `kernel/`.
+  `extract --target FILE.ko`; `inspect` resolves the records of a
+  module against `--target FILE.ko` or the module under `modules/`
+  next to `--kernel`.
+- Test rig: the `LIVEPATCH-*` configs build `cc_dctcp.ko` and
+  `cc_htcp.ko` (which stands in for another build of the former) with
+  the kernel (`MODULES_OVERRIDE`), `run-cycle.sh` puts the modules on the
+  transfer disk and `boot.vm` installs them. `tools/vmtest/relaxko.py`
+  rewrites the GOT references the host's clang 18 leaves in a module
+  (`__stack_chk_guard`), which the kernel's module loader refuses.
+  `fuzz.vm` damages a third module, a patch for `cc_dctcp.ko` (900
+  mutants), and tries its copies twice: with the module loaded before
+  them and after each of them (`fuzz-guest.sh DIR SET CHECK MODULE`).
+- Cumulative patches. `build --replace` (and `extract --replace`) marks
+  the set (`LIVEPATCH_SET_REPLACE`, bit 0 of the set flags, an extension
+  of the format; refused with `--buildpatch` and for a kernel without
+  `kernel/`). In `kernel/`, enabling such a set disables every other
+  enabled set in the same stop of the CPUs: functions both patch are
+  redirected anew, functions only the old sets patched get their code
+  back, the code of the old modules is checked as for a disable, their
+  hooks do not run. `kern.patch.<set>.replace`; `inspect` shows the
+  flag. `tests/realkernel/replace.vm`.
+- Shadow variables in `kernel/`: `livepatch_shadow_get()`, `_alloc()`,
+  `_get_or_alloc()`, `_free()`, `_free_all()` in `<sys/livepatch.h>`
+  give a patch data of its own for an existing object, found by the
+  object's address and an id; `kern.patch.shadow_count`, malloc type
+  `livepatch_shadow`. `tests/realkernel/shadow.vm`.
+- `kpatch-build hooks-template [-n NAME] [-o FILE.c] [--shadow]` writes
+  a C file with the four callbacks of a patch to start from, with
+  `--shadow` also a shadow variable and the callback that frees it
+  (`kpb/hooks.py`).
+- `kernel/`: the frames of the transition itself are skipped only for
+  the code of a module that is left (a disable, a replace), not as a
+  whole: a replace still checks them against the old functions.
+- `vm.py`: `@module NAME PATCH [ARG...]` passes arguments on to
+  `kpatch-build build` (hooks, `--replace`); `run-cycle.sh` follows.
+
+- `build` reads the compile commands from the `.meta` files of a kernel
+  built in meta mode (`WITH_META_MODE`), when the build directory has
+  them: the commands as bmake ran them, the objects chosen by what they
+  read (filemon data, or the compiler's `.depend.*` files without
+  filemon), no dependence on the timestamps of a patched tree, and
+  before the tree is touched. New `kpb/bmeta.py`; `--commands
+  auto|meta|make`. A patch to an input of a generated file (an
+  interface `.m` file, the linker script) is refused with a message.
+  When the meta files cannot tell, `make -n` is asked as before.
+- `build` puts back the timestamp of a file that a patch deletes.
+- A compile command after a `cd` (`cd DIR && cc -c file.c`, also in a
+  subshell, also with `;` right after a word) is read with the right
+  source and runs in that directory; it was taken as run in the build
+  directory.
+- `tests/fixtures/filemon`: meta files written by bmake with filemon(4)
+  on FreeBSD 15.2 for the test trees, and tests on them (the records
+  `R`, `E`, `C`, `F`; the same module as with `make -n`); `regen.sh`
+  writes them again in the VM. As fuzz seeds they found a `TypeError` in
+  the reader (a `C` record in a file without `CWD`).
+- The fuzz tests have a directory of their own, `tests/fuzz/` (with a
+  README): one file per target instead of `tests/test_fuzz.py`, a new
+  target for meta files, and the VM run of the kernel side (`fuzz.vm`,
+  `fuzzmod.py`, `fuzz-guest.sh`, before in `tests/realkernel/` and
+  `tools/vmtest/`). Run alone with
+  `python3 -m unittest discover -s tests/fuzz`.
+- `run-cycle.sh`: `KERNEL_MAKE_ARGS` and `KPB_BUILD_ARGS` in the
+  environment (e.g. a kernel in meta mode, `--commands make`).
+- `kernel/`: a replacement function or a hook must be the start of a
+  function of the module (a function symbol with that address); before,
+  any address inside the module passed, so a damaged record could send
+  a patched function into the middle of code or into data. Names in the
+  records must be printable ASCII without spaces; before, a damaged one
+  was printed to the console as it was. Both found by `fuzz.vm`.
+- `tests/fuzz/fuzz.vm`: damaged modules against `kernel/` in the
+  VM. `tests/fuzz/fuzzmod.py` writes seeded mutants of a patch module
+  that stay well-formed objects (record fields, counters, build-id,
+  relocations and symbols of the records, strings) and sorts them: to
+  enable (only ignored fields differ), to be refused (a replacement or
+  hook not at a function), to load and unload;
+  `tests/fuzz/fuzz-guest.sh` runs them in the guest. `vm.py` scripts
+  get `@fuzz NAME COUNT [SEED]` and `@timeout SECONDS`. 600 mutants on
+  `LIVEPATCH-DEBUG`: no panic, nothing left behind (docs/UPSTREAM.md).
+- `tests/fuzz/`: damaged objects, kernel images, modules, diffs
+  and scripts for every reader and the command line (`KPB_FUZZ_SEED`,
+  `KPB_FUZZ_N`). What it found is fixed: the ELF reader validates
+  offsets, sizes and indexes and raises `ElfError` (before:
+  `struct.error`, `IndexError`, `OverflowError`); the command line
+  prints `ElfError` as one line; `ExtractError` is one of the errors of
+  the report of `build`, `diff` and `extract` instead of a traceback.
+- `kpb/x86.py`: a REX byte counts only right before the opcode (found by
+  comparing with llvm-objdump on random encodings; compilers do not
+  emit the other order).
+- `tools/b10-workaround.sh apply` refuses a `kpatch_init()` whose body
+  is not closed, and checks its result before replacing the file.
+- `tests/test_units.py` and `tests/test_line_only.py`: the error paths
+  one by one, with `tests/stubs/fakemake.py` standing in for
+  `bsd.kmod.mk`, so the whole `build` command runs in the suite; 99% of
+  the lines of `kpb/` are run (before 87%). Fixed on the way: `build`
+  restores the timestamps of the sources also when it stops between
+  applying the patch and compiling; `make -n` output ending in `-o` no
+  longer raises `IndexError`; global symbols are no longer shown with
+  the name of the last source file.
+- `tests/realkernel/KPATCH-DEBUG` (`WITNESS`, `INVARIANTS`) for the two
+  upstream trees. Both pass the suite on it with 4 CPUs; no report of
+  the debug kernel names the live-patching code (finding A4,
+  docs/UPSTREAM.md).
+- `kernel-info --functions [--side SIDE]`: how many of a kernel's
+  functions each kernel side accepts as targets, why the others are
+  refused, and which first bytes stand where the `gsoc-livepatch` branch
+  wants `push %rbp`.
+- Target rules for the code of D59491 (branch `kpatch-backup`, side
+  `kpatch-jmp`): functions larger than 5 bytes, without the `push %rbp`
+  rule of `gsoc-livepatch`. The side is told by the missing
+  `kpatch_trap_handler`; before, such a kernel got the stricter rule.
+- `tests/realkernel/LIVEPATCH-GENERIC`: `GENERIC` (every driver,
+  `WITNESS`, `INVARIANTS`, DTrace hooks) with `options LIVEPATCH`. The
+  whole suite passes on it with 4 CPUs.
+- VM scripts share one boot: `@include` (each file once per run) and
+  `@module NAME PATCH` in `tools/vmtest/vm.py`, `tests/realkernel/boot.vm`,
+  and `suite.vm` / `suite-upstream.vm`. `run-cycle.sh` builds every module
+  the script declares, and `--suite` runs all scripts that apply to the
+  tree.
+- Functions whose code differs only in `__LINE__` values (lock and
+  assertion macros of `WITNESS`/`INVARIANTS` kernels, when a patch moves
+  lines) are reported as `line` and left out of the patch, as Linux
+  kpatch-build does; `--keep-line-only` keeps them. New `kpb/patchmap.py`
+  maps old to new lines and finds function extents in the original source;
+  the patch must touch none of the function's lines, and every differing
+  value must go to a call and match the map. `diff` and `extract` take
+  `--patch` (and `diff` `--srcdir`). On `LIVEPATCH-DEBUG`,
+  `hostname.patch` now changes 1 function instead of 5, `nanosleep.patch`
+  1 instead of 16.
+- `tests/realkernel/stress-upstream.vm`: switching under load on the
+  upstream branch. It confirms finding B5 on a real kernel (the 65th
+  enable fails with `EBUSY` until reboot); B2 was not hit in 64 switches.
+- `tools/b10-workaround.sh`: the local fix for the boot panic B10 of the
+  upstream branch, kept as a script instead of a manual step. `check` tells
+  whether a `kern_kpatch.c` has the problem, `apply` moves the call to
+  `kthread_add()` in a local checkout (no upstream code in this
+  repository). `run-cycle.sh` applies it to an upstream checkout, and
+  `check-upstream.sh` reports when the branch tip no longer has B10
+  (`finding:B10` in `docs/upstream.lock`).
+- `docs/drafts/`: texts for the owner to send upstream, each with a status
+  line; `B10-note.md` (not sent).
+- `kernel/`: the stack scan of a transition counts a word only if it is a
+  return address (a call in the same code precedes it) or the program
+  counter of an interrupted kernel context (a trap frame follows it), and
+  disabling checks the module's functions instead of the whole module.
+  Before, a stale pointer into the module's data on the stack of an idle
+  kernel thread blocked every disable for good (found by the stress run).
+- `tests/realkernel/LIVEPATCH-DEBUG` (`WITNESS`, `INVARIANTS`) and
+  `stress.vm`: 200 switches while two processes read the patched sysctl,
+  then 30 load-to-unload cycles; passes on the debug kernel with 4 CPUs.
+  `run-cycle.sh` takes the VM's CPU count from `SMP`.
+- `kernel/` is now BSD 2-Clause (`kernel/LICENSE`), the license the
+  FreeBSD license guide asks for in new contributions; the files use its
+  template (copyright line, `SPDX-License-Identifier: BSD-2-Clause`, no
+  "All rights reserved"). The rest of the repository stays BSD 3-Clause.
+- `kernel/`: an independent kernel side for the same module format, as an
+  overlay for a stock source tree (`kernel/apply.sh`, `options LIVEPATCH`).
+  Four hooks in the module linker check every record before any module code
+  runs; sets appear as `kern.patch.<set>.{enable,syms,file}`. Enabling
+  writes `jmp rel32` at the entry of each old function (any function of 5+
+  bytes, no compiler options) after a rendezvous in which every kernel
+  stack is scanned for addresses in the affected code: the old functions
+  on enable, the whole module on disable, so a module is never unloaded
+  under a thread (findings A1, A2, A4, A5, B3, B9, B10, D2). Busy
+  transitions are retried (`kern.patch.transition_tries`) and fail with
+  `EBUSY`, naming the thread. Design and limits: `docs/DESIGN.md`.
+- `tests/realkernel/LIVEPATCH-MINI` and `nanosleep.patch` / `nanosleep.vm`:
+  VM test of the consistency check (enable refused while a thread sleeps in
+  the old function) and of a write to a kernel static through a patch
+  relocation. `run-cycle.sh --overlay` applies `kernel/` first and picks
+  the config from the tree.
+- `kpb/kernel.py` applies the target rules of the kernel side found in
+  `kernel.full` (`kernel/`: at least 5 bytes; upstream branch: larger than
+  5 bytes and `push %rbp`).
+- Patch modules are now written in the kernel's record format by
+  kpatch-build itself (`kpb/module.py`): the C compiler lays out
+  `kpatch_info` and the `.kpatch.*` arrays (layout pinned with
+  `_Static_assert`), `bsd.kmod.mk` links the module, and the new
+  `kpatch-build finalize` step marks static references with
+  `SHN_FREEBSD_KPATCH`. buildpatch(8) and buildpatch.mk are no longer
+  needed; `--buildpatch PATH|auto` keeps the old path. Every built module
+  is read back and checked. The records match those of buildpatch(8)
+  (test), and a module built this way passed the VM cycle on the
+  upstream kernel.
+- `kpatch-build inspect MODULE.ko [--kernel kernel.full]`: show a patch
+  module's records and resolve them like the kernel does.
+- Fix: references to static data from instructions with an immediate
+  operand (`movb $1, flag(%rip)`: `section + off - 5`) were mapped with a
+  fixed 4-byte bias and could resolve to the neighbouring variable when
+  several statics share a section (`__read_mostly` and similar), so the
+  patch would write the wrong variable. The tool now decodes instruction
+  boundaries (`kpb/x86.py`, checked against llvm-objdump on a whole amd64
+  kernel) and uses the real end of each instruction; if a function cannot
+  be decoded, an ambiguous reference stops the build.
+- First real-kernel run (2026-12-05): build, load, enable, disable and
+  unload of `tests/realkernel/hostname.patch` on a `gsoc-livepatch` kernel
+  in QEMU. It also found that the branch tip panics at boot (B10 in
+  `docs/ANALYSIS.md`).
+- `tools/vmtest/run-cycle.sh`: one command for the edit-build-test loop
+  (incremental kernel build, live patch in `make buildenv`, transfer disk,
+  VM run with `tests/realkernel/hostname.vm`).
+- GOT-relative references (`R_X86_64_GOTPCRELX`, `R_X86_64_REX_GOTPCRELX`)
+  in patched code are rewritten as direct ones, as a static linker does
+  (`mov` → `lea`, `call`/`jmp` through the GOT → direct). clang up to 18
+  loads `__stack_chk_guard` through the GOT on FreeBSD targets, and the
+  kernel's module linker has no GOT: without this, any patched function
+  with a stack protector failed to build. Found on the first real-kernel
+  build.
+- `tests/realkernel/KPATCH-MINI`: small kernel config (MINIMAL-NODEBUG
+  without modules) for fast build and boot cycles under QEMU without KVM.
+- `tools/vmtest/vm.py`: drives a FreeBSD BASIC-CI VM over the serial
+  console (login, command scripts with `@expect`/`@expect-rc`/`@reboot`,
+  ddb backtrace on panic).
+- `tools/cloud-setup.sh`: install `time` and `flex`, which the FreeBSD
+  cross-build on Ubuntu needs.
+- `docs/CLOUD-TEST.md`: 15.2-STABLE CI image (no 16.0-CURRENT images on
+  the mirror), `KPATCH-MINI`, `vm.py`, measured boot time.
 - `docs/CLOUD-TEST.md`: step-by-step real-kernel test for a cloud session
   (cross-build with `make.py`, QEMU, BASIC-CI image); `tools/cloud-setup.sh`;
   `tests/realkernel/` with the `KPATCH` kernel config and a smoke-test patch.

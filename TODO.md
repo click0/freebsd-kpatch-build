@@ -1,36 +1,129 @@
 # Roadmap
 
-Idea and kernel subsystem: Federico Angelilli. Items marked *(kernel)* depend
-on the kernel side and are tracked, not implemented, here.
+Idea and kernel subsystem: Federico Angelilli. Items marked *(upstream)*
+depend on the author's kernel side and are tracked, not implemented,
+here; the work on this repository's own kernel side has a section below.
 
 ## Next
 
-- [ ] Run on a real FreeBSD amd64 kernel (bhyve VM) built from the
-      `gsoc-livepatch` branch: build, load, enable, disable, unload; record
-      the result in this file.
-- [ ] Measure how many kernel functions fail the `push %rbp` rule with and
-      without `-enable-shrink-wrap=false` (`kpatch-build kernel-info` over
-      all `STT_FUNC` symbols).
+- [x] Run on a real FreeBSD amd64 kernel built from the `gsoc-livepatch`
+      branch: build, load, enable, disable, unload (2026-12-05, QEMU,
+      `KPATCH-MINI`; needed a local fix for the boot panic B10; see
+      docs/UPSTREAM.md). `tools/vmtest/run-cycle.sh` repeats it.
+- [x] Same cycle with the `KPATCH` (GENERIC-NODEBUG) config and with
+      `kpatch-backup` (the code of D59491, `jmp` instead of `int3`)
+      (2026-12-06, `--suite`, 4 CPUs; docs/UPSTREAM.md).
+- [x] D59491 on a debug kernel (`WITNESS`, `INVARIANTS`): its stack walk
+      sets `scheduler_stopped` (A4) (`tests/realkernel/KPATCH-DEBUG`,
+      2026-12-06, also the branch: no report names the code;
+      docs/UPSTREAM.md).
+- [x] Fuzz tests: damaged input for every reader of the tool
+      and damaged modules against `kernel/` in the VM (`tests/fuzz/`),
+      unit tests for the error paths
+      (`tests/test_units.py`) (2026-12-06; docs/UPSTREAM.md).
+- [x] Upstream branch: stress run, `kern.hostname` read in a loop while
+      enabling and disabling (B2, B5), and 64+ enable/disable cycles (B5)
+      (`tests/realkernel/stress-upstream.vm` with `KPATCH-MINI`,
+      2026-12-06: B5 confirmed, B2 not hit; docs/UPSTREAM.md).
+- [x] Relocations into static data from instructions with an immediate
+      operand (`movb $1, flag(%rip)`: addend -5, not -4): the tool decodes
+      instruction ends (`kpb/x86.py`).
+- [x] Write modules without buildpatch(8) (`kpb/module.py`).
+- [x] Independent kernel side `kernel/` (`options LIVEPATCH`,
+      docs/DESIGN.md).
+- [x] `kernel/` under load on a debug kernel: `stress.vm` on
+      `LIVEPATCH-DEBUG` (`WITNESS`, `INVARIANTS`), 4 CPUs (2026-12-06;
+      found and fixed a disable blocked for good by a stale word on an
+      idle thread's stack; docs/UPSTREAM.md).
+- [x] VM: `nanosleep.vm` and `stress.vm` in every cycle
+      (`run-cycle.sh --suite`, one boot).
+- [x] VM: `GENERIC` + `LIVEPATCH` (`tests/realkernel/LIVEPATCH-GENERIC`,
+      `--suite`, 4 CPUs, 2026-12-06; docs/UPSTREAM.md).
+- [x] Measure how many kernel functions fail the `push %rbp` rule with and
+      without `-enable-shrink-wrap=false` (`kernel-info --functions`;
+      `GENERIC-NODEBUG`: 2952 of 39345 without the flag, 220 with it;
+      docs/UPSTREAM.md).
 - [ ] Send findings C1–C5 of `docs/ANALYSIS.md` upstream with patches;
       offer A1/B3 (`-fpatchable-function-entry=5`) as a design proposal.
-- [ ] Read compile commands from META_MODE `.meta` files when present
-      (exact commands, no dependence on file timestamps).
-- [ ] Detect `__LINE__`-only differences (kernels with `WITNESS` or
-      `INVARIANTS`) and report them separately.
+      *(The owner's to send; nothing has been sent. The one text
+      written so far is `docs/drafts/B10-note.md`.)*
+- [x] Read compile commands from META_MODE `.meta` files when present
+      (exact commands, no dependence on file timestamps): `kpb/bmeta.py`,
+      `build --commands` (2026-12-06; checked on a kernel built in meta
+      mode without filemon, and on the meta files a bmake with
+      filemon(4) wrote for the test trees on FreeBSD 15.2:
+      `tests/fixtures/filemon`).
+- [ ] Run `build` on a FreeBSD host with a whole kernel built in meta
+      mode with filemon(4): the cross-build on Linux has no filemon, and
+      a kernel build in the VM (QEMU without KVM) takes hours.
+- [x] Detect `__LINE__`-only differences (kernels with `WITNESS` or
+      `INVARIANTS`) and report them separately (`kpb/patchmap.py`; left
+      out of the patch unless `--keep-line-only`).
 
 ## Later
 
-- [ ] Callback templates and shadow-variable helpers (state that a fix needs
-      to add without touching existing structures).
-- [ ] Patches for kernel modules (`.ko`) *(kernel: only the `kernel`
-      object is a supported target today)*.
-- [ ] Cumulative patches that replace a previous set atomically *(kernel)*.
-- [ ] arm64 *(kernel)*.
+- [x] Callback templates and shadow-variable helpers (state that a fix needs
+      to add without touching existing structures): `kpatch-build
+      hooks-template [--shadow]`, `livepatch_shadow_*()` in `kernel/`
+      (2026-12-07; `tests/realkernel/shadow.vm`; docs/DESIGN.md 4.7).
+- [x] Patches for kernel modules (`.ko`): on `kernel/` a patch can
+      change functions of a module (2026-12-07;
+      `tests/realkernel/module.vm`; docs/DESIGN.md 4.8). *(The upstream
+      kernel side takes only the `kernel` object; the tool refuses such
+      a patch for it.)*
+- [x] A patch for a module that is loaded later, or unloaded and loaded
+      again while the patch stays: the functions are redirected each
+      time the module is loaded, before its code runs
+      (`kern.patch.<set>.pending` counts those that wait). A patch the
+      boot loader loads, alone or with its target (2026-12-07;
+      `tests/realkernel/module.vm`, `preload.vm`; docs/DESIGN.md 4.8).
+- [x] The compile commands of a module's objects from the meta files
+      of its build directory, when the kernel was built in meta mode
+      (2026-12-08; `build.discover_meta()`; checked on `LIVEPATCH-META`
+      with its two modules; docs/UPSTREAM.md).
+- [ ] Module targets, what is left: modules built outside the kernel
+      build (ports); modules the kernel loads with `link_elf.c` (shared
+      objects: none on amd64).
+- [ ] Module targets, not yet tried in a real kernel: one patch that
+      changes two modules; a module of several source files with
+      statics of one name (both only in the tool's unit tests, the
+      first in pieces; docs/UPSTREAM.md).
+- [x] Cumulative patches that replace a previous set atomically: `build
+      --replace`, `LIVEPATCH_SET_REPLACE` in `kernel/` (2026-12-07;
+      `tests/realkernel/replace.vm`; docs/DESIGN.md 4.6). *(The upstream
+      kernel side has no such flag and treats the module as a plain
+      set.)*
+- [ ] arm64 *(upstream; for `kernel/` see below)*.
 - [ ] Integration with release builds: keep the kernel build directory of
       every published kernel, publish patches as release assets next to it.
 - [ ] FreeBSD port (`sysutils/kpatch-build`).
 
-## Kernel-side items worth tracking
+## Kernel side (`kernel/`)
+
+`kernel/` is an experimental reference implementation: the items here
+are design changes to try out on a kernel side this project controls,
+not a plan to replace the author's subsystem.
+
+- [ ] `-fpatchable-function-entry` NOPs and the `int3`-first protocol:
+      patch without stopping every CPU.
+- [ ] Per-task consistency model with asynchronous transitions, for
+      functions that are always on some stack.
+- [ ] Text ownership shared with DTrace FBT and kinst (A3).
+- [ ] Scan NMI/IST stacks, or refuse functions reachable from them.
+- [ ] Unwind frame pointers where the chain is intact, so that a stale
+      return address left in an unused slot does not block a switch.
+- [x] Atomic replace, shadow variables (see above).
+- [ ] Replace a chosen set instead of every enabled one; free shadow
+      variables with their object without a patched destructor; a VM
+      test of a replace that fails as busy (needs a patch whose new
+      code a thread can be kept in).
+- [x] Module targets (see above).
+- [ ] Hooks for a module that comes and goes: today the hooks belong
+      to the set, and a module that is loaded later is patched without
+      any of them running (docs/DESIGN.md 6).
+- [ ] arm64.
+
+## Upstream items worth tracking
 
 From `docs/ANALYSIS.md`, in priority order: single-instruction patch site
 (A1, B3), FRED entry and lock-free lookup (B1, B2), unload safety (A2, B7),

@@ -1,0 +1,21 @@
+# suite.vm — every VM test of kernel/ in one boot (kpatch-build)
+#
+# Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh --suite on
+# a tree with kernel/.  The kernel boots once (boot.vm); the scripts run one
+# after the other and each leaves the system as it found it (preload.vm,
+# the last, boots twice more: it has the loader load a patch).  run-cycle.sh
+# builds every module the scripts declare (@module).  Best on
+# LIVEPATCH-DEBUG with SMP=4.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.2.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+
+@include hostname.vm
+@include nanosleep.vm
+@include shadow.vm
+@include replace.vm
+@include module.vm
+@include stress.vm
+@include preload.vm

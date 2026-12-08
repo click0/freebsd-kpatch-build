@@ -1,0 +1,15 @@
+# suite-upstream.vm — the VM tests that apply to the upstream branch, in one boot (kpatch-build)
+#
+# Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh --suite on
+# a checkout of the upstream branch.  nanosleep.vm and stress.vm need
+# kernel/ (the consistency check, more than 64 enables).  hostname.vm uses
+# one of the 64 set ids that branch has per boot (B5), so stress-upstream.vm
+# sees its first failure one enable earlier.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.2.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+
+@include hostname.vm
+@include stress-upstream.vm

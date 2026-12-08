@@ -1,0 +1,589 @@
+# Design: live patching for FreeBSD with kpatch-build
+
+This document describes how the pieces of this repository fit together:
+the build tool, the module format and the kernel side in `kernel/`. It
+also records why things are done this way and what is still missing.
+
+The idea and the module format come from Federico Angelilli's FreeBSD
+GSoC 2026 work (https://reviews.freebsd.org/D59491, branch
+`gsoc-livepatch` of https://github.com/fedang/freebsd-src). The kernel
+side here is an independent implementation of the same interface, written
+from the interface and from the findings in `ANALYSIS.md`; no code of that
+branch is used (its files carry no license, finding C6).
+
+`kernel/` is an experimental reference implementation: a kernel side
+this project controls, for testing the tool and for trying out the design
+changes the review proposes. It is not meant to replace or compete with
+the author's subsystem, which stays the primary target of `kpatch-build`.
+
+## 1. Goal
+
+Fix a running FreeBSD kernel without a reboot, for the kind of change a
+security advisory or an errata notice makes: a few functions with a bug.
+The workflow is the one of Linux `kpatch`:
+
+1. `kpatch-build build fix.patch` compiles the kernel sources twice
+   (before and after the patch), finds the functions whose code changed,
+   and writes a kernel module that holds the new versions and a
+   description of what they replace.
+2. `kldload fix.ko` loads it; nothing changes yet.
+3. `sysctl kern.patch.<set>.enable=1` redirects the old functions to the
+   new ones; `=0` puts them back; `kldunload` removes the module.
+
+Scope: amd64, functions of the kernel itself (not of modules), a
+"consistency model" that never mixes old and new code inside one thread's
+call chain.
+
+## 2. Pieces
+
+```
+fix.patch --kpatch-build--> fix.ko --kldload--> link_elf_obj.c hooks
+                                                       |
+                                          sys/kern/kern_livepatch.c
+                                          (records, sysctls, transition)
+                                                       |
+                                     sys/amd64/amd64/livepatch_machdep.c
+                                          (jmp, text write, stacks)
+```
+
+| Piece | Where | What it does |
+|---|---|---|
+| build tool | `kpatch-build`, `kpb/` | diff, extraction, module writing (`kpb/module.py`), checks against `kernel.full` |
+| module format | `kernel/sys/sys/livepatch.h`, `kpb/module.py` | records the kernel reads; same layout as the upstream branch |
+| kernel side | `kernel/` | overlay for a stock source tree, `options LIVEPATCH` |
+
+Functions whose code differs only because the patch moved lines
+(`__LINE__` in lock and assertion macros of `WITNESS`/`INVARIANTS`
+kernels) are left out, as Linux kpatch-build does for its line macros
+(`kpb/patchmap.py`, `diff.line_only_change()`): the patch touches no
+line of the function (extents from the original source), every differing
+instruction loads an imm32 that goes to a call (directly, or through a
+callee-saved register the compiler hoisted it into), and each old value
+is a line of an untouched function that the patch maps to the new value.
+Anything else counts as a change.
+
+Which objects a patch goes into, and how each is compiled, comes from
+the build itself. A kernel built in meta mode (`WITH_META_MODE`) keeps
+for every target a `.meta` file with the commands bmake ran and, with
+filemon(4), the files they read; without filemon the compiler's
+`.depend.*` files name the headers. `kpb/bmeta.py` reads them and
+`build` picks the objects that read a file of the patch, before the
+tree is touched: the exact commands, no dependence on timestamps. A
+target that is not compiled but reads a patched file (a header
+generated from an interface file, the linked kernel and its linker
+script) makes the patch one the tool cannot build, and it says so.
+When the meta files cannot tell (none, written elsewhere, an object
+newer than its meta file, no dependency data for a header), `make -n`
+on the patched tree is asked, as for a kernel built without meta mode
+(`--commands auto|meta|make`).
+
+The modules built with the kernel have build directories of their own
+(`modules/` in the kernel's), each with the meta files of its targets
+when the kernel was built in meta mode; they are read in the same way,
+and all of them or none: a module directory without meta files sends
+the whole question to make. Make is asked about the modules like this:
+`make -n modules-all` in the kernel build directory prints the
+make it would run in `sys/modules`; that one is run with `-n` and names
+each directory (`===> cc/cc_dctcp (all)`) before the commands it would
+run there. An object found either way belongs to the one `.ko` of its
+directory and is patched there (4.8); `--only kernel` leaves the
+modules out, `--only foo.ko` everything else.
+
+`kpatch-build` writes modules for either kernel side: the upstream
+branch or `kernel/`. With `--buildpatch` it can still hand the last step
+to the branch's `buildpatch(8)`; both produce the same records (checked
+by the test suite).
+
+## 3. Module format
+
+A live patch is an ordinary `.ko` with a global symbol `kpatch_info` and
+four sections (a fifth for a patch that changes a module):
+
+| Record | Section | Contents |
+|---|---|---|
+| `struct livepatch_md` (80 bytes) | `.kpatch.info` | version 0, kernel build-id (up to 32 bytes), sets, relocs |
+| `struct livepatch_md_set` (64) | `.kpatch.sets` | name (`kern.patch.<name>`), functions, four optional hooks |
+| `struct livepatch_md_func` (32) | `.kpatch.funcs` | new function, old symbol name, object (`kernel`, or the file name of a module), sympos, flags |
+| `struct livepatch_md_reloc` (24) | `.kpatch.relocs` | symbol the patch uses by position: name, object, sympos, flags |
+| `struct livepatch_md_obj` (16) | `.kpatch.objs` | `kernel/` only, behind the global symbol `livepatch_objs`: a module the patch changes and what identifies its build (4.8) |
+
+A new function usually refers to static functions and variables of the
+running kernel, which the module linker cannot find by name (they are
+local, and names repeat). Such a reference is an undefined symbol with
+`st_shndx == SHN_FREEBSD_KPATCH` (`SHN_LOOS + 1`), `st_value` = index into
+the relocs, binding `GLOBAL` (local relocations are applied before the
+records can be read). `kpatch-build finalize` marks these symbols after
+the module is linked; `kpatch-build inspect` prints and checks the result.
+
+Symbol positions (`sympos`): among the kernel's symbols with that name
+and a non-zero value, in symbol table order, the zero-based index. The
+tool computes it from `kernel.full`; the kernel counts the same way
+(finding C1 is about the upstream tool counting differently). In a
+module the symbols with that name that the module defines are counted
+(4.8).
+
+## 4. Kernel side
+
+### 4.1 Linker hooks
+
+`kernel/patches/link_elf_obj.c.diff` adds four calls to the module
+linker, and one function that the live-patching code calls, all under
+`#ifdef LIVEPATCH`:
+
+| Hook | When | Does |
+|---|---|---|
+| `livepatch_link_prepare()` | after the module's local relocations, before its dependencies and external relocations (load and preload paths) | finds `kpatch_info`; checks version, build-id, every pointer and string (must lie in the module; names are printable ASCII without spaces), set names (unique, `[A-Za-z0-9_]`), limits; finds the modules the patch names and checks that those that are loaded are the builds it was made for (4.8); resolves every reloc and old function; checks the old functions |
+| `livepatch_link_lookup()` | from `elf_obj_lookup()` for `SHN_FREEBSD_KPATCH` symbols | returns the address resolved in prepare |
+| `livepatch_link_finish()` | after all relocations, before constructors and SYSINITs | checks that every new function and hook is the start of a function of the module (a function symbol with that address), builds the `jmp` for each function (range check); for any other module: binds the records of the loaded patches that name it, and redirects what an enabled set patches, before the module's code runs (4.8) |
+| `livepatch_link_unload()` | start of `link_elf_unload_file()` | removes the sysctls and frees the state; for any other module: unbinds the records that name it |
+| `link_elf_obj_livepatch_relocate()` (called by this code) | when a module comes that a loaded patch names | applies once more the relocations of the patch against `SHN_FREEBSD_KPATCH` symbols, with the text made writable for it |
+
+Errors in prepare and finish fail `kldload` before any module code runs
+(finding D2). The checks are there for damaged or mis-built records: with
+a module that passes them, this code reads nothing outside the module
+and redirects or calls nothing but functions of the module. They are not a defence
+against a hostile module, which is kernel code like any other. `link_elf_lookup_symbol1()` also skips `SHN_FREEBSD_KPATCH`
+symbols, so a name lookup never returns a reloc index as an address. A
+kernel without `options LIVEPATCH` refuses such symbols instead of using
+their index as an address.
+
+Nothing else in the kernel changes: no fields in `struct linker_file` or
+`struct thread`, no change to `kern_linker.c` or the trap path. The rest
+uses existing interfaces: the `kld_load` event (sysctls appear once the
+module is fully loaded), the `kld_unload_try` event (veto while a set is
+enabled), a SYSINIT for
+modules preloaded by the loader, the symbol tables of the kernel and of
+loaded modules through the linker methods.
+
+### 4.2 Interface
+
+```
+kern.patch.transition_tries   attempts before EBUSY (tunable, default 20)
+kern.patch.trampolines        enabled redirections: "old:sympos old -> new (set)"
+kern.patch.<set>.enable       0/1 (write needs root, securelevel <= 0)
+kern.patch.<set>.syms         functions of the set (name:sympos)
+kern.patch.<set>.file         module that holds the set
+kern.patch.<set>.replace      1: a cumulative set (4.6), read-only
+kern.patch.shadow_count       shadow variables in use (4.7)
+```
+
+The names follow the upstream branch, so its tests and habits carry
+over; `replace` and `shadow_count` are additions. A function can be
+patched by one enabled set at a time; enabling a second one fails with
+`EBUSY` and names the first, unless the second is a cumulative set
+(4.6), which takes the place of the first.
+
+Hooks, all optional: `pre_patch()` and `pre_unpatch()` run before a
+transition and can refuse it (non-zero); `post_patch(error)` and
+`post_unpatch(error)` run after it with its result.
+
+### 4.3 Transition
+
+Enabling or disabling a set is one synchronous step in the thread that
+writes the sysctl:
+
+1. Take the `livepatch` sx lock and `allproc_lock` (shared), pin to the
+   current CPU.
+2. `smp_rendezvous()`: every CPU records its current thread and stack
+   pointer; all but one then spin with interrupts disabled until released.
+3. The remaining CPU scans the live part of every kernel stack, from the
+   saved (or recorded) stack pointer to the top, word by word, for a
+   thread inside the affected code:
+   - enabling: inside an old function;
+   - disabling: inside any function of the module (from its first to the
+     end of its last function symbol), so that after a later `kldunload`
+     no thread can return into freed memory (finding A2).
+   A word counts only if it is a **return address** (the bytes before it
+   are a `call`, `e8 rel32` or `ff /2`, lying in the same code) or the
+   **interrupted program counter** of a trap frame (the next words are a
+   kernel `%cs` and a plausible `%rflags`, as every interrupt, exception
+   and the rendezvous IPI leave them). So the scan sees return addresses
+   and the program counters saved by interrupts and preemption alike, and
+   a thread stopped between the first and the fifth byte of a function is
+   found too (finding A1); but stale data and function pointers, which an
+   idle kernel thread can keep on its stack for good, do not block a
+   switch. When enabling, a thread interrupted exactly at an old entry
+   does not count: it runs the jump when it resumes.
+4. If nothing is found, it checks the text (enabling: no `int3` at the
+   entry, see 4.5; disabling: the entry still holds our `jmp`), saves the
+   original bytes and writes `jmp rel32`, then releases the others. Every
+   CPU executes `cpuid` (serializing) before it leaves the rendezvous; no
+   `wbinvd` (finding A5).
+5. If something is found, everything is released, the thread pauses
+   100 ms and tries again, up to `transition_tries` times. Then the write
+   fails with `EBUSY` and the console names the thread:
+   `livepatch: <set>: thread 100123 (pid 42, sleep) is in kern_clock_nanosleep`.
+
+Details that keep the scan honest without changing lock semantics
+(unlike `scheduler_stopped` in D59491, finding A4):
+
+- A process whose lock is held is not walked in that attempt (its thread
+  list may be half updated on a stopped CPU); the attempt is retried.
+- New (`PRS_NEW`) and zombie processes and inactive threads are skipped;
+  a thread that is on a CPU is always scanned from its recorded stack
+  pointer, whatever its process state.
+- The requesting thread's own frames, below the frame of the sysctl
+  handler, are not matched against the code of a module that is being
+  left: they hold pointers to the hooks the transition ran and what
+  those left behind. They are matched against old functions like any
+  other frames (so a set cannot patch what the transition itself
+  runs). Functions on the sysctl path (`sysctl_root()` and its callers)
+  cannot be enabled: they are always on the requester's stack.
+
+### 4.4 Writing the text (amd64)
+
+Kernel text is read-only. The writing CPU clears `CR0.WP` for the write
+and restores it; interrupts are disabled and every other CPU spins, so
+nothing can run the bytes half written. When the five bytes fit in one
+aligned quadword they are written with one store. The jump needs 5 bytes
+and nothing else: no `push %rbp` at the entry, no compiler options
+(finding B3 does not apply), any function of at least 5 bytes qualifies.
+
+### 4.5 Checks that keep it safe
+
+- Build-id of the module equals the running kernel's.
+- Old functions are `STT_FUNC` (finding B9), at least 5 bytes long, not
+  `livepatch_*`, not listed twice; new functions lie in the module and
+  are within `jmp rel32` range.
+- No enable over an `int3` (an enabled DTrace FBT probe); no disable if
+  the entry no longer holds our `jmp` (`EIO`).
+- `kldunload` is refused while any set of the module is enabled; once
+  the unload goes ahead the sets cannot be enabled again.
+- A record never points outside its module; counts are bounded
+  (32 sets, 256 functions per set, 4096 relocs).
+
+### 4.6 Cumulative sets (atomic replace)
+
+A set whose flags have `LIVEPATCH_SET_REPLACE` (`kpatch-build build
+--replace`) is a cumulative patch: it holds every change the running
+kernel should have, and enabling it disables every other enabled set in
+the same stop of the CPUs. There is no moment in which neither or both
+are in effect, which enabling one set and disabling another cannot
+give. The module format has no set flags upstream (the field is there
+and ignored), so the bit is an extension: the upstream kernel side
+loads such a module and treats it as a plain set.
+
+The transition is the one of 4.3 with more to check and more to write:
+
+- Ranges: the old functions of the new set (as for an enable) and the
+  code of every module that holds a replaced set (as for a disable).
+  One thread in either makes the attempt fail and be retried.
+- Text: a function that a replaced set redirects must hold that set's
+  `jmp`; any other function of the new set must pass the checks of an
+  enable; every function of a replaced set must hold its `jmp`.
+- Writes: each function of the new set gets the new `jmp` (for one that
+  was redirected already, the original bytes are taken over from the
+  replaced set, not read from the text); a function that only a
+  replaced set patched gets its original bytes back.
+
+Afterwards the replaced sets are disabled (`livepatch: old: replaced by
+new` on the console) and their modules can be unloaded. Their
+`pre_unpatch`/`post_unpatch` hooks do **not** run: the new set takes
+their state over (a shadow variable of the old code is found by the new
+code under the same id), and its own hooks see the transition as an
+enable. Disabling the cumulative set gives every function it patches
+its original code back; the replaced sets stay disabled.
+
+With nothing else enabled, a cumulative set is enabled like any other.
+The conflict rule of 4.2 does not apply to it; it applies to a plain
+set enabled after it.
+
+### 4.7 Shadow variables
+
+A fix that needs new per-object state cannot add a field to a structure
+of a running kernel. `<sys/livepatch.h>` gives patched code a variable
+attached to an existing object instead, found by the object's address
+and an id the patch picks:
+
+```c
+void *livepatch_shadow_get(const void *obj, uintptr_t id);
+void *livepatch_shadow_alloc(const void *obj, uintptr_t id, size_t size, int mflags);
+void *livepatch_shadow_get_or_alloc(const void *obj, uintptr_t id, size_t size, int mflags);
+void  livepatch_shadow_free(const void *obj, uintptr_t id, livepatch_shadow_dtor_t *dtor);
+void  livepatch_shadow_free_all(uintptr_t id, livepatch_shadow_dtor_t *dtor);
+```
+
+`alloc` returns zeroed memory, or `NULL` when the object already has the
+variable (or `M_NOWAIT` fails); `get_or_alloc` returns the one that is
+there, so that two threads that get there together end up with the
+same variable. The memory is aligned for any type. A hash of the
+object's address (256 chains) finds it under a spin mutex, so a lookup
+works wherever the patched code runs; memory is allocated and freed
+outside the mutex (`alloc` with `M_WAITOK` may sleep, the others do
+not). The data itself is the patch's to lock, as a field would be.
+
+The kernel does not know when an object dies: the patch frees the
+variable where the object is freed (a patched destructor), and frees
+all of them with `free_all` in its `post_unpatch` hook when the
+transition succeeded, where no thread runs the new code any more.
+`kpatch-build hooks-template --shadow` writes that hook, with an id
+made from the name (CRC-32). A cumulative set keeps the id of the set
+it replaces and so takes its variables over. `kern.patch.shadow_count`
+and the malloc type `livepatch_shadow` show what is in use; variables
+left behind by an unloaded patch stay allocated, and a later patch
+that uses the same id finds them.
+
+### 4.8 Modules as targets
+
+A function of a loaded module is patched like a function of the kernel;
+the record names the module's file (`cc_dctcp.ko`) as its object
+instead of `kernel`. This is an extension: the upstream side accepts
+only `kernel`. What is different about a module:
+
+- **Symbols.** A module is a relocatable object. The linker keeps its
+  symbol table and writes into it where each symbol was loaded, so the
+  kernel side finds static functions and data there as it does in the
+  kernel. `sympos` counts the symbols with the name that the module
+  defines (`st_shndx` names a section); a non-zero value is no test,
+  since the first function of a section has the value 0 in the file,
+  where the tool counts.
+- **Everything of the module is reached by position.** The linker of a
+  patch module looks names up in the kernel and in the modules the
+  patch depends on, not in any loaded module; and the build of a module
+  makes its global symbols local unless they are exported
+  (`EXPORT_SYMS`). So the new code refers to the functions and data of
+  its own module, static in the source or not, through relocs with the
+  module as their object. What the module itself takes from the kernel
+  stays an ordinary undefined symbol. Per-vnet and per-CPU variables of
+  the module need nothing special: the linker gives their symbols the
+  address in the vnet or DPCPU area, which is what the code expects.
+- **Which build.** The kernel keeps no build-id of a module. The patch
+  lists the modules it changes: `livepatch_objs`, an array of `struct
+  livepatch_md_obj` that ends with an entry without a name. Each entry
+  holds the file name, the number of function symbols the module
+  defines and a CRC-32 over their names and sizes in symbol table
+  order. The kernel side computes the same from the module and takes
+  only the two together that fit: a patch is refused next to a loaded
+  module of another build (`EFTYPE`: `built for another cc_dctcp.ko`),
+  and a module of another build is refused next to a loaded patch
+  (`cc_dctcp.ko does not fit the loaded patch fix.ko and is not
+  loaded; unload the patch first`). The kernel's build-id is checked
+  as always; the list tells apart builds of a module for the same
+  kernel.
+- **Coming and going.** The module need not be loaded when the patch
+  is, and may be unloaded and loaded again while the patch stays (as
+  with Linux livepatch). Records that name a module that is not loaded
+  are unbound: they have no addresses, their functions are not
+  redirected (`kern.patch.<set>.pending` counts them), and the code of
+  the patch that refers to the module, which only the module's
+  functions lead to, cannot be reached. When the module is linked,
+  `livepatch_link_finish()` runs for it before any of its code does
+  (constructors, SYSINITs, the module event handler): the records are
+  resolved, the relocations of the patch against them are applied
+  again by the linker (`link_elf_obj_livepatch_relocate()`: the first
+  time they were computed with the address 0; only relocations with an
+  addend, the kind amd64 has, can be applied twice, and a module is
+  kept out by a patch with others), and the functions of
+  every enabled set are redirected at once. Nobody is in them yet, so
+  no CPU is stopped and nothing can be busy; the module never runs
+  them unpatched. When the module is unloaded, the hook at the start
+  of `link_elf_unload_file()`, after its last code has run, unbinds
+  the records; the jumps go with the text. Until then a patched
+  function of the module runs the patch's code, also during the
+  module's own unload handlers. A set can be enabled and disabled
+  whether its modules are there or not. Two enabled sets cannot hold
+  the same function of an absent module either: unbound records are
+  compared by module, name and position. The hooks of a set run when
+  the set is enabled or disabled, not when a module comes or goes (a
+  hooks file is ordinary module code and has no records of its own, so
+  it does not refer to a module that may be absent).
+- A live patch is not a target itself.
+
+The transition is the one of 4.3: the old functions are ranges of text
+like any other, and the jump from a module to the patch is as short as
+one from the kernel (both lie within 2 GB).
+
+On the tool's side `kernel.ModuleImage` stands for the module as
+`KernelImage` does for the kernel. It reads `foo.ko` for the symbols
+and the identity (the file that is loaded), `foo.ko.full` for the files
+of the static symbols (the module's build strips the file symbols), and
+the objects next to the module for the names that were global before
+the build made them local: such a symbol is the last local one with its
+name, since the build moves it behind the others. `inspect` resolves
+the records of a module with `--target foo.ko`, or finds the module in
+the build directory of `--kernel`. A patch with a module in it is
+refused with `--buildpatch` and for a kernel without `kernel/`.
+
+## 5. Why not the upstream branch's approach
+
+| Branch / D59491 | Here | Reason |
+|---|---|---|
+| `int3` at the entry, a trap handler and an RB tree per call (per-task model, WIP) | direct `jmp`, one stop-the-world switch | no trap path to keep consistent (B1, B2, B6); a finished, testable state |
+| entry must be `push %rbp` (branch); needs `-enable-shrink-wrap=false`, without which 7.5% of the functions of `GENERIC-NODEBUG` are refused | any function of 5+ bytes | B3 |
+| stack check by frame-pointer walk (`stack_save_td()`) | scan of the whole live stack for return addresses and trap-frame PCs | sees interrupted PCs (A1) |
+| disable checks old functions only | disable checks the module's code | A2 |
+| `scheduler_stopped = true` during the walk | process-lock check and retry | A4 |
+| `wbinvd` | `cpuid` | A5 |
+| fields in `struct linker_file`, code in `kern_linker.c` | four hooks and one function in `link_elf_obj.c`, events, a private list | smaller footprint in the base system, easier to review |
+| kthread at `SI_SUB_KLD` (boot panic B10) | no kernel thread | B10 |
+
+The per-task consistency model of the branch (each thread switches to the
+new code when it leaves the kernel) is the better model for functions
+that are always on some stack. It needs the `int3`-first text protocol and
+safe trap handling first (A1, B1, B2); see the roadmap.
+
+## 6. Limitations
+
+- **NMI and other IST stacks are not scanned.** Do not patch functions
+  that NMI, machine-check or double-fault handlers call.
+- **DTrace FBT on a patched function.** Enabling an FBT entry probe on a
+  function after it was patched puts `int3` over the `jmp` opcode; the
+  probe then resumes inside the displacement. The kernel refuses to patch
+  over an enabled probe but cannot stop a later one (finding A3; needs a
+  shared "text owner" registry with FBT and kinst).
+- **Always-busy functions** (the scheduler, sleep queues, idle loops,
+  long-lived kernel threads, the sysctl path) cannot be patched with a
+  stop-the-world check (A6).
+- **Conservative scan.** A stale return address (left by a call that has
+  returned, in a slot the current frames do not overwrite) still counts
+  and makes an attempt fail; the retries get past it unless an idle
+  thread keeps it. Before the filter of 4.3, a stale pointer into the
+  module's data on the stack of the idle `acpi_task_2` thread blocked
+  every disable (stress run, `UPSTREAM.md`).
+- **Interrupts are off on every CPU during the scan.** The time grows
+  with the number of threads.
+- **One module, one set in practice.** Disabling a set checks all of the
+  module's code, so with several sets in one module, disabling one waits
+  for threads in the others.
+- **A cumulative set replaces everything enabled**, not a chosen set,
+  and waits for the threads in all of that code at once: the more it
+  replaces, the more attempts it can take. The hooks of the replaced
+  sets do not run (4.6), so state they own must be taken over by the
+  new set or is left behind.
+- **Shadow variables are not freed with their object** unless the patch
+  does it (4.7).
+- **A module of another build keeps the patch out, or is kept out by
+  it** (4.8): there is no way to load both and leave that module
+  unpatched. A patch for a file that is part of the kernel and of
+  modules names all of them unless `build --only` limits it.
+- **No per-module callbacks.** Linux livepatch runs a patch's
+  callbacks for each object as it comes and goes; here the hooks belong
+  to the set, and a module that is loaded later is patched without any
+  of them running.
+- **Modules as relocatable objects only.** Coming and going is hooked
+  in `link_elf_obj.c`, the linker of amd64 modules; a module the other
+  linker class loads (`link_elf.c`) is never seen.
+- **The build of a module is told by the names and sizes of its
+  functions**, not by its code: a rebuild that changes neither passes
+  the check.
+- **Modules built with the kernel only.** The tool needs the module's
+  build directory as the kernel's make left it (`foo.ko`,
+  `foo.ko.full`, the objects, under `modules/` of the kernel's); a
+  module built on its own (a port) is not found.
+- **A vetoed unload.** If an unload is refused after the `kld_unload_try`
+  event (a module in the file vetoes it), the sets stay unusable until the
+  file is unloaded.
+- amd64 only.
+
+## 7. Roadmap
+
+1. VM tests of the consistency check and of static data (done for the
+   first cases: `tests/realkernel/nanosleep.vm`; under load on a debug
+   kernel: `stress.vm`).
+2. Walk the frame-pointer chain where it is intact (from each trap frame
+   up), so that a stale return address in an unused slot no longer blocks
+   a switch; keep the filtered scan for the parts the walk cannot see.
+3. `-fpatchable-function-entry` NOPs and the `int3`-first protocol
+   (`text_poke_bp` in Linux): patch without stopping every CPU.
+4. Per-task consistency model, asynchronous transitions (kthread),
+   unloading by reference count instead of a stack check.
+5. Text ownership shared with DTrace FBT and kinst.
+6. Atomic replace (a cumulative patch replaces all earlier ones), shadow
+   variables for new data (done: 4.6, 4.7).
+7. Functions of modules as targets (done: 4.8); arm64.
+
+## 8. How it is tested
+
+- `python3 -m unittest discover -s tests`: the tool, the module format
+  (also against the upstream `buildpatch(8)`), the x86 decoder against
+  llvm-objdump; `tests/test_modules.py` builds a module the way the
+  kernel's make does (objects in a directory of their own, global
+  symbols made local, file symbols stripped) and patches it;
+  `tests/test_units.py` takes the error paths one by one
+  (99% of the lines of `kpb/` run in the suite), `tests/test_bmeta.py`
+  builds from meta files (hand-written, those of a real bmake, and
+  those a bmake with filemon(4) wrote on FreeBSD),
+  `tests/fuzz/` feeds damaged objects, kernel images, modules, diffs
+  and meta files to every reader and to the command line: each must
+  end in one of the tool's own one-line errors.
+- `tools/vmtest/run-cycle.sh --overlay`: applies `kernel/` to a stock
+  tree, builds `LIVEPATCH-MINI`, a patch, and runs a script in QEMU:
+  - `tests/realkernel/hostname.vm`: enable, observe, disable, unload;
+  - `tests/realkernel/nanosleep.vm`: enabling fails with `EBUSY` while
+    a thread sleeps in the old function and succeeds once it is gone;
+    the new code returns `EDOM` and writes a kernel static with an
+    immediate store; unloading is refused while enabled;
+  - `tests/realkernel/stress.vm` on `LIVEPATCH-DEBUG` (`WITNESS`,
+    `INVARIANTS`) with `SMP=4`: 200 switches while two processes read the
+    patched sysctl, then 30 load-enable-disable-unload cycles; no report
+    of the debug kernel may name `kern_livepatch.c`;
+  - `tests/realkernel/shadow.vm`: a patch counts the reads of a jail's
+    host name in a shadow variable of its prison (two jails count
+    apart; a removed jail leaves its variable); the `post_unpatch` hook
+    of `shadow-hooks.c` (the text of `hooks-template --shadow`) frees
+    them, and nothing stays allocated;
+  - `tests/realkernel/replace.vm`: a cumulative patch takes the place of
+    two enabled sets (one function redirected anew with its shadow
+    variable taken over, one given back its code), the replaced modules
+    unload, a plain set cannot take a function the cumulative set has;
+    then 60 enable-replace-disable rounds while two processes read the
+    patched sysctl;
+  - `tests/realkernel/module.vm`: a patch for `cc_dctcp.ko`, a module
+    the test kernels are built with (a static sysctl handler that
+    reads and writes a per-vnet variable of the module): loaded and
+    enabled before the module, it patches the module when that comes;
+    the new code runs and writes the module's variable; the module
+    goes and comes again, with the set enabled and disabled; a second
+    patch with a function of the module and one of the kernel in one
+    set (`module-kernel.patch`) switches both, and its kernel part
+    stays in effect without the module; another module under the
+    name of the first (`cc_htcp.ko`) and the patch do not load
+    together, in either order;
+  - `tests/realkernel/preload.vm`: the boot loader loads the patch,
+    alone (the module comes later) and together with its module;
+  - `--suite` (`tests/realkernel/suite.vm`): all of them in one run of the VM
+    (one boot, then two more for `preload.vm`); also
+    on `LIVEPATCH-GENERIC` (`GENERIC`: every driver, DTrace hooks);
+  - `tests/fuzz/fuzz.vm` on `LIVEPATCH-DEBUG`: 300 damaged copies
+    of each of three modules, one of them the patch for `cc_dctcp.ko`
+    with its list of modules, tried with the module loaded before it
+    and after it (`tests/fuzz/fuzzmod.py`: record fields,
+    counters, build-id, the relocations and symbols of the records,
+    strings; the file stays a well-formed object, so the checks of
+    `kernel/` are tested and not the stock linker's trust in section
+    headers). Each is given to `kldload`. One that differs only in
+    ignored fields must work when enabled; one whose replacement or hook
+    no longer points to the start of a function must be refused; any
+    other may load, has its sysctls read and is unloaded. No panic, no
+    report naming `kern_livepatch.c`, nothing left loaded, malloc type
+    `livepatch` back to 0, and the undamaged modules still work.
+
+Results are logged in `UPSTREAM.md`.
+
+## 9. License and upstreaming
+
+`kernel/` is under the BSD 2-Clause license (`kernel/LICENSE`), the
+license the FreeBSD license guide asks for in new contributions; the rest
+of the repository stays BSD 3-Clause (`LICENSE`). The files follow the
+guide's template for new files:
+
+```
+/*
+ * Copyright (c) 2026 Vladyslav V. Prodan
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+```
+
+That is the SPDX identifier `BSD-2-Clause` (not the obsolete
+`BSD-2-Clause-FreeBSD`), no "All rights reserved", and no full license
+text in each file (SPDX-only marking is the preferred form; in the
+FreeBSD tree the text lives in the top-level license directory, here in
+`kernel/LICENSE`). The repository's own header (author, version, credit)
+is a separate comment below it, so it can be dropped when the files are
+submitted. The changes to `link_elf_obj.c` and `elf_common.h` (both
+BSD-2-Clause) are contributed under those files' terms, without a
+copyright line of their own, as the guide expects for small changes to
+existing files. Nothing here is
+posted upstream on the owner's behalf; drafts for discussion with the
+author of the GSoC work are prepared separately.

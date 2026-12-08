@@ -1,0 +1,27 @@
+#
+# LIVEPATCH-MINI — small kernel with the kernel side of this repository (kpatch-build)
+#
+# MINIMAL-NODEBUG plus 'options LIVEPATCH' from kernel/ (apply it to a stock
+# source tree with kernel/apply.sh first), for quick builds and boots under
+# QEMU without KVM.  Everything needed to boot the BASIC-CI image and read
+# the transfer disk is compiled in; the two modules built with it
+# (MODULES_OVERRIDE) are for tests/realkernel/module.vm: cc_dctcp.ko is
+# what it patches, cc_htcp.ko stands in for another build of it.  NODEBUG
+# keeps lock macros from embedding __LINE__.  No compiler flags are needed: the
+# kernel side redirects any function of at least 5 bytes.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.2.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+#
+
+include		MINIMAL-NODEBUG
+ident		LIVEPATCH-MINI
+
+nomakeoptions	WITH_CTF		# no ctfconvert pass: faster builds
+makeoptions	MODULES_OVERRIDE="cc/cc_dctcp cc/cc_htcp"	# for module.vm
+
+options 	LIVEPATCH		# kernel live patching (kernel/)
+options 	FFS			# root of the BASIC-CI image (ufs.ko in MINIMAL)
+options 	MSDOSFS			# transfer disk with the kernel and patches

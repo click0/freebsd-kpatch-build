@@ -18,14 +18,13 @@ against the running kernel:
 
 Author: Vladyslav V. Prodan
 Contact: github.com/click0
-Version: 0.1.0
+Version: 0.2.0
 Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 """
 
 import re
 
 from . import elf
-from .diff import _target_bias
 from .kernel import KernelError
 
 
@@ -33,21 +32,26 @@ class ExtractError(Exception):
     pass
 
 
+KERNEL = "kernel"           # the object name of the kernel in a record
+
+
 class PatchedFunc:
-    def __init__(self, name, new_name, sympos, srcfile, local):
+    def __init__(self, name, new_name, sympos, srcfile, local, obj=KERNEL):
         self.name = name
         self.new_name = new_name
         self.sympos = sympos
         self.srcfile = srcfile
         self.local = local
+        self.obj = obj          # KERNEL, or the file name of a module
 
 
 class LocalReloc:
-    def __init__(self, local_name, real_name, sympos, srcfile):
+    def __init__(self, local_name, real_name, sympos, srcfile, obj=KERNEL):
         self.local_name = local_name
         self.real_name = real_name
         self.sympos = sympos
         self.srcfile = srcfile
+        self.obj = obj
 
 
 class Extraction:
@@ -55,9 +59,11 @@ class Extraction:
         self.tu_id = tu_id
         self.srcfile = srcfile
         self.out_path = out_path
+        self.target = None   # kernel.ModuleImage of a module's object
         self.funcs = []      # PatchedFunc
         self.relocs = []     # LocalReloc
         self.copied = []     # unchanged locals copied into the patch
+        self.relaxed = 0     # GOT references rewritten as direct ones
         self.warnings = []
         self.errors = []
 
@@ -66,13 +72,63 @@ def _ident(s):
     return re.sub(r"[^A-Za-z0-9_]", "_", s)
 
 
+def relax_gotpcrel(data, off, rtype):
+    """Turn a GOT-relative instruction into a direct reference, in place.
+
+    The FreeBSD module linker (sys/amd64/amd64/elf_machdep.c) has no GOT and
+    rejects GOT relocations.  Compilers emit them for some symbols anyway:
+    clang up to 18 does it for __stack_chk_guard on FreeBSD targets; in the
+    kernel itself ld.lld rewrites them while linking.  This does the same
+    rewrites as a static linker, which are valid because a module and the
+    kernel lie within 2 GB of each other (-mcmodel=kernel):
+
+      mov foo@GOTPCREL(%rip), %r64   ->  lea foo(%rip), %r64
+      call *foo@GOTPCREL(%rip)       ->  addr32 call foo
+      jmp *foo@GOTPCREL(%rip)        ->  jmp foo; nop
+
+    data is a bytearray of the section, off the offset of the 4-byte field.
+    Returns (new relocation type, new field offset); raises ExtractError for
+    any other instruction.
+    """
+    if rtype not in elf.RELAXABLE_GOT_RELOCS:
+        raise ExtractError("relocation type %d cannot be rewritten" % rtype)
+    if off < 2 or off + 4 > len(data):
+        raise ExtractError("GOT relocation at %#x outside the code" % off)
+    op, modrm = data[off - 2], data[off - 1]
+    if modrm & 0xC7 != 0x05:
+        raise ExtractError("GOT relocation at %#x is not RIP-relative" % off)
+    if op == 0x8B:
+        if (rtype != elf.R_X86_64_REX_GOTPCRELX or off < 3 or
+                data[off - 3] & 0xF8 != 0x48):
+            raise ExtractError("GOT load at %#x is not a 64-bit mov" % off)
+        data[off - 2] = 0x8D
+        return elf.R_X86_64_PC32, off
+    if op == 0xFF and modrm == 0x15:
+        data[off - 2:off] = b"\x67\xe8"
+        return elf.R_X86_64_PC32, off
+    if op == 0xFF and modrm == 0x25:
+        data[off - 2] = 0xE9
+        data[off - 1:off + 3] = b"\0\0\0\0"
+        data[off + 3] = 0x90
+        return elf.R_X86_64_PC32, off - 1
+    raise ExtractError("GOT relocation at %#x in an instruction that cannot "
+                       "be rewritten (opcode %#04x)" % (off, op))
+
+
 class _Extractor:
-    def __init__(self, tudiff, obj, kimg, tu_id, out_path):
+    def __init__(self, tudiff, obj, kimg, tu_id, out_path, target=None):
         self.d = tudiff
         self.obj = obj
         self.k = kimg
+        # The object the code is part of: the kernel, or a module.  Its
+        # own symbols are reached by position (a module's are not in the
+        # reach of the linker of another module); what a module does not
+        # define comes from the kernel by name.
+        self.t = target or kimg
+        self.objname = target.name if target is not None else KERNEL
         self.tu = tu_id
         self.res = Extraction(tu_id, obj.srcfile, out_path)
+        self.res.target = target
         self.w = elf.ElfWriter()
         self.included_funcs = set(tudiff.changed) | set(tudiff.new_funcs)
         self.new_objects = set(tudiff.new_objects)
@@ -135,6 +191,8 @@ class _Extractor:
         """Writer symbol standing for a named symbol of the patched object."""
         name = sym.name
         if not sym.defined:
+            if self.t is not self.k and self.module_has_global(name):
+                return self.module_global(name)
             bind = elf.STB_WEAK if sym.bind == elf.STB_WEAK else elf.STB_GLOBAL
             if (bind != elf.STB_WEAK and ("undef", name) not in self.symmap
                     and not self.k.matches(name)):
@@ -151,6 +209,8 @@ class _Extractor:
         if sym.type == elf.STT_OBJECT and name in self.new_objects:
             return self.define(sym, name, sym.bind)
         if not sym.local:
+            if self.t is not self.k:
+                return self.module_global(name)
             self.require_kernel_global(name)
             return self.undef(name)
         return self.kernel_local(sym)
@@ -168,12 +228,38 @@ class _Extractor:
             self.res.errors.append(
                 "reference to global '%s' cannot be satisfied: %s" % (name, e))
 
+    def module_has_global(self, name):
+        try:
+            self.t.find(name, want_local=False)
+        except KernelError:
+            return False
+        return True
+
+    def module_global(self, name):
+        """A global symbol of the module the object is part of."""
+        key = ("modglobal", name)
+        if key in self.symmap:
+            return self.symmap[key]
+        lname = self.prefix + _ident(name)
+        wsym = self.undef(lname)
+        self.symmap[key] = wsym
+        try:
+            pos, _msym = self.t.find(name, want_local=False)
+        except KernelError as e:
+            self.res.errors.append(
+                "reference to global '%s' cannot be satisfied: %s" %
+                (name, e))
+            return wsym
+        self.res.relocs.append(LocalReloc(lname, name, pos,
+                                          self.obj.srcfile, self.objname))
+        return wsym
+
     def kernel_local(self, sym):
         key = ("local", sym.index)
         if key in self.symmap:
             return self.symmap[key]
         try:
-            pos, _ksym = self.k.find(sym.name, self.obj.srcfile,
+            pos, _ksym = self.t.find(sym.name, self.obj.srcfile,
                                      want_local=True)
         except KernelError as e:
             return self.copy_missing_local(sym, str(e))
@@ -181,7 +267,7 @@ class _Extractor:
         wsym = self.undef(lname)
         self.symmap[key] = wsym
         self.res.relocs.append(LocalReloc(lname, sym.name, pos,
-                                          self.obj.srcfile))
+                                          self.obj.srcfile, self.objname))
         return wsym
 
     def copy_missing_local(self, sym, why):
@@ -209,7 +295,7 @@ class _Extractor:
         if sym.type != elf.STT_SECTION:
             return self.resolve(sym), rela.addend
         tsec = self.obj.sec(sym.shndx)
-        owner = self.obj.symbol_at(tsec.index, rela.addend + _target_bias(rela))
+        _, owner = self.obj.section_target(rela)
         if owner is not None:
             return self.resolve(owner), rela.addend - owner.value
         if tsec.flags & elf.SHF_WRITE and self.obj.owner.get(tsec.index):
@@ -219,43 +305,70 @@ class _Extractor:
 
     def process(self, idx):
         wsec = self.secmap[idx]
+        name = self.obj.sec(idx).name
+        data = None
         for r in self.obj.elf.relas_for(idx):
-            if r.type not in elf.SUPPORTED_RELOCS:
+            rtype, offset = r.type, r.offset
+            if rtype in elf.RELAXABLE_GOT_RELOCS:
+                if data is None:
+                    data = bytearray(wsec.data)
+                try:
+                    rtype, offset = relax_gotpcrel(data, offset, rtype)
+                except ExtractError as e:
+                    raise ExtractError("%s: %s" % (name, e))
+                self.res.relaxed += 1
+            elif rtype not in elf.SUPPORTED_RELOCS:
                 raise ExtractError("%s: unsupported relocation type %d" %
-                                   (self.obj.sec(idx).name, r.type))
+                                   (name, rtype))
             wsym, addend = self.target_of(r)
-            self.w.add_rela(wsec, r.offset, wsym, r.type, addend)
+            self.w.add_rela(wsec, offset, wsym, rtype, addend)
+        if data is not None:
+            wsec.data = bytes(data)
 
     # -- driver --------------------------------------------------------------
 
     def run(self):
-        fsyms = self.obj.funcs
-        for name in self.d.changed:
-            sym = fsyms[name]
-            try:
-                pos, ksym = self.k.find(name, self.obj.srcfile,
-                                        want_local=sym.local)
-            except KernelError as e:
-                self.res.errors.append(
-                    "changed function '%s' not found in the kernel: %s "
-                    "(different compiler or flags? inlined everywhere?)"
-                    % (name, e))
-                continue
-            for p in self.k.check_patchable(ksym):
-                self.res.errors.append("'%s' cannot be patched: %s" %
-                                       (name, p))
-            wsym = self.define_included_func(sym)
-            self.res.funcs.append(PatchedFunc(name, wsym.name, pos,
-                                              self.obj.srcfile, sym.local))
-        for name in self.d.new_funcs:
-            self.define_included_func(fsyms[name])
-        while self.queue:
-            self.process(self.queue.pop(0))
+        """Fill in and return the Extraction.  Something the patch object
+        cannot hold is one of its errors, like the other findings, and no
+        object is written."""
+        try:
+            self.collect()
+        except ExtractError as e:
+            self.res.errors.append("cannot build the patch object: %s" % e)
+            return self.res
         self.w.add_section(".note.GNU-stack", elf.SHT_PROGBITS, 0)
         self.w.write(self.res.out_path)
         return self.res
 
+    def collect(self):
+        fsyms = self.obj.funcs
+        for name in self.d.changed:
+            sym = fsyms[name]
+            try:
+                pos, ksym = self.t.find(name, self.obj.srcfile,
+                                        want_local=sym.local)
+            except KernelError as e:
+                self.res.errors.append(
+                    "changed function '%s' not found in the %s: %s "
+                    "(different compiler or flags? inlined everywhere?)"
+                    % (name, "kernel" if self.t is self.k else "module",
+                       e))
+                continue
+            for p in self.t.check_patchable(ksym):
+                self.res.errors.append("'%s' cannot be patched: %s" %
+                                       (name, p))
+            wsym = self.define_included_func(sym)
+            self.res.funcs.append(PatchedFunc(name, wsym.name, pos,
+                                              self.obj.srcfile, sym.local,
+                                              self.objname))
+        for name in self.d.new_funcs:
+            self.define_included_func(fsyms[name])
+        while self.queue:
+            self.process(self.queue.pop(0))
 
-def extract(tudiff, patched_obj, kimg, tu_id, out_path):
-    """Write the patch object for one TU; return an Extraction."""
-    return _Extractor(tudiff, patched_obj, kimg, tu_id, out_path).run()
+
+def extract(tudiff, patched_obj, kimg, tu_id, out_path, target=None):
+    """Write the patch object for one TU; return an Extraction.  target:
+    the kernel.ModuleImage of the module the object is part of."""
+    return _Extractor(tudiff, patched_obj, kimg, tu_id, out_path,
+                      target).run()

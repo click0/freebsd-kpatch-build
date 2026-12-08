@@ -4,33 +4,66 @@ Build **live patches for the FreeBSD kernel from ordinary source diffs**:
 the FreeBSD counterpart of Linux
 [`kpatch-build`](https://github.com/dynup/kpatch) / `klp-build`.
 
-> **Idea and kernel subsystem: Federico Angelilli.** The kernel side
-> (live-patching subsystem, `buildpatch(8)`, `buildpatch.mk`) is his work from
+> **Idea and kernel subsystem: Federico Angelilli.** Live patching for the
+> FreeBSD kernel (live-patching subsystem, `buildpatch(8)`, `buildpatch.mk`)
+> is his work from
 > [FreeBSD Google Summer of Code 2026](https://wiki.freebsd.org/SummerOfCode2026Projects): Phabricator
 > [D59491](https://reviews.freebsd.org/D59491), branch
 > [`fedang/freebsd-src@gsoc-livepatch`](https://github.com/fedang/freebsd-src/tree/gsoc-livepatch).
-> This repository is an independent companion tool that automates the step
-> his subsystem leaves to a human: writing the patch module by hand. It is
-> not affiliated with the FreeBSD Project, with the dynup/kpatch project, or
-> with the author of the kernel work.
+> This repository is an independent companion project: a tool that writes
+> the patch module from a diff, and `kernel/`, an independent kernel side
+> for the same module format. It is not affiliated with the FreeBSD
+> Project, with the dynup/kpatch project, or with the author of the kernel
+> work.
 
-[Українською](README.uk.md) · [Review of the kernel code](docs/ANALYSIS.md) ·
-[Roadmap](TODO.md) · [Upstream tracking](docs/UPSTREAM.md)
+[Українською](README.uk.md) ·
+[How it works, in pictures](docs/HOW-IT-WORKS.md) ·
+[Design](docs/DESIGN.md) ·
+[Review of the kernel code](docs/ANALYSIS.md) · [Roadmap](TODO.md) ·
+[Upstream tracking](docs/UPSTREAM.md)
 
 ## Status
 
-**Experimental.** The kernel side is work in progress and not in FreeBSD yet;
-read [docs/ANALYSIS.md](docs/ANALYSIS.md) before loading any patch on a
-machine you care about. The tool is tested against a synthetic kernel image
-and against the real `buildpatch(8)` from the author's branch (see
-[Testing](#testing)); it has not been run on a real FreeBSD kernel yet.
-amd64 only, because the kernel side is amd64 only.
+**Experimental.** Live patching is not in FreeBSD yet; read
+[docs/ANALYSIS.md](docs/ANALYSIS.md) and [docs/DESIGN.md](docs/DESIGN.md)
+before loading any patch on a machine you care about. amd64 only.
+
+Three kernel sides can load the modules this tool writes:
+
+* the author's branch `gsoc-livepatch` (work in progress; its tip needs a
+  local fix to boot, B10 in docs/ANALYSIS.md, applied by
+  `tools/b10-workaround.sh`). On 2026-12-05 one small
+  patch went through the whole cycle on it in QEMU: build, load, enable,
+  disable, unload ([docs/UPSTREAM.md](docs/UPSTREAM.md));
+* the code under review in D59491 (branch `kpatch-backup`): a `jmp` at
+  the entry of functions larger than 5 bytes, written while every CPU
+  waits. On 2026-12-06 the same cycle and 70 switches under load passed
+  on it in QEMU;
+* [`kernel/`](kernel/README.md) of this repository: an overlay for a stock
+  source tree (`options LIVEPATCH`), written from the same interface and the
+  review's findings: a `jmp` at the entry of any function of 5+ bytes, a
+  stop-the-world switch that scans every kernel stack, unloading only when
+  no thread can still run the module; cumulative patches that replace the
+  enabled ones in one switch, and shadow variables for new per-object
+  state ([docs/DESIGN.md](docs/DESIGN.md)).
+
+`kernel/` is an **experimental reference implementation**. It exists to
+test the tool on a kernel side this project controls and to try out the
+design changes the review proposes. It is not meant to replace or compete
+with the author's subsystem, which stays the primary target of
+`kpatch-build`; the author is free to take or leave any idea from it.
+
+The tool is tested against a synthetic kernel image and against the real
+`buildpatch(8)` from the author's branch (see [Testing](#testing)).
 
 ## What it does
 
 ```
-fix.patch ──► apply to /usr/src ──► make -n in the kernel build dir
-                                      │ (which objects rebuild, and how)
+fix.patch ──► which objects do its files go into, and how are they
+              compiled?  The meta files of a kernel built in meta mode
+              tell; else apply to /usr/src and ask make -n in the
+              kernel build dir
+                                      │
                                       ▼
         compile each one twice (patched / original) with the same command
         plus -ffunction-sections -fdata-sections
@@ -45,12 +78,23 @@ fix.patch ──► apply to /usr/src ──► make -n in the kernel build dir
           static  -> PATCH_RELOC record, exact symbol position
                                       │
                                       ▼
-        generate metadata (PATCH_DECLARE / func_metadata / reloc_metadata)
-        and build the .ko with buildpatch.mk + buildpatch(8)
+        write the kernel's records (kpatch_info: sets, functions, relocs),
+        build the .ko with bsd.kmod.mk, mark the static references
+        (or, with --buildpatch, buildpatch.mk + buildpatch(8))
 ```
 
 The source tree is reverted and file timestamps restored afterwards, so the
 next `make buildkernel` does not rebuild anything because of the patch.
+
+A kernel built with `WITH_META_MODE` has a `.meta` file next to every
+object: the compile command as bmake ran it and, with filemon(4), every
+file the compiler read (without filemon the headers are in the
+compiler's `.depend.*` files). `build` takes the objects and their
+commands from there when the build directory has them: the exact
+commands, no look at any timestamp, and headers handled like sources.
+It also refuses a patch to something the build generates other files
+from (an interface `.m` file, the linker script), which `make -n` on a
+patched tree would pass over. `--commands make` or `meta` picks one way.
 
 Checks before anything is built:
 
@@ -60,8 +104,11 @@ Checks before anything is built:
 * the compiler that compiles the patch must be the one recorded in
   `kernel.full`'s `.comment` (different inlining could leave old code in
   place silently);
-* every target function must exist in `kernel.full`, be larger than 5 bytes
-  and start with `push %rbp` (what the kernel side accepts);
+* every target function must exist in `kernel.full` and be one the kernel
+  side accepts: at least 5 bytes for `kernel/`; larger than 5 bytes for
+  the code of D59491 (`kpatch-backup`); larger than 5 bytes and starting
+  with `push %rbp` for the author's branch `gsoc-livepatch`
+  (`kernel-info --functions` counts the functions each rule accepts);
 * symbol positions (`sympos`) are computed with **the kernel's** counting
   rules and passed explicitly. This avoids a mismatch in the upstream
   `buildpatch` that can select the wrong symbol (finding C1 in
@@ -75,22 +122,28 @@ Checks before anything is built:
 On the FreeBSD build host:
 
 * the kernel source tree **at the exact commit of the running kernel**, with
-  the live-patching branch applied (kernel side, `tools/tools/buildpatch`,
-  `share/mk/buildpatch.mk`);
+  a kernel side: `kernel/` of this repository (`kernel/apply.sh /usr/src`,
+  then `options LIVEPATCH` in the kernel configuration) or the author's
+  live-patching branch;
 * the kernel build directory of that kernel (`kernel.full` and the object
   files), for example `/usr/obj/usr/src/amd64.amd64/sys/GENERIC`. Keep it
   for every kernel you deploy: a patch is built against it;
 * `python3` (3.6 or newer, standard library only), `patch(1)`, `make(1)`.
 
-Recommended for kernels meant to be live-patched (see B3 in the review):
+```
+# kernel configuration file, with kernel/ applied to the tree
+options 	LIVEPATCH
+```
+
+With the author's branch instead, add (see B3 in the review):
 
 ```
-# in the kernel configuration file
 makeoptions	CONF_CFLAGS="-mllvm -enable-shrink-wrap=false"
 ```
 
 Without it, clang moves the frame setup of functions with an early-exit
-fast path away from the entry point, and the kernel side refuses them.
+fast path away from the entry point, and that kernel side refuses them.
+`kernel/` does not need it.
 
 ## Usage
 
@@ -124,12 +177,42 @@ kldunload fix_foo
 | `-O, --output-dir` | where to put the `.ko` |
 | `-w, --workdir` | keep intermediate files here (objects, `report.json`) |
 | `-j, --jobs` | parallel compiles |
-| `--buildpatch` | path to `buildpatch(8)`; otherwise `$PATH`, otherwise built from the tree |
-| `--hooks FILE.c` + `--pre-patch/--post-patch/--pre-unpatch/--post-unpatch FUNC` | callbacks run around enabling and disabling |
+| `--buildpatch PATH\|auto` | pack the module with `buildpatch(8)` of the author's branch (`auto`: from `$PATH` or built from the tree) instead of writing the records itself |
+| `--hooks FILE.c` + `--pre-patch/--post-patch/--pre-unpatch/--post-unpatch FUNC` | callbacks run around enabling and disabling (`hooks-template` writes a file to start from) |
+| `--replace` | a cumulative patch: enabling it disables every other enabled patch in the same switch (`kernel/` only) |
+| `--only OBJECT` | patch only this object: `kernel`, or a module by its file name (`cc_dctcp.ko`); can be repeated (default: the kernel and every module built with it that the patch changes) |
 | `--check-running` | require the running kernel to have the same build-id |
 | `--skip-compiler-check` | do not compare compiler versions (not recommended) |
 | `--no-module` | stop after writing the module sources (debugging) |
 | `--make CMD` | make(1) to run; on Linux e.g. `"bmake -m /usr/src/share/mk"` |
+| `--commands auto\|meta\|make` | where the compile commands come from: the `.meta` files of a kernel built in meta mode (its own and those of the modules built with it), or `make -n` on the patched tree (default: the meta files when the build directory has them and they can tell) |
+
+Callbacks and new state. `kpatch-build hooks-template -n fix_foo -o
+fix_foo_hooks.c` writes a C file with the four callbacks, each with a
+comment on when it runs and what it may do; keep the ones the fix needs
+and name them with `--hooks` and `--pre-patch` etc. With `--shadow` the
+file also shows a *shadow variable*: data the fix keeps for an existing
+kernel object (found by the object's address and an id) instead of a new
+structure field, which a live patch cannot add; the `post_unpatch`
+callback frees them. Shadow variables need `kernel/`
+([kernel/README.md](kernel/README.md#shadow-variables)).
+
+A cumulative patch (`--replace`) is the diff of *all* fixes against the
+kernel as it was built. Enabling it takes the place of every patch that
+is enabled, without a moment in which a function runs unpatched; the
+older modules can then be unloaded. Functions the older patches changed
+and the new one does not get their original code back.
+
+Kernel modules. When the modules were built with the kernel (their
+build directories are under `modules/` of the kernel's), `build` also
+finds the objects of the modules that the patch changes, and the patch
+then changes those functions in the modules. This needs `kernel/`. A
+module may be loaded before or after the patch and may come and go
+while the patch is loaded: it is patched each time it is loaded, before
+its code runs. Module and patch must be the same build; of two that do
+not fit, the one loaded second is refused. For a file that is compiled into the kernel and into modules,
+`--only kernel` (or `--only foo.ko`) picks what the patch is for
+([docs/DESIGN.md](docs/DESIGN.md#48-modules-as-targets)).
 
 Lower-level subcommands, useful for debugging and on non-FreeBSD hosts:
 
@@ -138,6 +221,8 @@ kpatch-build diff orig/kern_mib.o:patched/kern_mib.o        # what changed
 kpatch-build extract --kernel kernel.full -n fix -o out \
     orig/kern_mib.o:patched/kern_mib.o                       # objects + metadata
 kpatch-build kernel-info kernel.full --symbol sysctl_hostname --file kern_mib.c
+kpatch-build kernel-info kernel.full --functions             # patchable, per side
+kpatch-build inspect --kernel kernel.full fix.ko             # records, checked
 ```
 
 ## What cannot be live-patched
@@ -145,16 +230,24 @@ kpatch-build kernel-info kernel.full --symbol sysctl_hostname --file kern_mib.c
 * changes to existing static/global data, initializers or structure layouts;
 * new or changed `SYSINIT`, `SYSCTL`, `MODULE`, `DPCPU`, `VNET` entries
   (linker sets);
-* assembly files; code in kernel modules (`.ko`), since the kernel side
-  supports only the kernel itself as a target;
+* assembly files;
+* code in kernel modules (`.ko`) on the upstream kernel side, which
+  supports only the kernel itself as a target (`kernel/` patches
+  modules too, whenever they are loaded);
 * functions the kernel side refuses (see above), and functions that are
-  always on some thread's stack, until the per-task consistency model is
-  finished.
+  always on some thread's stack (the scheduler, sleep queues, idle loops),
+  until a per-task consistency model is finished; functions called from NMI
+  handlers ([docs/DESIGN.md](docs/DESIGN.md#6-limitations)).
 
 A change to an inline function shows up as changes to all its callers, and
 they are all patched, which is what you want. Kernels with `WITNESS` or
-`INVARIANTS` embed `__LINE__` in many functions; a patch that shifts lines
-then touches more functions than it seems.
+`INVARIANTS` pass `__LINE__` to lock and assertion functions, so a patch
+that adds or removes lines changes the code of every function below it.
+The tool recognizes these functions and leaves them out (`line` in the
+report): the patch touches none of their source lines, and their code
+differs only in line numbers that go to a call and match the line shift
+of the patch. `--keep-line-only` patches them anyway. On a debug kernel
+this took `tests/realkernel/nanosleep.patch` from 16 functions to 1.
 
 ## Testing
 
@@ -172,6 +265,16 @@ The suite:
   linker-set changes;
 * runs the full `build` pipeline on a fake source tree (patch, `make -n`,
   compile twice, revert, restore timestamps);
+* takes the error paths one by one (`tests/test_units.py`; the suite runs
+  99% of the lines of `kpb/`);
+* reads compile commands from meta files written by hand, by a real
+  bmake in meta mode where one is installed, and by a bmake with
+  filemon(4) on FreeBSD (kept in `tests/fixtures/filemon`)
+  (`tests/test_bmeta.py`);
+* feeds damaged objects, kernel images, modules, diffs and meta files to
+  every reader ([tests/fuzz/](tests/fuzz/README.md), seeded:
+  `KPB_FUZZ_SEED`, `KPB_FUZZ_N`): each must end in a one-line error;
+  the x86 length decoder is compared with llvm-objdump on random bytes;
 * fetches `buildpatch` from the author's branch (pinned commit, nothing
   vendored), compiles it, post-processes the generated module with it, and
   emulates the kernel's symbol resolution on the result. Needs network access
@@ -182,7 +285,26 @@ activity (`tools/check-upstream.sh`).
 
 Test on a real kernel without a FreeBSD machine (Ubuntu cloud session,
 cross-build + QEMU): [docs/CLOUD-TEST.md](docs/CLOUD-TEST.md), setup script
-`tools/cloud-setup.sh`.
+`tools/cloud-setup.sh`. After the first setup, `tools/vmtest/run-cycle.sh`
+rebuilds the kernel and the patch and runs the checks in a VM in about
+4 minutes; `--overlay` applies `kernel/` to a stock tree first.
+`tests/realkernel/nanosleep.vm` checks that a set cannot be enabled while
+a thread sleeps in the old function, and that the patch writes a kernel
+static at the right address; `tests/realkernel/stress.vm` switches a set
+200 times under load and loads and unloads it 30 times, best on the
+`LIVEPATCH-DEBUG` kernel (`WITNESS`, `INVARIANTS`) with `SMP=4`;
+`shadow.vm` keeps a counter in a shadow variable of each jail's prison
+and frees it from a callback; `replace.vm` lets a cumulative patch take
+the place of two enabled ones (and 60 times under load); `module.vm`
+patches functions of a module (`cc_dctcp.ko`) that comes and goes while
+the patch is loaded, alone and together with a function of the kernel;
+`preload.vm` has the boot loader load the patch.
+`run-cycle.sh --suite` runs all of them in one run of the VM (one boot,
+and two more for `preload.vm`); they also
+pass on `LIVEPATCH-GENERIC` (`GENERIC` with `options LIVEPATCH`).
+`tests/fuzz/fuzz.vm` gives 900 damaged copies of the test modules
+to `kldload` on the debug kernel: none may panic it, stay loaded or leak,
+and those that must be refused are.
 
 ## Author and license
 
@@ -191,6 +313,8 @@ cross-build + QEMU): [docs/CLOUD-TEST.md](docs/CLOUD-TEST.md), setup script
 * Idea and kernel live-patching subsystem: **Federico Angelilli**
   ([FreeBSD GSoC 2026 project "Live-patching for the FreeBSD kernel"](https://wiki.freebsd.org/SummerOfCode2026Projects),
   Phabricator [D59491](https://reviews.freebsd.org/D59491))
-* Version: 0.1.0
-* License: BSD 3-Clause "New" or "Revised" License (see [LICENSE](LICENSE))
+* Version: 0.2.0
+* License: BSD 3-Clause "New" or "Revised" License (see [LICENSE](LICENSE));
+  the kernel side in `kernel/` is BSD 2-Clause ([kernel/LICENSE](kernel/LICENSE)),
+  the license FreeBSD asks for in new contributions
 * Year: 2026

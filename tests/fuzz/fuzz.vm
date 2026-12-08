@@ -1,0 +1,104 @@
+# fuzz.vm — damaged patch modules against the kernel side in a FreeBSD VM (kpatch-build)
+#
+# Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh (-s this
+# file) on a tree with kernel/ of this repository, best with a debug
+# kernel (--overlay -k LIVEPATCH-DEBUG, SMP=4).  The @fuzz lines make
+# run-cycle.sh write mutants of the three modules (fuzzmod.py in this
+# directory: what is changed and why) to /mnt/fuzz/NAME on the transfer
+# disk, with fuzz-guest.sh, which loads each of them.  The third is a
+# patch for a kernel module (cc_dctcp.ko): its mutants also damage the
+# list of the modules it changes, and they are loaded twice, with the
+# module there before them and with the module coming after each.  KPB_FUZZ_N and
+# KPB_FUZZ_SEED in the environment of run-cycle.sh override the count and
+# the seed.  No mutant may panic the kernel, stay loaded or leave memory
+# behind; the modules themselves must still work afterwards.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.2.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+
+@module hostname_tag ../realkernel/hostname.patch
+@module nanosleep_edom ../realkernel/nanosleep.patch
+@module dctcp_shift ../realkernel/module.patch
+@fuzz hostname_tag 300
+@fuzz nanosleep_edom 300
+@fuzz dctcp_shift 300
+@include ../realkernel/boot.vm
+# cron sleeps in nanosleep(2) between its minutes.
+service cron onestop
+pkill -x sleep; true
+vmstat -m | grep -E '^ *livepatch|Type'
+
+@timeout 3600
+sh /mnt/fuzz-guest.sh /mnt/fuzz/hostname_tag hostname_tag 'test "$(sysctl -n kern.hostname)" = kpatched-freebsd'
+@expect-rc 0
+@expect FUZZ: hostname_tag: \d+ mutants, .* [1-9]\d* enabled, \d+ busy, 0 bad
+sysctl -n kern.hostname
+@expect (?m)^freebsd\s*$
+@timeout 3600
+sh /mnt/fuzz-guest.sh /mnt/fuzz/nanosleep_edom nanosleep_edom 'timeout 5 sleep 4242; test $? -eq 1'
+@expect-rc 0
+@expect FUZZ: nanosleep_edom: \d+ mutants, .* [1-9]\d* enabled, \d+ busy, 0 bad
+sleep 0.2
+@expect-rc 0
+kldload cc_dctcp
+@expect-rc 0
+@timeout 3600
+sh /mnt/fuzz-guest.sh /mnt/fuzz/dctcp_shift dctcp_shift 'test "$(sysctl -n net.inet.tcp.cc.dctcp.shift_g)" = 4004'
+@expect-rc 0
+@expect FUZZ: dctcp_shift: \d+ mutants, .* [1-9]\d* enabled, \d+ busy, 0 bad
+sysctl -n net.inet.tcp.cc.dctcp.shift_g
+@expect (?m)^4\s*$
+# No mutant left a hold on the module.
+kldunload cc_dctcp
+@expect-rc 0
+# The same mutants once more, the module loaded after each of them: its
+# records are bound then, or the module is kept out.
+@timeout 3600
+sh /mnt/fuzz-guest.sh /mnt/fuzz/dctcp_shift dctcp_shift 'test "$(sysctl -n net.inet.tcp.cc.dctcp.shift_g)" = 4004' cc_dctcp
+@expect-rc 0
+@expect FUZZ: dctcp_shift: \d+ mutants, .* [1-9]\d* enabled, \d+ busy, \d+ times cc_dctcp kept out, 0 bad
+kldstat -q -n cc_dctcp.ko
+@expect-rc 1
+
+# Nothing stays behind: no module, no set, no memory.
+kldstat
+@expect-rc 0
+sysctl kern.patch
+@expect-rc 0
+vmstat -m | grep -E '^ *livepatch|Type'
+@expect (?m)^\s*livepatch\s+0\s
+dmesg | grep livepatch: | sed -E 's/[elr][0-9]+\.ko/N.ko/; s/(set|resolve|function|record|index) [^:]*/\1 X/' | sort | uniq -c | sort -rn | head -40
+dmesg | grep -e 'livepatch_' -e 'kern_livepatch' | head -5
+dmesg | grep -c -e 'livepatch_' -e 'kern_livepatch'
+@expect (?m)^0\s*$
+
+# The modules themselves still work.
+kldload /mnt/hostname_tag.ko
+@expect-rc 0
+sysctl kern.patch.hostname_tag.enable=1
+@expect-rc 0
+sysctl -n kern.hostname
+@expect (?m)^kpatched-freebsd\s*$
+sysctl kern.patch.hostname_tag.enable=0
+@expect-rc 0
+kldunload hostname_tag
+@expect-rc 0
+kldload /mnt/nanosleep_edom.ko
+@expect-rc 0
+sysctl kern.patch.nanosleep_edom.enable=1
+@expect-rc 0
+sleep 4242
+@expect-rc 1
+sysctl kern.patch.nanosleep_edom.enable=0
+@expect-rc 0
+kldunload nanosleep_edom
+@expect-rc 0
+kldload cc_dctcp && kldload /mnt/dctcp_shift.ko && sysctl kern.patch.dctcp_shift.enable=1
+@expect-rc 0
+sysctl -n net.inet.tcp.cc.dctcp.shift_g
+@expect (?m)^4004\s*$
+sysctl kern.patch.dctcp_shift.enable=0 && kldunload dctcp_shift && kldunload cc_dctcp
+@expect-rc 0
+service cron onestart

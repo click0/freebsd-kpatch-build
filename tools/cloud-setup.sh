@@ -12,7 +12,7 @@
 #
 # Author: Vladyslav V. Prodan
 # Contact: github.com/click0
-# Version: 0.1.0
+# Version: 0.2.0
 # Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 
 set -eu
@@ -26,7 +26,7 @@ PKGS="
 	qemu-system-x86 qemu-utils
 	xz-utils mtools dosfstools
 	python3-pexpect expect
-	patch curl ca-certificates
+	patch curl ca-certificates time flex
 "
 
 export DEBIAN_FRONTEND=noninteractive

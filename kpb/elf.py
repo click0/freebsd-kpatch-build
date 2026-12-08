@@ -6,7 +6,7 @@ on a stock FreeBSD host with nothing but python3 installed.
 
 Author: Vladyslav V. Prodan
 Contact: github.com/click0
-Version: 0.1.0
+Version: 0.2.0
 Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 """
 
@@ -39,13 +39,21 @@ R_X86_64_NONE = 0
 R_X86_64_64 = 1
 R_X86_64_PC32 = 2
 R_X86_64_PLT32 = 4
+R_X86_64_GOTPCREL = 9
 R_X86_64_32 = 10
 R_X86_64_32S = 11
 R_X86_64_PC64 = 24
+R_X86_64_GOTPCRELX = 41
+R_X86_64_REX_GOTPCRELX = 42
 
-PCREL_TYPES = frozenset((R_X86_64_PC32, R_X86_64_PLT32, R_X86_64_PC64))
+PC_RELATIVE_RELOCS = frozenset((R_X86_64_PC32, R_X86_64_PLT32,
+                                R_X86_64_PC64, R_X86_64_GOTPCREL,
+                                R_X86_64_GOTPCRELX, R_X86_64_REX_GOTPCRELX))
 SUPPORTED_RELOCS = frozenset((R_X86_64_64, R_X86_64_PC32, R_X86_64_PLT32,
                               R_X86_64_32, R_X86_64_32S, R_X86_64_PC64))
+# GOT-relative loads that a static linker may rewrite into direct references.
+# The kernel's module linker has no GOT, so extract.py rewrites them itself.
+RELAXABLE_GOT_RELOCS = frozenset((R_X86_64_GOTPCRELX, R_X86_64_REX_GOTPCRELX))
 
 NT_GNU_BUILD_ID = 3
 
@@ -76,6 +84,11 @@ class Section:
             return b""
         return self._elf._raw[self.offset:self.offset + self.size]
 
+    def unpack(self, st, off):
+        """st.unpack_from() on the section's data; ElfError if outside."""
+        return unpack_from(st, self.data, off,
+                           "%s: section %s" % (self._elf.path, self.name))
+
     @property
     def is_alloc(self):
         return bool(self.flags & SHF_ALLOC)
@@ -98,7 +111,7 @@ class Symbol:
         self.shndx = shndx
         self.value = value
         self.size = size
-        self.file = file  # name of the closest preceding STT_FILE symbol
+        self.file = file  # of a local symbol: the STT_FILE before it
 
     @property
     def defined(self):
@@ -115,13 +128,17 @@ class Symbol:
 
 
 class Rela:
-    __slots__ = ("offset", "sym", "type", "addend")
+    __slots__ = ("offset", "sym", "type", "addend", "bias")
 
     def __init__(self, offset, info, addend):
         self.offset = offset
         self.sym = info >> 32
         self.type = info & 0xFFFFFFFF
         self.addend = addend
+        # Distance from the relocated field to the point a PC-relative
+        # value is relative to (the end of the instruction); set by
+        # diff.ObjInfo, None while unknown.
+        self.bias = None
 
     def __repr__(self):
         return "<Rela off=%#x sym=%d type=%d addend=%d>" % (
@@ -138,9 +155,14 @@ class ElfFile:
                 self._raw = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
             except ValueError:  # empty file
                 raise ElfError("%s: empty file" % path)
+            except OSError as e:  # not a regular file
+                raise ElfError("%s: cannot map the file (%s)" % (
+                    path, e.strerror or e))
         raw = self._raw
         if raw[:4] != b"\x7fELF":
             raise ElfError("%s: not an ELF file" % path)
+        if len(raw) < _EHDR.size:
+            raise ElfError("%s: truncated ELF header" % path)
         if raw[4] != 2 or raw[5] != 1:
             raise ElfError("%s: only ELF64 little-endian is supported" % path)
         (ident, self.e_type, self.e_machine, _ver, _entry, _phoff, shoff,
@@ -148,14 +170,30 @@ class ElfFile:
          shstrndx) = _EHDR.unpack_from(raw, 0)
         if shoff == 0:
             raise ElfError("%s: no section headers" % path)
+        if shentsize != _SHDR.size:
+            raise ElfError("%s: section header size %d, expected %d" % (
+                path, shentsize, _SHDR.size))
+        if shoff + _SHDR.size > len(raw):
+            raise ElfError("%s: section headers lie outside the file "
+                           "(truncated?)" % path)
         if shnum == 0:  # extended numbering
             shnum = _SHDR.unpack_from(raw, shoff)[5]
         if shstrndx == SHN_XINDEX:
             shstrndx = _SHDR.unpack_from(raw, shoff)[6]
+        if shnum == 0 or shoff + shnum * shentsize > len(raw):
+            raise ElfError("%s: section headers lie outside the file "
+                           "(truncated?)" % path)
         self.sections = []
         for i in range(shnum):
             fields = _SHDR.unpack_from(raw, shoff + i * shentsize)
-            self.sections.append(Section(self, i, fields[0], fields))
+            sec = Section(self, i, fields[0], fields)
+            if sec.type != SHT_NOBITS and sec.offset + sec.size > len(raw):
+                raise ElfError("%s: section %d reaches past the end of the "
+                               "file (truncated?)" % (path, i))
+            self.sections.append(sec)
+        if shstrndx >= shnum:
+            raise ElfError("%s: bad section name table index %d" % (
+                path, shstrndx))
         shstr = self.sections[shstrndx].data
         for sec in self.sections:
             sec.name = _cstr(shstr, sec.name)
@@ -178,21 +216,32 @@ class ElfFile:
         if self.symtab is None:
             return []
         data = self.symtab.data
-        strtab = self.sections[self.symtab.link].data
+        strtab = self.sec(self.symtab.link).data
+        nsec = len(self.sections)
         syms = []
         curfile = ""
         for i in range(len(data) // _SYM.size):
             st_name, info, other, shndx, value, size = _SYM.unpack_from(
                 data, i * _SYM.size)
+            if nsec <= shndx < SHN_LORESERVE:
+                raise ElfError("%s: symbol %d is in section %d, the file "
+                               "has %d" % (self.path, i, shndx, nsec))
             name = _cstr(strtab, st_name) if st_name else ""
             if info & 0xF == STT_FILE:
                 curfile = name
+            # Only local symbols belong to the file named before them.
             syms.append(Symbol(i, name, info, other, shndx, value, size,
-                               curfile))
+                               curfile if info >> 4 == STB_LOCAL else ""))
         return syms
 
     def section(self, name):
         return self._by_name.get(name)
+
+    def sec(self, index):
+        """Section by index; ElfError for a reserved or wrong index."""
+        if not 0 <= index < len(self.sections):
+            raise ElfError("%s: no section %#x" % (self.path, index))
+        return self.sections[index]
 
     # -- relocations ---------------------------------------------------------
 
@@ -201,15 +250,23 @@ class ElfFile:
         """dict: target section index -> list of Rela (sorted by offset)."""
         if self._relas is None:
             self._relas = {}
+            nsyms = len(self.symbols)
             for sec in self.sections:
                 if sec.type == SHT_REL:
                     raise ElfError("%s: SHT_REL sections are not supported "
                                    "(x86-64 objects use RELA)" % self.path)
-                if sec.type != SHT_RELA or sec.link != self.symtab.index:
+                if sec.type != SHT_RELA or self.symtab is None or \
+                        sec.link != self.symtab.index:
                     continue
+                self.sec(sec.info)
                 data = sec.data
                 lst = [Rela(*_RELA.unpack_from(data, i * _RELA.size))
                        for i in range(len(data) // _RELA.size)]
+                for r in lst:
+                    if r.sym >= nsyms:
+                        raise ElfError(
+                            "%s: relocation in %s names symbol %d, the file "
+                            "has %d" % (self.path, sec.name, r.sym, nsyms))
                 lst.sort(key=lambda r: r.offset)
                 self._relas.setdefault(sec.info, []).extend(lst)
         return self._relas
@@ -409,6 +466,14 @@ def _cstr(buf, off):
     if end < 0:
         end = len(buf)
     return bytes(buf[off:end]).decode("utf-8", "replace")
+
+
+def unpack_from(st, buf, off, what="data"):
+    """st.unpack_from(buf, off); ElfError when the bytes are not there."""
+    if off < 0 or off + st.size > len(buf):
+        raise ElfError("%s: %d bytes at offset %#x lie outside it" % (
+            what, st.size, off))
+    return st.unpack_from(buf, off)
 
 
 def cstring_at(buf, off):

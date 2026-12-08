@@ -1,0 +1,46 @@
+# Meta data file /kpbtree/obj/sys/GENERIC/start.o.meta
+CMD clang -c --target=x86_64-unknown-freebsd14.0 -O2 -ffreestanding -fno-builtin -nostdinc -mcmodel=kernel -mno-red-zone -fno-pic -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer -mllvm -enable-shrink-wrap=false -fno-asynchronous-unwind-tables -mno-mmx -mno-sse -msoft-float -fno-common -fno-stack-protector -Wall -Wno-unused-function -MD -MF.depend.start.o -Werror /kpbtree/src/sys/kern/start.c
+CWD /kpbtree/obj/sys/GENERIC
+TARGET start.o
+OODATE /kpbtree/src/sys/kern/start.c
+-- command output --
+
+-- filemon acquired metadata --
+# filemon version 5
+# Target pid 1317
+# Start 1796620304.680214
+V 5
+E 1318 /bin/sh
+R 1318 /etc/libmap.conf
+R 1318 /var/run/ld-elf.so.hints
+R 1318 /lib/libedit.so.8
+R 1318 /lib/libc.so.7
+R 1318 /lib/libtinfow.so.9
+R 1318 /lib/libsys.so.7
+R 1318 /usr/share/locale/C.UTF-8/LC_CTYPE
+E 1318 /usr/bin/clang
+R 1318 /etc/libmap.conf
+R 1318 /var/run/ld-elf.so.hints
+R 1318 /usr/lib/libprivateclang.so.21
+R 1318 /usr/lib/libprivatellvm.so.21
+R 1318 /lib/libz.so.6
+R 1318 /usr/lib/libprivatezstd.so.5
+R 1318 /usr/lib/libexecinfo.so.1
+R 1318 /lib/libncursesw.so.9
+R 1318 /lib/libthr.so.3
+R 1318 /lib/libc++.so.1
+R 1318 /lib/libcxxrt.so.1
+R 1318 /lib/libm.so.5
+R 1318 /lib/libc.so.7
+R 1318 /lib/libgcc_s.so.1
+R 1318 /lib/libelf.so.2
+R 1318 /lib/libtinfow.so.9
+R 1318 /lib/libsys.so.7
+R 1318 /kpbtree/src/sys/kern/start.c
+R 1318 start-4fef96c8.o.tmp
+W 1318 start-4fef96c8.o.tmp
+W 1318 .depend.start.o
+M 1318 'start-4fef96c8.o.tmp' 'start.o'
+X 1318 0 0
+# Stop 1796620307.320225
+# Bye bye

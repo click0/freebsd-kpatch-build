@@ -1,0 +1,20 @@
+# Meta data file /kpbtree/hdr/obj/machine.meta
+CMD ln -sf /kpbtree/hdr/src/sys/amd64/include machine
+CWD /kpbtree/hdr/obj
+TARGET machine
+-- command output --
+
+-- filemon acquired metadata --
+# filemon version 5
+# Target pid 1324
+# Start 1796620314.300154
+V 5
+E 1327 /bin/ln
+R 1327 /etc/libmap.conf
+R 1327 /var/run/ld-elf.so.hints
+R 1327 /lib/libc.so.7
+R 1327 /lib/libsys.so.7
+L 1327 '/kpbtree/hdr/src/sys/amd64/include' 'machine'
+X 1327 0 0
+# Stop 1796620314.330170
+# Bye bye

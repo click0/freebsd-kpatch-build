@@ -1,0 +1,459 @@
+"""module.py — write live-patch modules in the kernel's format without buildpatch(8) (kpatch-build)
+
+The kernel side reads a patch module through four records, as defined by
+the live-patching branch of Federico Angelilli (sys/sys/kpatch.h) and
+implemented independently by kernel/ in this repository:
+
+  kpatch_info      struct kpatch_metadata: version, kernel build-id,
+                   pointers to the set and relocation arrays (.kpatch.info)
+  .kpatch.sets     struct kpatch_set_metadata[]: name, functions, hooks
+  .kpatch.funcs    struct kpatch_func_metadata[]: new address, old symbol,
+                   object, position among homonyms (sympos), flags
+  .kpatch.relocs   struct kpatch_reloc_metadata[]: symbol, object, sympos
+
+A reference from the new code to a static symbol of the kernel is an
+undefined symbol whose st_shndx is SHN_FREEBSD_KPATCH and whose st_value
+is its index in .kpatch.relocs; the kernel's module linker resolves it
+through that record.
+
+buildpatch(8) produces this from the .buildpatch.* records of
+buildpatch.h.  Here the C compiler lays the records out directly (the
+layout is pinned with _Static_assert), bsd.kmod.mk links the module, and
+finalize() marks the relocation symbols.  The result loads on either
+kernel side and needs neither buildpatch(8) nor buildpatch.mk.
+
+Author: Vladyslav V. Prodan
+Contact: github.com/click0
+Version: 0.2.0
+Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+"""
+
+import os
+import struct
+
+from . import __version__, elf
+
+METADATA_SYMBOL = "kpatch_info"
+FORMAT_VERSION = 0
+BUILD_ID_MAX = 32
+PATCH_USING_SYMPOS = 0x1
+# Set flag of kernel/ (LIVEPATCH_SET_REPLACE): a cumulative patch, whose
+# enabling disables every other enabled set in the same transition.
+SET_REPLACE = 0x1
+SHN_FREEBSD_KPATCH = 0xFF21           # SHN_LOOS + 1
+# kernel/ only: the modules a patch changes, with what identifies their
+# build (struct livepatch_md_obj; the list ends with an entry without a
+# name).
+OBJS_SYMBOL = "livepatch_objs"
+MAX_OBJS = 16
+KERNEL = "kernel"
+
+# amd64 layout: (size, {field: offset})
+LAYOUT = {
+    "info": (80, {"version": 0, "build_id_len": 8, "build_id": 16,
+                  "sets": 48, "sets_count": 56, "relocs": 64,
+                  "relocs_count": 72}),
+    "set": (64, {"name": 0, "funcs": 8, "funcs_count": 16, "flags": 24,
+                 "pre_patch": 32, "post_patch": 40, "pre_unpatch": 48,
+                 "post_unpatch": 56}),
+    "func": (32, {"new_addr": 0, "old_sym": 8, "old_obj": 16, "sympos": 24,
+                  "flags": 28}),
+    "reloc": (24, {"sym": 0, "obj": 8, "sympos": 16, "flags": 20}),
+    "obj": (16, {"name": 0, "funcs": 8, "id": 12}),
+}
+RELOCS_LIST = "kpb_relocs.txt"
+
+
+class ModuleError(Exception):
+    pass
+
+
+def _cstr(s):
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+_STRUCTS = """\
+struct kpb_func {			/* struct kpatch_func_metadata */
+	void		*new_addr;
+	const char	*old_sym;
+	const char	*old_obj;
+	int		sympos;
+	int		flags;
+};
+
+struct kpb_set {			/* struct kpatch_set_metadata */
+	const char	*name;
+	struct kpb_func	*funcs;
+	unsigned long	funcs_count;
+	int		flags;
+	int		(*pre_patch)(void);
+	void		(*post_patch)(int);
+	int		(*pre_unpatch)(void);
+	void		(*post_unpatch)(int);
+};
+
+struct kpb_reloc {			/* struct kpatch_reloc_metadata */
+	const char	*sym;
+	const char	*obj;
+	int		sympos;
+	int		flags;
+};
+
+struct kpb_obj {			/* struct livepatch_md_obj (kernel/) */
+	const char	*name;
+	unsigned int	funcs;
+	unsigned int	id;
+};
+
+struct kpb_info {			/* struct kpatch_metadata */
+	int		version;
+	unsigned long	build_id_len;
+	unsigned char	build_id[32];
+	struct kpb_set	*sets;
+	unsigned long	sets_count;
+	struct kpb_reloc *relocs;
+	unsigned long	relocs_count;
+};
+"""
+
+_TYPES = {"info": "kpb_info", "set": "kpb_set", "func": "kpb_func",
+          "reloc": "kpb_reloc", "obj": "kpb_obj"}
+
+
+def _asserts():
+    out = []
+    for key, (size, fields) in sorted(LAYOUT.items()):
+        t = "struct " + _TYPES[key]
+        out.append("_Static_assert(sizeof(%s) == %d, \"%s layout\");" %
+                   (t, size, _TYPES[key]))
+        for f, off in sorted(fields.items(), key=lambda kv: kv[1]):
+            out.append("_Static_assert(__builtin_offsetof(%s, %s) == %d, "
+                       "\"%s.%s\");" % (t, f, off, _TYPES[key], f))
+    return out
+
+
+def reloc_order(extractions):
+    """Relocation records in .kpatch.relocs order."""
+    return [r for ex in extractions for r in ex.relocs]
+
+
+def targets_of(extractions):
+    """[(file name, functions, id)] of the modules the extractions
+    change, as the kernel side checks them (ModuleImage.func_id())."""
+    seen = {}
+    for ex in extractions:
+        t = getattr(ex, "target", None)
+        if t is not None and t.name not in seen:
+            seen[t.name] = (t.name,) + tuple(t.func_id())
+    return [seen[k] for k in sorted(seen)]
+
+
+def render_meta_c(set_name, extractions, build_id, hooks=None, sources=None,
+                  replace=False):
+    if not build_id or len(build_id) > BUILD_ID_MAX:
+        raise ModuleError("kernel build-id missing or longer than %d bytes"
+                          % BUILD_ID_MAX)
+    targets = targets_of(extractions)
+    if len(targets) > MAX_OBJS:
+        raise ModuleError("the patch changes %d modules; the kernel side "
+                          "takes %d" % (len(targets), MAX_OBJS))
+    known = {KERNEL} | {t[0] for t in targets}
+    for ex in extractions:
+        for rec in list(ex.funcs) + list(ex.relocs):
+            if rec.obj not in known:
+                raise ModuleError("no module image for %r" % rec.obj)
+    hooks = hooks or {}
+    sec = '__attribute__((__section__("%s"), __used__))'
+    out = ["/*",
+           " * Live patch '%s': records for the kernel's live-patching" %
+           set_name,
+           " * subsystem.  Generated by kpatch-build %s; do not edit." %
+           __version__]
+    for s in sources or ():
+        out.append(" * Source patch: %s" % os.path.basename(s))
+    out += [" *",
+            " * Self-contained on purpose: the layout below is the module",
+            " * format (size_t is unsigned long on amd64) and is checked with",
+            " * _Static_assert.",
+            " */", "", _STRUCTS]
+    out += _asserts() + [""]
+    for h in ("pre_patch", "post_patch", "pre_unpatch", "post_unpatch"):
+        if hooks.get(h):
+            proto = "int %s(void);" if h.startswith("pre") else \
+                "void %s(int);"
+            out.append(proto % hooks[h])
+    funcs = [f for ex in extractions for f in ex.funcs]
+    if not funcs:
+        raise ModuleError("no functions to patch")
+    for f in funcs:
+        out.append("extern char %s[];" % f.new_name)
+    out += ["", "static struct kpb_func kpb_funcs[] %s = {" %
+            (sec % ".kpatch.funcs")]
+    for f in funcs:
+        out.append("\t{ %s, %s, %s, %d, %d }," %
+                   (f.new_name, _cstr(f.name),
+                    _cstr(f.obj), f.sympos,
+                    PATCH_USING_SYMPOS))
+    out += ["};", ""]
+    out.append("static struct kpb_set kpb_sets[] %s = {" %
+               (sec % ".kpatch.sets"))
+    hook_args = ", ".join(hooks.get(h) or "0" for h in
+                          ("pre_patch", "post_patch", "pre_unpatch",
+                           "post_unpatch"))
+    out += ["\t{ %s, kpb_funcs, %d, %d, %s }," % (
+        _cstr(set_name), len(funcs), SET_REPLACE if replace else 0,
+        hook_args), "};", ""]
+    relocs = reloc_order(extractions)
+    if relocs:
+        out.append("static struct kpb_reloc kpb_relocs[] %s = {" %
+                   (sec % ".kpatch.relocs"))
+        for i, r in enumerate(relocs):
+            out.append("\t{ %s, %s, %d, %d },\t/* %d: %s */" %
+                       (_cstr(r.real_name), _cstr(r.obj),
+                        r.sympos, PATCH_USING_SYMPOS, i, r.local_name))
+        out += ["};", ""]
+    if targets:
+        out.append("struct kpb_obj %s[] %s = {" %
+                   (OBJS_SYMBOL, sec % ".kpatch.objs"))
+        for name, nfuncs, ident in targets:
+            out.append("\t{ %s, %d, 0x%08x }," % (_cstr(name), nfuncs,
+                                                  ident))
+        out += ["\t{ 0, 0, 0 },", "};", ""]
+    bid = ", ".join("0x%02x" % b for b in build_id)
+    out += ["struct kpb_info %s %s = {" % (METADATA_SYMBOL,
+                                          sec % ".kpatch.info"),
+            "\t%d," % FORMAT_VERSION,
+            "\t%d," % len(build_id),
+            "\t{ %s }," % bid,
+            "\tkpb_sets, 1,",
+            ("\tkpb_relocs, %d," % len(relocs)) if relocs else "\t0, 0,",
+            "};", ""]
+    return "\n".join(out)
+
+
+def render_relocs_list(extractions):
+    return "".join(r.local_name + "\n" for r in reloc_order(extractions))
+
+
+def render_makefile(set_name, objs, srcdir, finalize_cmd, extra_srcs=(),
+                    targets=False):
+    """targets: the patch changes modules, and the kernel side has to
+    find their list by its name too."""
+    srcs = ["kpb_meta.c"] + [os.path.basename(s) for s in extra_srcs]
+    export = [METADATA_SYMBOL] + ([OBJS_SYMBOL] if targets else [])
+    return "\n".join([
+        "# Generated by kpatch-build %s; do not edit." % __version__,
+        "KMOD=\t%s" % set_name,
+        "SRCS=\t%s" % " ".join(srcs),
+        "OBJS+=\t%s" % " ".join(os.path.basename(o) for o in objs),
+        "SYSDIR=\t%s" % os.path.join(srcdir, "sys"),
+        "EXPORT_SYMS=\t%s" % " ".join(export),
+        "WERROR=",
+        "KPB_FINALIZE=\t%s" % finalize_cmd,
+        "",
+        ".include <bsd.kmod.mk>",
+        "",
+        "all: .kpb_finalized",
+        ".kpb_finalized: ${KMOD}.ko %s" % RELOCS_LIST,
+        "\t${KPB_FINALIZE} ${KMOD}.ko %s" % RELOCS_LIST,
+        "\t@touch ${.TARGET}",
+        "",
+        "CLEANFILES+=\t.kpb_finalized",
+        "",
+    ])
+
+
+# -- post-link step ---------------------------------------------------------
+
+def finalize(ko_path, names):
+    """Mark relocation symbols: st_shndx SHN_FREEBSD_KPATCH, st_value index.
+
+    names: local symbol names in .kpatch.relocs order.  Idempotent.
+    Returns the number of symbols marked.
+    """
+    ko = elf.ElfFile(ko_path)
+    if ko.e_type != elf.ET_REL or ko.symtab is None:
+        raise ModuleError("%s: not a relocatable kernel module" % ko_path)
+    info = [s for s in ko.symbols if s.name == METADATA_SYMBOL]
+    if len(info) != 1 or not info[0].defined or \
+            info[0].bind != elf.STB_GLOBAL:
+        raise ModuleError("%s: no global '%s' symbol" % (ko_path,
+                                                          METADATA_SYMBOL))
+    want = {}
+    for i, n in enumerate(names):
+        if n in want:
+            raise ModuleError("relocation symbol %s listed twice" % n)
+        want[n] = i
+    found = {}
+    for s in ko.symbols:
+        if s.name not in want:
+            continue
+        if s.name in found:
+            raise ModuleError("%s: symbol %s is not unique" % (ko_path,
+                                                                s.name))
+        idx = want[s.name]
+        if s.shndx == SHN_FREEBSD_KPATCH and s.value == idx:
+            found[s.name] = s
+            continue
+        if s.shndx != elf.SHN_UNDEF:
+            raise ModuleError("%s: %s should be undefined" % (ko_path,
+                                                               s.name))
+        if s.bind != elf.STB_GLOBAL:
+            # Local relocations are applied before the kernel has read
+            # the patch records, so the symbol must stay global.
+            raise ModuleError("%s: %s is not global" % (ko_path, s.name))
+        found[s.name] = s
+    missing = sorted(set(want) - set(found))
+    if missing:
+        raise ModuleError("%s: symbols not found: %s" % (ko_path,
+                                                         ", ".join(missing)))
+    sym_off = ko.symtab.offset
+    del ko
+    with open(ko_path, "r+b") as fh:
+        for name, s in found.items():
+            pos = sym_off + s.index * 24
+            fh.seek(pos + 4)
+            fh.write(bytes([(elf.STB_GLOBAL << 4) | elf.STT_NOTYPE]))
+            fh.seek(pos + 6)
+            fh.write(struct.pack("<HQ", SHN_FREEBSD_KPATCH, want[name]))
+    return len(found)
+
+
+def read_list(path):
+    with open(path) as fh:
+        return [ln.strip() for ln in fh if ln.strip()]
+
+
+# -- reader (tests, 'kpatch-build inspect') -----------------------------------
+
+_I32 = struct.Struct("<i")
+_I32X2 = struct.Struct("<ii")
+_U32X2 = struct.Struct("<II")
+_U64 = struct.Struct("<Q")
+
+
+class PatchModule:
+    """Decodes the records of a finished patch module (.ko)."""
+
+    def __init__(self, path):
+        self.path = path
+        self.elf = elf.ElfFile(path)
+        syms = [s for s in self.elf.symbols if s.name == METADATA_SYMBOL]
+        if not syms or not syms[0].defined:
+            raise ModuleError("%s: no '%s' symbol" % (path, METADATA_SYMBOL))
+        info = syms[0]
+        self._info_sec = self.elf.sec(info.shndx)
+        base = info.value
+        # Where each record lies: (kind of LAYOUT, section, offset).
+        self.spans = [("info", self._info_sec, base)]
+        f = LAYOUT["info"][1]
+        if base + LAYOUT["info"][0] > len(self._info_sec.data):
+            raise ModuleError("%s: '%s' does not fit in section %s" % (
+                path, METADATA_SYMBOL, self._info_sec.name))
+        d = bytes(self._info_sec.data)
+        self.version, = _I32.unpack_from(d, base + f["version"])
+        blen, = _U64.unpack_from(d, base + f["build_id_len"])
+        if blen > BUILD_ID_MAX:
+            raise ModuleError("%s: bad build-id length %d" % (path, blen))
+        self.build_id = d[base + f["build_id"]:base + f["build_id"] + blen]
+        nsets, = _U64.unpack_from(d, base + f["sets_count"])
+        nrel, = _U64.unpack_from(d, base + f["relocs_count"])
+        self.sets = []
+        if nsets:
+            ssec, soff = self._ptr(self._info_sec, base + f["sets"])
+            for i in range(nsets):
+                self.spans.append(("set", ssec, soff + i * LAYOUT["set"][0]))
+                self.sets.append(self._set(ssec, soff + i *
+                                           LAYOUT["set"][0]))
+        self.relocs = []
+        if nrel:
+            rsec, roff = self._ptr(self._info_sec, base + f["relocs"])
+            for i in range(nrel):
+                o = roff + i * LAYOUT["reloc"][0]
+                fr = LAYOUT["reloc"][1]
+                sympos, flags = rsec.unpack(_I32X2, o + fr["sympos"])
+                self.spans.append(("reloc", rsec, o))
+                self.relocs.append({
+                    "sym": self._str(rsec, o + fr["sym"]),
+                    "obj": self._str(rsec, o + fr["obj"]),
+                    "sympos": sympos, "flags": flags})
+        self.marked = {s.name: s.value for s in self.elf.symbols
+                       if s.shndx == SHN_FREEBSD_KPATCH}
+        self.objs = self._objs()
+
+    def _objs(self):
+        """[{name, funcs, id}]: the modules the patch changes."""
+        syms = [s for s in self.elf.symbols
+                if s.name == OBJS_SYMBOL and s.defined]
+        if not syms:
+            return []
+        if syms[0].shndx >= elf.SHN_LORESERVE:
+            raise ModuleError("%s: '%s' is in no section" %
+                              (self.path, OBJS_SYMBOL))
+        sec = self.elf.sec(syms[0].shndx)
+        size, f = LAYOUT["obj"]
+        objs = []
+        for i in range(MAX_OBJS + 1):
+            o = syms[0].value + i * size
+            if o + size > len(sec.data):
+                raise ModuleError("%s: '%s' has no end" %
+                                  (self.path, OBJS_SYMBOL))
+            name = self._str(sec, o + f["name"])
+            if name is None:
+                return objs
+            nfuncs, ident = sec.unpack(_U32X2, o + f["funcs"])
+            self.spans.append(("obj", sec, o))
+            objs.append({"name": name, "funcs": nfuncs, "id": ident})
+        raise ModuleError("%s: more than %d modules in '%s'" %
+                          (self.path, MAX_OBJS, OBJS_SYMBOL))
+
+    def _rela(self, sec, off):
+        for r in self.elf.relas_for(sec.index):
+            if r.offset == off:
+                return r
+        return None
+
+    def _ptr(self, sec, off):
+        r = self._rela(sec, off)
+        if r is None:
+            raise ModuleError("%s: no pointer at %s+%#x" % (self.path,
+                                                            sec.name, off))
+        sym = self.elf.symbols[r.sym]
+        return self.elf.sec(sym.shndx), sym.value + r.addend
+
+    def _sym(self, sec, off):
+        r = self._rela(sec, off)
+        return None if r is None else self.elf.symbols[r.sym]
+
+    def _str(self, sec, off):
+        r = self._rela(sec, off)
+        if r is None:
+            return None
+        tsec, toff = self._ptr(sec, off)
+        s = elf.cstring_at(tsec.data, toff)
+        return None if s is None else s.decode("utf-8", "replace")
+
+    def _set(self, sec, off):
+        f = LAYOUT["set"][1]
+        nfuncs, = sec.unpack(_U64, off + f["funcs_count"])
+        flags, = sec.unpack(_I32, off + f["flags"])
+        funcs = []
+        if nfuncs:
+            fsec, foff = self._ptr(sec, off + f["funcs"])
+            ff = LAYOUT["func"][1]
+            for i in range(nfuncs):
+                o = foff + i * LAYOUT["func"][0]
+                sympos, fl = fsec.unpack(_I32X2, o + ff["sympos"])
+                self.spans.append(("func", fsec, o))
+                new = self._sym(fsec, o + ff["new_addr"])
+                funcs.append({"old_sym": self._str(fsec, o + ff["old_sym"]),
+                              "old_obj": self._str(fsec, o + ff["old_obj"]),
+                              "sympos": sympos, "flags": fl,
+                              "new_sym": new.name if new else None})
+        hooks = {}
+        for h in ("pre_patch", "post_patch", "pre_unpatch", "post_unpatch"):
+            s = self._sym(sec, off + f[h])
+            if s is not None:
+                hooks[h] = s.name
+        return {"name": self._str(sec, off + f["name"]), "flags": flags,
+                "funcs": funcs, "hooks": hooks}

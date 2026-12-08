@@ -8,7 +8,7 @@ Subcommands:
 
 Author: Vladyslav V. Prodan
 Contact: github.com/click0
-Version: 0.1.0
+Version: 0.2.0
 Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 """
 
@@ -19,8 +19,9 @@ import re
 import sys
 import tempfile
 
-from . import __version__, build, diff, meta
-from .kernel import KernelError, KernelImage
+from . import (__version__, build, diff, elf, extract, hooks, meta, module,
+               patchmap)
+from .kernel import SIDES, KernelError, KernelImage, ModuleImage
 
 
 def default_objdir(srcdir, kernconf):
@@ -50,6 +51,21 @@ def add_hook_args(p):
     for h in meta.HOOK_NAMES:
         p.add_argument("--" + h.replace("_", "-"), dest=h, metavar="FUNC",
                        help="name of the %s callback in --hooks" % h)
+    p.add_argument("--replace", action="store_true",
+                   help="a cumulative patch: enabling it disables every "
+                        "other enabled set in the same transition (kernel "
+                        "with 'options LIVEPATCH' of kernel/ only)")
+
+
+def add_patch_args(p):
+    p.add_argument("--patch", action="append", metavar="PATCH",
+                   help="the patch the objects come from (repeatable); "
+                        "with --srcdir, functions whose code differs only "
+                        "in __LINE__ values are reported apart")
+    p.add_argument("-p", "--strip", type=int, default=1,
+                   help="path components to strip from --patch (default 1)")
+    p.add_argument("--keep-line-only", action="store_true",
+                   help="treat __LINE__-only differences as changes")
 
 
 def parse_pair(spec):
@@ -86,39 +102,102 @@ def main(argv=None):
     b.add_argument("-p", "--strip", type=int, default=1,
                    help="leading path components to strip (patch -p)")
     b.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 1)
-    b.add_argument("--buildpatch", help="path to buildpatch(8)")
+    b.add_argument("--buildpatch", metavar="PATH|auto",
+                   help="post-process the module with buildpatch(8) of the "
+                        "upstream branch ('auto': find or build it in the "
+                        "tree); by default kpatch-build writes the kernel's "
+                        "record format itself")
     b.add_argument("--make-target", help="kernel target for 'make -n'")
     b.add_argument("--make", default="make",
                    help="make(1) command to run; on non-FreeBSD hosts use "
                         "e.g. \"bmake -m /usr/src/share/mk\" (default: make)")
+    b.add_argument("--commands", choices=("auto", "meta", "make"),
+                   default="auto",
+                   help="where the compile commands come from: the meta "
+                        "files of a kernel built in meta mode "
+                        "(WITH_META_MODE), or 'make -n' on the patched "
+                        "tree (default: meta files when the build "
+                        "directory has them)")
+    b.add_argument("--only", action="append", metavar="OBJECT",
+                   help="patch only this object of the build: 'kernel', "
+                        "or the file name of a module (cc_dctcp.ko); can "
+                        "be given more than once (default: the kernel "
+                        "and every module built with it that the patch "
+                        "changes; kernel/ only patches modules)")
     b.add_argument("--skip-compiler-check", action="store_true")
     b.add_argument("--no-module", action="store_true",
                    help="stop after generating the module sources")
     b.add_argument("--check-running", action="store_true",
                    help="require the running kernel to have the same "
                         "build-id")
+    b.add_argument("--keep-line-only", action="store_true",
+                   help="also patch functions whose code differs only in "
+                        "__LINE__ values (left out by default)")
     add_hook_args(b)
 
     d = sub.add_parser("diff", help="compare original/patched objects")
     d.add_argument("pairs", nargs="+", type=parse_pair,
                    metavar="[SRC:]ORIG.o:PATCHED.o")
     d.add_argument("--json", action="store_true")
+    d.add_argument("--srcdir", help="source tree before the patch (with "
+                   "--patch: __LINE__-only differences)")
+    add_patch_args(d)
 
     x = sub.add_parser("extract", help="diff and write patch objects")
     x.add_argument("pairs", nargs="+", type=parse_pair,
                    metavar="[SRC:]ORIG.o:PATCHED.o")
     x.add_argument("--kernel", required=True, help="kernel.full")
+    x.add_argument("--target", metavar="FILE.ko",
+                   help="the objects are part of this module, not of the "
+                        "kernel (kernel/ only)")
     x.add_argument("-n", "--name", required=True)
     x.add_argument("-o", "--out", required=True, help="output directory")
     x.add_argument("--srcdir", default="/usr/src")
     x.add_argument("--objdir", default=None)
-    x.add_argument("--buildpatch", default="buildpatch")
+    x.add_argument("--buildpatch", metavar="PATH|auto",
+                   help="write buildpatch.h records for buildpatch(8) "
+                        "instead of the kernel's format")
     add_hook_args(x)
+    add_patch_args(x)
+
+    f = sub.add_parser("finalize", help="mark the static-symbol references "
+                       "of a linked patch module (run by the generated "
+                       "Makefile)")
+    f.add_argument("module", metavar="MODULE.ko")
+    f.add_argument("relocs", metavar="RELOCS.txt",
+                   help="local symbol names in .kpatch.relocs order")
+
+    i = sub.add_parser("inspect", help="show the records of a patch module")
+    i.add_argument("module", metavar="MODULE.ko")
+    i.add_argument("--kernel", help="kernel.full: also check build-id and "
+                   "resolve every record like the kernel does")
+    i.add_argument("--target", action="append", metavar="FILE.ko",
+                   help="a module the patch changes: resolve its records "
+                        "too (default: looked for under 'modules' next to "
+                        "--kernel)")
+    i.add_argument("--json", action="store_true")
+
+    t = sub.add_parser("hooks-template",
+                       help="write a C file with the four callbacks of a "
+                            "patch to start from (for build --hooks)")
+    t.add_argument("-n", "--name", default="livepatch",
+                   help="prefix of the function names (default: livepatch)")
+    t.add_argument("-o", "--output", metavar="FILE.c",
+                   help="write to a new file instead of standard output")
+    t.add_argument("--shadow", action="store_true",
+                   help="also show a shadow variable (kernel/ only)")
 
     k = sub.add_parser("kernel-info", help="inspect a kernel image")
     k.add_argument("kernel")
     k.add_argument("--symbol")
     k.add_argument("--file", help="source file name for static symbols")
+    k.add_argument("--functions", action="store_true",
+                   help="count the functions that the rules of each kernel "
+                   "side accept (or of --side)")
+    k.add_argument("--side", choices=SIDES,
+                   help="rules for --symbol and --functions: 'kpatch' "
+                   "(gsoc-livepatch branch), 'kpatch-jmp' (D59491) or "
+                   "'livepatch' (kernel/); default: what the image carries")
 
     args = ap.parse_args(argv)
     if not args.cmd:
@@ -126,7 +205,8 @@ def main(argv=None):
         return 2
     try:
         return COMMANDS[args.cmd](args)
-    except (build.BuildError, diff.DiffError, KernelError, OSError,
+    except (build.BuildError, diff.DiffError, elf.ElfError,
+            extract.ExtractError, KernelError, module.ModuleError, OSError,
             ValueError) as e:
         print("kpatch-build: error: %s" % e, file=sys.stderr)
         return 1
@@ -146,11 +226,31 @@ def cmd_build(args):
     return 0
 
 
+def pair_line_maps(args):
+    """{patched object: LineContext} from --patch and the original sources
+    in --srcdir, for diff and extract."""
+    if not args.patch or not args.srcdir:
+        return {}
+    pmaps = patchmap.parse_files(args.patch, args.strip)
+    out = {}
+    for src, o, p in args.pairs:
+        src = src or diff.ObjInfo(p).srcfile or ""
+        for path in pmaps:
+            if path == src or path.endswith("/" + src) or \
+                    src.endswith("/" + path):
+                out[p] = patchmap.context_for(
+                    pmaps, path, os.path.join(args.srcdir, path))
+                break
+    return out
+
+
 def cmd_diff(args):
     results = []
+    maps = pair_line_maps(args)
     for src, o, p in args.pairs:
         results.append(diff.diff_objects(diff.ObjInfo(o, src),
-                                         diff.ObjInfo(p, src)))
+                                         diff.ObjInfo(p, src),
+                                         maps.get(p)))
     if args.json:
         json.dump([r.as_dict() for r in results], sys.stdout, indent=2)
         print()
@@ -161,25 +261,160 @@ def cmd_diff(args):
 
 def cmd_extract(args):
     kimg = KernelImage(args.kernel)
+    target = None
+    if args.target:
+        build.check_targets(kimg, args.buildpatch)
+        target = ModuleImage(args.target)
     diffs, exs = build.analyze(args.pairs and
-                               [(s, o, p) for s, o, p in args.pairs],
-                               kimg, args.out)
+                               [(s, o, p, target) for s, o, p in args.pairs],
+                               kimg, args.out, pair_line_maps(args),
+                               args.keep_line_only)
     build.print_report(diffs, exs, fh=sys.stdout)
     hooks = {h: getattr(args, h) for h in meta.HOOK_NAMES}
-    with open(os.path.join(args.out, "kpb_meta.c"), "w") as fh:
-        fh.write(meta.render_meta_c(args.name, exs, hooks))
     objdir = args.objdir or os.path.dirname(os.path.abspath(args.kernel))
-    with open(os.path.join(args.out, "Makefile"), "w") as fh:
-        fh.write(meta.render_makefile(args.name, [x.out_path for x in exs],
-                                      args.srcdir, objdir,
-                                      os.path.abspath(args.kernel),
-                                      args.buildpatch,
-                                      [args.hooks] if args.hooks else []))
+    if any(x.funcs for x in exs):
+        build.write_module_sources(
+            args.out, args.name, exs, kimg, hooks, None, args.srcdir, objdir,
+            os.path.abspath(args.kernel), [args.hooks] if args.hooks else [],
+            args.buildpatch, args.replace)
     with open(os.path.join(args.out, "report.json"), "w") as fh:
         json.dump(build.report_json(diffs, exs, kimg), fh, indent=2)
     bad = [e for d in diffs for e in d.errors] + \
           [e for x in exs for e in x.errors]
     return 1 if bad else 0
+
+
+def cmd_finalize(args):
+    n = module.finalize(args.module, module.read_list(args.relocs))
+    print("kpatch-build: %s: %d static reference(s) marked" %
+          (args.module, n))
+    return 0
+
+
+def find_module(kernel, name):
+    """The module of that file name in the build directory of a kernel
+    (under 'modules', where the kernel's make builds them), or None."""
+    top = os.path.join(os.path.dirname(os.path.abspath(kernel)),
+                       build.MODULES_DIR)
+    found = [os.path.join(d, name) for d, _dirs, files in os.walk(top)
+             if name in files]
+    return found[0] if len(found) == 1 else None
+
+
+def cmd_inspect(args):
+    pm = module.PatchModule(args.module)
+    res = {"module": args.module, "version": pm.version,
+           "build_id": pm.build_id.hex(), "sets": pm.sets,
+           "relocs": pm.relocs, "marked": pm.marked, "objs": pm.objs}
+    problems, notes = [], []
+    recs = [("func", f["old_sym"], f["sympos"], f["old_obj"])
+            for st in pm.sets for f in st["funcs"]] + \
+           [("reloc", r["sym"], r["sympos"], r["obj"]) for r in pm.relocs]
+    listed = {o["name"]: o for o in pm.objs}
+    # What stands for each object of the records: the kernel, a module.
+    images = {}
+    if args.kernel:
+        kimg = images[module.KERNEL] = KernelImage(args.kernel)
+        if kimg.build_id != pm.build_id:
+            problems.append("build-id %s, kernel has %s" %
+                            (pm.build_id.hex(), kimg.build_id_hex))
+    for path in args.target or ():
+        t = ModuleImage(path)
+        images[t.name] = t
+        if t.name not in listed:
+            problems.append("%s is not a module the patch changes" % t.name)
+    for name in sorted(listed):
+        if name == module.KERNEL:
+            problems.append("the kernel is in the list of modules")
+        elif name not in images and args.kernel:
+            path = find_module(args.kernel, name)
+            if path is not None:
+                images[name] = ModuleImage(path)
+        if name in images and name != module.KERNEL:
+            want = (listed[name]["funcs"], listed[name]["id"])
+            got = images[name].func_id()
+            if got != want:
+                problems.append(
+                    "built for another %s (%d functions, id %08x; %s has "
+                    "%d, %08x)" % ((name,) + want + (images[name].path,) +
+                                   got))
+    if images:
+        res["resolved"] = []
+    for kind, name, pos, obj in recs:
+        obj = obj or module.KERNEL
+        if obj != module.KERNEL and obj not in listed:
+            problems.append("%s %s: %s is not in the patch's list of "
+                            "modules" % (kind, name, obj))
+        img = images.get(obj)
+        if img is None:
+            if images and obj != module.KERNEL:
+                note = "records for %s not checked (no --target %s)" % (
+                    obj, obj)
+                if note not in notes:
+                    notes.append(note)
+            continue
+        m = img.matches(name)
+        if pos < 0 or pos >= len(m):
+            problems.append("%s %s: sympos %d out of range (%d "
+                            "candidates%s)" % (
+                                kind, name, pos, len(m),
+                                "" if obj == module.KERNEL else " in " + obj))
+            continue
+        sym = m[pos]
+        res["resolved"].append({"kind": kind, "name": name,
+                                "sympos": pos, "object": obj,
+                                "address": sym.value,
+                                "file": img.file_of(sym),
+                                "size": sym.size})
+        if kind == "func":
+            problems += ["%s: %s" % (name, p)
+                         for p in img.check_patchable(sym)]
+    res["problems"] = problems
+    res["notes"] = notes
+    if args.json:
+        json.dump(res, sys.stdout, indent=2)
+        print()
+        return 1 if problems else 0
+    print("module:    %s (format %d)" % (args.module, pm.version))
+    print("build-id:  %s" % pm.build_id.hex())
+    for o in pm.objs:
+        print("changes:   %s (%d functions, id %08x)" % (
+            o["name"], o["funcs"], o["id"]))
+    for st in pm.sets:
+        print("set %s:%s%s" % (
+            st["name"],
+            " replace" if st["flags"] & module.SET_REPLACE else "",
+            "".join(" %s=%s" % kv for kv in sorted(st["hooks"].items()))))
+        for f in st["funcs"]:
+            print("  func  %s #%d (%s) -> %s" % (f["old_sym"], f["sympos"],
+                                                 f["old_obj"], f["new_sym"]))
+    for i, r in enumerate(pm.relocs):
+        users = [n for n, v in pm.marked.items() if v == i]
+        print("  reloc %d: %s #%d (%s) <- %s" % (i, r["sym"], r["sympos"],
+                                                 r["obj"], ", ".join(users)
+                                                 or "unused"))
+    for r in res.get("resolved", ()):
+        # A module has no addresses before it is loaded: the place in
+        # its section stands there.
+        print("  %-5s %s #%d = %s%#x (%s, %d bytes)" % (
+            r["kind"], r["name"], r["sympos"],
+            "" if r["object"] == module.KERNEL else r["object"] + "+",
+            r["address"], r["file"] or "global", r["size"]))
+    for n in notes:
+        print("note: %s" % n)
+    for p in problems:
+        print("problem: %s" % p)
+    return 1 if problems else 0
+
+
+def cmd_hooks_template(args):
+    text = hooks.render(args.name, args.shadow)
+    if args.output:
+        with open(args.output, "x") as fh:
+            fh.write(text)
+    else:
+        sys.stdout.write(text)
+    return 0
 
 
 def cmd_kernel_info(args):
@@ -196,11 +431,45 @@ def cmd_kernel_info(args):
                 s.file or "?", s.value, s.size))
         if args.file is not None or not kimg.is_ambiguous(args.symbol):
             pos, sym = kimg.find(args.symbol, args.file)
-            probs = kimg.check_patchable(sym) if sym.type == 2 else []
+            probs = (kimg.check_patchable(sym, args.side)
+                     if sym.type == 2 else [])
             print("selected:  sympos %d%s" % (
                 pos, "" if not probs else " (" + "; ".join(probs) + ")"))
+    if args.functions:
+        print("side:      %s" % (kimg.live_patch_side or "none"))
+        for side in ([args.side] if args.side else SIDES):
+            print_function_stats(kimg.function_stats(side))
     return 0
 
 
+FUNCTION_RULES = {
+    "kpatch": "gsoc-livepatch: more than 5 bytes, first byte 'push %rbp'",
+    "kpatch-jmp": "D59491: more than 5 bytes",
+    "livepatch": "kernel/: at least 5 bytes"}
+PROBLEM_NAMES = [("push-rbp", "no 'push %rbp' first"),
+                 ("small", "too small"),
+                 ("protected", "the side's own functions"),
+                 ("no-code", "code not in the image")]
+
+
+def print_function_stats(st):
+    n = st["functions"]
+    pct = 100.0 * st["patchable"] / n if n else 0.0
+    print("%s rules (%s):" % (st["side"], FUNCTION_RULES[st["side"]]))
+    print("  %-26s %7d (%d addresses)" % ("functions", n,
+                                            st["addresses"]))
+    print("  %-26s %7d (%.1f%%)" % ("patchable", st["patchable"], pct))
+    for code, label in PROBLEM_NAMES:
+        if st["problems"].get(code):
+            print("  %-26s %7d" % (label, st["problems"][code]))
+    if st["first_bytes"]:
+        top = sorted(st["first_bytes"].items(), key=lambda kv: (-kv[1],
+                                                                kv[0]))
+        print("  first byte instead: %s" % ", ".join(
+            "%#04x %d" % kv for kv in top[:8]))
+
+
 COMMANDS = {"build": cmd_build, "diff": cmd_diff, "extract": cmd_extract,
+            "finalize": cmd_finalize, "inspect": cmd_inspect,
+            "hooks-template": cmd_hooks_template,
             "kernel-info": cmd_kernel_info}

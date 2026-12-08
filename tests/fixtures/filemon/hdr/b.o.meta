@@ -1,0 +1,47 @@
+# Meta data file /kpbtree/hdr/obj/b.o.meta
+CMD cd /kpbtree/hdr/src/sys/kern && clang -c -O2 -ffreestanding -nostdinc -I. -I/kpbtree/hdr/src/sys -I/kpbtree/hdr/obj -o /kpbtree/hdr/obj/b.o b.c
+CWD /kpbtree/hdr/obj
+TARGET b.o
+OODATE /kpbtree/hdr/src/sys/kern/b.c machine
+-- command output --
+
+-- filemon acquired metadata --
+# filemon version 5
+# Target pid 1324
+# Start 1796620315.440259
+V 5
+E 1329 /bin/sh
+R 1329 /etc/libmap.conf
+R 1329 /var/run/ld-elf.so.hints
+R 1329 /lib/libedit.so.8
+R 1329 /lib/libc.so.7
+R 1329 /lib/libtinfow.so.9
+R 1329 /lib/libsys.so.7
+R 1329 /usr/share/locale/C.UTF-8/LC_CTYPE
+C 1329 /kpbtree/hdr/src/sys/kern
+E 1329 /usr/bin/clang
+R 1329 /etc/libmap.conf
+R 1329 /var/run/ld-elf.so.hints
+R 1329 /usr/lib/libprivateclang.so.21
+R 1329 /usr/lib/libprivatellvm.so.21
+R 1329 /lib/libz.so.6
+R 1329 /usr/lib/libprivatezstd.so.5
+R 1329 /usr/lib/libexecinfo.so.1
+R 1329 /lib/libncursesw.so.9
+R 1329 /lib/libthr.so.3
+R 1329 /lib/libc++.so.1
+R 1329 /lib/libcxxrt.so.1
+R 1329 /lib/libm.so.5
+R 1329 /lib/libc.so.7
+R 1329 /lib/libgcc_s.so.1
+R 1329 /lib/libelf.so.2
+R 1329 /lib/libtinfow.so.9
+R 1329 /lib/libsys.so.7
+R 1329 b.c
+R 1329 /kpbtree/hdr/obj/b-e1f7dbaf.o.tmp
+W 1329 /kpbtree/hdr/obj/b-e1f7dbaf.o.tmp
+R 1329 /kpbtree/hdr/src/sys/sys/h.h
+M 1329 '/kpbtree/hdr/obj/b-e1f7dbaf.o.tmp' '/kpbtree/hdr/obj/b.o'
+X 1329 0 0
+# Stop 1796620316.520173
+# Bye bye

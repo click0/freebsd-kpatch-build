@@ -18,6 +18,7 @@ The machine-readable copy is [`upstream.lock`](upstream.lock).
 | `fedang/freebsd-src` `link-set` | `0c9650ba35a3` (2026-10-29) | `linker_set.9`, cleanup of linker-set macros |
 | `fedang/freebsd-src` `manpages` | `be76e5c2876c` (2026-10-29) | `smp_rendezvous.9` |
 | Phabricator D59491 | Diff 186144, "Needs Review" | review of the subsystem |
+| B10 at the tip of `gsoc-livepatch` | present | boot panic (ANALYSIS.md); `tools/b10-workaround.sh check` |
 
 Tests fetch upstream files at `gsoc-livepatch@4754573dd974`
 (`tests/fetch_upstream.sh`). When the interface changes (`buildpatch.h`,
@@ -32,3 +33,577 @@ Full review in [ANALYSIS.md](ANALYSIS.md). Compatibility: `kpatch-build`
 0.1.0 generates metadata for the `buildpatch.h` interface of
 `gsoc-livepatch@4754573dd974` and has been checked against the
 `buildpatch(8)` from that commit.
+
+### 2026-12-05: first real-kernel run
+
+Upstream unchanged since the review (`tools/check-upstream.sh`: no change).
+First end-to-end test of `kpatch-build` with the author's kernel side, in
+a Claude Code cloud session (Ubuntu 24.04, 4 CPUs, no KVM), following
+[CLOUD-TEST.md](CLOUD-TEST.md):
+
+| Item | Value |
+|---|---|
+| Source | `fedang/freebsd-src` `gsoc-livepatch@4754573dd974` |
+| Kernel config | `tests/realkernel/KPATCH-MINI` (MINIMAL-NODEBUG, no modules, no shrink-wrapping) |
+| Compiler | Ubuntu clang 18.1.3, ld.lld 18.1.3 (cross-build with `make.py`) |
+| VM | QEMU 8.2.2, TCG, `-cpu qemu64 -smp 2`, FreeBSD 15.2-STABLE BASIC-CI image of 2026-11-26 (`1c7d92d51f26`) |
+| Patch | `tests/realkernel/hostname.patch` (`sysctl_hostname()` in `kern_mib.c`) |
+
+Results:
+
+1. **The branch tip panics at boot** (new finding B10 in ANALYSIS.md):
+   `kthread_add()` is called from a SYSINIT at `SI_SUB_KLD`, before
+   `proc0` exists. For the rest of the test the call was moved, in the
+   local checkout only, into a separate SYSINIT at `SI_SUB_KTHREAD_INIT`
+   (not committed anywhere).
+2. `kpatch-build build` inside `make buildenv` (path A) found the one
+   affected object, exactly one changed function (`sysctl_hostname`) and
+   built `hostname_tag.ko` with `bsd.kmod.mk`, `buildpatch.mk` and the
+   upstream `buildpatch(8)`. It first stopped at GOT relocations in the
+   patched code (clang 18 and `__stack_chk_guard`), now rewritten by the
+   tool; see the toolchain note in ANALYSIS.md §5a.
+3. In the VM: `kldload` OK, `kern.patch.hostname_tag.*` present;
+   `enable=1` → `kern.patch.trampolines` lists `sysctl_hostname`,
+   `kern.hostname` reads `kpatched-freebsd`; `enable=0` → `freebsd`;
+   `kldunload` OK, `kldstat` shows only the kernel, the system keeps
+   running. Boot also prints `Kernel thread "[kpatch]" (pid 0) exited
+   prematurely` (B4).
+
+Times: kernel build from scratch about 1 minute after the toolchain
+(1078 objects), incremental rebuild 2 seconds; the whole cycle
+(`tools/vmtest/run-cycle.sh`: kernel, patch, two VM boots, checks) about
+4 minutes under TCG: builds 5 seconds, boot of the image's own kernel
+1 minute, reboot into the test kernel 2.5 minutes, checks 20 seconds.
+
+### 2026-12-05: kernel/ (own kernel side) in the VM
+
+`kernel/` of this repository applied with `kernel/apply.sh` to a stock
+tree: `gsoc-livepatch@4754573dd974` with the branch's own kernel changes
+reverted (its base, FreeBSD main of late October 2026). Config
+`tests/realkernel/LIVEPATCH-MINI` (no shrink-wrap option), same compiler,
+QEMU and image as above. `patches/link_elf_obj.c.diff` also applies
+(with line offsets) to `sys/kern/link_elf_obj.c` of FreeBSD main as of
+2026-12-05; a kernel from main was not built.
+
+| Test | Result |
+|---|---|
+| build | kernel without warnings; toolchain bootstrap 2.5 min, kernel 1.3 min for a new tree |
+| `hostname.vm` | pass: `kldload`, `kern.patch.hostname_tag.{enable,syms,file}`, enable → `kpatched-freebsd`, trampolines list `sysctl_hostname`, disable, `kldunload` |
+| `nanosleep.vm` | pass: with `sleep 300` blocked in `kern_clock_nanosleep()`, `enable=1` fails with `EBUSY` after the retries and the console names the thread: `thread 100060 (pid 1467, sleep) is in kern_clock_nanosleep (0xffffffff8057f672)`, which is `kern_clock_nanosleep+0x252` in `procstat -kk`; after `pkill sleep` it succeeds; `sleep 4242` fails with `EDOM`; `sleep 4243` clears `nanosleep_precise` (`movb $0` into `.data.read_mostly`, reloc through `SHN_FREEBSD_KPATCH`) and `kern.timecounter.nanosleep_precise` reads 0; `kldunload` refused while enabled; after disable `sleep 4242` sleeps again; unload OK |
+
+Each cycle took about 4 minutes, as with the upstream branch. The B10
+panic does not apply: `kernel/` creates no kernel thread.
+
+### 2026-12-06: kernel/ under load on a debug kernel
+
+Same tree and image as above. Config `tests/realkernel/LIVEPATCH-DEBUG`
+(`MINIMAL`, whose `std.debug` brings `INVARIANTS`, `WITNESS`,
+`QUEUE_MACRO_DEBUG_TRASH`, `DDB`), QEMU with 4 CPUs (`SMP=4`), new script
+`tests/realkernel/stress.vm`. On this kernel `hostname.patch` changes five
+functions of `kern_mib.c` and `nanosleep.patch` sixteen of `kern_time.c`:
+lock and assertion macros embed `__LINE__`, so every function below the
+inserted lines differs.
+
+The first run found a bug. Enabling worked, but a disable never succeeded:
+`thread 100048 (pid 0, acpi_task_2) is in hostname_tag.ko
+(0xffffffff81a19868)`, 217 times until the VM timed out. The address lies
+in the module's `.rodata`, in the middle of a string: a stale word on the
+stack of an idle kernel thread, not a thread in the module. It probably
+dates from before the module was loaded there (the addresses after the
+kernel first hold the loader's preloaded files, such as `/boot/entropy`).
+Retries cannot get past a thread that never runs. Fixed in `kernel/`
+(docs/DESIGN.md 4.3): a word counts only as a return address after a call
+in the range or as the program counter of a trap frame, and disabling
+checks the module's functions, not its data.
+
+| Test | Result |
+|---|---|
+| build | `LIVEPATCH-DEBUG` from scratch in 52 seconds (toolchain present), no warnings |
+| `stress.vm` (`LIVEPATCH-DEBUG`, 4 CPUs) | pass: 200 enable/disable pairs while two processes read `kern.hostname` in a loop: every switch succeeded (none failed after the retries), the readers got `freebsd` 41849 times and `kpatched-freebsd` 35746 times and nothing else; 30 load-enable-check-disable-unload cycles; afterwards `kldstat` shows only the kernel, `kern.patch.trampolines` is empty, malloc type `livepatch` has 0 in use after 1044 requests; no `WITNESS` or `INVARIANTS` report names `kern_livepatch.c` (the only reports are the `vtnet0` warnings at boot: `vtnet_init_locked()` creates sysctls with its lock held) |
+| `nanosleep.vm` (`LIVEPATCH-DEBUG`, 4 CPUs) | pass, as on `LIVEPATCH-MINI`: blocked by `thread 100072 (pid 1467, sleep) is in kern_clock_nanosleep (0xffffffff8058d3c2)`, which is `kern_clock_nanosleep+0x252`, right after `callq _sleep` (`procstat -kk` agrees) |
+| `stress.vm` (`LIVEPATCH-MINI`, 2 CPUs, after the fix) | pass: 200 of 200 switches, readers got `freebsd` 51158 and `kpatched-freebsd` 42239 times and nothing else, 30 cycles |
+
+A whole cycle took 5.5 to 7 minutes with the debug kernel, 3.5 minutes
+with `LIVEPATCH-MINI`.
+
+### 2026-12-06: B10 workaround as a script
+
+The local fix for B10 was a manual step (CLOUD-TEST.md, step 2) and lived
+only in the checkout. It is now `tools/b10-workaround.sh`: `check` tells
+whether a `kern_kpatch.c` has the problem, `apply` moves the call to
+`kthread_add()`, as it stands in the checkout, into a SYSINIT at
+`SI_SUB_KTHREAD_INIT`, and does nothing when the problem is gone.
+`run-cycle.sh` applies it to an upstream checkout before each build, and
+the weekly `check-upstream.sh` runs `check` on the branch tip
+(`finding:B10` in `upstream.lock`).
+
+Test: the pristine `kern_kpatch.c` of `4754573`, `run-cycle.sh` with
+`KPATCH-MINI` and `hostname.vm`: the script changed the file, the kernel
+booted (`kpatch: Kernel live-patching available`, then B4's `Kernel
+thread "[kpatch]" (pid 0) exited prematurely`), and the cycle passed, in
+4 minutes 13 seconds.
+
+### 2026-12-06: upstream branch under load
+
+Same tree (`gsoc-livepatch@4754573` with the B10 workaround), config
+`KPATCH-MINI`, QEMU with 4 CPUs, new script
+`tests/realkernel/stress-upstream.vm`: two processes read `kern.hostname`
+in a loop while the set is switched 70 times; then the module is unloaded,
+loaded again and enabled once more. `stress.vm` itself does not fit this
+branch: its 200 switches and 30 cycles need more than 64 enables (B5).
+
+| Check | Result |
+|---|---|
+| B5 | confirmed: 64 enables succeeded, the 65th failed with `Device busy` (`EBUSY`), and so did the 66th to 70th; after `kldunload` and a new `kldload`, enabling still fails |
+| B2 | not hit in 64 enable/disable pairs under load (no panic) |
+| readers | 25667 `freebsd`, 5733 `kpatched-freebsd`, nothing else |
+| unload | `kldunload` after the last disable succeeded; `kldstat` shows only the kernel |
+
+The cycle took 7 minutes (the VM was slowed by a parallel build).
+
+### 2026-12-06: one boot for all scripts; patches without __LINE__-only functions
+
+`run-cycle.sh --overlay -k LIVEPATCH-DEBUG --suite` with `SMP=4` on the
+stock tree: both modules the scripts declare were built in one buildenv
+call, now without the functions that differ only in `__LINE__`
+(`hostname_tag`: `sysctl_hostname` only, 4 functions left out;
+`nanosleep_edom`: `kern_clock_nanosleep` only, 15 left out), and
+`suite.vm` ran `hostname.vm`, `nanosleep.vm` and `stress.vm` after a
+single boot. Every check passed (23 `@expect`): `EBUSY` naming
+`kern_clock_nanosleep+0x252` while `sleep 300` runs, then `EDOM` and the
+static write; 200 of 200 switches under load (readers: 43786 old, 34210
+new values, nothing else), 30 load-to-unload cycles, no `WITNESS` report
+about `kern_livepatch.c`. 6 minutes 22 seconds in all, about a third of
+three separate runs.
+
+### 2026-12-06: GENERIC + LIVEPATCH
+
+`tests/realkernel/LIVEPATCH-GENERIC` is `GENERIC` with `options LIVEPATCH`:
+every driver, `WITNESS`, `INVARIANTS` and the DTrace hooks, the
+configuration most -CURRENT systems run. `run-cycle.sh --overlay
+-k LIVEPATCH-GENERIC --suite` with `SMP=4` on the stock tree: the kernel
+built in 126 seconds (4 host CPUs, no modules, no CTF), and the patches
+came out as on `LIVEPATCH-DEBUG` (`hostname_tag`: `sysctl_hostname`, 4
+functions left out as `__LINE__`-only; `nanosleep_edom`:
+`kern_clock_nanosleep`, 15 left out). The suite passed (23 `@expect`):
+`EBUSY` while `sleep 300` is in `kern_clock_nanosleep()`, then `EDOM` and
+the static write; 200 of 200 switches under load (readers: 40778 old,
+32017 new values, nothing else), 30 load-to-unload cycles, malloc type
+`livepatch` back to 0, and no lock order reversal or other `WITNESS`
+report at all. 9 minutes 25 seconds in all, kernel build included.
+
+### 2026-12-06: upstream branch with the KPATCH (GENERIC-NODEBUG) config
+
+`run-cycle.sh -k KPATCH --suite` with `SMP=4` on `gsoc-livepatch@4754573`
+with the B10 workaround: `GENERIC-NODEBUG` with
+`-mllvm -enable-shrink-wrap=false` (and CTF), built in 220 seconds. The
+patch changes `sysctl_hostname` only (no debug options, so no
+`__LINE__`-only functions). `suite-upstream.vm` passed: `hostname.vm`,
+then 70 switches under load. B5 again: the 64th enable of the boot (63 in
+the loop, after one in `hostname.vm`) and every later one failed with
+`EBUSY`, also after reloading the module; the readers saw 23035 old and
+4365 new values and nothing else; unload left only the kernel. B4's
+`Kernel thread "[kpatch]" (pid 0) exited prematurely` is still printed at
+boot. 10 minutes 26 seconds in all.
+
+`kernel-info --functions` on this kernel: 39345 functions; the branch's
+rule (more than 5 bytes, `push %rbp` first) accepts 39097 (99.4%). Of the
+220 without `push %rbp`, 81 are ifunc resolvers (`*_resolver`, run while
+the kernel relocates itself at boot) and 139 are assembly (`cpu_switch`,
+trap entry points, `_key_expansion_*`); 113 functions are 5 bytes or
+smaller and 26 are `kpatch_*`.
+
+### 2026-12-06: shrink-wrapping measured (B3)
+
+`GENERIC-NODEBUG` and `KPATCH` (the same plus
+`-mllvm -enable-shrink-wrap=false`), built from the same tree
+(`gsoc-livepatch@4754573`), compared with
+`kpatch-build kernel-info --functions`:
+
+| | `GENERIC-NODEBUG` | `KPATCH` |
+|---|---|---|
+| functions | 39345 | 39345 |
+| no `push %rbp` first | 2952 (7.5%) | 220 (0.6%) |
+| accepted, `gsoc-livepatch` rule | 36369 (92.4%) | 39097 (99.4%) |
+| accepted, D59491 rule (more than 5 bytes) | 39207 (99.6%) | 39207 (99.6%) |
+| accepted, `kernel/` rule (5 bytes or more) | 39232 (99.7%) | 39232 (99.7%) |
+| `.text` | 15642716 bytes | 15646860 bytes (+4144, +0.03%) |
+
+The flag makes 2732 functions valid targets for the branch and adds none
+to the refused ones. They are ordinary C code that checks something
+before it builds its frame: 29 `vm_*` and 19 `tcp_*` functions, 5
+syscall handlers (`sys_mprotect`, `sys_unlinkat`, ...), drivers, ZSTD,
+ACPI, GEOM (e.g. `vm_reserv_alloc_contig`, `sig_sleepq_abort`,
+`module_release`). The size cost is small; the speed cost (a frame on
+early-exit paths) was not measured. The 220 left are ifunc resolvers and
+assembly (previous entry). The rules of D59491 and of `kernel/` do not
+depend on the flag.
+
+### 2026-12-06: D59491 (branch kpatch-backup) in the VM
+
+A shallow clone of `kpatch-backup@ff759c7` (FreeBSD main of 2026-07-09
+plus the four commits of D59491) as a third tree;
+`run-cycle.sh --suite` with `SMP=4` and its default `KPATCH-MINI` needed
+no change. B10 is not in this code (it starts no kernel thread;
+`b10-workaround.sh` leaves the file alone), and the module format is the
+same: `buildpatch.h` is identical, and `sys/kpatch.h` differs only in the
+kernel's internal `struct kpatch_set`. The kernel has no
+`kpatch_trap_handler`, so `kpatch-build` now applies the D59491 rule
+(more than 5 bytes, side `kpatch-jmp`) instead of the branch's
+`push %rbp` rule. Toolchain bootstrap 2.5 minutes, kernel 70 seconds,
+10 minutes in all.
+
+| Check | Result |
+|---|---|
+| `hostname.vm` | passes: load, enable (the `jmp` is written), new hostname, disable, unload |
+| switching under load | 68 of 70 enables succeeded; 2 (the first at the 17th) returned `EBUSY` because the stop-the-world check found a reader inside `sysctl_hostname`, as designed; the next ones succeeded |
+| readers | 18116 old and 12882 new values, nothing else |
+| B5 | does not apply: after `kldunload` and a new `kldload` the set enables again |
+| B4 | does not apply: no kernel thread, nothing printed at boot |
+| A1 | not hit (a thread would have to stop inside the first 5 bytes of `sysctl_hostname` at a switch) |
+
+### 2026-12-06: both upstream codes on a debug kernel
+
+New config `tests/realkernel/KPATCH-DEBUG` (`MINIMAL` with its
+`std.debug`: `WITNESS`, `INVARIANTS`; plus FFS and MSDOSFS), the
+counterpart of `LIVEPATCH-DEBUG`. `run-cycle.sh -k KPATCH-DEBUG --suite`
+with `SMP=4` on both trees. The question was finding A4: the stack walk
+of D59491 runs with every CPU stopped and sets `scheduler_stopped` to
+quiet the lock assertions.
+
+| | D59491 (`kpatch-backup@ff759c7`) | `gsoc-livepatch@4754573` |
+|---|---|---|
+| whole cycle | 12 min 18 s, passes | 7 min 54 s, passes |
+| enables under load | 64 of 70; 6 returned `EBUSY` (the first at the 36th), a reader was inside `sysctl_hostname` | 63; the 64th and all later ones fail (B5), also after a reload |
+| readers | 17313 old and 9686 new values, nothing else | 22988 and 4011, nothing else |
+| `WITNESS` / `INVARIANTS` reports | 52, all from the stock `vtnet` driver at boot; none names `kpatch_*` | 56, all `vtnet`; none names `kpatch_*` |
+| other | a reloaded module enables again | B4 again: `Kernel thread "[kpatch]" (pid 0) exited prematurely` |
+
+So a debug kernel has nothing to say about either code in 70 switches
+under load: the override in A4 does what it is meant to. What A4 is
+about, the length of the stop on a machine with many threads, was not
+measured.
+
+### 2026-12-06: fuzzing the tool and kernel/
+
+**The tool.** `tests/fuzz/` (then `tests/test_fuzz.py`) damages the objects, the kernel
+image and the module of the pipeline test (bit flips, truncation,
+fields set to boundary values) and gives them to every reader and to
+the command line; it also compares the x86 length decoder with
+llvm-objdump on random encodings, line maps with `difflib`, and feeds
+damaged diffs, VM scripts and sources to the helpers. Seeded
+(`KPB_FUZZ_SEED`, `KPB_FUZZ_N`; 300 cases per target by default). Found and fixed: the ELF reader trusted offsets and
+indexes of the file (`struct.error`, `IndexError`, `OverflowError`
+instead of an error message); the command line did not catch `ElfError`;
+`ExtractError` left `build` as a traceback; a REX byte followed by a
+legacy prefix was decoded as the instruction's REX (no compiler emits
+that; a whole kernel still decodes like llvm-objdump);
+`b10-workaround.sh apply` reported success on a `kpatch_init()` whose
+body was not closed. `tests/test_units.py` then took the remaining
+error paths one by one (line coverage of `kpb/` 87% to 99%) and found
+three more: `build` left new timestamps on the sources when it stopped
+between applying the patch and compiling, `make -n` output ending in
+`-o` raised `IndexError`, and global symbols were shown with the name of
+the last source file.
+
+**`kernel/`.** `tests/fuzz/fuzz.vm` on `LIVEPATCH-DEBUG`, 4 CPUs:
+`tests/fuzz/fuzzmod.py` writes 300 damaged copies of each of the two
+test modules (seed 1), `tests/fuzz/fuzz-guest.sh` gives them to
+`kldload` in the guest. A copy stays a well-formed relocatable object
+and only what `kernel/` reads is changed (record fields, counters,
+build-id, the relocations and symbols of the record sections, strings),
+because the stock module linker trusts section headers and relocation
+offsets of any module.
+
+| | `hostname_tag` | `nanosleep_edom` |
+|---|---|---|
+| mutants | 300 | 300 |
+| refused by `kldload` | 231 | 235 |
+| loaded, sysctls read, unloaded | 69 | 65 |
+| of those: differ only in ignored fields, enabled and checked | 44 of 44 | 43 of 43 |
+| must be refused (replacement or hook not at a function), and were | 17 | 9 |
+| panics, failed checks, failed unloads | 0 | 0 |
+
+Afterwards nothing is loaded, malloc type `livepatch` has 0 in use
+after 1877 requests, no report of the debug kernel names
+`kern_livepatch.c`, and the undamaged modules load and work. The whole
+run takes 8 minutes, the 600 mutants 80 seconds of it.
+
+Two things the first runs showed in `kernel/`, both fixed:
+
+- A replacement or a hook only had to lie inside the module. Thirteen
+  mutants loaded whose replacement pointed into the middle of the new
+  function, at the record sections or at a string; enabling one would
+  have run that. It must now be the address of a function symbol of the
+  module (`livepatch_func_ok()`), and the fuzzer has a class of mutants
+  that must be refused for it.
+- Names in the records only had to be terminated; a damaged one went to
+  the console as raw bytes in the "no function ..." message. Names must
+  now be printable ASCII without spaces.
+
+The mutants the kernel still accepts without being asked to enable them
+are equivalent to the module for what it reads: another size or binding
+of the `kpatch_info` symbol, an equivalent relocation type, a build-id
+length of 19 instead of 20 bytes.
+
+One observation outside this project, about the stock module linker
+(not sent anywhere): the first run used every relocation type that
+stores an address, and a relocatable `.ko` with an `R_X86_64_RELATIVE`
+relocation panics an `INVARIANTS` kernel in `elf_relocaddr()`
+(`sys/kern/link_elf.c`, "unexpected linker file"): the amd64
+relocation code calls it for a file of the other linker class. Only
+root can load a module, so it is a robustness matter; the fuzzer no
+longer emits that type.
+
+### 2026-12-06: compile commands from meta files
+
+`LIVEPATCH-MINI` built once more as `LIVEPATCH-META` with
+`WITH_META_MODE=yes -DNO_FILEMON` (stock tree with `kernel/`; the
+cross-build on Linux has no filemon(4)): 1157 `.meta` files in the build
+directory, 1078 of them for objects, and a `.depend.*` file for every
+compiled object but `vers.o`.
+
+| Check | Result |
+|---|---|
+| `build --commands meta` against `--commands make`, both test patches | the same modules, byte for byte |
+| choosing the objects | 1.6 seconds for the whole directory |
+| a header instead of a source | `sys/jail.h` 80 objects, `machine/pcpu.h` (through the `machine` link) 1027, `sys/param.h` 1046: the sets a search of the `.depend` files gives |
+| `kern/vnode_if.src`, `conf/ldscript.amd64` | refused: `vnode_if.c` and `vnode_if.h`, or `kernel.full`, are generated from them |
+| `run-cycle.sh -k LIVEPATCH-META --suite` with the modules built from the meta files | passes in the VM (23 checks) |
+
+The filemon records (`R`, `E`, `C`, `F`) were first read as
+`sys/dev/filemon` writes them and tested on hand-written files. On
+2026-12-07 the two test trees were built in the VM (FreeBSD 15.2-STABLE,
+its own `make` in meta mode with `filemon.ko`, clang 21.1.8), and the
+meta files are kept as `tests/fixtures/filemon`:
+
+- the records are as assumed: paths as the process gave them (`R 1330
+  ./machine/m.h`, `R 1333 b.c` after `C 1333 /…/kern`), a child after
+  `F parent child` reads in its parent's directory;
+- `build` gives the same module from them as from `make -n` (compiler
+  of the host, commands of the guest);
+- a compile after `cd DIR &&` was read wrong by both ways of asking (the
+  source taken as relative to the build directory); fixed. No kernel
+  object is built so, modules are neither;
+- as fuzz seeds the files found a `TypeError` in the reader (a `C`
+  record in a file without `CWD`); fixed.
+
+A whole kernel built with filemon is still to try (TODO.md): in the VM
+without KVM that build takes hours.
+Found on the way: `build` did not put back the timestamp of a file a
+patch deletes.
+
+### 2026-12-07: cumulative patches and shadow variables in kernel/
+
+Two things the upstream branch does not have (Linux livepatch has both:
+atomic replace, shadow variables), added to `kernel/` and the tool
+(DESIGN.md 4.6, 4.7). A cumulative set is marked in the set flags of the
+module format (bit 0), a field the branch has and ignores; nothing else
+in the format changes, and `build --replace` is refused for a kernel
+without `kernel/`.
+
+Stock tree with `kernel/`, `LIVEPATCH-DEBUG` (`WITNESS`, `INVARIANTS`),
+QEMU with 4 CPUs:
+
+| Check | Result |
+|---|---|
+| `shadow.vm`: a counter per prison in a shadow variable | two jails count apart (`jailed-read3`, `other-read1`), `kern.patch.shadow_count` 3 with the host's; a jail that is removed leaves its variable; after the disable the `post_unpatch` callback has freed all three, and a new enable starts from 0 |
+| `replace.vm`: `cumulative` (built with `--replace`) enabled over `shadow_reads` and `nanosleep_edom` | one transition: `sysctl_hostname()` now runs the new set's code and goes on with the old set's count (`jailed-seen2`), `kern_clock_nanosleep()` has its own code back, `sysctl_osreldate()` is patched; both old sets read `enable` 0 and unload |
+| a plain set over a function another set has | `EBUSY`, also when that set is the cumulative one |
+| 60 rounds (enable a plain set, replace it, disable) while two processes read the sysctl | 60 of 60 replaced, no busy attempt; 43999 values read, each from one of the three functions |
+| `--suite` (hostname, nanosleep, shadow, replace, stress; one boot, 8 min 14 s) | 68 checks pass; no report of the debug kernel names the code; malloc types `livepatch` and `livepatch_shadow` back to 0 |
+| `fuzz.vm`, 600 damaged modules | as on 2026-12-06: 466 refused, 134 loaded and unloaded, 87 with only ignored fields changed work when enabled (the set flags are among those fields: a cumulative set alone is enabled like any other), no panic, nothing left |
+| `--suite` on `LIVEPATCH-GENERIC`, 4 CPUs | 68 checks pass |
+| `--suite` on `LIVEPATCH-MINI`, 2 CPUs | 68 checks pass |
+
+Two failures on the way were the tests' own assumptions, not the
+kernel's doing:
+
+- sysctl(8) calls a string handler twice (once for the length), so each
+  read counted two. The test patches now count only a call with a
+  buffer.
+- On `LIVEPATCH-GENERIC` the host's count ran ahead of the script (4
+  more reads in 2 seconds; which program was not looked up): other
+  programs read the host's name. The exact counts are now read in
+  jails made for the test; the host's is only checked for its form.
+
+Not tested: a replace that fails as busy (no thread can be made to
+stay in the replaced code with these patches; the path is the one of
+a busy enable, nothing is written), and more than two replaced sets.
+
+### 2026-12-07: patches for kernel modules in kernel/
+
+A third thing the upstream branch does not have: a patch for a
+function of a loaded module (DESIGN.md 4.8). The records name the
+module's file as their object, a field the format has and the branch
+accepts only as `kernel`; the list of the modules a patch changes
+(`livepatch_objs`) is new. The tool refuses such a patch for a kernel
+without `kernel/`.
+
+The test module is `cc_dctcp.ko`, built with the kernel
+(`MODULES_OVERRIDE` in the `LIVEPATCH-*` configs). `module.patch`
+changes `dctcp_shift_g_handler()`, a static function that reads a
+per-vnet variable of the module: the sysctl shows the value 4000
+larger. The tool finds the object through `make -n modules-all`, reads
+`cc_dctcp.ko` (12 functions) and writes one function record and one
+reloc, both with the module as their object. `module-kernel.patch`
+changes two files, `cc_dctcp.c` of the module (another handler) and
+`cc.c` of the kernel (the heading of `net.inet.tcp.cc.available`): one
+set with a function record for each object.
+
+Stock tree with `kernel/`, `LIVEPATCH-DEBUG`, QEMU with 4 CPUs:
+
+| Check | Result |
+|---|---|
+| patch loaded before its module | refused, `ENOENT`: `cc_dctcp.ko is not loaded; load it first` |
+| module, then patch; enable | `net.inet.tcp.cc.dctcp.shift_g` reads 4004 instead of 4; `kern.patch.trampolines` lists `dctcp_shift_g_handler` |
+| write 5 through the patched handler | reads 4005: the new code reaches the module's per-vnet variable by position |
+| `kldunload cc_dctcp`, `kldunload -f cc_dctcp` while the patch is loaded (enabled, and disabled) | refused: `cc_dctcp.ko is patched by dctcp_shift.ko; unload that first` |
+| disable | reads 5; then the patch unloads, then the module |
+| module and patch loaded again | 4004 again: the addresses are resolved anew for each load |
+| a second patch for the same module, with a function of the kernel in its set, enabled next to the first | one switch: the heading reads `CCpatched`, `dctcp.slowstart` 7000 instead of 0, `shift_g` still 4004 |
+| the first patch disabled and unloaded | the module still cannot be unloaded (`is patched by cc_both.ko`); `slowstart` 7000, `shift_g` 4 |
+| the second disabled | heading and `slowstart` as before; patch and module unload |
+| `--suite` (hostname, nanosleep, shadow, replace, module, stress; one boot, 8 min 28 s with the build) | 88 checks pass; the reports of the debug kernel are the `vtnet` driver's, none names the code |
+| `fuzz.vm`, 900 damaged modules | 696 refused, 204 loaded and unloaded, 127 with only ignored fields changed work when enabled, all 35 with a replacement or hook off a function refused; of the 300 copies of the module patch 230 are refused (22 for a damaged list of modules, others for a record that names an object the list lacks or a module that is not loaded), 40 of 40 work when enabled; no panic, nothing left loaded, malloc type `livepatch` 0 in use after 2823 requests; 4 min 12 s, the mutants 80 seconds of it |
+| `--suite` on `LIVEPATCH-GENERIC`, 4 CPUs | 88 checks pass |
+| `--suite` on `LIVEPATCH-MINI`, 2 CPUs | 88 checks pass |
+
+Found on the way:
+
+- A forced unload cannot take a module away under its patch.
+  `linker_file_unload()` invokes the `kld_unload_try` handlers for
+  `kldunload -f` as well, and a handler's refusal stands. The first
+  version of the kernel code also handled a target that was gone
+  (marked the patch stale); the VM showed that this cannot happen, and
+  the code was removed.
+- A message of the new code named the symbol `livepatch_objs`; the
+  fuzz script takes a console line with `livepatch_` in it for a report
+  of the debug kernel about the code and failed. The message now does
+  without the name.
+
+One observation outside this project, about the toolchain of the cloud
+host (not sent anywhere): its clang 18.1.3 reads `__stack_chk_guard`
+through the GOT (`R_X86_64_REX_GOTPCRELX`) when the translation unit
+does not declare the symbol, `ld -r` leaves the relocation as it is,
+and the kernel's module loader refuses the module ("kldload: unexpected
+relocation type 42"). So a stock module cross-built on this host does
+not load, whatever `kernel/` does; the first run of `module.vm` failed
+at `kldload cc_dctcp` for it. The modules of a release are built with
+the base compiler and load. For the test rig `tools/vmtest/relaxko.py`
+rewrites the references in the copies that go to the guest (3 in
+`cc_dctcp.ko`), as the tool has done for patch modules since
+2026-12-05.
+
+Not tested in a real kernel: a patch that changes two modules, a
+module of several files with statics of one name (both only in the
+unit tests of the tool, the first in pieces), a patch module preloaded
+by the loader together with its target, and a module built outside the
+kernel build.
+
+### 2026-12-07: modules that come and go
+
+The entry above describes the first version of module targets: the
+module had to be loaded before the patch and could not be unloaded
+while the patch was. The same day that was replaced by what Linux
+livepatch does for a module that is loaded later (DESIGN.md 4.8,
+"Coming and going"); the rows of that table about a refused patch and a
+refused `kldunload` no longer hold, the others do.
+
+A patch now loads without its module. The records that name the module
+stay unbound (`kern.patch.<set>.pending` counts their functions), and
+each time the module is linked, before any of its code runs,
+`kernel/` resolves them, has the linker apply the patch's relocations
+against them again (`link_elf_obj_livepatch_relocate()`, the one
+function the diff for `link_elf_obj.c` adds next to the hooks) and
+redirects the functions of enabled sets. Unloading the module unbinds
+them. Nothing of this exists in the upstream branch, whose only target
+is the kernel.
+
+Stock tree with `kernel/`, `LIVEPATCH-DEBUG`, QEMU with 4 CPUs:
+
+| Check | Result |
+|---|---|
+| patch loaded and enabled before its module | loads: `cc_dctcp.ko is not loaded; its functions are patched when it is`; `pending` 1; nothing in `kern.patch.trampolines` |
+| `kldload cc_dctcp` | `cc_dctcp.ko is loaded, 1 function(s) redirected`; `pending` 0; the first read of `net.inet.tcp.cc.dctcp.shift_g` gives 4004; a write of 5 reads 4005 (the patch's relocation against the module's per-vnet variable was applied again) |
+| `kldunload cc_dctcp` under the enabled set, then `kldload` | `cc_dctcp.ko is unloaded`, `pending` 1; after the load 4004 again |
+| module loaded under a disabled set | `0 function(s) redirected`, reads 4; enabling switches it as before (4004) |
+| a set with a function of the kernel and one of the module, the module away | the kernel half works alone (`CCpatched`), `pending` 1; the module's half (`slowstart` 7000) follows each load; the set is disabled while the module is away |
+| another build of the module (`cc_htcp.ko` under the name `cc_dctcp.ko`), loaded first | the patch is refused: `built for another cc_dctcp.ko (12 functions, id …; this one: 7, …)` |
+| the same file loaded next to the loaded patch | the module is refused: `cc_dctcp.ko does not fit the loaded patch dctcp_shift.ko and is not loaded; unload the patch first`; the patch stays usable for the right build |
+| the patch loaded by the boot loader (`nextboot -e dctcp_shift_load=YES`) | `pending` 1 after the boot; enabled; `kldload cc_dctcp` gives 4004, a write of 6 reads 4006: the relocations of a preloaded file can be applied again too |
+| patch and module both loaded by the boot loader | `pending` 0 after the boot, 4 until the set is enabled, then 4004; the module unloaded and loaded again: 4004 |
+| `--suite` (hostname, nanosleep, shadow, replace, module, stress in one boot, then preload with two more; 7 min 58 s with the build) | 115 checks pass (36 of `module.vm`, 11 of `preload.vm`); the reports of the debug kernel are the `vtnet` driver's, none names the code |
+| `fuzz.vm`: 900 damaged modules, the 300 of the module patch a second time with the module loaded after each | first pass as before: 690 refused, 210 loaded and unloaded, 127 of 127 with only ignored fields changed work when enabled, all with a replacement or hook off a function refused. Second pass: 203 refused, 97 loaded without the module; 21 of them kept the module out (a function or a symbol the damaged record names is not in it), under the other 76 it loaded, and under all 40 with only ignored fields changed it worked patched (4004) at its first read. No panic, nothing left loaded, malloc type `livepatch` 0 in use after 4568 requests; 8 min 16 s, the mutants 111 seconds of it |
+| `--suite` on `LIVEPATCH-GENERIC`, 4 CPUs | 115 checks pass |
+| `--suite` on `LIVEPATCH-MINI`, 2 CPUs | 115 checks pass |
+
+All four runs are of the code as committed, after the change to the
+linker's function noted below.
+
+Fewer mutants are refused than on the entry above (690, then 696): a
+damaged module name is no longer an error at load time, only a module
+that never comes.
+
+Found on the way:
+
+- The text of a loaded module can be relocated again. The linker maps
+  a module's sections with their final protection after the first
+  pass; `link_elf_obj_livepatch_relocate()` makes the whole file
+  writable for the second one and restores the protection
+  (`link_elf_protect()`), which the VM showed to work for a file
+  `kldload` loaded and for one the boot loader loaded.
+- The linker's symbol lookup for a patch (`livepatch_link_lookup()`)
+  runs under that second pass too, when the lock of the code is
+  already held exclusively by the caller; it takes the lock only when
+  it is not.
+- A relocation can be applied twice only when its addend is in the
+  record (`RELA`, the only kind an amd64 module has). The first version
+  of the linker's function also went through `REL` tables, where the
+  first pass has overwritten the addend; it now gives `ENOEXEC` for a
+  patch that has such a relocation against a record, and the module is
+  kept out. Found by reading the code: no test has such a module.
+- The veto of `kld_unload_try` for a patched module, described above,
+  is gone with the reason for it: an unloaded module takes the jumps
+  along with its text, and its records wait for the next load.
+- `kernel/apply.sh` took a tree with the four hooks for an applied one
+  and would have left the new function out; it now tells the versions
+  apart and asks for a restored `link_elf_obj.c`.
+
+Not tested in a real kernel: a patch that changes two modules, a
+module of several files with statics of one name, a module built
+outside the kernel build, and a module loaded by `link_elf.c` (none on
+amd64; such a module is never bound). Two patches that wait for the
+same module are tested (`module.vm` loads the module under both).
+
+### 2026-12-08: the objects of modules from meta files
+
+Nothing changed in `kernel/` or upstream; this is about how the tool
+learns the compile commands. Until now a kernel built in meta mode gave
+them for its own objects only, and a patch that reached a module built
+with it was sent to `make -n` as a whole. `build.discover_meta()` now
+reads the meta files of every module's build directory as well
+(`objdir/modules/<path of sys>/modules/<dir>/`), under the same rule as
+for the kernel: all the directories or none, and never the kernel one
+way and the modules the other.
+
+On the real tree (`LIVEPATCH-META`: `LIVEPATCH-MINI` built with
+`WITH_META_MODE=yes -DNO_FILEMON`, with its two modules `cc_dctcp` and
+`cc_htcp`):
+
+| Check | Result |
+|---|---|
+| `module.patch`, `module-kernel.patch` built with `--commands meta` and with `--commands make` | the same bytes both ways (`dctcp_shift.ko`, `cc_both.ko`) |
+| A patch for a header both the kernel and the modules read (`sys/netinet/cc/cc.h`), which objects each way finds | the same 21: 19 of the kernel, `cc_dctcp.o`, `cc_htcp.o` |
+| `run-cycle.sh --overlay -k LIVEPATCH-META --suite` with `KPB_BUILD_ARGS="--commands meta"` | passed, 115 checks; all six patch modules built from the meta files, none asked make |
+
+Without filemon(4) (the Linux cross-build) a module's meta file has no
+list of the files the compiler read; the tool takes it from the
+`.depend.<object>` file next to it, as it does for the kernel. A
+module's directory also holds meta files of things that are not
+compiled (`machine`, `opt_*.h`, `<name>.ko.full`, `<name>.ko`); they
+have no compile command and are passed over.
+
+Not tested: a module built outside the kernel build (a port), whose
+meta files, if any, are in a build directory the tool is not told
+about.

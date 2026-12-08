@@ -1,0 +1,70 @@
+# stress.vm — enable/disable and load/unload cycles under load for hostname.patch (kpatch-build)
+#
+# Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh with the
+# default patch (hostname_tag), best on LIVEPATCH-DEBUG (WITNESS,
+# INVARIANTS) and with SMP=4.  While two loops read kern.hostname as fast
+# as they can (the patched function runs all the time, and processes come
+# and go, which exercises the process-lock retry), it switches the set 200
+# times, then loads, enables, checks, disables and unloads the module 30
+# times.  Passes if the kernel neither panics nor complains (WITNESS) and
+# the final state is clean.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.2.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+
+@module hostname_tag hostname.patch
+@include boot.vm
+kldload /mnt/hostname_tag.ko
+@expect-rc 0
+
+# Two readers of kern.hostname in the background.  Each sysctl(8) run reads
+# it 200 times, so the readers spend their time in the patched function
+# rather than in fork and exec; every value read is kept.  The image is
+# not reset between runs: start from empty files.
+rm -f /tmp/r1.out /tmp/r2.out /tmp/r1.pid /tmp/r2.pid
+@expect-rc 0
+daemon -f -p /tmp/r1.pid sh -c 'while :; do sysctl -n $(jot -b kern.hostname 200) >> /tmp/r1.out; done'
+@expect-rc 0
+daemon -f -p /tmp/r2.pid sh -c 'while :; do sysctl -n $(jot -b kern.hostname 200) >> /tmp/r2.out; done'
+@expect-rc 0
+sleep 1
+
+# 200 switches; a disable that fails is retried, so the set ends disabled.
+sh -c 'p=kern.patch.hostname_tag.enable; e=0; b=0; for i in $(jot 200); do if sysctl $p=1 >/dev/null 2>&1; then e=$((e+1)); else b=$((b+1)); fi; until sysctl $p=0 >/dev/null 2>&1; do b=$((b+1)); done; done; echo "enabled=$e busy=$b"'
+@expect enabled=[1-9]\d* busy=\d+
+sysctl -n kern.patch.hostname_tag.enable
+@expect (?m)^0\s*$
+sysctl -n kern.hostname
+@expect (?m)^freebsd\s*$
+# Both readers still run (the pid files have no trailing newline); wait
+# for their last sysctl(8) to finish writing.
+sh -c 'kill $(cat /tmp/r1.pid) $(cat /tmp/r2.pid) && while pgrep -x sysctl > /dev/null; do sleep 0.2; done'
+@expect-rc 0
+# Readers saw both functions and nothing else (no torn or garbage value).
+sort /tmp/r1.out /tmp/r2.out | uniq -c
+@expect (?m)^\s*\d+ kpatched-freebsd\s*$
+sort -u /tmp/r1.out /tmp/r2.out | grep -c -v -x -e freebsd -e kpatched-freebsd
+@expect (?m)^0\s*$
+kldunload hostname_tag
+@expect-rc 0
+
+# 30 load/enable/check/disable/unload cycles.
+sh -c 'n=0; for i in $(jot 30); do kldload /mnt/hostname_tag.ko && sysctl kern.patch.hostname_tag.enable=1 >/dev/null && sysctl -n kern.hostname | grep -q ^kpatched- && sysctl kern.patch.hostname_tag.enable=0 >/dev/null && kldunload hostname_tag && n=$((n+1)); done; echo "cycles=$n"'
+@expect cycles=30
+kldstat
+sysctl -n kern.hostname
+@expect (?m)^freebsd\s*$
+sysctl kern.patch
+@expect-rc 0
+vmstat -m | grep -E '^ *livepatch|Type'
+# WITNESS, INVARIANTS: no report (lock order reversal, sleeping with a lock
+# held, a failed assertion's backtrace) names our code.  Its functions are
+# livepatch_*, its file kern_livepatch.c; the console messages
+# "livepatch: <set>: ..." do not match.
+dmesg | grep -c -e 'livepatch_' -e 'kern_livepatch'
+@expect (?m)^0\s*$
+dmesg | grep -E -A3 'lock order reversal|non-sleepable' | head -40
+dmesg | grep -c 'livepatch: hostname_tag: enabled'
+dmesg | grep livepatch | grep -v 'enabled$\|disabled$' | sort | uniq -c | head -20

@@ -14,7 +14,7 @@ Runs on any x86-64 host with clang and ld.lld (FreeBSD or Linux):
 
 Author: Vladyslav V. Prodan
 Contact: github.com/click0
-Version: 0.1.0
+Version: 0.2.0
 Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 """
 
@@ -29,7 +29,7 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 
-from kpb import build, diff, elf, extract, meta  # noqa: E402
+from kpb import build, diff, elf, extract, meta, module, x86  # noqa: E402
 from kpb.kernel import KernelImage  # noqa: E402
 
 FIX = os.path.join(HERE, "fixtures")
@@ -50,8 +50,8 @@ SPLIT = ["-ffunction-sections", "-fdata-sections"]
 SHN_FREEBSD_KPATCH = 0xFF20 + 1      # SHN_LOOS + 1, see sys/elf_common.h
 
 
-def sh(argv, cwd=None):
-    p = subprocess.run(argv, cwd=cwd, stdout=subprocess.PIPE,
+def sh(argv, cwd=None, env=None):
+    p = subprocess.run(argv, cwd=cwd, env=env, stdout=subprocess.PIPE,
                        stderr=subprocess.STDOUT, universal_newlines=True)
     if p.returncode != 0:
         raise AssertionError("failed: %s\n%s" % (" ".join(argv), p.stdout))
@@ -60,6 +60,49 @@ def sh(argv, cwd=None):
 
 def have(tool):
     return shutil.which(tool) is not None
+
+
+def fake_tree(t, patched=("patched", "kern_demo.c")):
+    """A source tree and a kernel build directory in t, built with make,
+    and a patch that turns kern_demo.c into the file 'patched' of the
+    fixtures.  Returns (source file, build directory, patch, old text)."""
+    import difflib
+    kern = os.path.join(t, "src", "sys", "kern")
+    objdir = os.path.join(t, "obj", "sys", "GENERIC")
+    os.makedirs(kern)
+    os.makedirs(objdir)
+    units = [("kernel", "start.c"), ("kernel", "kern_aaa.c"),
+             ("orig", "kern_demo.c"), ("kernel", "kern_other.c"),
+             ("bad_orig", "kern_bad.c")]
+    for d, f in units:
+        shutil.copy(os.path.join(FIX, d, f), kern)
+    objs = " ".join(f[:-2] + ".o" for _d, f in units)
+    mk = ["S=\t%s" % os.path.join(t, "src", "sys"),
+          "CC=\t%s" % CC,
+          "CFLAGS=\t%s" % " ".join(KFLAGS),
+          "",
+          "kernel.full: %s" % objs,
+          "\t%s -o kernel.full --build-id=sha1 -e _start "
+          "-Ttext=0xffffffff80300000 -z norelro %s" % (LD, objs)]
+    for _d, f in units:
+        mk += ["", "%s.o: $(S)/kern/%s" % (f[:-2], f),
+               "\t$(CC) -c $(CFLAGS) -MD -MF.depend.%s.o -Werror "
+               "$(S)/kern/%s" % (f[:-2], f)]
+    with open(os.path.join(objdir, "Makefile"), "w") as fh:
+        fh.write("\n".join(mk) + "\n")
+    sh(["make", "kernel.full"], cwd=objdir)
+
+    src = os.path.join(kern, patched[1])
+    with open(src) as fh:
+        before = fh.read()
+    with open(os.path.join(FIX, *patched)) as fh:
+        after = fh.read()
+    patch = os.path.join(t, "fix-demo.patch")
+    with open(patch, "w") as fh:
+        fh.writelines(difflib.unified_diff(
+            before.splitlines(True), after.splitlines(True),
+            "a/sys/kern/" + patched[1], "b/sys/kern/" + patched[1]))
+    return src, objdir, patch, before
 
 
 @unittest.skipUnless(have(CC) and have(LD), "needs clang and ld.lld")
@@ -127,6 +170,52 @@ class PipelineTest(unittest.TestCase):
         _pos, leaf = self.kimg.find("bad_leaf", want_local=False)
         self.assertTrue(any("push %rbp" in p
                             for p in self.kimg.check_patchable(leaf)))
+        # D59491 and kernel/ (options LIVEPATCH) only need room for the jmp.
+        self.assertEqual(self.kimg.check_patchable(leaf, "kpatch-jmp"), [])
+        self.assertEqual(self.kimg.check_patchable(leaf, "livepatch"), [])
+        self.assertIsNone(self.kimg.live_patch_side)    # strictest rule
+
+    def test_function_stats(self):
+        funcs = self.kimg.functions()
+        names = [s.name for s in funcs]
+        self.assertIn("bad_leaf", names)
+        self.assertNotIn("bad_limit", names)            # an object
+        up = self.kimg.function_stats("kpatch")
+        jmp = self.kimg.function_stats("kpatch-jmp")
+        lp = self.kimg.function_stats("livepatch")
+        for st in (up, jmp, lp):
+            self.assertEqual(st["functions"], len(funcs))
+            self.assertEqual(st["patchable"] +
+                             len([s for s in funcs
+                                  if self.kimg.problems(s, st["side"])]),
+                             len(funcs))
+        # bad_leaf has no frame: refused by the upstream rule only, and
+        # counted with its first byte.
+        self.assertGreaterEqual(up["problems"]["push-rbp"], 1)
+        self.assertNotIn("push-rbp", lp["problems"])
+        self.assertNotIn("push-rbp", jmp["problems"])
+        self.assertGreater(jmp["patchable"], up["patchable"])
+        self.assertGreaterEqual(lp["patchable"], jmp["patchable"])
+        _pos, leaf = self.kimg.find("bad_leaf", want_local=False)
+        first = self.kimg.elf.read_vaddr(leaf.value, 1)[0]
+        self.assertGreaterEqual(up["first_bytes"][first], 1)
+        with self.assertRaises(ValueError):
+            self.kimg.problems(leaf, "other")
+        from kpb import cli
+        out = os.path.join(self.tmp, "kernel-info.txt")
+        with open(out, "w") as fh:
+            old, sys.stdout = sys.stdout, fh
+            try:
+                rc = cli.main(["kernel-info", self.kernel, "--functions"])
+            finally:
+                sys.stdout = old
+        self.assertEqual(rc, 0)
+        with open(out) as fh:
+            text = fh.read()
+        for side in ("kpatch", "kpatch-jmp", "livepatch"):
+            self.assertIn("\n%s rules (" % side, text)
+        self.assertIn("no 'push %rbp' first", text)
+        self.assertIn("first byte instead: %#04x" % first, text)
 
     # -- diff ---------------------------------------------------------------
 
@@ -158,6 +247,50 @@ class PipelineTest(unittest.TestCase):
         ex = extract.extract(d, p, self.kimg, 9,
                              os.path.join(self.tmp, "bad.o"))
         self.assertTrue(any("push %rbp" in e for e in ex.errors))
+
+    def test_extract_reports_what_it_cannot_hold(self):
+        # A construct the patch object cannot express is an error of the
+        # report, not an exception, and no object is written.
+        o, p = self.pair("orig", "patched", "kern_demo.o")
+        d = diff.diff_objects(o, p)
+        sym = p.funcs["demo_handler"]
+        relas = p.relas_in(sym.shndx, sym.value, sym.value + sym.size)
+        relas[0].type = 0x63
+        out = os.path.join(self.tmp, "cannot.o")
+        ex = extract.extract(d, p, self.kimg, 3, out)
+        self.assertTrue(any("unsupported relocation type 99" in e
+                            for e in ex.errors), ex.errors)
+        self.assertFalse(os.path.exists(out))
+
+    def test_reader_errors_are_one_line(self):
+        from kpb import cli
+        notelf = os.path.join(self.tmp, "notelf")
+        with open(notelf, "w") as fh:
+            fh.write("#!/bin/sh\n")
+        short = os.path.join(self.tmp, "short.o")
+        with open(os.path.join(self.tmp, "orig", "kern_demo.o"), "rb") as fh:
+            data = fh.read()
+        with open(short, "wb") as fh:
+            fh.write(data[:len(data) // 2])
+        log = os.path.join(self.tmp, "err.txt")
+        for argv, text in (
+                (["inspect", notelf], "not an ELF file"),
+                (["kernel-info", short], "truncated?"),
+                (["diff", "%s:%s" % (short, short)], "truncated?")):
+            with open(log, "w") as fh:
+                old, sys.stderr = sys.stderr, fh
+                try:
+                    rc = cli.main(argv)
+                finally:
+                    sys.stderr = old
+            with open(log) as fh:
+                err = fh.read()
+            self.assertEqual(rc, 1, argv)
+            self.assertTrue(err.startswith("kpatch-build: error: "), err)
+            self.assertIn(text, err)
+            self.assertEqual(err.count("\n"), 1, err)
+        with self.assertRaises(elf.ElfError):
+            elf.ElfFile(short)
 
     # -- extract ------------------------------------------------------------
 
@@ -199,6 +332,226 @@ class PipelineTest(unittest.TestCase):
         sh([LD, "-r", "-o", os.path.join(self.tmp, "relink.o"),
             ex.out_path])
 
+    def test_relax_gotpcrel_instructions(self):
+        rex = elf.R_X86_64_REX_GOTPCRELX
+        # movq foo@GOTPCREL(%rip), %rbx -> leaq foo(%rip), %rbx
+        d = bytearray(b"\x48\x8b\x1d\0\0\0\0")
+        self.assertEqual(extract.relax_gotpcrel(d, 3, rex),
+                         (elf.R_X86_64_PC32, 3))
+        self.assertEqual(bytes(d[:3]), b"\x48\x8d\x1d")
+        # call *foo@GOTPCREL(%rip) -> addr32 call foo
+        d = bytearray(b"\xff\x15\0\0\0\0")
+        self.assertEqual(
+            extract.relax_gotpcrel(d, 2, elf.R_X86_64_GOTPCRELX),
+            (elf.R_X86_64_PC32, 2))
+        self.assertEqual(bytes(d[:2]), b"\x67\xe8")
+        # jmp *foo@GOTPCREL(%rip) -> jmp foo; nop (field moves back a byte)
+        d = bytearray(b"\xff\x25\0\0\0\0")
+        self.assertEqual(
+            extract.relax_gotpcrel(d, 2, elf.R_X86_64_GOTPCRELX),
+            (elf.R_X86_64_PC32, 1))
+        self.assertEqual(bytes(d), b"\xe9\0\0\0\0\x90")
+        # anything else is refused: addq foo@GOTPCREL(%rip), %rax;
+        # a 32-bit mov would truncate a kernel address
+        for code, rtype in ((b"\x48\x03\x05\0\0\0\0", rex),
+                            (b"\x8b\x05\0\0\0\0", elf.R_X86_64_GOTPCRELX),
+                            (b"\x48\x8b\x05\0\0\0\0", elf.R_X86_64_GOTPCREL)):
+            with self.assertRaises(extract.ExtractError):
+                extract.relax_gotpcrel(bytearray(code), len(code) - 4, rtype)
+
+    def test_extract_rewrites_got_loads(self):
+        # clang <= 18 loads __stack_chk_guard through the GOT on FreeBSD
+        # targets; the module linker has no GOT.  Inline assembly makes the
+        # test independent of the compiler version.
+        d = os.path.join(self.tmp, "got")
+        os.makedirs(d, exist_ok=True)
+        src = os.path.join(d, "kern_got.c")
+        with open(src, "w") as fh:
+            fh.write("int printf(const char *, ...);\n"
+                     "void *got_user(void) {\n"
+                     "\tvoid *p;\n"
+                     "\t__asm__ volatile(\"movq printf@GOTPCREL(%%rip), %0\"\n"
+                     "\t    : \"=r\"(p));\n"
+                     "\treturn p;\n"
+                     "}\n")
+        obj = os.path.join(d, "kern_got.o")
+        sh([CC, "-c"] + KFLAGS + SPLIT + [src, "-o", obj])
+        pi = diff.ObjInfo(obj)
+        self.assertIn(elf.R_X86_64_REX_GOTPCRELX,
+                      [r.type for r in pi.elf.relas_for(
+                          pi.funcs["got_user"].shndx)])
+        td = diff.TUDiff("kern_got.c", obj, obj)
+        td.new_funcs = ["got_user"]
+        out = os.path.join(d, "kpb_tu0.o")
+        ex = extract.extract(td, pi, self.kimg, 0, out)
+        self.assertEqual(ex.errors, [])
+        self.assertEqual(ex.relaxed, 1)
+        o = elf.ElfFile(out)
+        sec = [s for s in o.sections if s.name == ".text.got_user"][0]
+        relas = o.relas_for(sec.index)
+        self.assertEqual([r.type for r in relas], [elf.R_X86_64_PC32])
+        self.assertEqual(o.symbols[relas[0].sym].name, "printf")
+        self.assertEqual(sec.data[relas[0].offset - 2], 0x8D)   # lea
+        sh([LD, "-r", "-o", os.path.join(d, "relink.o"), out])
+
+    # -- instruction ends of PC-relative references ------------------------
+
+    def test_x86_lengths(self):
+        cases = [
+            ("c6 05 00 00 00 00 01", 7),              # movb $1, x(%rip)
+            ("66 c7 05 00 00 00 00 02 00", 9),        # movw $2, x(%rip)
+            ("c7 05 00 00 00 00 03 00 00 00", 10),    # movl $3, x(%rip)
+            ("48 c7 05 00 00 00 00 03 00 00 00", 11),  # movq $3, x(%rip)
+            ("80 3d 00 00 00 00 03", 7),              # cmpb $3, x(%rip)
+            ("f7 05 00 00 00 00 00 01 00 00", 10),    # testl $256, x(%rip)
+            ("f6 05 00 00 00 00 01", 7),              # testb $1, x(%rip)
+            ("f7 1d 00 00 00 00", 6),                 # negl x(%rip)
+            ("48 b8 11 22 33 44 55 66 77 88", 10),    # movabs $imm64, %rax
+            ("66 b8 34 12", 4),                       # movw $0x1234, %ax
+            ("0f 84 00 00 00 00", 6),                 # je rel32
+            ("f3 0f 1e fa", 4),                       # endbr64
+            ("f0 48 0f b1 0d 00 00 00 00", 9),        # lock cmpxchg
+            ("0f 01 f8", 3),                          # swapgs
+            ("0f a2", 2),                             # cpuid
+            ("c4 e2 79 18 05 00 00 00 00", 9),        # vbroadcastss
+            ("c4 e3 79 0f c1 04", 6),                 # vpalignr $4
+            ("62 f1 7c 48 28 05 00 00 00 00", 10),    # vmovaps (EVEX)
+            ("c8 10 00 01", 4),                       # enter $16, $1
+            ("a1 00 00 00 00 00 00 00 80", 9),        # movabs moffs, %eax
+        ]
+        for hexcode, n in cases:
+            code = bytes.fromhex(hexcode.replace(" ", ""))
+            self.assertEqual(x86.insn_length(code, 0), n, hexcode)
+        with self.assertRaises(x86.DecodeError):
+            x86.insn_length(b"\x06", 0)               # push %es: invalid
+
+    @unittest.skipUnless(have("llvm-objdump"), "needs llvm-objdump")
+    def test_x86_decoder_matches_objdump(self):
+        import re
+        obj = os.path.join(self.tmp, "k_kern_demo.o")
+        out = sh(["llvm-objdump", "-d", "--no-show-raw-insn", obj])
+        o = elf.ElfFile(obj)
+        text = [s for s in o.sections if s.flags & elf.SHF_EXECINSTR]
+        want, got = set(), set()
+        for line in out.splitlines():
+            m = re.match(r"^\s*([0-9a-f]+):\s", line)
+            if m:
+                want.add(int(m.group(1), 16))
+        for sec in text:
+            for ins in x86.decode(sec.data):
+                got.add(ins.start)
+        self.assertEqual(got, want)
+
+    def test_reference_with_trailing_immediate(self):
+        # Statics that share one section (like __read_mostly variables):
+        # 'movb $1, imm_flag(%rip)' is encoded as section+4-5, which a
+        # fixed 4-byte bias would map to imm_count, the variable before it.
+        d = os.path.join(self.tmp, "imm")
+        os.makedirs(d, exist_ok=True)
+        decl = ("#define RM __attribute__((section(\".data.read_mostly\")))\n"
+                "static int imm_count RM = 1;\n"
+                "static char imm_flag RM;\n"
+                "static short imm_word RM;\n"
+                "static int imm_mode RM;\n"
+                "int imm_get(void) { return imm_flag + imm_word + imm_mode; }"
+                "\nvoid imm_reset(int v) { imm_flag = v; imm_word = v; "
+                "imm_mode = v; }\n")
+        body = {"orig": "int imm_set(int x) { imm_count += x; "
+                        "return imm_count; }\n",
+                "patched": "int imm_set(int x) { imm_flag = 1; "
+                           "imm_word = 2; imm_mode = 3; imm_count += x; "
+                           "return imm_count; }\n"}
+        objs = {}
+        for v in ("orig", "patched"):
+            os.makedirs(os.path.join(d, v), exist_ok=True)
+            src = os.path.join(d, v, "kern_imm.c")
+            with open(src, "w") as fh:
+                fh.write(decl + body[v])
+            objs[v] = os.path.join(d, v, "kern_imm.o")
+            sh([CC, "-c"] + KFLAGS + SPLIT + [src, "-o", objs[v]])
+        kobj = os.path.join(d, "k_kern_imm.o")
+        sh([CC, "-c"] + KFLAGS + [os.path.join(d, "orig", "kern_imm.c"),
+                                  "-o", kobj])
+        kernel = os.path.join(d, "kernel.full")
+        sh([LD, "-o", kernel, "--build-id=sha1", "-e", "imm_set",
+            "-Ttext=0xffffffff80300000", "-z", "norelro", kobj])
+        oi, pi = diff.ObjInfo(objs["orig"]), diff.ObjInfo(objs["patched"])
+        td = diff.diff_objects(oi, pi)
+        self.assertEqual(td.changed, ["imm_set"])
+        self.assertEqual(td.errors, [])
+        ex = extract.extract(td, pi, KernelImage(kernel), 0,
+                             os.path.join(d, "kpb_tu0.o"))
+        self.assertEqual(ex.errors, [])
+        by_local = {r.local_name: r.real_name for r in ex.relocs}
+        o = elf.ElfFile(ex.out_path)
+        sec = [s for s in o.sections if s.name == ".text.__kpb_new_0_imm_set"
+               or s.name == ".text.imm_set"][0]
+        addends = {}
+        for r in o.relas_for(sec.index):
+            name = by_local.get(o.symbols[r.sym].name)
+            if name:
+                addends.setdefault(name, set()).add(r.addend)
+        self.assertEqual(addends["imm_flag"], {-5})
+        self.assertEqual(addends["imm_word"], {-6})
+        self.assertEqual(addends["imm_mode"], {-8})
+        self.assertEqual(addends["imm_count"], {-4})
+        # Without the decoded instruction ends the reference is ambiguous
+        # and must be refused, not guessed.
+        r = [r for r in pi.elf.relas_for(pi.funcs["imm_set"].shndx)
+             if r.addend == -5][0]
+        r.bias = None
+        with self.assertRaises(diff.DiffError):
+            pi.section_target(r)
+
+    # -- module in the kernel's record format (no buildpatch) ---------------
+
+    def build_native_module(self, tag="native"):
+        ex = self.run_extract()
+        d = os.path.join(self.tmp, tag)
+        os.makedirs(d, exist_ok=True)
+        mc = os.path.join(d, "kpb_meta.c")
+        with open(mc, "w") as fh:
+            fh.write(module.render_meta_c("kpb_demo", [ex],
+                                          self.kimg.build_id))
+        mo = os.path.join(d, "kpb_meta.o")
+        sh([CC, "-c"] + KFLAGS + ["-I", os.path.join(HERE, "stubs"), mc,
+                                  "-o", mo])
+        ko = os.path.join(d, "kpb_demo.ko")
+        sh([LD, "-r", "-o", ko, ex.out_path, mo])
+        return ex, ko
+
+    def test_native_module(self):
+        ex, ko = self.build_native_module()
+        names = [r.local_name for r in module.reloc_order([ex])]
+        self.assertEqual(module.finalize(ko, names), len(names))
+        # idempotent
+        self.assertEqual(module.finalize(ko, names), len(names))
+        self.check_final_module(ko, ex)
+        pm = module.PatchModule(ko)
+        self.assertEqual(pm.version, 0)
+        self.assertEqual([s["name"] for s in pm.sets], ["kpb_demo"])
+        self.assertEqual(sorted(f["old_sym"] for f in pm.sets[0]["funcs"]),
+                         ["demo_handler", "demo_helper"])
+        self.assertEqual({f["flags"] for f in pm.sets[0]["funcs"]},
+                         {module.PATCH_USING_SYMPOS})
+        self.assertEqual(pm.marked, {n: i for i, n in enumerate(names)})
+        with self.assertRaises(module.ModuleError):
+            module.finalize(ko, names + ["no_such_symbol"])
+
+    def test_finalize_refuses_local_symbols(self):
+        ex, ko = self.build_native_module("native_local")
+        names = [r.local_name for r in module.reloc_order([ex])]
+        loc = os.path.join(self.tmp, "native_local", "local.ko")
+        objcopy = shutil.which("llvm-objcopy") or shutil.which("objcopy")
+        if objcopy is None:
+            self.skipTest("needs objcopy")
+        sh([objcopy, "-L", names[0], ko, loc])
+        if elf.ElfFile(loc).symbols and [
+                s for s in elf.ElfFile(loc).symbols
+                if s.name == names[0] and s.local]:
+            with self.assertRaises(module.ModuleError):
+                module.finalize(loc, names)
+
     # -- metadata + upstream buildpatch -------------------------------------
 
     def test_meta_and_upstream_buildpatch(self):
@@ -238,6 +591,18 @@ class PipelineTest(unittest.TestCase):
         log = sh([tool, raw, final, self.kernel])
         self.assertIn("Created .kpatch.info", log)
         self.check_final_module(final, ex)
+        # The module written without buildpatch(8) carries the same records.
+        _ex, nko = self.build_native_module("native_cmp")
+        module.finalize(nko, [r.local_name for r in ex.relocs])
+        up_m, nat_m = module.PatchModule(final), module.PatchModule(nko)
+        self.assertEqual(up_m.build_id, nat_m.build_id)
+        self.assertEqual(up_m.relocs, nat_m.relocs)
+        self.assertEqual(up_m.marked, nat_m.marked)
+        strip = [dict(st, funcs=[dict(f, new_sym=None) for f in st["funcs"]])
+                 for st in up_m.sets]
+        self.assertEqual(strip, [dict(st, funcs=[dict(f, new_sym=None)
+                                                 for f in st["funcs"]])
+                                 for st in nat_m.sets])
 
     def check_final_module(self, path, ex):
         """Emulate kpatch_detect()/kpatch_resolve() on the final module."""
@@ -301,43 +666,8 @@ class PipelineTest(unittest.TestCase):
     @unittest.skipUnless(have("make") and have("patch"), "needs make, patch")
     def test_build_pipeline_on_fake_tree(self):
         import argparse
-        import difflib
         t = os.path.join(self.tmp, "tree")
-        kern = os.path.join(t, "src", "sys", "kern")
-        objdir = os.path.join(t, "obj", "sys", "GENERIC")
-        os.makedirs(kern)
-        os.makedirs(objdir)
-        units = [("kernel", "start.c"), ("kernel", "kern_aaa.c"),
-                 ("orig", "kern_demo.c"), ("kernel", "kern_other.c"),
-                 ("bad_orig", "kern_bad.c")]
-        for d, f in units:
-            shutil.copy(os.path.join(FIX, d, f), kern)
-        objs = " ".join(f[:-2] + ".o" for _d, f in units)
-        mk = ["S=\t%s" % os.path.join(t, "src", "sys"),
-              "CC=\t%s" % CC,
-              "CFLAGS=\t%s" % " ".join(KFLAGS),
-              "",
-              "kernel.full: %s" % objs,
-              "\t%s -o kernel.full --build-id=sha1 -e _start "
-              "-Ttext=0xffffffff80300000 -z norelro %s" % (LD, objs)]
-        for _d, f in units:
-            mk += ["", "%s.o: $(S)/kern/%s" % (f[:-2], f),
-                   "\t$(CC) -c $(CFLAGS) -MD -MF.depend.%s.o -Werror "
-                   "$(S)/kern/%s" % (f[:-2], f)]
-        with open(os.path.join(objdir, "Makefile"), "w") as fh:
-            fh.write("\n".join(mk) + "\n")
-        sh(["make", "kernel.full"], cwd=objdir)
-
-        src = os.path.join(kern, "kern_demo.c")
-        with open(src) as fh:
-            before = fh.read()
-        with open(os.path.join(FIX, "patched", "kern_demo.c")) as fh:
-            after = fh.read()
-        patch = os.path.join(t, "fix-demo.patch")
-        with open(patch, "w") as fh:
-            fh.writelines(difflib.unified_diff(
-                before.splitlines(True), after.splitlines(True),
-                "a/sys/kern/kern_demo.c", "b/sys/kern/kern_demo.c"))
+        src, objdir, patch, before = fake_tree(t)
         os.utime(src, ns=(10 ** 18, 10 ** 18))   # recognisable timestamp
         obj_mtime = os.stat(os.path.join(objdir, "kern_demo.o")).st_mtime_ns
         dep = os.path.join(objdir, ".depend.kern_demo.o")
