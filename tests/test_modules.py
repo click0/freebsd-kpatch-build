@@ -178,6 +178,11 @@ class ModuleImageTest(ModuleCase):
                          [True, True])
         self.assertEqual(m.find("mod_scale", "mod_main.c", True)[0], 0)
         self.assertEqual(m.find("mod_scale", want_local=False)[0], 1)
+        # Only the static one has a file; the other one stands after
+        # the symbols of the last file and is not from it.
+        self.assertEqual([m.file_of(s) for s in m.matches("mod_scale")],
+                         ["mod_main.c", None])
+        self.assertIsNone(m.file_of(m.matches("mod_run")[0]))
         # It is not a static symbol of any file.
         for f in ("mod_util.c", "mod_third.c"):
             with self.assertRaisesRegex(KernelError, r"file %s, static\) "

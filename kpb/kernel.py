@@ -366,10 +366,26 @@ class ModuleImage:
                                else "global", self.path))
         return picked[0]
 
+    def _was_global(self, sym):
+        """Whether a local symbol is one the build made local: the last
+        local symbol of a name that an object defines as global, when
+        the module has no global one (see find())."""
+        same = self.matches(sym.name)
+        if not sym.local or any(not s.local for s in same):
+            return False
+        try:
+            if sym.name not in self._object_globals():
+                return False
+        except KernelError:
+            return False            # no objects: nothing tells
+        return [s for s in same if s.local][-1].index == sym.index
+
     def file_of(self, sym):
-        """The source file of a symbol the build left local, when the
-        unstripped module tells; None otherwise."""
-        if not sym.local or self._files is None:
+        """The source file of a static symbol, when the unstripped
+        module tells; None otherwise, and for a symbol that was global
+        in its object (the build puts those after the symbols of the
+        last file, which is not where they are from)."""
+        if not sym.local or self._files is None or self._was_global(sym):
             return None
         return self._files.get(sym.index)
 
