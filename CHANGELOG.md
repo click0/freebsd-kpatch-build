@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- `build --replace-set SET` (repeatable): a cumulative patch that takes
+  the place of the sets it names and leaves the other enabled ones
+  alone, so that independent fixes can be updated one at a time. In the
+  module the names are a list behind the symbol `livepatch_replaces`
+  (`kernel/` only, like `--replace`); `kern.patch.<set>.replaces` shows
+  them (`*`: every other set), `inspect` prints `replace=a,b`. A
+  function that such a patch and a set it does not name both change
+  stays with the one enabled first. `tests/realkernel/replace-set.vm`
+  (in `--suite`); the fuzz run of the kernel side damages the list too.
 - `tests/realkernel/twomodules.vm` (in `--suite`): one patch that
   changes two modules, and a patch for the second of two static
   functions of one name in a module of two source files, whose new code

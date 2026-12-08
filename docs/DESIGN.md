@@ -97,7 +97,8 @@ by the test suite).
 ## 3. Module format
 
 A live patch is an ordinary `.ko` with a global symbol `kpatch_info` and
-four sections (a fifth for a patch that changes a module):
+four sections (a fifth for a patch that changes a module, a sixth for a
+cumulative patch that names the sets it replaces):
 
 | Record | Section | Contents |
 |---|---|---|
@@ -106,6 +107,7 @@ four sections (a fifth for a patch that changes a module):
 | `struct livepatch_md_func` (32) | `.kpatch.funcs` | new function, old symbol name, object (`kernel`, or the file name of a module), sympos, flags |
 | `struct livepatch_md_reloc` (24) | `.kpatch.relocs` | symbol the patch uses by position: name, object, sympos, flags |
 | `struct livepatch_md_obj` (16) | `.kpatch.objs` | `kernel/` only, behind the global symbol `livepatch_objs`: a module the patch changes and what identifies its build (4.8) |
+| `struct livepatch_md_replace` (16) | `.kpatch.replaces` | `kernel/` only, behind the global symbol `livepatch_replaces`: a cumulative set of the patch and the name of a set it replaces (4.6) |
 
 A new function usually refers to static functions and variables of the
 running kernel, which the module linker cannot find by name (they are
@@ -164,14 +166,15 @@ kern.patch.<set>.enable       0/1 (write needs root, securelevel <= 0)
 kern.patch.<set>.syms         functions of the set (name:sympos)
 kern.patch.<set>.file         module that holds the set
 kern.patch.<set>.replace      1: a cumulative set (4.6), read-only
+kern.patch.<set>.replaces     the sets it replaces: their names, or "*"
 kern.patch.shadow_count       shadow variables in use (4.7)
 ```
 
 The names follow the upstream branch, so its tests and habits carry
-over; `replace` and `shadow_count` are additions. A function can be
-patched by one enabled set at a time; enabling a second one fails with
-`EBUSY` and names the first, unless the second is a cumulative set
-(4.6), which takes the place of the first.
+over; `replace`, `replaces` and `shadow_count` are additions. A function
+can be patched by one enabled set at a time; enabling a second one fails
+with `EBUSY` and names the first, unless the second is a cumulative set
+(4.6) that takes the place of the first.
 
 Hooks, all optional: `pre_patch()` and `pre_unpatch()` run before a
 transition and can refuse it (non-zero); `post_patch(error)` and
@@ -287,6 +290,26 @@ its original code back; the replaced sets stay disabled.
 With nothing else enabled, a cumulative set is enabled like any other.
 The conflict rule of 4.2 does not apply to it; it applies to a plain
 set enabled after it.
+
+**Chosen sets.** By default a cumulative set replaces every other
+enabled set: one line of fixes, each patch holding all before it. Fixes
+that have nothing to do with each other do not fit that: updating one
+would mean rebuilding it together with all the others. A patch can
+therefore name the sets it replaces (`build --replace-set NAME`,
+repeatable): the global symbol `livepatch_replaces` points to an array
+of `struct livepatch_md_replace` (a set of the patch, the name of a set
+it replaces), ended by an entry without a set. A cumulative set with
+entries replaces the enabled sets they name and no other; the
+transition is the same, over fewer sets. The conflict rule of 4.2 then
+holds between it and every set it does not replace: a function that
+both change stays with the one enabled first. A name that no loaded
+set has, or whose set is not enabled, is nothing to replace; the names
+are not checked against what is loaded, since the older patch may be
+loaded later or never. The list is an extension like the flag: the
+upstream side does not look for the symbol. The reader refuses a list
+without an end or with more than 64 entries, an entry whose set is not
+a cumulative set of the patch, a set that names itself, and a pair
+listed twice.
 
 ### 4.7 Shadow variables
 
@@ -445,11 +468,13 @@ safe trap handling first (A1, B1, B2); see the roadmap.
 - **One module, one set in practice.** Disabling a set checks all of the
   module's code, so with several sets in one module, disabling one waits
   for threads in the others.
-- **A cumulative set replaces everything enabled**, not a chosen set,
-  and waits for the threads in all of that code at once: the more it
-  replaces, the more attempts it can take. The hooks of the replaced
-  sets do not run (4.6), so state they own must be taken over by the
-  new set or is left behind.
+- **A cumulative set waits for the threads in all the code it
+  replaces at once**: the more it replaces (every enabled set, unless
+  the patch names the ones it means, 4.6), the more attempts it can
+  take. The code of a module is checked as a whole, so replacing one
+  set of a module with several waits for threads in the others too.
+  The hooks of the replaced sets do not run (4.6), so state they own
+  must be taken over by the new set or is left behind.
 - **Shadow variables are not freed with their object** unless the patch
   does it (4.7).
 - **A module of another build keeps the patch out, or is kept out by
@@ -528,6 +553,11 @@ safe trap handling first (A1, B1, B2); see the roadmap.
     unload, a plain set cannot take a function the cumulative set has;
     then 60 enable-replace-disable rounds while two processes read the
     patched sysctl;
+  - `tests/realkernel/replace-set.vm`: the same cumulative patch built
+    with `--replace-set`: it takes the place of the set it names and
+    leaves another enabled set alone; a set it does not name keeps a
+    function they both change (`EBUSY`); with the named set disabled
+    or unloaded it is enabled like a plain one;
   - `tests/realkernel/module.vm`: a patch for `cc_dctcp.ko`, a module
     the test kernels are built with (a static sysctl handler that
     reads and writes a per-vnet variable of the module): loaded and

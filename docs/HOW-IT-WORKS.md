@@ -289,7 +289,8 @@ Two fixes for the same function cannot both be enabled. A **cumulative**
 patch (`build --replace`) holds every fix the kernel should have, built
 against the original kernel. Enabling it takes the place of all enabled
 sets in one stop of the CPUs: there is no moment with neither fix, or
-with both.
+with both. With `build --replace-set NAME` it takes the place of the
+sets it names only.
 
 ```mermaid
 sequenceDiagram

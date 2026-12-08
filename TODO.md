@@ -113,8 +113,12 @@ not a plan to replace the author's subsystem.
 - [ ] Unwind frame pointers where the chain is intact, so that a stale
       return address left in an unused slot does not block a switch.
 - [x] Atomic replace, shadow variables (see above).
-- [ ] Replace a chosen set instead of every enabled one; free shadow
-      variables with their object without a patched destructor.
+- [x] Replace a chosen set instead of every enabled one: `build
+      --replace-set NAME`, `livepatch_replaces` in the module
+      (2026-12-08; `tests/realkernel/replace-set.vm`; docs/DESIGN.md
+      4.6).
+- [ ] Free shadow variables with their object without a patched
+      destructor.
 - [x] A VM test of a replace that fails as busy: a thread kept in the
       new code of the set that is replaced (2026-12-08;
       `tests/realkernel/busy.vm`, `debug.kpbmod.hold` of the test

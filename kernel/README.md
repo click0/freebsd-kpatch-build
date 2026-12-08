@@ -80,6 +80,13 @@ kldunload fix_foo
 The hooks of the replaced sets do not run; the new set takes their
 state over.
 
+A patch built with `--replace-set fix_foo` (the option can be repeated)
+replaces only the sets it names and leaves the other enabled ones
+alone; `kern.patch.<set>.replaces` shows the names, or `*` for a set
+that replaces every other one. A function that such a patch and a set
+it does not name both change stays with the one enabled first
+(`EBUSY`), as between two plain sets.
+
 ### Patches for modules
 
 A patch can change functions of a module as well as of the kernel;

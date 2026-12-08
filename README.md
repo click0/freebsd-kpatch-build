@@ -180,6 +180,7 @@ kldunload fix_foo
 | `--buildpatch PATH\|auto` | pack the module with `buildpatch(8)` of the author's branch (`auto`: from `$PATH` or built from the tree) instead of writing the records itself |
 | `--hooks FILE.c` + `--pre-patch/--post-patch/--pre-unpatch/--post-unpatch FUNC` | callbacks run around enabling and disabling (`hooks-template` writes a file to start from) |
 | `--replace` | a cumulative patch: enabling it disables every other enabled patch in the same switch (`kernel/` only) |
+| `--replace-set SET` | a cumulative patch that takes the place of the patch `SET` only and leaves the other enabled ones alone; can be repeated (`kernel/` only) |
 | `--only OBJECT` | patch only this object: `kernel`, or a module by its file name (`cc_dctcp.ko`); can be repeated (default: the kernel and every module built with it that the patch changes) |
 | `--check-running` | require the running kernel to have the same build-id |
 | `--skip-compiler-check` | do not compare compiler versions (not recommended) |
@@ -201,7 +202,11 @@ A cumulative patch (`--replace`) is the diff of *all* fixes against the
 kernel as it was built. Enabling it takes the place of every patch that
 is enabled, without a moment in which a function runs unpatched; the
 older modules can then be unloaded. Functions the older patches changed
-and the new one does not get their original code back.
+and the new one does not get their original code back. With
+`--replace-set fix_foo` the patch is cumulative for the fixes it names:
+it takes the place of `fix_foo` (and of each other set named the same
+way) and leaves every other enabled patch as it is, so independent
+fixes can be updated one at a time.
 
 Kernel modules. When the modules were built with the kernel (their
 build directories are under `modules/` of the kernel's), `build` also
@@ -295,7 +300,9 @@ static at the right address; `tests/realkernel/stress.vm` switches a set
 `LIVEPATCH-DEBUG` kernel (`WITNESS`, `INVARIANTS`) with `SMP=4`;
 `shadow.vm` keeps a counter in a shadow variable of each jail's prison
 and frees it from a callback; `replace.vm` lets a cumulative patch take
-the place of two enabled ones (and 60 times under load); `module.vm`
+the place of two enabled ones (and 60 times under load);
+`replace-set.vm` has one take the place of the set it names only;
+`module.vm`
 patches functions of a module (`cc_dctcp.ko`) that comes and goes while
 the patch is loaded, alone and together with a function of the kernel;
 `twomodules.vm` has one patch for two modules and one for a module of

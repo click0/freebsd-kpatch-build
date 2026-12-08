@@ -680,3 +680,43 @@ The suite with it passes with 185 checks on `LIVEPATCH-DEBUG` (4 CPUs;
 Not tested: a busy switch whose thread is in a function of the kernel
 reached through a replaced set's new code (the scan covers the whole
 patch module either way), and more than one thread held at once.
+
+### 2026-12-08: a cumulative patch for the sets it names
+
+A cumulative set replaced every other enabled set (entry of 2026-12-07,
+DESIGN.md 4.6), which fits one line of fixes and nothing else: two
+unrelated fixes could not be updated one at a time. A patch can now name
+the sets it replaces: `kpatch-build build --replace-set NAME`
+(repeatable) writes a list behind the global symbol
+`livepatch_replaces` (`struct livepatch_md_replace`: a set of the
+patch, the name of a set it replaces), and `kernel/` replaces only the
+enabled sets on it. The conflict rule holds between such a set and
+every set it does not replace. `kern.patch.<set>.replaces` shows the
+names, `*` for a set that replaces every other one; `inspect` prints
+`replace=a,b` and reports a list the kernel side would refuse. The
+upstream side does not look for the symbol, as it ignores the flag.
+
+`tests/realkernel/replace-set.vm`, part of `--suite`
+(`cumulative.patch` built with `--replace-set shadow_reads`):
+
+| Check | Result |
+|---|---|
+| `shadow_reads` and `nanosleep_edom` enabled, then the new set | `shadow_reads: replaced by only_shadow`, once; `nanosleep_edom` stays enabled and `kern_clock_nanosleep()` patched; the shadow counter goes on |
+| The replaced module is unloaded | the set that names it works on |
+| `hostname_tag`, which it does not name, has `sysctl_hostname()` | `EBUSY`, `only_shadow: sysctl_hostname is already patched by hostname_tag`; nothing switched, no callback run |
+| The named set is not loaded | enabled like a plain set, no `replaced by` line |
+| `replace.vm`: the patch built with `--replace` | `replaces` is `*` |
+
+The suite with it passes with 214 checks on `LIVEPATCH-DEBUG` and
+`LIVEPATCH-GENERIC` (4 CPUs each); the script alone on
+`LIVEPATCH-MINI`. The list is one more thing the kernel side reads from
+a module, so `tests/fuzz/fuzz.vm` builds one of its three modules with
+`--replace-set` (two names, one of a set that does not exist) and
+`fuzzmod.py` damages the new section and its strings too: 900 damaged
+modules on `LIVEPATCH-DEBUG`, none bad (300 for each module: 69, 76
+and 76 loaded, the third again with its target loaded after it, 97);
+33 of them were refused for the list (`bad replace record`).
+
+Not tested: a module with more than one set, of which one is replaced
+(the tool writes one set per module), and a list with more entries than
+the kernel side takes other than through the fuzzers.

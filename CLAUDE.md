@@ -80,7 +80,8 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       copies to sys/modules/kpbmod of the tree
                       + .vm scripts (shadow.vm: shadow variables and a
                       callback, shadow-hooks.c; replace.vm: a cumulative
-                      patch; module.vm: patches for cc_dctcp.ko, a
+                      patch; replace-set.vm: one that names the set
+                      it replaces; module.vm: patches for cc_dctcp.ko, a
                       module the LIVEPATCH-* configs are built with,
                       which comes and goes, one of them also for a
                       function of the kernel; twomodules.vm: one
@@ -216,8 +217,8 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   return addresses (call-preceded) and trap-frame PCs in the affected
   code; disable checks the module's functions. Test changes there with
   `run-cycle.sh --overlay -k LIVEPATCH-DEBUG --suite` (`SMP=4`): hostname,
-  nanosleep, shadow, replace, module, twomodules, busy and stress in one
-  boot,
+  nanosleep, shadow, replace, replace-set, module, twomodules, busy and
+  stress in one boot,
   then preload with two more. After a
   change to what it reads from a module (`livepatch_read()`, the link
   hooks), also run
@@ -231,7 +232,10 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
 - Extensions of `kernel/` that the upstream branch does not have: a
   cumulative set (`build --replace`, `LIVEPATCH_SET_REPLACE` =
   `module.SET_REPLACE`, bit 0 of the set flags, which upstream ignores;
-  the tool refuses it for another kernel side and with `--buildpatch`)
+  the tool refuses it for another kernel side and with `--buildpatch`;
+  `build --replace-set NAME` makes one that replaces only the sets it
+  names: `livepatch_replaces`, `struct livepatch_md_replace`,
+  `kern.patch.<set>.replaces`)
   and shadow variables (`livepatch_shadow_*()`; a patch that uses them
   includes `<sys/livepatch.h>` and loads on `kernel/` only). The hooks
   of a replaced set do not run. `tests/realkernel/shadow-hooks.c` is

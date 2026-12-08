@@ -385,10 +385,12 @@ the old function at that moment. Press the button to see the step.</p>
 <h3><span lang="en">Cumulative patches</span><span lang="uk">Кумулятивні патчі</span></h3>
 <p lang="en">Two fixes for the same function cannot both be enabled. A cumulative patch
 (<code>build --replace</code>) holds every fix the kernel should have. Enabling it takes the place of all
-enabled sets in one stop of the CPUs.</p>
+enabled sets in one stop of the CPUs. With <code>build --replace-set NAME</code> it takes the place
+of the sets it names only.</p>
 <p lang="uk">Два виправлення однієї функції не можуть бути ввімкнені разом. Кумулятивний патч
 (<code>build --replace</code>) містить усі виправлення, які має мати ядро. Його ввімкнення заступає всі
-ввімкнені набори за одну зупинку процесорів.</p>
+ввімкнені набори за одну зупинку процесорів. З <code>build --replace-set NAME</code> він заступає
+лише названі набори.</p>
 <figure>
   <table>
     <tr><th></th><th><span lang="en">before: <code>fix1</code> enabled</span><span lang="uk">до: увімкнено <code>fix1</code></span></th><th><span lang="en">after <code>fix2.enable=1</code> (cumulative)</span><span lang="uk">після <code>fix2.enable=1</code> (кумулятивний)</span></th></tr>
