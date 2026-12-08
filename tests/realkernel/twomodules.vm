@@ -1,0 +1,158 @@
+# twomodules.vm — one patch for two modules; statics of one name (kpatch-build)
+#
+# Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh on a tree
+# with kernel/ (also part of --suite).  kpbmod.ko is a test module of two
+# source files (tests/realkernel/kpbmod, built with the LIVEPATCH-*
+# kernels): each file has a static variable kpbmod_value, a static
+# function kpbmod_add() and a static sysctl handler kpbmod_show(), and
+# the second file calls a global of the first that the module's build
+# made local.  module-statics.patch changes kpbmod_show() of the second
+# file; its new code reads that file's variable and calls that file's
+# kpbmod_add(): every one of them is reached by its position among the
+# symbols of that name (counted from 0: the second file's are 1).  module-two.patch changes kpbmod_show() of the
+# first file and a function of cc_dctcp.ko: one set with records for two
+# modules, each of which comes and goes on its own.
+#
+#	debug.kpbmod.a		1 + a_value		101, patched 3101
+#	debug.kpbmod.b		2 + b_value + 30	232, patched 5232 + b_value
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.2.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+
+@module mod_statics module-statics.patch
+@module mod_two module-two.patch
+@include boot.vm
+kldstat -q -n cc_dctcp.ko
+@expect-rc 1
+kldstat -q -n kpbmod.ko
+@expect-rc 1
+
+# Statics of one name: the patch changes the second kpbmod_show() and
+# leaves the first alone.
+kldload kpbmod
+@expect-rc 0
+sysctl -n debug.kpbmod.a
+@expect (?m)^101\s*$
+sysctl -n debug.kpbmod.b
+@expect (?m)^232\s*$
+kldload /mnt/mod_statics.ko
+@expect-rc 0
+sysctl kern.patch.mod_statics.enable=1
+@expect-rc 0
+sysctl kern.patch.trampolines
+@expect kpbmod_show:1 0x[0-9a-f]+ -> 0x[0-9a-f]+ \(mod_statics\)
+sysctl -n kern.patch.trampolines | grep -c kpbmod_show
+@expect (?m)^1\s*$
+sysctl -n debug.kpbmod.b
+@expect (?m)^5432\s*$
+sysctl -n debug.kpbmod.a
+@expect (?m)^101\s*$
+# The new code reads the second file's variable, not the first one's.
+sysctl debug.kpbmod.b_value=7
+@expect-rc 0
+sysctl -n debug.kpbmod.b
+@expect (?m)^5046\s*$
+sysctl debug.kpbmod.a_value=50
+@expect-rc 0
+sysctl -n debug.kpbmod.b
+@expect (?m)^5046\s*$
+sysctl -n debug.kpbmod.a
+@expect (?m)^51\s*$
+# The module goes and comes back with its first values, patched again.
+kldunload kpbmod && kldload kpbmod
+@expect-rc 0
+sysctl -n debug.kpbmod.b
+@expect (?m)^5432\s*$
+sysctl -n debug.kpbmod.a
+@expect (?m)^101\s*$
+sysctl kern.patch.mod_statics.enable=0
+@expect-rc 0
+sysctl -n debug.kpbmod.b
+@expect (?m)^232\s*$
+kldunload mod_statics && kldunload kpbmod
+@expect-rc 0
+
+# One patch for two modules, loaded and enabled before either of them.
+kldload /mnt/mod_two.ko
+@expect-rc 0
+dmesg | grep 'livepatch: mod_two' | tail -2
+@expect livepatch: mod_two\.ko: cc_dctcp\.ko is not loaded; its functions are patched when it is
+dmesg | grep 'livepatch: mod_two' | tail -2
+@expect livepatch: mod_two\.ko: kpbmod\.ko is not loaded; its functions are patched when it is
+sysctl -n kern.patch.mod_two.pending
+@expect (?m)^2\s*$
+sysctl kern.patch.mod_two.enable=1
+@expect-rc 0
+sysctl -n kern.patch.trampolines | grep -c mod_two
+@expect (?m)^0\s*$
+# The first module comes: its half of the set works, the other waits.
+kldload cc_dctcp
+@expect-rc 0
+sysctl -n net.inet.tcp.cc.dctcp.shift_g
+@expect (?m)^4004\s*$
+sysctl -n kern.patch.mod_two.pending
+@expect (?m)^1\s*$
+# The second one.
+kldload kpbmod
+@expect-rc 0
+dmesg | grep 'livepatch:' | tail -1
+@expect livepatch: mod_two\.ko: kpbmod\.ko is loaded, 1 function\(s\) redirected
+sysctl -n debug.kpbmod.a
+@expect (?m)^3101\s*$
+sysctl -n debug.kpbmod.b
+@expect (?m)^232\s*$
+sysctl -n kern.patch.mod_two.pending
+@expect (?m)^0\s*$
+sysctl kern.patch.trampolines
+@expect kpbmod_show:0 0x[0-9a-f]+ -> 0x[0-9a-f]+ \(mod_two\)
+sysctl kern.patch.trampolines
+@expect dctcp_shift_g_handler:\d+ 0x[0-9a-f]+ -> 0x[0-9a-f]+ \(mod_two\)
+# One of them goes: the other stays patched.
+kldunload cc_dctcp
+@expect-rc 0
+sysctl -n debug.kpbmod.a
+@expect (?m)^3101\s*$
+sysctl -n kern.patch.mod_two.pending
+@expect (?m)^1\s*$
+kldload cc_dctcp
+@expect-rc 0
+sysctl -n net.inet.tcp.cc.dctcp.shift_g
+@expect (?m)^4004\s*$
+kldunload kpbmod
+@expect-rc 0
+sysctl -n net.inet.tcp.cc.dctcp.shift_g
+@expect (?m)^4004\s*$
+kldload kpbmod
+@expect-rc 0
+sysctl -n debug.kpbmod.a
+@expect (?m)^3101\s*$
+# The other patch next to it: both functions of that name are redirected,
+# each by its own set.
+kldload /mnt/mod_statics.ko && sysctl kern.patch.mod_statics.enable=1
+@expect-rc 0
+sysctl kern.patch.trampolines
+@expect kpbmod_show:0 0x[0-9a-f]+ -> 0x[0-9a-f]+ \(mod_two\)
+sysctl kern.patch.trampolines
+@expect kpbmod_show:1 0x[0-9a-f]+ -> 0x[0-9a-f]+ \(mod_statics\)
+sysctl -n debug.kpbmod.a
+@expect (?m)^3101\s*$
+sysctl -n debug.kpbmod.b
+@expect (?m)^5432\s*$
+# One switch takes the set out of both modules.
+sysctl kern.patch.mod_two.enable=0
+@expect-rc 0
+sysctl -n debug.kpbmod.a
+@expect (?m)^101\s*$
+sysctl -n net.inet.tcp.cc.dctcp.shift_g
+@expect (?m)^4\s*$
+sysctl -n debug.kpbmod.b
+@expect (?m)^5432\s*$
+sysctl kern.patch.mod_statics.enable=0 && kldunload mod_statics && kldunload mod_two
+@expect-rc 0
+kldunload kpbmod && kldunload cc_dctcp
+@expect-rc 0
+kldstat
+sysctl kern.patch
+dmesg | tail -20

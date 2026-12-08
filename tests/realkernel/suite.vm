@@ -17,5 +17,6 @@
 @include shadow.vm
 @include replace.vm
 @include module.vm
+@include twomodules.vm
 @include stress.vm
 @include preload.vm

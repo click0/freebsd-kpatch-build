@@ -156,12 +156,84 @@ class VmScriptsTest(unittest.TestCase):
         _, mods = vm.parse_script(os.path.join(RK, "suite.vm"))
         self.assertEqual([m[0] for m in mods],
                          ["hostname_tag", "nanosleep_edom", "shadow_reads",
-                          "cumulative", "dctcp_shift", "cc_both"])
+                          "cumulative", "dctcp_shift", "cc_both",
+                          "mod_statics", "mod_two"])
         items, mods = vm.parse_script(os.path.join(RK, "suite-upstream.vm"))
         self.assertEqual([m[0] for m in mods], ["hostname_tag"])
         files = {label.split(":")[0] for label, _ in items}
         self.assertEqual(files, {"boot.vm", "hostname.vm",
                                  "stress-upstream.vm"})
+
+
+class TestModuleTest(unittest.TestCase):
+    """tests/realkernel/kpbmod, the module of twomodules.vm, and the
+    patches for it."""
+
+    MOD = os.path.join(RK, "kpbmod")
+    STATICS = ("kpbmod_value", "kpbmod_add", "kpbmod_show")
+
+    def read(self, name):
+        with open(os.path.join(self.MOD, name)) as f:
+            return f.read()
+
+    def test_same_static_names_in_both_files(self):
+        for name in ("kpbmod_a.c", "kpbmod_b.c"):
+            text = self.read(name)
+            self.assertIn("static int kpbmod_value = ", text)
+            for fn in ("kpbmod_add", "kpbmod_show"):
+                self.assertRegex(text, r"(?m)^static [^;]*\n%s\(" % fn,
+                                 (name, fn))
+        # A global of the objects, used across the files.
+        self.assertRegex(self.read("kpbmod_a.c"), r"(?m)^int\nkpbmod_scale\(")
+        self.assertIn("kpbmod_scale(3)", self.read("kpbmod_b.c"))
+        self.assertIn("kpbmod_a.c kpbmod_b.c", self.read("Makefile"))
+
+    def test_headers(self):
+        for name in os.listdir(self.MOD):
+            head = self.read(name)[:1200]
+            self.assertIn("(kpatch-build)", head, name)
+            for field in ("Author: Vladyslav V. Prodan",
+                          "Contact: github.com/click0", "Version: ",
+                          "Idea: Federico Angelilli"):
+                self.assertIn(field, head, name)
+
+    def test_configs_name_it(self):
+        for conf in ("LIVEPATCH-MINI", "LIVEPATCH-DEBUG",
+                     "LIVEPATCH-GENERIC"):
+            with open(os.path.join(RK, conf)) as f:
+                m = re.search(r'(?m)^makeoptions\s+MODULES_OVERRIDE="([^"]*)"',
+                              f.read())
+            self.assertIn("kpbmod", m.group(1).split(), conf)
+        with open(os.path.join(ROOT, "tools", "vmtest", "run-cycle.sh")) as f:
+            self.assertIn("tests/realkernel/kpbmod", f.read())
+
+    @unittest.skipUnless(shutil.which("patch"), "needs patch")
+    def test_patches_apply(self):
+        """The parts of the patches for the module apply to its files,
+        where run-cycle.sh puts them."""
+        seen = set()
+        for name in ("module-statics.patch", "module-two.patch"):
+            with open(os.path.join(RK, name)) as f:
+                parts = re.split(r"(?m)^(?=--- a/)", f.read())
+            for part in parts:
+                m = re.match(r"--- a/(sys/modules/kpbmod/(\S+))", part)
+                if not m:
+                    continue
+                tmp = tempfile.mkdtemp(prefix="kpb-vm.")
+                self.addCleanup(shutil.rmtree, tmp, True)
+                shutil.copytree(self.MOD,
+                                os.path.join(tmp, "sys/modules/kpbmod"))
+                p = subprocess.Popen(["patch", "-p1", "-s", "-F0"], cwd=tmp,
+                                     stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE,
+                                     stderr=subprocess.STDOUT,
+                                     universal_newlines=True)
+                out, _ = p.communicate(part)
+                self.assertEqual(p.returncode, 0, (name, out))
+                with open(os.path.join(tmp, m.group(1))) as f:
+                    self.assertNotEqual(f.read(), self.read(m.group(2)))
+                seen.add(m.group(2))
+        self.assertEqual(seen, {"kpbmod_a.c", "kpbmod_b.c"})
 
 
 @unittest.skipUnless(shutil.which("clang"), "needs clang")

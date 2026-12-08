@@ -25,7 +25,9 @@
 # tests/fuzz/fuzz-guest.sh; KPB_FUZZ_N and KPB_FUZZ_SEED override the
 # count and the seed of the lines.  A kernel is built without modules,
 # unless its configuration names them (makeoptions MODULES_OVERRIDE);
-# those go to kmod/ of the transfer disk.  --suite runs every script
+# those go to kmod/ of the transfer disk.  When it names kpbmod, the
+# test module of tests/realkernel/kpbmod is copied to sys/modules/kpbmod
+# of SRC first.  --suite runs every script
 # that applies to the tree in one boot (tests/realkernel/suite.vm, or
 # suite-upstream.vm).  Defaults: LIVEPATCH-MINI for a tree with kernel/,
 # else KPATCH-MINI; tests/realkernel/hostname.vm.
@@ -141,6 +143,18 @@ fi
 
 if [ -f "$KPB/tests/realkernel/$KERNCONF" ]; then
 	cp "$KPB/tests/realkernel/$KERNCONF" "$SRC/sys/amd64/conf/$KERNCONF"
+fi
+# The test module of twomodules.vm, for a configuration that names it.
+# A file that is there already keeps its timestamp: a newer source would
+# make every later 'make -n' ask for the module's objects.
+if grep -q '^makeoptions[[:space:]]*MODULES_OVERRIDE=.*kpbmod' \
+    "$SRC/sys/amd64/conf/$KERNCONF"; then
+	mkdir -p "$SRC/sys/modules/kpbmod"
+	for f in "$KPB"/tests/realkernel/kpbmod/*; do
+		cmp -s "$f" "$SRC/sys/modules/kpbmod/$(basename "$f")" ||
+		    cp "$f" "$SRC/sys/modules/kpbmod/" ||
+		    fail "copying $f"
+	done
 fi
 KOBJ=$MAKEOBJDIRPREFIX$SRC/amd64.amd64/sys/$KERNCONF
 # No modules, but for a configuration that names the ones it wants (the
