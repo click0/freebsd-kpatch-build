@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- An overview in pictures of what the tool and `kernel/` do:
+  docs/HOW-IT-WORKS.md (Mermaid diagrams), docs/HOW-IT-WORKS.uk.md
+  (Ukrainian) and docs/how-it-works.html (one web page with both
+  languages and a step-by-step picture of a switch; it loads nothing
+  from the network). `tests/test_docs.py` keeps the three in step.
 - Patches for kernel modules, on `kernel/`. A patch may change
   functions of a module (`cc_dctcp.ko`), alone or
   together with functions of the kernel. The records name the module as

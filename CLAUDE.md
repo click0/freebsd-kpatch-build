@@ -54,7 +54,8 @@ tests/                unittest suite, fixtures (filemon/: meta files
                       from a FreeBSD host), stubs, fetch_upstream.sh
                       (test_pipeline: the good path; test_units: error
                       paths one by one; test_bmeta: builds from meta
-                      files; test_modules: a patch for a module)
+                      files; test_modules: a patch for a module;
+                      test_docs: the three forms of HOW-IT-WORKS)
 tests/fuzz/           fuzz tests (README.md there): test_fuzz_*.py, one
                       per reader, with fuzzlib.py; and the VM run
                       against kernel/: fuzz.vm, fuzzmod.py (damaged
@@ -84,6 +85,12 @@ docs/CLOUD-TEST.md    real-kernel test plan: cross-build + QEMU
 tools/check-upstream.sh  compares docs/upstream.lock with upstream
 docs/ANALYSIS.md      review of D59491 / gsoc-livepatch (findings A1-D2)
 docs/DESIGN.md        design of the tool + kernel/, limits, roadmap
+docs/HOW-IT-WORKS.md  what the tool and kernel/ do, in pictures (Mermaid);
+                      HOW-IT-WORKS.uk.md is the same in Ukrainian and
+                      how-it-works.html the same as one web page with
+                      both languages, which loads nothing from the
+                      network: change the three together
+                      (tests/test_docs.py compares their shape)
 docs/UPSTREAM.md      tracked upstream state and log
 docs/drafts/          texts for the owner to send upstream (Status line)
 ```

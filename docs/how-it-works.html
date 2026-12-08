@@ -1,0 +1,557 @@
+<!DOCTYPE html>
+<!--
+  how-it-works.html — what kpatch-build and kernel/ do, in pictures (kpatch-build)
+
+  The web-page form of docs/HOW-IT-WORKS.md and docs/HOW-IT-WORKS.uk.md:
+  one file, English and Ukrainian, pictures drawn with HTML, CSS and
+  inline SVG.  It loads nothing from the network.  Keep the three files
+  in step.
+
+  Author: Vladyslav V. Prodan
+  Contact: github.com/click0
+  Version: 0.1.0
+  Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+-->
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>kpatch-build: how it works, in pictures</title>
+<style>
+:root {
+  --bg: #fbfbf9; --fg: #1d2126; --dim: #5b6470; --line: #c9ced6;
+  --card: #ffffff; --tool: #e7f0ff; --tool-l: #3b6fd4;
+  --kern: #e9f6ec; --kern-l: #2f8f4e; --file: #fff6dc; --file-l: #b98a12;
+  --bad: #fde8e6; --bad-l: #c4372b; --code: #f1f2f4; --hi: #ffe9a8;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #15181c; --fg: #e4e7ec; --dim: #9aa3af; --line: #3a414b;
+    --card: #1d2127; --tool: #1b2a45; --tool-l: #7ea6f2;
+    --kern: #183022; --kern-l: #6cc68a; --file: #33290f; --file-l: #e0b54a;
+    --bad: #3a1d1a; --bad-l: #f08a7f; --code: #262b33; --hi: #5a4a12;
+  }
+}
+* { box-sizing: border-box; }
+html[data-lang="en"] body [lang="uk"], html[data-lang="uk"] body [lang="en"] { display: none; }
+body { margin: 0; background: var(--bg); color: var(--fg);
+  font: 16px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+main, header.top { max-width: 62rem; margin: 0 auto; padding: 0 1.25rem; }
+header.top { display: flex; align-items: baseline; gap: 1rem; flex-wrap: wrap;
+  padding-top: 1.5rem; }
+h1 { font-size: 1.7rem; margin: 0; flex: 1 1 20rem; }
+h2 { font-size: 1.25rem; margin: 2.6rem 0 .5rem; padding-top: .6rem;
+  border-top: 1px solid var(--line); }
+h3 { font-size: 1.05rem; margin: 1.4rem 0 .3rem; }
+p, li { max-width: 46rem; }
+a { color: var(--tool-l); }
+code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: .9em; background: var(--code); border-radius: 4px; }
+code { padding: .08em .3em; }
+pre { padding: .7rem .9rem; overflow-x: auto; }
+.lang button { font: inherit; padding: .25rem .7rem; border: 1px solid var(--line);
+  background: var(--card); color: var(--fg); cursor: pointer; }
+.lang button:first-child { border-radius: 6px 0 0 6px; }
+.lang button:last-child { border-radius: 0 6px 6px 0; border-left: 0; }
+html[data-lang="en"] .lang [data-set="en"], html[data-lang="uk"] .lang [data-set="uk"] {
+  background: var(--tool-l); color: #fff; border-color: var(--tool-l); }
+.lead { color: var(--dim); }
+nav.toc { columns: 2 16rem; margin: 1rem 0 0; padding: 0; font-size: .95rem; }
+nav.toc a { display: block; padding: .1rem 0; text-decoration: none; }
+figure { margin: 1.1rem 0; padding: 1rem; background: var(--card);
+  border: 1px solid var(--line); border-radius: 10px; overflow-x: auto; }
+figcaption { color: var(--dim); font-size: .9rem; margin-top: .7rem; }
+.box { border: 1.5px solid var(--line); border-radius: 8px; padding: .5rem .7rem;
+  background: var(--card); min-width: 8rem; }
+.box b { display: block; }
+.box small { color: var(--dim); display: block; line-height: 1.3; }
+.file { background: var(--file); border-color: var(--file-l); }
+.tool { background: var(--tool); border-color: var(--tool-l); }
+.kern { background: var(--kern); border-color: var(--kern-l); }
+.bad { background: var(--bad); border-color: var(--bad-l); }
+.flow { display: flex; align-items: center; gap: .5rem; }
+.flow .box { min-width: 0; }
+.flow > .col { display: flex; flex-direction: column; gap: .5rem; }
+.arr { color: var(--dim); font-size: 1.4rem; text-align: center; flex: 0 0 auto; }
+.arr i { font-style: normal; display: inline-block; }
+.arr small { display: block; font-size: .7rem; line-height: 1; }
+@media (max-width: 760px) {
+  .flow { flex-direction: column; align-items: stretch; }
+  .arr i { transform: rotate(90deg); }
+}
+ol.steps { list-style: none; counter-reset: s; margin: 0; padding: 0; }
+ol.steps > li { counter-increment: s; position: relative; margin: 0 0 1.3rem 0;
+  padding: .5rem .7rem .5rem 3rem; border: 1.5px solid var(--tool-l);
+  background: var(--tool); border-radius: 8px; max-width: none; }
+ol.steps > li::before { content: counter(s); position: absolute; left: .7rem; top: .45rem;
+  width: 1.6rem; height: 1.6rem; border-radius: 50%; background: var(--tool-l); color: #fff;
+  text-align: center; line-height: 1.6rem; font-weight: 600; }
+ol.steps > li:last-child { margin-bottom: 0; }
+ol.steps > li:not(:last-child)::after { content: "↓"; position: absolute; left: 1.15rem;
+  bottom: -1.45rem; line-height: 1.3rem; font-size: 1.1rem; color: var(--dim); }
+ol.steps.k > li { border-color: var(--kern-l); background: var(--kern); }
+ol.steps.k > li::before { background: var(--kern-l); }
+ol.steps small { color: var(--dim); display: block; }
+.fork { display: flex; gap: .5rem; flex-wrap: wrap; margin-top: .4rem; }
+.fork .box { flex: 1 1 14rem; }
+table { border-collapse: collapse; width: 100%; }
+th, td { border: 1px solid var(--line); padding: .4rem .6rem; text-align: left;
+  vertical-align: top; }
+th { background: var(--code); }
+.cmp td:first-child { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: .9em;
+  white-space: nowrap; }
+.tag { display: inline-block; padding: 0 .5rem; border-radius: 999px; font-size: .85rem;
+  border: 1.5px solid; white-space: nowrap; }
+.tag.c { background: var(--tool); border-color: var(--tool-l); }
+.tag.n { background: var(--kern); border-color: var(--kern-l); }
+.tag.u { background: var(--code); border-color: var(--line); color: var(--dim); }
+.tag.x { background: var(--bad); border-color: var(--bad-l); }
+.mod { display: grid; grid-template-columns: minmax(9rem, 12rem) 1fr; gap: 0;
+  border: 1.5px solid var(--file-l); border-radius: 8px; overflow: hidden; min-width: 30rem; }
+.mod > div { padding: .4rem .7rem; border-bottom: 1px solid var(--line); }
+.mod > div:nth-last-child(-n+2) { border-bottom: 0; }
+.mod > .s { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: .9em;
+  background: var(--file); border-right: 1px solid var(--file-l); }
+.mod > .s.t { background: var(--kern); }
+.states { display: flex; align-items: center; gap: .4rem; flex-wrap: wrap; }
+.states .st { border: 1.5px solid var(--kern-l); background: var(--kern);
+  border-radius: 999px; padding: .35rem .9rem; font-weight: 600; }
+.states .st.off { border-color: var(--line); background: var(--code); }
+.states .tr { font-size: .8rem; color: var(--dim); text-align: center; line-height: 1.4; }
+.states .tr code { background: none; padding: 0; color: var(--fg); }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr)); gap: .6rem; }
+svg text { font: 13px system-ui, sans-serif; fill: var(--fg); }
+svg text.m { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; }
+svg text.d { fill: var(--dim); font-size: 11px; }
+svg .b { fill: var(--card); stroke: var(--line); stroke-width: 1.5; }
+svg .bt { fill: var(--tool); stroke: var(--tool-l); stroke-width: 1.5; }
+svg .bk { fill: var(--kern); stroke: var(--kern-l); stroke-width: 1.5; }
+svg .ln { stroke: var(--dim); stroke-width: 1.6; fill: none; }
+svg .cpu { fill: var(--kern); stroke: var(--kern-l); stroke-width: 1.5; transition: fill .3s; }
+svg .word { fill: var(--code); stroke: var(--line); }
+#sw .on, #sw .hit, #sw .in-old, #sw .in-new { display: none; }
+#sw.busy .outside { display: none; }
+#sw.busy:not(.enabled) .in-old, #sw.busy.enabled .in-new { display: inline; }
+#sw.s1 .cpu.o, #sw.s2 .cpu.o, #sw.s3 .cpu.o { fill: var(--bad); stroke: var(--bad-l); }
+#sw.s2 .word { fill: var(--hi); }
+#sw.s2.busy .hit { display: inline; fill: var(--bad); stroke: var(--bad-l); }
+#sw.enabled .on { display: inline; }
+#sw.enabled .off { display: none; }
+#sw.s3 .entry { fill: var(--hi); }
+.ctl { display: flex; gap: 1rem; align-items: center; flex-wrap: wrap; margin-bottom: .6rem; }
+.ctl button { font: inherit; padding: .35rem .9rem; border-radius: 6px; cursor: pointer;
+  border: 1.5px solid var(--kern-l); background: var(--kern); color: var(--fg); }
+ol.t { margin: .6rem 0 0; padding-left: 1.3rem; color: var(--dim); }
+ol.t li.now { color: var(--fg); font-weight: 600; }
+#msg { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: .88rem;
+  min-height: 1.5em; margin-top: .5rem; white-space: pre-wrap; }
+footer { max-width: 62rem; margin: 3rem auto 2rem; padding: 1rem 1.25rem 0;
+  border-top: 1px solid var(--line); color: var(--dim); font-size: .9rem; }
+@media (prefers-reduced-motion: reduce) { svg .cpu { transition: none; } }
+</style>
+</head>
+<body>
+<header class="top">
+  <h1><span lang="en">kpatch-build: how it works, in pictures</span><span lang="uk">kpatch-build: як це працює, у картинках</span></h1>
+  <div class="lang" role="group" aria-label="Language">
+    <button type="button" data-set="en">English</button><button type="button" data-set="uk">Українська</button>
+  </div>
+</header>
+<main>
+<p class="lead" lang="en">What <code>kpatch-build</code> and <code>kernel/</code> do, step by step.
+The reasons and details are in <a href="DESIGN.md">DESIGN.md</a>; the same text with Mermaid
+diagrams is <a href="HOW-IT-WORKS.md">HOW-IT-WORKS.md</a>. The idea and the module format are
+Federico Angelilli's (FreeBSD GSoC 2026, <a href="https://reviews.freebsd.org/D59491">D59491</a>);
+this repository is an independent companion project.</p>
+<p class="lead" lang="uk">Що роблять <code>kpatch-build</code> і <code>kernel/</code>, крок за кроком.
+Причини й подробиці — в <a href="DESIGN.md">DESIGN.md</a>; той самий текст із діаграмами Mermaid —
+<a href="HOW-IT-WORKS.uk.md">HOW-IT-WORKS.uk.md</a>. Ідея і формат модуля належать Федеріко Анджеліллі
+(Federico Angelilli, FreeBSD GSoC 2026, <a href="https://reviews.freebsd.org/D59491">D59491</a>);
+цей репозиторій — незалежний супутній проєкт.</p>
+
+<nav class="toc" aria-label="Contents">
+  <a href="#s1">1. <span lang="en">The problem and the two halves</span><span lang="uk">Задача і дві половини</span></a>
+  <a href="#s2">2. <span lang="en">From a diff to a module</span><span lang="uk">Від diff до модуля</span></a>
+  <a href="#s3">3. <span lang="en">What counts as a change</span><span lang="uk">Що вважається зміною</span></a>
+  <a href="#s4">4. <span lang="en">How the new code finds the old kernel</span><span lang="uk">Як новий код знаходить старе ядро</span></a>
+  <a href="#s5">5. <span lang="en">What is inside the module</span><span lang="uk">Що всередині модуля</span></a>
+  <a href="#s6">6. <span lang="en">Loading</span><span lang="uk">Завантаження</span></a>
+  <a href="#s7">7. <span lang="en">Switching a set on (try it)</span><span lang="uk">Вмикання набору (спробуйте)</span></a>
+  <a href="#s8">8. <span lang="en">The life of a set</span><span lang="uk">Життя набору</span></a>
+  <a href="#s9">9. <span lang="en">More than one patch</span><span lang="uk">Більше одного патча</span></a>
+  <a href="#s10">10. <span lang="en">Patching a kernel module</span><span lang="uk">Патч для модуля ядра</span></a>
+  <a href="#s11">11. <span lang="en">The commands</span><span lang="uk">Команди</span></a>
+  <a href="#s12">12. <span lang="en">How it is tested</span><span lang="uk">Як це тестується</span></a>
+  <a href="#s13">13. <span lang="en">What it cannot do</span><span lang="uk">Чого воно не вміє</span></a>
+</nav>
+
+<h2 id="s1">1. <span lang="en">The problem and the two halves</span><span lang="uk">Задача і дві половини</span></h2>
+<p lang="en">A running kernel has a bug in one function. Rebooting into a fixed kernel costs
+downtime; a live patch replaces the function while the kernel runs.</p>
+<p lang="uk">У працюючому ядрі є помилка в одній функції. Перезавантаження у виправлене ядро
+означає простій; живий патч замінює функцію, поки ядро працює.</p>
+<figure>
+  <div class="flow">
+    <div class="col">
+      <div class="box file"><b>fix.patch</b><small><span lang="en">an ordinary source diff</span><span lang="uk">звичайний diff вихідного коду</span></small></div>
+      <div class="box file"><b><span lang="en">kernel sources</span><span lang="uk">вихідний код ядра</span></b><small><span lang="en">at the commit of the running kernel</span><span lang="uk">на коміті працюючого ядра</span></small></div>
+      <div class="box file"><b><span lang="en">kernel build directory</span><span lang="uk">каталог збирання ядра</span></b><small>kernel.full, *.o</small></div>
+    </div>
+    <div class="arr"><i>→</i></div>
+    <div class="box tool"><b>kpatch-build</b><small><span lang="en">on the build host</span><span lang="uk">на машині збирання</span></small></div>
+    <div class="arr"><i>→</i></div>
+    <div class="box file"><b>fix.ko</b><small><span lang="en">a kernel module</span><span lang="uk">модуль ядра</span></small></div>
+    <div class="arr"><i>→</i><small>kldload</small></div>
+    <div class="box kern"><b><span lang="en">kernel side</span><span lang="uk">ядерна частина</span></b><small><span lang="en">in the running kernel</span><span lang="uk">у працюючому ядрі</span></small></div>
+    <div class="arr"><i>→</i><small>enable=1</small></div>
+    <div class="box kern"><b><span lang="en">patched kernel</span><span lang="uk">виправлене ядро</span></b><small><span lang="en">no reboot</span><span lang="uk">без перезавантаження</span></small></div>
+  </div>
+  <figcaption><span lang="en">Blue: the build tool (Python, this repository). Green: the kernel side; three can load
+  these modules: the author's branch <code>gsoc-livepatch</code>, the code of D59491, and <code>kernel/</code> of this
+  repository, which sections 5 to 10 describe.</span><span lang="uk">Синє: інструмент збирання (Python, цей
+  репозиторій). Зелене: ядерна частина; ці модулі вміють завантажувати три: гілка автора <code>gsoc-livepatch</code>,
+  код із D59491 і <code>kernel/</code> цього репозиторію, яку описують розділи 5–10.</span></figcaption>
+</figure>
+
+<h2 id="s2">2. <span lang="en">From a diff to a module</span><span lang="uk">Від diff до модуля</span></h2>
+<p lang="en"><code>kpatch-build build</code> runs these steps. The source tree is put back as it was,
+timestamps included, however the run ends.</p>
+<p lang="uk"><code>kpatch-build build</code> виконує ці кроки. Дерево вихідного коду повертається до
+початкового стану разом із часовими мітками, чим би не скінчився запуск.</p>
+<figure>
+  <ol class="steps">
+    <li><b><span lang="en">Check the kernel</span><span lang="uk">Перевірити ядро</span></b>
+      <small><span lang="en">build-id, the compiler recorded in <code>kernel.full</code>, which kernel side it has</span><span lang="uk">build-id, компілятор, записаний у <code>kernel.full</code>, яка в нього ядерна частина</span></small></li>
+    <li><b><span lang="en">Which objects does the patch reach, and how is each compiled?</span><span lang="uk">У які об'єкти потрапляє патч і як кожен компілюється?</span></b>
+      <div class="fork">
+        <div class="box"><b><span lang="en">meta files</span><span lang="uk">meta-файли</span></b><small><span lang="en">of a kernel built in meta mode: the exact command and the files the compiler read; the tree is not touched yet</span><span lang="uk">ядра, зібраного в meta-режимі: точна команда і файли, які читав компілятор; дерева ще не чіпали</span></small></div>
+        <div class="box"><b>make -n</b><small><span lang="en">on the patched tree: what is now out of date</span><span lang="uk">на дереві з патчем: що тепер застаріло</span></small></div>
+      </div>
+      <small><span lang="en">Both must give the same module. The modules built with the kernel are handled in the same way.</span><span lang="uk">Обидва шляхи мусять дати той самий модуль. Модулі, зібрані разом з ядром, обробляються так само.</span></small></li>
+    <li><b><span lang="en">Compile every such file twice</span><span lang="uk">Скомпілювати кожен такий файл двічі</span></b>
+      <small><span lang="en">patched and original, same command plus <code>-ffunction-sections -fdata-sections</code></span><span lang="uk">з патчем і без, тією самою командою плюс <code>-ffunction-sections -fdata-sections</code></span></small></li>
+    <li><b><span lang="en">Compare each pair of objects, function by function</span><span lang="uk">Порівняти кожну пару об'єктів, функцію за функцією</span></b></li>
+    <li><b><span lang="en">Copy changed and new functions into one new object</span><span lang="uk">Скопіювати змінені й нові функції в один новий об'єкт</span></b></li>
+    <li><b><span lang="en">Write the records</span><span lang="uk">Записати записи</span></b>
+      <small><span lang="en">sets, functions, relocs</span><span lang="uk">набори, функції, релокації</span></small></li>
+    <li><b><span lang="en">Link <code>fix.ko</code> with <code>bsd.kmod.mk</code>, mark the references by position</span><span lang="uk">Зібрати <code>fix.ko</code> через <code>bsd.kmod.mk</code>, позначити посилання за позицією</span></b></li>
+    <li><b><span lang="en">Read the module back and check it against <code>kernel.full</code></span><span lang="uk">Прочитати модуль назад і звірити з <code>kernel.full</code></span></b></li>
+  </ol>
+</figure>
+
+<h2 id="s3">3. <span lang="en">What counts as a change</span><span lang="uk">Що вважається зміною</span></h2>
+<p lang="en">Each file is compiled twice with one function per section, so the two objects can be
+compared function by function. An example: a patch that fixes <code>foo()</code> and adds a helper.</p>
+<p lang="uk">Кожен файл компілюється двічі, по одній функції на секцію, тож два об'єкти можна
+порівняти функцію за функцією. Приклад: патч, який виправляє <code>foo()</code> і додає допоміжну функцію.</p>
+<figure>
+  <table class="cmp">
+    <tr><th><span lang="en">In the object</span><span lang="uk">В об'єкті</span></th><th><span lang="en">Original / patched</span><span lang="uk">Початковий / з патчем</span></th><th><span lang="en">Verdict</span><span lang="uk">Вердикт</span></th><th><span lang="en">What happens</span><span lang="uk">Що відбувається</span></th></tr>
+    <tr><td>foo()</td><td><span lang="en">code differs</span><span lang="uk">код відрізняється</span></td><td><span class="tag c"><span lang="en">changed</span><span lang="uk">змінена</span></span></td><td><span lang="en">goes into the patch, replaces the old one</span><span lang="uk">іде в патч, заступає стару</span></td></tr>
+    <tr><td>foo_check()</td><td><span lang="en">only in the patched object</span><span lang="uk">лише в об'єкті з патчем</span></td><td><span class="tag n"><span lang="en">new</span><span lang="uk">нова</span></span></td><td><span lang="en">goes into the patch</span><span lang="uk">іде в патч</span></td></tr>
+    <tr><td>bar()</td><td><span lang="en">same code, same references</span><span lang="uk">той самий код і посилання</span></td><td><span class="tag u"><span lang="en">unchanged</span><span lang="uk">не змінена</span></span></td><td><span lang="en">stays in the kernel; the patch calls the kernel's copy</span><span lang="uk">лишається в ядрі; патч викликає ядрову копію</span></td></tr>
+    <tr><td>baz()</td><td><span lang="en">only a <code>__LINE__</code> number moved</span><span lang="uk">зсунувся лише номер <code>__LINE__</code></span></td><td><span class="tag u"><span lang="en">line only</span><span lang="uk">лише рядок</span></span></td><td><span lang="en">reported, left out (kernels with <code>WITNESS</code>, <code>INVARIANTS</code>)</span><span lang="uk">повідомляється, у патч не йде (ядра з <code>WITNESS</code>, <code>INVARIANTS</code>)</span></td></tr>
+    <tr><td>static int limit = 8;</td><td><span lang="en">initializer differs</span><span lang="uk">ініціалізатор відрізняється</span></td><td><span class="tag x"><span lang="en">refused</span><span lang="uk">відмова</span></span></td><td><span lang="en">the tool stops and names the symbol</span><span lang="uk">інструмент зупиняється і називає символ</span></td></tr>
+    <tr><td>SYSCTL_INT(...)</td><td><span lang="en">a linker set differs</span><span lang="uk">відрізняється linker set</span></td><td><span class="tag x"><span lang="en">refused</span><span lang="uk">відмова</span></span></td><td><span lang="en">also <code>SYSINIT</code>, <code>MODULE</code>, <code>DPCPU</code>, <code>VNET</code>, assembly sources</span><span lang="uk">також <code>SYSINIT</code>, <code>MODULE</code>, <code>DPCPU</code>, <code>VNET</code>, асемблерні файли</span></td></tr>
+  </table>
+  <figcaption><span lang="en">A reference is compared by what it points to (a symbol's name, a string's text, a
+  constant's bytes), not by where that lies in the file. A live patch replaces code, not data.</span><span lang="uk">Посилання
+  порівнюється за тим, на що воно вказує (назва символу, текст рядка, байти константи), а не за місцем у файлі.
+  Живий патч замінює код, а не дані.</span></figcaption>
+</figure>
+
+<h2 id="s4">4. <span lang="en">How the new code finds the old kernel</span><span lang="uk">Як новий код знаходить старе ядро</span></h2>
+<figure>
+  <table>
+    <tr><th><span lang="en">The new function refers to</span><span lang="uk">Нова функція посилається на</span></th><th><span lang="en">Resolved by</span><span lang="uk">Розв'язує</span></th></tr>
+    <tr><td><b><span lang="en">a global symbol</span><span lang="uk">глобальний символ</span></b> (<code>printf</code>, <code>malloc</code>)</td><td><span lang="en">the module linker, by name, as for any module</span><span lang="uk">лінкер модулів, за назвою, як для будь-якого модуля</span></td></tr>
+    <tr><td><b><span lang="en">a static symbol of the kernel</span><span lang="uk">статичний символ ядра</span></b><br><small><span lang="en">local; the name may repeat</span><span lang="uk">локальний; назва може повторюватись</span></small></td><td rowspan="2"><span lang="en">a reloc record: <b>name + object + position</b>; the kernel side resolves it. In the module it is an undefined symbol with the section index <code>SHN_FREEBSD_KPATCH</code>.</span><span lang="uk">запис релокації: <b>назва + об'єкт + позиція</b>; розв'язує ядерна частина. У модулі це невизначений символ з індексом секції <code>SHN_FREEBSD_KPATCH</code>.</span></td></tr>
+    <tr><td><b><span lang="en">a symbol of a kernel module</span><span lang="uk">символ модуля ядра</span></b> (<code>cc_dctcp.ko</code>)</td></tr>
+    <tr><td><b><span lang="en">another function of the same patch</span><span lang="uk">іншу функцію того самого патча</span></b></td><td><span lang="en">an ordinary relocation inside the module</span><span lang="uk">звичайна релокація всередині модуля</span></td></tr>
+  </table>
+  <figcaption><span lang="en">The position (<code>sympos</code>) says which of the symbols with that name, in symbol
+  table order. The tool counts the way the kernel counts.</span><span lang="uk">Позиція (<code>sympos</code>) каже,
+  котрий із символів з цією назвою за порядком таблиці символів. Інструмент рахує так само, як ядро.</span></figcaption>
+</figure>
+
+<h2 id="s5">5. <span lang="en">What is inside the module</span><span lang="uk">Що всередині модуля</span></h2>
+<p lang="en">A live patch is an ordinary <code>.ko</code>. The kernel side finds the records through one
+global symbol, <code>kpatch_info</code>.</p>
+<p lang="uk">Живий патч — звичайний <code>.ko</code>. Ядерна частина знаходить записи через один глобальний
+символ, <code>kpatch_info</code>.</p>
+<figure>
+  <div class="mod">
+    <div class="s t">.text</div><div><span lang="en">the new functions, and hooks if the patch has any</span><span lang="uk">нові функції та хуки, якщо патч їх має</span></div>
+    <div class="s">.kpatch.info</div><div><span lang="en">format version, build-id of the kernel: another build refuses the module</span><span lang="uk">версія формату, build-id ядра: інша збірка модуль не прийме</span></div>
+    <div class="s">.kpatch.sets</div><div><span lang="en">one per set (what is switched as a whole): name, flags, hooks</span><span lang="uk">по одному на набір (те, що перемикається цілим): назва, прапорці, хуки</span></div>
+    <div class="s">.kpatch.funcs</div><div><span lang="en">new function → old name, object, position</span><span lang="uk">нова функція → стара назва, об'єкт, позиція</span></div>
+    <div class="s">.kpatch.relocs</div><div><span lang="en">symbols the new code uses by position</span><span lang="uk">символи, які новий код вживає за позицією</span></div>
+    <div class="s">.kpatch.objs</div><div><span lang="en">modules the patch changes, and what identifies their build (<code>kernel/</code> only)</span><span lang="uk">модулі, які змінює патч, і що визначає їхню збірку (лише <code>kernel/</code>)</span></div>
+  </div>
+  <figcaption><code>kpatch-build inspect fix.ko --kernel kernel.full</code> <span lang="en">prints the records and
+  resolves each against the kernel image, as the kernel would.</span><span lang="uk">друкує записи й розв'язує
+  кожен за образом ядра, як це зробило б ядро.</span></figcaption>
+</figure>
+
+<h2 id="s6">6. <span lang="en">Loading: checked before any of its code runs</span><span lang="uk">Завантаження: перевірка до запуску будь-якого його коду</span></h2>
+<figure>
+  <ol class="steps k">
+    <li><b>kldload fix.ko</b><small><span lang="en">the ordinary module linker, with four calls into the live-patching code</span><span lang="uk">звичайний лінкер модулів із чотирма викликами в код живих патчів</span></small></li>
+    <li><b>prepare</b><small><span lang="en">version, build-id, every pointer and name; old functions and relocs resolved by position</span><span lang="uk">версія, build-id, кожен вказівник і назва; старі функції й релокації розв'язано за позицією</span></small></li>
+    <li><b>lookup</b><small><span lang="en">the linker asks for the address of each reference by position</span><span lang="uk">лінкер питає адресу кожного посилання за позицією</span></small></li>
+    <li><b>finish</b><small><span lang="en">each new function is the start of a function of the module; the jumps are prepared</span><span lang="uk">кожна нова функція є початком функції модуля; переходи підготовано</span></small></li>
+    <li><b><span lang="en">loaded, disabled</span><span lang="uk">завантажено, вимкнено</span></b><small><span lang="en"><code>kern.patch.fix.*</code> appears; nothing is redirected yet</span><span lang="uk">з'являються <code>kern.patch.fix.*</code>; ще нічого не перенаправлено</span></small></li>
+  </ol>
+  <figcaption><span lang="en">Any failed check makes <code>kldload</code> fail before a single instruction of the module has run.</span><span lang="uk">Будь-яка
+  невдала перевірка зупиняє <code>kldload</code> до того, як виконано хоч одну інструкцію модуля.</span></figcaption>
+</figure>
+
+<h2 id="s7">7. <span lang="en">Switching a set on</span><span lang="uk">Вмикання набору</span></h2>
+<p lang="en">The hard part is not writing five bytes; it is knowing that no thread is in the middle of
+the old function at that moment. Press the button to see the step.</p>
+<p lang="uk">Складність не в тому, щоб записати п'ять байтів, а в тому, щоб знати: жоден потік у цю мить
+не перебуває посеред старої функції. Натисніть кнопку, щоб побачити цей крок.</p>
+<figure id="sw">
+  <div class="ctl">
+    <button type="button" id="go"><span class="off"><span lang="en">sysctl kern.patch.fix.enable=1</span><span lang="uk">sysctl kern.patch.fix.enable=1</span></span><span class="on">sysctl kern.patch.fix.enable=0</span></button>
+    <label><input type="checkbox" id="busy"> <span lang="en">a thread sleeps inside the function</span><span lang="uk">потік спить усередині функції</span></label>
+  </div>
+  <svg viewBox="0 0 760 290" role="img" aria-labelledby="swt" style="width:100%;min-width:38rem;height:auto">
+    <title id="swt">Redirecting a function</title>
+    <defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="context-stroke"/></marker></defs>
+    <g><text x="10" y="22" class="d">CPU</text>
+      <rect class="cpu" x="50" y="8" width="50" height="22" rx="5"/><text x="62" y="24">0</text>
+      <rect class="cpu o" x="108" y="8" width="50" height="22" rx="5"/><text x="120" y="24">1</text>
+      <rect class="cpu o" x="166" y="8" width="50" height="22" rx="5"/><text x="178" y="24">2</text>
+      <rect class="cpu o" x="224" y="8" width="50" height="22" rx="5"/><text x="236" y="24">3</text>
+    </g>
+    <rect class="b" x="10" y="70" width="110" height="46" rx="7"/>
+    <text x="65" y="98" text-anchor="middle"><tspan lang="en">caller</tspan><tspan lang="uk">викликач</tspan></text>
+    <path class="ln" d="M120 93H196" marker-end="url(#ah)"/>
+    <rect class="bk" x="200" y="52" width="210" height="96" rx="7"/>
+    <text x="212" y="72" class="m">old_function:</text>
+    <rect class="entry" x="208" y="78" width="194" height="20" rx="3" fill="none"/>
+    <text x="222" y="93" class="m off">push %rbp</text><text x="222" y="93" class="m on">jmp new_function</text>
+    <text x="222" y="113" class="m">mov %rsp,%rbp</text><text x="222" y="133" class="m">...</text>
+    <path class="ln on" d="M410 88H516" marker-end="url(#ah)"/>
+    <rect class="bt" x="520" y="52" width="230" height="96" rx="7"/>
+    <text x="532" y="72" class="m">new_function:</text>
+    <text x="532" y="93" class="d"><tspan lang="en">in fix.ko: the fixed code</tspan><tspan lang="uk">у fix.ko: виправлений код</tspan></text>
+    <text x="532" y="113" class="d on"><tspan lang="en">every call now ends up here</tspan><tspan lang="uk">тепер кожен виклик потрапляє сюди</tspan></text>
+    <text x="10" y="186" class="d"><tspan lang="en">kernel stacks of the threads</tspan><tspan lang="uk">стеки ядра потоків</tspan></text>
+    <g>
+      <rect class="word" x="10" y="196" width="150" height="20"/><rect class="word" x="10" y="216" width="150" height="20"/><rect class="word" x="10" y="236" width="150" height="20"/>
+      <text x="16" y="211" class="m">ret → syscall</text><text x="16" y="231" class="m">ret → kern_x</text><text x="16" y="251" class="m">...</text>
+      <rect class="word" x="180" y="196" width="170" height="20"/><rect class="word" x="180" y="216" width="170" height="20"/><rect class="word" x="180" y="236" width="170" height="20"/>
+      <rect class="hit" x="180" y="216" width="170" height="20"/>
+      <text x="186" y="211" class="m">ret → syscall</text><text x="186" y="231" class="m"><tspan class="outside">ret → kern_y</tspan><tspan class="in-old">ret → old_function</tspan><tspan class="in-new">ret → new_function</tspan></text><text x="186" y="251" class="m">ret → sleepq</text>
+      <rect class="word" x="370" y="196" width="150" height="20"/><rect class="word" x="370" y="216" width="150" height="20"/><rect class="word" x="370" y="236" width="150" height="20"/>
+      <text x="376" y="211" class="m">ret → intr</text><text x="376" y="231" class="m">pc → idle</text><text x="376" y="251" class="m">...</text>
+    </g>
+  </svg>
+  <ol class="t">
+    <li data-s="1"><span lang="en">stop every other CPU (<code>smp_rendezvous</code>, interrupts off)</span><span lang="uk">зупинити всі інші процесори (<code>smp_rendezvous</code>, переривання вимкнено)</span></li>
+    <li data-s="2"><span lang="en">scan every kernel stack for return addresses and interrupted program counters in the old function</span><span lang="uk">переглянути кожен стек ядра: адреси повернення і перервані лічильники команд у старій функції</span></li>
+    <li data-s="3"><span lang="en">nobody inside: write <code>jmp</code> over the first 5 bytes</span><span lang="uk">усередині нікого: записати <code>jmp</code> поверх перших 5 байтів</span></li>
+    <li data-s="4"><span lang="en">release the CPUs</span><span lang="uk">відпустити процесори</span></li>
+  </ol>
+  <div id="msg" aria-live="polite"></div>
+  <figcaption><span lang="en">Callers are not touched: they still call the old address. If a thread is inside, the
+  CPUs are released, the switch waits 100 ms and tries again, 20 times; then it gives <code>EBUSY</code> and the
+  console names the thread (the picture shows one try). Disabling is the same step in reverse, and looks for
+  threads inside any function of the module, so that nobody returns into freed memory after <code>kldunload</code>.</span><span lang="uk">Викликачів
+  ніхто не чіпає: вони й далі викликають стару адресу. Якщо всередині є потік, процесори відпускають, перемикання
+  чекає 100 мс і пробує знову, 20 разів; тоді повертає <code>EBUSY</code>, а консоль називає потік (на картинці одна спроба). Вимикання — той
+  самий крок навпаки, і шукає потоки всередині будь-якої функції модуля, щоб після <code>kldunload</code> ніхто не
+  повернувся у звільнену пам'ять.</span></figcaption>
+</figure>
+
+<h2 id="s8">8. <span lang="en">The life of a set</span><span lang="uk">Життя набору</span></h2>
+<figure>
+  <div class="states">
+    <span class="st off"><span lang="en">not loaded</span><span lang="uk">не завантажено</span></span>
+    <span class="tr"><code>kldload fix.ko</code> →<br>← <code>kldunload fix</code></span>
+    <span class="st off"><span lang="en">loaded, disabled</span><span lang="uk">завантажено, вимкнено</span></span>
+    <span class="tr"><code>enable=1</code> →<br>← <code>enable=0</code><br><span lang="en">or a cumulative set takes over</span><span lang="uk">або його заступив кумулятивний набір</span></span>
+    <span class="st"><span lang="en">enabled</span><span lang="uk">увімкнено</span></span>
+  </div>
+  <figcaption><span lang="en">A switch that finds a thread inside the code changes nothing and gives <code>EBUSY</code>.
+  <code>kldunload</code> is refused while a set of the module is enabled.</span><span lang="uk">Перемикання, яке знайшло
+  потік усередині коду, нічого не змінює й повертає <code>EBUSY</code>. <code>kldunload</code> отримує відмову, поки
+  ввімкнено хоч один набір модуля.</span></figcaption>
+</figure>
+
+<h2 id="s9">9. <span lang="en">More than one patch</span><span lang="uk">Більше одного патча</span></h2>
+<h3><span lang="en">Cumulative patches</span><span lang="uk">Кумулятивні патчі</span></h3>
+<p lang="en">Two fixes for the same function cannot both be enabled. A cumulative patch
+(<code>build --replace</code>) holds every fix the kernel should have. Enabling it takes the place of all
+enabled sets in one stop of the CPUs.</p>
+<p lang="uk">Два виправлення однієї функції не можуть бути ввімкнені разом. Кумулятивний патч
+(<code>build --replace</code>) містить усі виправлення, які має мати ядро. Його ввімкнення заступає всі
+ввімкнені набори за одну зупинку процесорів.</p>
+<figure>
+  <table>
+    <tr><th></th><th><span lang="en">before: <code>fix1</code> enabled</span><span lang="uk">до: увімкнено <code>fix1</code></span></th><th><span lang="en">after <code>fix2.enable=1</code> (cumulative)</span><span lang="uk">після <code>fix2.enable=1</code> (кумулятивний)</span></th></tr>
+    <tr><td><code>foo()</code><br><small><span lang="en">both change it</span><span lang="uk">змінюють обидва</span></small></td><td>→ <span class="tag c">fix1: foo</span></td><td>→ <span class="tag n">fix2: foo</span></td></tr>
+    <tr><td><code>bar()</code><br><small><span lang="en">only fix1 changes it</span><span lang="uk">змінює лише fix1</span></small></td><td>→ <span class="tag c">fix1: bar</span></td><td><span class="tag u"><span lang="en">original bytes back</span><span lang="uk">початкові байти</span></span></td></tr>
+    <tr><td><code>qux()</code><br><small><span lang="en">only fix2 changes it</span><span lang="uk">змінює лише fix2</span></small></td><td><span class="tag u"><span lang="en">original</span><span lang="uk">початкова</span></span></td><td>→ <span class="tag n">fix2: qux</span></td></tr>
+  </table>
+  <figcaption><span lang="en">One stop of the CPUs: there is no moment with neither fix, or with both. <code>fix1</code> is
+  left disabled and can be unloaded.</span><span lang="uk">Одна зупинка процесорів: немає миті ані без виправлення, ані з
+  обома. <code>fix1</code> лишається вимкненим, його можна вивантажити.</span></figcaption>
+</figure>
+<h3><span lang="en">Shadow variables and hooks</span><span lang="uk">Тіньові змінні й хуки</span></h3>
+<figure>
+  <div class="flow">
+    <div class="box kern"><b><span lang="en">an existing object</span><span lang="uk">наявний об'єкт</span></b><small>struct socket …</small></div>
+    <div class="arr"><i>→</i></div>
+    <div class="box"><b><span lang="en">key</span><span lang="uk">ключ</span></b><small><span lang="en">address of the object + an id the patch picks</span><span lang="uk">адреса об'єкта + ідентифікатор, який обирає патч</span></small></div>
+    <div class="arr"><i>→</i></div>
+    <div class="box kern"><b><span lang="en">table in the kernel side</span><span lang="uk">таблиця в ядерній частині</span></b><small>livepatch_shadow_get()</small></div>
+    <div class="arr"><i>→</i></div>
+    <div class="box tool"><b><span lang="en">the new data</span><span lang="uk">нові дані</span></b><small><span lang="en">allocated by the patch</span><span lang="uk">виділив патч</span></small></div>
+  </div>
+  <figcaption><span lang="en">A fix cannot add a field to a structure of a running kernel; it keeps the data beside the
+  object. A set can also have four optional hooks: <code>pre_patch</code> and <code>pre_unpatch</code> may refuse a
+  switch, <code>post_patch</code> and <code>post_unpatch</code> get its result. <code>kpatch-build hooks-template
+  [--shadow]</code> writes the file to start from.</span><span lang="uk">Виправлення не може додати поле в структуру
+  працюючого ядра; воно тримає дані поруч з об'єктом. Набір також може мати чотири необов'язкові хуки:
+  <code>pre_patch</code> і <code>pre_unpatch</code> можуть заборонити перемикання, <code>post_patch</code> і
+  <code>post_unpatch</code> отримують його результат. Початковий файл пише <code>kpatch-build hooks-template
+  [--shadow]</code>.</span></figcaption>
+</figure>
+
+<h2 id="s10">10. <span lang="en">Patching a kernel module</span><span lang="uk">Патч для модуля ядра</span></h2>
+<p lang="en">With <code>kernel/</code> a patch can change functions of a module (<code>cc_dctcp.ko</code>),
+alone or together with functions of the kernel. The module may come and go while the patch stays.</p>
+<p lang="uk">З <code>kernel/</code> патч може змінювати функції модуля (<code>cc_dctcp.ko</code>), окремо або
+разом із функціями ядра. Модуль може приходити та йти, поки патч лишається.</p>
+<figure>
+  <div class="states">
+    <span class="st off"><span lang="en">waiting</span><span lang="uk">чекає</span></span>
+    <span class="tr"><code>kldload cc_dctcp</code> →<br>← <code>kldunload cc_dctcp</code></span>
+    <span class="st"><span lang="en">bound</span><span lang="uk">прив'язано</span></span>
+  </div>
+  <ol class="steps k" style="margin-top:1rem">
+    <li><b>kldload cc_dctcp</b><small><span lang="en">the patch is loaded and enabled; <code>kern.patch.fix.pending</code> is 1</span><span lang="uk">патч завантажено й увімкнено; <code>kern.patch.fix.pending</code> дорівнює 1</span></small></li>
+    <li><b><span lang="en">the linker's finish hook, before any code of the module runs</span><span lang="uk">хук finish лінкера, до запуску будь-якого коду модуля</span></b></li>
+    <li><b><span lang="en">the same build as the patch was made for?</span><span lang="uk">та сама збірка, для якої зроблено патч?</span></b><small><span lang="en">the number of its functions and a checksum of their names and sizes; if not, the module is not loaded</span><span lang="uk">кількість функцій і контрольна сума їхніх назв та розмірів; якщо ні, модуль не завантажується</span></small></li>
+    <li><b><span lang="en">resolve the records, apply the patch's relocations again, write the jumps</span><span lang="uk">розв'язати записи, ще раз застосувати релокації патча, записати переходи</span></b><small><span lang="en">nobody is in the new code yet, so no CPU has to stop</span><span lang="uk">у новому коді ще нікого немає, тож зупиняти процесори не треба</span></small></li>
+    <li><b><span lang="en">the module initializes</span><span lang="uk">модуль ініціалізується</span></b><small><span lang="en">its first call already runs the patched function</span><span lang="uk">уже перший виклик виконує виправлену функцію</span></small></li>
+  </ol>
+  <figcaption><span lang="en">While the module is absent its records have no addresses and nothing of it is redirected.
+  Of a module and a patch that do not fit, the one loaded second is refused.</span><span lang="uk">Поки модуля немає,
+  його записи не мають адрес і нічого з нього не перенаправлено. З модуля і патча, які не пасують один до одного,
+  відмову отримує той, кого завантажують другим.</span></figcaption>
+</figure>
+
+<h2 id="s11">11. <span lang="en">The commands</span><span lang="uk">Команди</span></h2>
+<table>
+  <tr><th><span lang="en">Command</span><span lang="uk">Команда</span></th><th><span lang="en">Does</span><span lang="uk">Що робить</span></th></tr>
+  <tr><td><code>kpatch-build build</code></td><td><span lang="en">the whole pipeline of section 2: a diff in, a <code>.ko</code> out</span><span lang="uk">увесь конвеєр із розділу 2: на вході diff, на виході <code>.ko</code></span></td></tr>
+  <tr><td><code>kpatch-build kernel-info</code></td><td><span lang="en">build-id, compiler and kernel side of a <code>kernel.full</code>; <code>--functions</code> counts what can be patched</span><span lang="uk">build-id, компілятор і ядерна частина образу <code>kernel.full</code>; <code>--functions</code> рахує, що можна патчити</span></td></tr>
+  <tr><td><code>kpatch-build inspect</code></td><td><span lang="en">prints a module's records and checks them against a kernel image</span><span lang="uk">друкує записи модуля й звіряє їх з образом ядра</span></td></tr>
+  <tr><td><code>kpatch-build hooks-template</code></td><td><span lang="en">writes a C file with the callbacks, optionally with a shadow variable</span><span lang="uk">пише C-файл із хуками, за бажанням із тіньовою змінною</span></td></tr>
+  <tr><td><code>kpatch-build diff</code>, <code>extract</code>, <code>finalize</code></td><td><span lang="en">single steps of the pipeline, for debugging</span><span lang="uk">окремі кроки конвеєра, для налагодження</span></td></tr>
+</table>
+<pre>kldload /root/patches/fix_foo.ko
+sysctl kern.patch.fix_foo.enable=1
+sysctl kern.patch.trampolines        # <span lang="en">what is redirected where</span><span lang="uk">що куди перенаправлено</span>
+sysctl kern.patch.fix_foo.enable=0   # <span lang="en">roll back</span><span lang="uk">відкат</span>
+kldunload fix_foo</pre>
+
+<h2 id="s12">12. <span lang="en">How it is tested</span><span lang="uk">Як це тестується</span></h2>
+<figure>
+  <div class="grid">
+    <div class="box tool"><b><span lang="en">Unit tests</span><span lang="uk">Юніт-тести</span></b><small><span lang="en">a synthetic kernel, the real compiler, the author's <code>buildpatch(8)</code> as reference; in CI on every push</span><span lang="uk">синтетичне ядро, справжній компілятор, <code>buildpatch(8)</code> автора як еталон; у CI на кожен push</span></small></div>
+    <div class="box tool"><b><span lang="en">Fuzz tests</span><span lang="uk">Фуззі-тести</span></b><small><span lang="en">damaged objects, images, modules, diffs, meta files: the answer is one of the tool's own errors, never a traceback</span><span lang="uk">пошкоджені об'єкти, образи, модулі, diff-и, meta-файли: відповідь — власна помилка інструмента, а не трасування стека</span></small></div>
+    <div class="box kern"><b><span lang="en">VM tests (QEMU)</span><span lang="uk">Тести у ВМ (QEMU)</span></b><small><span lang="en">real patches in real kernels (MINI, DEBUG, GENERIC): switching under load, a thread asleep inside the function, cumulative patches, shadow variables, modules that come and go, a patch loaded by the boot loader</span><span lang="uk">справжні патчі у справжніх ядрах (MINI, DEBUG, GENERIC): перемикання під навантаженням, потік, що спить у функції, кумулятивні патчі, тіньові змінні, модулі, що приходять і йдуть, патч від завантажувача системи</span></small></div>
+    <div class="box kern"><b><span lang="en">VM fuzz</span><span lang="uk">Фуззі у ВМ</span></b><small><span lang="en">900 damaged modules given to <code>kldload</code>: none may panic the kernel, stay loaded or leak memory</span><span lang="uk">900 пошкоджених модулів для <code>kldload</code>: жоден не може спричинити паніку, лишитися завантаженим чи залишити пам'ять</span></small></div>
+  </div>
+  <figcaption><span lang="en">The VM results are logged in <a href="UPSTREAM.md">UPSTREAM.md</a>.</span><span lang="uk">Результати з ВМ
+  записано в <a href="UPSTREAM.md">UPSTREAM.md</a>.</span></figcaption>
+</figure>
+
+<h2 id="s13">13. <span lang="en">What it cannot do</span><span lang="uk">Чого воно не вміє</span></h2>
+<ul lang="en">
+  <li>Change data: static variables, initializers, structure layouts (shadow variables are the way around the last one).</li>
+  <li>Patch assembly sources, or what the build generates other files from.</li>
+  <li>Patch a function that some thread never leaves: the switch gives <code>EBUSY</code> and names the thread.</li>
+  <li>Other architectures than amd64.</li>
+</ul>
+<ul lang="uk">
+  <li>Змінювати дані: статичні змінні, ініціалізатори, розкладку структур (для останнього є тіньові змінні).</li>
+  <li>Патчити асемблерні файли або те, з чого збирання генерує інші файли.</li>
+  <li>Патчити функцію, з якої якийсь потік ніколи не виходить: перемикання повертає <code>EBUSY</code> і називає потік.</li>
+  <li>Інші архітектури, крім amd64.</li>
+</ul>
+<p lang="en">The full list, with reasons, is in <a href="DESIGN.md">DESIGN.md</a>, section 6.</p>
+<p lang="uk">Повний перелік із причинами — в <a href="DESIGN.md">DESIGN.md</a>, розділ 6.</p>
+</main>
+<footer>
+  kpatch-build · <span lang="en">Author</span><span lang="uk">Автор</span>: Vladyslav V. Prodan (github.com/click0) ·
+  <span lang="en">Idea and kernel subsystem</span><span lang="uk">Ідея і підсистема ядра</span>: Federico Angelilli (FreeBSD GSoC 2026)
+</footer>
+<script>
+(function () {
+  "use strict";
+  var root = document.documentElement;
+  function setLang(l) {
+    root.setAttribute("data-lang", l);
+    root.setAttribute("lang", l);
+    try { localStorage.setItem("kpb-lang", l); } catch (e) { /* private mode */ }
+  }
+  var saved = null;
+  try { saved = localStorage.getItem("kpb-lang"); } catch (e) { /* private mode */ }
+  setLang(saved === "uk" || saved === "en" ? saved :
+      /^(uk|ru)\b/i.test(navigator.language || "") ? "uk" : "en");
+  document.querySelectorAll(".lang button").forEach(function (b) {
+    b.addEventListener("click", function () { setLang(b.getAttribute("data-set")); });
+  });
+
+  // Section 7: the switch, one step at a time.
+  var fig = document.getElementById("sw"), go = document.getElementById("go"),
+      busy = document.getElementById("busy"), msg = document.getElementById("msg"),
+      steps = fig.querySelectorAll("ol.t li"), running = false,
+      pause = window.matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 900;
+  function say(k, enable) {
+    var uk = root.getAttribute("data-lang") === "uk", v = enable ? 1 : 0;
+    if (k === "ok") {
+      msg.textContent = "kern.patch.fix.enable: " + (1 - v) + " -> " + v;
+    } else if (k === "busy") {
+      msg.textContent = "livepatch: fix: thread 100123 (pid 42, sleep) is in " +
+          (enable ? "old_function" : "new_function") + " (0xffffffff80" +
+          (enable ? "b1c2d0" : "e04010") + "); try again later\n" +
+          "sysctl: kern.patch.fix.enable=" + v + ": Device busy" +
+          (uk ? "   # нічого не змінено" : "   # nothing changed");
+    } else {
+      msg.textContent = "";
+    }
+  }
+  function step(n) {
+    fig.classList.remove("s1", "s2", "s3");
+    if (n >= 1 && n <= 3) { fig.classList.add("s" + n); }
+    steps.forEach(function (li) { li.classList.toggle("now", +li.getAttribute("data-s") === n); });
+  }
+  busy.addEventListener("change", function () {
+    fig.classList.toggle("busy", busy.checked);
+  });
+  go.addEventListener("click", function () {
+    if (running) { return; }
+    var enable = !fig.classList.contains("enabled"), inside = busy.checked, n = 0;
+    running = true; say(null);
+    (function next() {
+      n += 1;
+      if (n === 3 && inside) {            // found on a stack: give up
+        step(0); say("busy", enable); running = false; return;
+      }
+      step(n);
+      if (n === 3) { fig.classList.toggle("enabled", enable); }
+      if (n < 4) { setTimeout(next, pause); return; }
+      setTimeout(function () { step(0); say("ok", enable); running = false; }, pause);
+    })();
+  });
+})();
+</script>
+</body>
+</html>

@@ -16,7 +16,9 @@ the FreeBSD counterpart of Linux
 > Project, with the dynup/kpatch project, or with the author of the kernel
 > work.
 
-[Українською](README.uk.md) · [Design](docs/DESIGN.md) ·
+[Українською](README.uk.md) ·
+[How it works, in pictures](docs/HOW-IT-WORKS.md) ·
+[Design](docs/DESIGN.md) ·
 [Review of the kernel code](docs/ANALYSIS.md) · [Roadmap](TODO.md) ·
 [Upstream tracking](docs/UPSTREAM.md)
 

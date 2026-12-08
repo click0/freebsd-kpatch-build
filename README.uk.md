@@ -14,7 +14,9 @@
 > самого формату модулів. Проєкт не пов'язаний ні з FreeBSD Project, ні з
 > dynup/kpatch, ні з автором ядерної частини.
 
-[English](README.md) · [Дизайн](docs/DESIGN.md) ·
+[English](README.md) ·
+[Як це працює, у картинках](docs/HOW-IT-WORKS.uk.md) ·
+[Дизайн](docs/DESIGN.md) ·
 [Аналіз коду ядра](docs/ANALYSIS.md) · [План робіт](TODO.md) ·
 [Відстеження upstream](docs/UPSTREAM.md)
 
