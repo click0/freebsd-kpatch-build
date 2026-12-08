@@ -17,9 +17,17 @@ ordinary source diffs: the FreeBSD counterpart of Linux `kpatch-build` /
   Prodan (github.com/click0): the build tool and `kernel/`, an independent
   kernel side for the same module format (docs/DESIGN.md). It is not
   affiliated with FreeBSD, dynup/kpatch or the author of the kernel work.
-- Status: experimental, amd64 only, verified on a synthetic kernel and
-  against the real upstream `buildpatch(8)`; first real-kernel run in
-  QEMU passed on 2026-12-05 (one small patch; see docs/UPSTREAM.md).
+- `kernel/` is an **experimental reference implementation** (owner's
+  decision, 2026-12-08): for testing the tool on a kernel side this
+  project controls and for trying out the design changes of ANALYSIS.md.
+  Keep it labelled so in README.md, README.uk.md, kernel/README.md and
+  docs/DESIGN.md. Never present it as a replacement for, or a competitor
+  to, the author's subsystem; that subsystem stays the primary target.
+- Status: experimental, amd64 only. Tested on a synthetic kernel, against
+  the real upstream `buildpatch(8)`, and in QEMU on real kernels since
+  2026-12-05: the upstream branch (with the B10 workaround), the code of
+  D59491 and `kernel/` (docs/UPSTREAM.md). Not yet on real hardware or
+  with KVM.
 
 ## Talking to the owner
 

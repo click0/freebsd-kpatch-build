@@ -48,6 +48,13 @@
   тіньові змінні для нового стану об'єктів
   ([docs/DESIGN.md](docs/DESIGN.md)).
 
+`kernel/` — **експериментальна еталонна реалізація**. Вона потрібна, щоб
+перевіряти інструмент на ядерній частині, яку проєкт контролює, і
+випробовувати зміни дизайну, запропоновані в аналізі. Вона не має на меті
+замінити підсистему автора чи конкурувати з нею: основною ціллю
+`kpatch-build` лишається його робота, а будь-яку ідею з `kernel/` автор
+може взяти або ні.
+
 Інструмент перевірено на синтетичному образі ядра та зі справжнім
 `buildpatch(8)` з гілки автора.
 
@@ -223,7 +230,7 @@ python3 -m unittest discover -s tests -v
 * Ідея та підсистема live patching ядра: **Federico Angelilli**
   ([проєкт FreeBSD GSoC 2026 «Live-patching for the FreeBSD kernel»](https://wiki.freebsd.org/SummerOfCode2026Projects),
   Phabricator [D59491](https://reviews.freebsd.org/D59491))
-* Версія: 0.1.0
+* Версія: 0.2.0
 * Ліцензія: BSD 3-Clause "New" or "Revised" License ([LICENSE](LICENSE));
   ядерна частина в `kernel/` — BSD 2-Clause ([kernel/LICENSE](kernel/LICENSE)),
   ліцензія, якої FreeBSD вимагає для нових внесків
