@@ -74,10 +74,13 @@ on the kernel side and are tracked, not implemented, here.
       (`kern.patch.<set>.pending` counts those that wait). A patch the
       boot loader loads, alone or with its target (2026-12-07;
       `tests/realkernel/module.vm`, `preload.vm`; docs/DESIGN.md 4.8).
-- [ ] Module targets, what is left: the compile commands of a module's
-      objects from meta files (today always from `make -n modules-all`);
-      modules built outside the kernel build (ports); modules the
-      kernel loads with `link_elf.c` (shared objects: none on amd64).
+- [x] The compile commands of a module's objects from the meta files
+      of its build directory, when the kernel was built in meta mode
+      (2026-12-08; `build.discover_meta()`; checked on `LIVEPATCH-META`
+      with its two modules; docs/UPSTREAM.md).
+- [ ] Module targets, what is left: modules built outside the kernel
+      build (ports); modules the kernel loads with `link_elf.c` (shared
+      objects: none on amd64).
 - [x] Cumulative patches that replace a previous set atomically: `build
       --replace`, `LIVEPATCH_SET_REPLACE` in `kernel/` (2026-12-07;
       `tests/realkernel/replace.vm`; docs/DESIGN.md 4.6). *(The upstream

@@ -575,3 +575,35 @@ module of several files with statics of one name, a module built
 outside the kernel build, and a module loaded by `link_elf.c` (none on
 amd64; such a module is never bound). Two patches that wait for the
 same module are tested (`module.vm` loads the module under both).
+
+### 2026-12-08: the objects of modules from meta files
+
+Nothing changed in `kernel/` or upstream; this is about how the tool
+learns the compile commands. Until now a kernel built in meta mode gave
+them for its own objects only, and a patch that reached a module built
+with it was sent to `make -n` as a whole. `build.discover_meta()` now
+reads the meta files of every module's build directory as well
+(`objdir/modules/<path of sys>/modules/<dir>/`), under the same rule as
+for the kernel: all the directories or none, and never the kernel one
+way and the modules the other.
+
+On the real tree (`LIVEPATCH-META`: `LIVEPATCH-MINI` built with
+`WITH_META_MODE=yes -DNO_FILEMON`, with its two modules `cc_dctcp` and
+`cc_htcp`):
+
+| Check | Result |
+|---|---|
+| `module.patch`, `module-kernel.patch` built with `--commands meta` and with `--commands make` | the same bytes both ways (`dctcp_shift.ko`, `cc_both.ko`) |
+| A patch for a header both the kernel and the modules read (`sys/netinet/cc/cc.h`), which objects each way finds | the same 21: 19 of the kernel, `cc_dctcp.o`, `cc_htcp.o` |
+| `run-cycle.sh --overlay -k LIVEPATCH-META --suite` with `KPB_BUILD_ARGS="--commands meta"` | passed, 115 checks; all six patch modules built from the meta files, none asked make |
+
+Without filemon(4) (the Linux cross-build) a module's meta file has no
+list of the files the compiler read; the tool takes it from the
+`.depend.<object>` file next to it, as it does for the kernel. A
+module's directory also holds meta files of things that are not
+compiled (`machine`, `opt_*.h`, `<name>.ko.full`, `<name>.ko`); they
+have no compile command and are passed over.
+
+Not tested: a module built outside the kernel build (a port), whose
+meta files, if any, are in a build directory the tool is not told
+about.

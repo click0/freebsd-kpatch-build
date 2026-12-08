@@ -44,7 +44,8 @@ kpb/meta.py           kpb_meta.c + Makefile for buildpatch.mk (--buildpatch)
 kpb/bmeta.py          bmake meta files (META_MODE): commands, files read
 kpb/hooks.py          template of a hooks file (callbacks, shadow variable)
 kpb/build.py          FreeBSD pipeline: patch, meta files or make -n
-                      (the modules' objects: make -n modules-all),
+                      (the modules' objects: the meta files of their
+                      directories, or make -n modules-all),
                       compile x2, revert
 kpb/cli.py            subcommands: build, diff, extract, finalize, inspect,
                       kernel-info, hooks-template
@@ -241,8 +242,11 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   inside `build`: it means "ask make instead").
 - Compile commands: from the `.meta` files of a kernel built in meta
   mode when the build directory has them (`build.discover_meta()`,
-  before the tree is patched), else from `make -n` on the patched tree.
-  Both must give the same module (`tests/test_bmeta.py`; on a real tree
+  before the tree is patched), else from `make -n` on the patched tree;
+  the objects of the modules built with the kernel in the same two
+  ways, and never the kernel one way and the modules the other.
+  Both must give the same module (`tests/test_bmeta.py`,
+  `ModuleMetaBuildTest` in `tests/test_modules.py`; on a real tree
   `KERNEL_MAKE_ARGS="WITH_META_MODE=yes -DNO_FILEMON"` with a KERNCONF
   of its own, docs/CLOUD-TEST.md). The Linux cross-build has no
   filemon: its records are tested on the meta files a FreeBSD bmake

@@ -177,7 +177,7 @@ kldunload fix_foo
 | `--skip-compiler-check` | do not compare compiler versions (not recommended) |
 | `--no-module` | stop after writing the module sources (debugging) |
 | `--make CMD` | make(1) to run; on Linux e.g. `"bmake -m /usr/src/share/mk"` |
-| `--commands auto\|meta\|make` | where the compile commands come from: the `.meta` files of a kernel built in meta mode, or `make -n` on the patched tree (default: the meta files when the build directory has them and they can tell) |
+| `--commands auto\|meta\|make` | where the compile commands come from: the `.meta` files of a kernel built in meta mode (its own and those of the modules built with it), or `make -n` on the patched tree (default: the meta files when the build directory has them and they can tell) |
 
 Callbacks and new state. `kpatch-build hooks-template -n fix_foo -o
 fix_foo_hooks.c` writes a C file with the four callbacks, each with a

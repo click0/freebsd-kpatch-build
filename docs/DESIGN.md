@@ -73,11 +73,14 @@ on the patched tree is asked, as for a kernel built without meta mode
 (`--commands auto|meta|make`).
 
 The modules built with the kernel have build directories of their own
-(`modules/` in the kernel's). Their objects are found by asking make
-too: `make -n modules-all` in the kernel build directory prints the
+(`modules/` in the kernel's), each with the meta files of its targets
+when the kernel was built in meta mode; they are read in the same way,
+and all of them or none: a module directory without meta files sends
+the whole question to make. Make is asked about the modules like this:
+`make -n modules-all` in the kernel build directory prints the
 make it would run in `sys/modules`; that one is run with `-n` and names
 each directory (`===> cc/cc_dctcp (all)`) before the commands it would
-run there. An object found this way belongs to the one `.ko` of its
+run there. An object found either way belongs to the one `.ko` of its
 directory and is patched there (4.8); `--only kernel` leaves the
 modules out, `--only foo.ko` everything else.
 
@@ -458,10 +461,10 @@ safe trap handling first (A1, B1, B2); see the roadmap.
 - **The build of a module is told by the names and sizes of its
   functions**, not by its code: a rebuild that changes neither passes
   the check.
-- **The commands of a module's objects come from make**, also for a
-  kernel built in meta mode; the tool needs the module's build
-  directory as the kernel's make left it (`foo.ko`, `foo.ko.full`, the
-  objects).
+- **Modules built with the kernel only.** The tool needs the module's
+  build directory as the kernel's make left it (`foo.ko`,
+  `foo.ko.full`, the objects, under `modules/` of the kernel's); a
+  module built on its own (a port) is not found.
 - **A vetoed unload.** If an unload is refused after the `kld_unload_try`
   event (a module in the file vetoes it), the sets stay unusable until the
   file is unloaded.

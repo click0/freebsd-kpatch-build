@@ -81,8 +81,9 @@ Run it after a change to what `kernel/` reads from a module
 (`tests/fuzz/README.md`).
 
 A kernel in meta mode, to check that `kpatch-build` takes the compile
-commands from its `.meta` files (a config of its own keeps the other
-build directories as they are; the cross-build has no filemon(4)):
+commands from its `.meta` files and from those of the modules built
+with it (a config of its own keeps the other build directories as they
+are; the cross-build has no filemon(4)):
 
 ```sh
 sed 's/^ident.*/ident\t\tLIVEPATCH-META/' tests/realkernel/LIVEPATCH-MINI \

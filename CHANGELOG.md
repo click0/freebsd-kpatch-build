@@ -25,7 +25,9 @@
   (`tests/realkernel/preload.vm`). `build` says so at the end ("is
   patched while it is loaded, and each time it is loaded").
 - `build` finds the objects of the modules built with the kernel
-  (`make -n modules-all` in the kernel build directory) and reads the
+  (from the meta files of their build directories when the kernel was
+  built in meta mode, else `make -n modules-all` in the kernel build
+  directory) and reads the
   module itself (`kernel.ModuleImage`: `foo.ko`, `foo.ko.full` and the
   objects next to it, which tell the symbols the module's build made
   local from the statics). Everything of the module a patched function
