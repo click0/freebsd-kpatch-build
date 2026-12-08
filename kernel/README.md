@@ -8,6 +8,13 @@ design, its reasons and its limits are in [../docs/DESIGN.md](../docs/DESIGN.md)
 
 **Experimental. Use a VM.** A bug here can crash the kernel.
 
+**Place in the project.** An experimental reference implementation: it
+lets `kpatch-build` be tested on a kernel side this project controls and
+tries out the design changes proposed in [../docs/ANALYSIS.md](../docs/ANALYSIS.md).
+It is not a replacement for, or a competitor to, the author's subsystem,
+which stays the primary target of the tool; the author is free to take or
+leave any idea from it.
+
 ## Files
 
 | File | Goes to | What |

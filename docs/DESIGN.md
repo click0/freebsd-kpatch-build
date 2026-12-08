@@ -11,6 +11,11 @@ side here is an independent implementation of the same interface, written
 from the interface and from the findings in `ANALYSIS.md`; no code of that
 branch is used (its files carry no license, finding C6).
 
+`kernel/` is an experimental reference implementation: a kernel side
+this project controls, for testing the tool and for trying out the design
+changes the review proposes. It is not meant to replace or compete with
+the author's subsystem, which stays the primary target of `kpatch-build`.
+
 ## 1. Goal
 
 Fix a running FreeBSD kernel without a reboot, for the kind of change a

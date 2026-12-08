@@ -47,6 +47,12 @@ Three kernel sides can load the modules this tool writes:
   enabled ones in one switch, and shadow variables for new per-object
   state ([docs/DESIGN.md](docs/DESIGN.md)).
 
+`kernel/` is an **experimental reference implementation**. It exists to
+test the tool on a kernel side this project controls and to try out the
+design changes the review proposes. It is not meant to replace or compete
+with the author's subsystem, which stays the primary target of
+`kpatch-build`; the author is free to take or leave any idea from it.
+
 The tool is tested against a synthetic kernel image and against the real
 `buildpatch(8)` from the author's branch (see [Testing](#testing)).
 
@@ -307,7 +313,7 @@ and those that must be refused are.
 * Idea and kernel live-patching subsystem: **Federico Angelilli**
   ([FreeBSD GSoC 2026 project "Live-patching for the FreeBSD kernel"](https://wiki.freebsd.org/SummerOfCode2026Projects),
   Phabricator [D59491](https://reviews.freebsd.org/D59491))
-* Version: 0.1.0
+* Version: 0.2.0
 * License: BSD 3-Clause "New" or "Revised" License (see [LICENSE](LICENSE));
   the kernel side in `kernel/` is BSD 2-Clause ([kernel/LICENSE](kernel/LICENSE)),
   the license FreeBSD asks for in new contributions

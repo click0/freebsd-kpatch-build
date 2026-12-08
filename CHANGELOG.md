@@ -4,6 +4,10 @@
 
 - Version 0.2.0 (`kpb/__init__.py`, file headers, READMEs); the date
   goes in when it reaches `main`.
+- `kernel/` is labelled an experimental reference implementation
+  (README.md, README.uk.md, kernel/README.md, docs/DESIGN.md, CLAUDE.md):
+  for testing the tool and trying out the review's design changes, not a
+  replacement for the author's subsystem, which stays the primary target.
 - An overview in pictures of what the tool and `kernel/` do:
   docs/HOW-IT-WORKS.md (Mermaid diagrams), docs/HOW-IT-WORKS.uk.md
   (Ukrainian) and docs/how-it-works.html (one web page with both
