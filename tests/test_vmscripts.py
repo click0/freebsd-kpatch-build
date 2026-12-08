@@ -157,7 +157,8 @@ class VmScriptsTest(unittest.TestCase):
         self.assertEqual([m[0] for m in mods],
                          ["hostname_tag", "nanosleep_edom", "shadow_reads",
                           "cumulative", "dctcp_shift", "cc_both",
-                          "mod_statics", "mod_two"])
+                          "mod_statics", "mod_two", "mod_hold",
+                          "hold_all"])
         items, mods = vm.parse_script(os.path.join(RK, "suite-upstream.vm"))
         self.assertEqual([m[0] for m in mods], ["hostname_tag"])
         files = {label.split(":")[0] for label, _ in items}
@@ -166,8 +167,8 @@ class VmScriptsTest(unittest.TestCase):
 
 
 class TestModuleTest(unittest.TestCase):
-    """tests/realkernel/kpbmod, the module of twomodules.vm, and the
-    patches for it."""
+    """tests/realkernel/kpbmod, the module of twomodules.vm and busy.vm,
+    and the patches for it."""
 
     MOD = os.path.join(RK, "kpbmod")
     STATICS = ("kpbmod_value", "kpbmod_add", "kpbmod_show")
@@ -188,9 +189,29 @@ class TestModuleTest(unittest.TestCase):
         self.assertIn("kpbmod_scale(3)", self.read("kpbmod_b.c"))
         self.assertIn("kpbmod_a.c kpbmod_b.c", self.read("Makefile"))
 
+    def test_a_thread_can_be_kept_in_it(self):
+        """busy.vm: a thread sleeps in kpbmod_hold(), which both patches
+        of that script change, the second as a cumulative one."""
+        text = self.read("kpbmod_a.c")
+        self.assertRegex(text, r"(?m)^static int\nkpbmod_hold\(")
+        self.assertIn("tsleep(&kpbmod_gen, PCATCH,", text)
+        # The module does not go from under a sleeping thread.
+        self.assertRegex(text, r"case MOD_UNLOAD:\n[^\n]*kpbmod_held[^\n]*"
+                               r"EBUSY")
+        _, mods = vm.parse_script(os.path.join(RK, "busy.vm"))
+        self.assertEqual([(m[0], os.path.basename(m[1])) + tuple(m[2:])
+                          for m in mods],
+                         [("mod_hold", "module-hold.patch"),
+                          ("hold_all", "module-hold-all.patch",
+                           "--replace")])
+        for m in mods:
+            with open(m[1]) as f:
+                self.assertRegex(f.read(), r"(?m)^ \tv = atomic_load_int"
+                                           r"\(&kpbmod_held\);\n\+")
+
     def test_headers(self):
         for name in os.listdir(self.MOD):
-            head = self.read(name)[:1200]
+            head = self.read(name)[:1600]
             self.assertIn("(kpatch-build)", head, name)
             for field in ("Author: Vladyslav V. Prodan",
                           "Contact: github.com/click0", "Version: ",
@@ -212,7 +233,8 @@ class TestModuleTest(unittest.TestCase):
         """The parts of the patches for the module apply to its files,
         where run-cycle.sh puts them."""
         seen = set()
-        for name in ("module-statics.patch", "module-two.patch"):
+        for name in ("module-statics.patch", "module-two.patch",
+                     "module-hold.patch", "module-hold-all.patch"):
             with open(os.path.join(RK, name)) as f:
                 parts = re.split(r"(?m)^(?=--- a/)", f.read())
             for part in parts:

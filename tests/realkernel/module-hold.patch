@@ -1,0 +1,11 @@
+--- a/sys/modules/kpbmod/kpbmod_a.c
++++ b/sys/modules/kpbmod/kpbmod_a.c
+@@ -73,6 +73,8 @@
+ 	int error, gen, v;
+ 
+ 	v = atomic_load_int(&kpbmod_held);
++	/* kpatch-build test: a thread can be kept in this new code. */
++	v += 1000;
+ 	error = sysctl_handle_int(oidp, &v, 0, req);
+ 	if (error != 0 || req->newptr == NULL)
+ 		return (error);

@@ -12,7 +12,7 @@
  		if (new > DCTCP_SHIFT)
 --- a/sys/modules/kpbmod/kpbmod_a.c
 +++ b/sys/modules/kpbmod/kpbmod_a.c
-@@ -53,6 +53,8 @@
+@@ -58,6 +58,8 @@
  	int v;
  
  	v = kpbmod_add(1);

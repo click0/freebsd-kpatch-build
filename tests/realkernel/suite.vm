@@ -18,5 +18,6 @@
 @include replace.vm
 @include module.vm
 @include twomodules.vm
+@include busy.vm
 @include stress.vm
 @include preload.vm
