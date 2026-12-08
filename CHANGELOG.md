@@ -3,6 +3,11 @@
 ## 0.2.0 (2026-12-08)
 
 - Version 0.2.0 (`kpb/__init__.py`, file headers, READMEs).
+- Releases are made by `.github/workflows/release.yml`, started by hand
+  on `main`: it runs the tests, checks the version against
+  `kpb/__init__.py` and CHANGELOG.md (`tools/release-notes.py`) and
+  creates the tag and the release, with the text of
+  `docs/releases/X.Y.Z.md` or of the changelog's section.
 - `kernel/` is labelled an experimental reference implementation
   (README.md, README.uk.md, kernel/README.md, docs/DESIGN.md, CLAUDE.md):
   for testing the tool and trying out the review's design changes, not a
