@@ -1,9 +1,8 @@
 # Changelog
 
-## 0.2.0 (unreleased)
+## 0.2.0 (2026-12-08)
 
-- Version 0.2.0 (`kpb/__init__.py`, file headers, READMEs); the date
-  goes in when it reaches `main`.
+- Version 0.2.0 (`kpb/__init__.py`, file headers, READMEs).
 - `kernel/` is labelled an experimental reference implementation
   (README.md, README.uk.md, kernel/README.md, docs/DESIGN.md, CLAUDE.md):
   for testing the tool and trying out the review's design changes, not a
