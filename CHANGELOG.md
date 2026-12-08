@@ -8,6 +8,12 @@
   uses that file's statics. The module is `tests/realkernel/kpbmod`, a
   test module the `LIVEPATCH-*` configs now build with the kernel
   (`run-cycle.sh` copies it to `sys/modules/kpbmod` of the tree).
+- `tests/realkernel/busy.vm` (in `--suite`): a thread is kept asleep in
+  the code a switch would change (`debug.kpbmod.hold` of the test
+  module). Enabling a set over a thread in the old function, replacing
+  a set with a cumulative patch and disabling it over a thread in its
+  new code all fail with `EBUSY`, name the thread and change nothing;
+  with more attempts the replace waits for the thread.
 - `inspect` shows a symbol that the module's build made local as
   global, not as a symbol of the module's last source file.
 

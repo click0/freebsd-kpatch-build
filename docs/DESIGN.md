@@ -551,6 +551,17 @@ safe trap handling first (A1, B1, B2); see the roadmap.
     and enabled before either: each half works when its module comes,
     stays when the other goes, and one switch takes the set out of
     both;
+  - `tests/realkernel/busy.vm`: a write to a sysctl of `kpbmod.ko`
+    keeps its thread asleep in a function of the module until the
+    script lets it go.  With the thread in the old function the set
+    that changes it is not enabled; with a thread in the set's new
+    code (code of the patch module) a cumulative patch does not
+    replace the set and the set is not disabled: `EBUSY` each time,
+    the console names the thread and the function or the patch
+    module, and nothing has changed, a function that only the
+    cumulative patch has included.  With more attempts
+    (`kern.patch.transition_tries`) the same replace waits and goes
+    through once the thread has left;
   - `tests/realkernel/preload.vm`: the boot loader loads the patch,
     alone (the module comes later) and together with its module;
   - `--suite` (`tests/realkernel/suite.vm`): all of them in one run of the VM

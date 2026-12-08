@@ -114,9 +114,11 @@ not a plan to replace the author's subsystem.
       return address left in an unused slot does not block a switch.
 - [x] Atomic replace, shadow variables (see above).
 - [ ] Replace a chosen set instead of every enabled one; free shadow
-      variables with their object without a patched destructor; a VM
-      test of a replace that fails as busy (needs a patch whose new
-      code a thread can be kept in).
+      variables with their object without a patched destructor.
+- [x] A VM test of a replace that fails as busy: a thread kept in the
+      new code of the set that is replaced (2026-12-08;
+      `tests/realkernel/busy.vm`, `debug.kpbmod.hold` of the test
+      module; docs/UPSTREAM.md).
 - [x] Module targets (see above).
 - [ ] Hooks for a module that comes and goes: today the hooks belong
       to the set, and a module that is loaded later is patched without

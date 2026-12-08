@@ -59,8 +59,9 @@ The `LIVEPATCH-*` configs build three kernel modules with the kernel
 (`makeoptions MODULES_OVERRIDE="cc/cc_dctcp cc/cc_htcp kpbmod"`):
 `cc_dctcp.ko` is the target of `module.vm` and `preload.vm`, and a copy
 of `cc_htcp.ko` under the name `cc_dctcp.ko` stands in for another
-build of it. `kpbmod.ko` is the test module of `twomodules.vm`
-(`tests/realkernel/kpbmod`: two files with the same static names);
+build of it. `kpbmod.ko` is the test module of `twomodules.vm` and
+`busy.vm` (`tests/realkernel/kpbmod`: two files with the same static
+names, and a sysctl that keeps its writer asleep in the module);
 it is not part of FreeBSD, and `run-cycle.sh` copies its directory to
 `sys/modules/kpbmod` of the tree before the kernel is built. `preload.vm` has the boot loader load the patch (`nextboot
 -e dctcp_shift_load=YES`), so the suite boots the kernel under test

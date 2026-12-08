@@ -72,10 +72,12 @@ tests/fuzz/           fuzz tests (README.md there): test_fuzz_*.py, one
 tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       LIVEPATCH-DEBUG, LIVEPATCH-GENERIC configs; patches
                       (hostname, nanosleep, shadow, cumulative, module,
-                      module-kernel, module-two, module-statics);
+                      module-kernel, module-two, module-statics,
+                      module-hold, module-hold-all);
                       kpbmod/: a test module of two files with the
-                      same static names, which run-cycle.sh copies to
-                      sys/modules/kpbmod of the tree
+                      same static names and a sysctl that keeps its
+                      writer asleep in the module, which run-cycle.sh
+                      copies to sys/modules/kpbmod of the tree
                       + .vm scripts (shadow.vm: shadow variables and a
                       callback, shadow-hooks.c; replace.vm: a cumulative
                       patch; module.vm: patches for cc_dctcp.ko, a
@@ -83,7 +85,9 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       which comes and goes, one of them also for a
                       function of the kernel; twomodules.vm: one
                       patch for cc_dctcp.ko and kpbmod.ko, one for the
-                      second of two statics of a name; preload.vm: the
+                      second of two statics of a name; busy.vm: switches
+                      that find a thread in the code they change;
+                      preload.vm: the
                       patch loaded by the boot loader;
                       stress.vm: switching and load cycles under load;
                       stress-upstream.vm: the same for the upstream branch;
@@ -212,7 +216,8 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   return addresses (call-preceded) and trap-frame PCs in the affected
   code; disable checks the module's functions. Test changes there with
   `run-cycle.sh --overlay -k LIVEPATCH-DEBUG --suite` (`SMP=4`): hostname,
-  nanosleep, shadow, replace, module, twomodules and stress in one boot,
+  nanosleep, shadow, replace, module, twomodules, busy and stress in one
+  boot,
   then preload with two more. After a
   change to what it reads from a module (`livepatch_read()`, the link
   hooks), also run

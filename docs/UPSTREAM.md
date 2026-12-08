@@ -645,3 +645,38 @@ global now; what the tool resolves was right before.
 
 Not tested in a real kernel: a module built outside the kernel build,
 and a module loaded by `link_elf.c` (none on amd64).
+
+### 2026-12-08: a switch over a thread in the code it changes
+
+What a switch does when a thread is in the affected code had one
+deterministic test, `nanosleep.vm` (a thread asleep in the old
+function of the kernel); a replace that fails as busy was only met by
+chance in the loops of `replace.vm`, and never with a thread in the
+*new* code of the set that is replaced. That needs a patched function
+a thread can be kept in, so the test module `kpbmod.ko` got one:
+a write of a non-zero value to `debug.kpbmod.hold` sleeps in
+`kpbmod_hold()` (`tsleep()` with `PCATCH`, in a loop) until 0 is
+written or a signal comes, and a read gives the number of threads
+asleep there. `module-hold.patch` changes that function;
+`module-hold-all.patch`, built with `--replace`, changes it and
+`kpbmod_show()` of the first file.
+
+`tests/realkernel/busy.vm`, part of `--suite`:
+
+| Check | Result |
+|---|---|
+| A thread asleep in the old `kpbmod_hold()`; `mod_hold` is enabled | `EBUSY`, `livepatch: mod_hold: thread N (pid N, sysctl) is in kpbmod_hold (0x...); try again later`; no trampoline; `kldunload kpbmod` is refused by the module |
+| The thread is let go | the set is enabled; a thread that enters now sleeps in the new code (`__kpb_new_0_kpbmod_hold` in `procstat -kk`) |
+| A thread in the new code; the cumulative `hold_all` is enabled | `EBUSY`, `... is in mod_hold.ko (0x...)`; `mod_hold` still enabled, `hold_all` not, the trampoline is that of `mod_hold`, `kpbmod_show()` (only in the cumulative patch) is not redirected, no `replaced by` line |
+| The same thread; `mod_hold` is disabled, then unloaded | `EBUSY` with the same line for `mod_hold`; `kldunload` refused |
+| `kern.patch.transition_tries=600`, the thread is let go once the switching thread is seen asleep between two attempts (`lpatch`) | the replace goes through in that one call, with no busy line; both functions are those of `hold_all`; `mod_hold` unloads |
+| A thread in the code of `hold_all`; it is disabled | `EBUSY`, `... is in hold_all.ko (0x...)`; after `kill` (the sleep ends with the signal) it is disabled |
+
+The suite with it passes with 185 checks on `LIVEPATCH-DEBUG` (4 CPUs;
+`WITNESS` has nothing to say about the sleep or the switches) and
+`LIVEPATCH-GENERIC` (4 CPUs); the script alone on `LIVEPATCH-MINI`
+(2 CPUs).
+
+Not tested: a busy switch whose thread is in a function of the kernel
+reached through a replaced set's new code (the scan covers the whole
+patch module either way), and more than one thread held at once.
