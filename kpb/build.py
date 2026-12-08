@@ -5,8 +5,9 @@ Pipeline:
   2. find the objects the patched files go into and how each of them is
      compiled: from the meta files of a kernel built in meta mode
      (bmeta.py), else by asking make(1) in the kernel build directory
-     what is now out of date ("make -n"); the objects of the modules
-     built with the kernel are asked of make in the same way;
+     what is now out of date ("make -n"); the same two ways for the
+     objects of the modules built with the kernel, whose build
+     directories lie under 'modules' there;
   3. compile those files with the same command plus -ffunction-sections
      -fdata-sections, once patched and once (after reverting) original;
   4. compare the object pairs (diff.py) and extract changed code (extract.py);
@@ -348,49 +349,90 @@ def discover_modules(objdir, env, make=("make",)):
     return result
 
 
-def discover_meta(objdir, files):
+def module_dirs(objdir):
+    """The build directories of the modules built with the kernel: those
+    under 'modules' of objdir that hold a module or its objects."""
+    top = os.path.join(objdir, MODULES_DIR)
+    found = []
+    for d, subdirs, names in os.walk(top):
+        subdirs.sort()
+        if any(n.endswith((".ko", ".o", ".o" + bmeta.SUFFIX))
+               for n in names):
+            found.append(d)
+            del subdirs[:]
+    return found
+
+
+def discover_meta(objdir, files, modules=True):
     """The same answer from the meta files of a kernel built in meta mode
     (bmeta.py): the compile commands of the objects that depend on one of
     files (the files a patch touches), as bmake ran them, without a look
-    at any timestamp of the sources.  Raises bmeta.MetaError when the
-    meta files cannot tell, and BuildError for what no way of asking
-    would make right."""
-    metas = bmeta.scan(objdir)
+    at any timestamp of the sources.  With modules, also those of the
+    modules built with the kernel, each with its module, as
+    discover_modules() gives them.  Raises bmeta.MetaError when the meta
+    files cannot tell, and BuildError for what no way of asking would
+    make right."""
+    objdir = os.path.normpath(objdir)
     real = bmeta.Resolver()
     want = {real(objdir, f): f for f in files}
-    robj = os.path.realpath(objdir)
     cmds, generated, incomplete = {}, [], []
     direct, used = set(), set()
-    for m in metas:
-        if real(m.cwd, ".") != robj:
-            raise bmeta.MetaError("%s was written in %s" % (m.path, m.cwd))
-        cc = parse_make_n("\n".join(m.shell_commands()), m.cwd).get(m.target)
-        deps = m.reads
-        if deps is None and cc is not None:
-            deps = bmeta.read_depend(
-                os.path.join(objdir, ".depend." + m.target), m.cwd)
-        known = set(m.mentions())
-        if deps is not None:
-            known |= deps
-        hit = sorted(want[r] for r in {real(*d) for d in known}
-                     if r in want)
-        if cc is None:
-            if hit and m.target not in ALWAYS_REBUILT:
-                generated.append("%s (from %s)" % (m.target, hit[0]))
-            continue
-        direct.add(real(m.cwd, cc.src))
-        if deps is None and os.path.basename(cc.src) not in ALWAYS_REBUILT:
-            incomplete.append(m.target)
-        if not hit:
-            continue
-        used.update(hit)
-        obj = os.path.join(objdir, m.target)
-        if m.reads is not None and os.path.exists(obj) and \
-                os.stat(obj).st_mtime_ns > os.stat(m.path).st_mtime_ns:
-            raise bmeta.MetaError(
-                "%s is newer than its meta file; was the kernel rebuilt "
-                "without meta mode?" % obj)
-        cmds[m.target] = cc
+
+    def one_directory(where):
+        """The targets of one directory of the build: objdir, or the
+        directory of a module."""
+        rwhere = os.path.realpath(where)
+        hits = []
+        for m in bmeta.scan(where):
+            if real(m.cwd, ".") != rwhere:
+                raise bmeta.MetaError("%s was written in %s" %
+                                      (m.path, m.cwd))
+            # Named as make names it: by its place in objdir.
+            name = os.path.relpath(os.path.join(where, m.target), objdir)
+            cc = parse_make_n("\n".join(m.shell_commands()), objdir,
+                              where).get(name)
+            deps = m.reads
+            if deps is None and cc is not None:
+                deps = bmeta.read_depend(
+                    os.path.join(where, ".depend." + m.target), m.cwd)
+            known = set(m.mentions())
+            if deps is not None:
+                known |= deps
+            hit = sorted(want[r] for r in {real(*d) for d in known}
+                         if r in want)
+            if cc is None:
+                if hit and m.target not in ALWAYS_REBUILT:
+                    generated.append("%s (from %s)" % (name, hit[0]))
+                continue
+            direct.add(real(m.cwd, cc.src))
+            if deps is None and \
+                    os.path.basename(cc.src) not in ALWAYS_REBUILT:
+                incomplete.append(name)
+            if not hit:
+                continue
+            used.update(hit)
+            obj = os.path.join(where, m.target)
+            if m.reads is not None and os.path.exists(obj) and \
+                    os.stat(obj).st_mtime_ns > os.stat(m.path).st_mtime_ns:
+                raise bmeta.MetaError(
+                    "%s is newer than its meta file; was the kernel "
+                    "rebuilt without meta mode?" % obj)
+            hits.append(cc)
+            cmds[name] = cc
+        return hits
+
+    one_directory(objdir)
+    moddirs = module_dirs(objdir) if modules else []
+    for moddir in moddirs:
+        try:
+            hits = one_directory(moddir)
+        except bmeta.NoMeta:
+            raise bmeta.MetaError("the module in %s was not built in meta "
+                                  "mode" % moddir)
+        if hits:
+            ko = module_file(moddir)
+            for cc in hits:
+                cc.module = ko
     if generated:
         raise BuildError("the patch changes what the build generates other "
                          "files from, not supported: %s" %
@@ -401,7 +443,8 @@ def discover_meta(objdir, files):
             "file)" % incomplete[0])
     for f in files:
         if f not in used and os.path.exists(f):
-            log("note: no object of the kernel reads %s" % f)
+            log("note: no object of the kernel%s reads %s" %
+                (" or its modules" if moddirs else "", f))
     return cmds
 
 
@@ -725,7 +768,7 @@ def build(args):
     cmds = None
     if how != "make":
         try:
-            cmds = discover_meta(objdir, sp.files)
+            cmds = discover_meta(objdir, sp.files, only != {KERNEL})
             log("compile commands from the meta files of %s" % objdir)
         except bmeta.MetaError as e:
             if how == "meta":
@@ -742,7 +785,7 @@ def build(args):
                 cmds = discover(objdir, target, env, make_argv(args))
             cmds = {k: v for k, v in cmds.items()
                     if os.path.basename(v.src) not in ALWAYS_REBUILT}
-            if only != {KERNEL}:
+            if asked and only != {KERNEL}:
                 cmds.update(discover_modules(objdir, env, make_argv(args)))
             if only:
                 for c in sorted(cmds.values(), key=lambda c: c.obj):

@@ -16,9 +16,11 @@ Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 import contextlib
 import io
 import os
+import re
 import shutil
 import sys
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -253,6 +255,40 @@ class HandMadeTree:
             "@rm -f kernel.full", "@echo linking kernel.full",
             "@ld -T %s/conf/ldscript -o kernel.full a.o b.o vers.o" %
             self.src])
+
+    def module(self, filemon=True, depend=False, metas=True):
+        """A module built with the kernel, in its directory under
+        'modules' of the build directory: one object (its own source,
+        which also reads sys/h.h), a generated header and the link
+        steps.  Returns the directory."""
+        d = os.path.join(self.obj, "modules" + self.src, "modules", "demo")
+        write(os.path.join(self.src, "dev/demo/m.c"))
+        for f in ("m.o", "vnode_if.h", "demo.ko.full", "demo.ko"):
+            write(os.path.join(d, f))
+        if not metas:
+            return d
+        cc = "cc -target x86_64-unknown-freebsd16.0 -c -O2 -DKLD_MODULE " \
+             "-I. -I%s -MD -MF.depend.m.o -MTm.o %s/dev/demo/m.c" % (
+                 self.src, self.src)
+        deps = ["%s/dev/demo/m.c" % self.src, "%s/sys/h.h" % self.src,
+                "vnode_if.h"]
+
+        def meta(target, cmds, **kw):
+            write(os.path.join(d, target + ".meta"),
+                  meta_text(d, target, cmds, **kw))
+
+        meta("m.o", [cc, ""], filemon=["E 301 /usr/bin/cc"] +
+             ["R 301 " + x for x in deps] if filemon else None)
+        if depend:
+            write(os.path.join(d, ".depend.m.o"),
+                  "m.o: %s\n" % " \\\n  ".join(deps))
+        meta("vnode_if.h", ["awk -f %s/tools/gen.awk %s/kern/gen.src -h" %
+                            (self.src, self.src)])
+        meta("demo.ko.full", ["ld -r -o demo.ko.full m.o",
+                              ":> export_syms"], oodate="m.o")
+        meta("demo.ko", ["objcopy --strip-debug demo.ko.full demo.ko"],
+             oodate="demo.ko.full")
+        return d
 
 
 # Meta files that bmake wrote with filemon(4) on a FreeBSD host for two
@@ -511,6 +547,76 @@ class DiscoverTest(tu.TmpCase):
         os.symlink(self.obj, link)
         self.assertEqual(sorted(build.discover_meta(
             link, [self.src + "/kern/a.c"])), ["a.o"])
+
+    def check_module(self, **kw):
+        self.tree(**kw)
+        d = self.t.module(**kw)
+        key = os.path.relpath(os.path.join(d, "m.o"), self.obj)
+        cmds, err = self.discover("dev/demo/m.c")
+        self.assertEqual((list(cmds), err), ([key], ""))
+        c = cmds[key]
+        self.assertEqual((c.src, c.cwd, c.module, c.target, c.obj),
+                         (os.path.join(self.src, "dev/demo/m.c"), d,
+                          os.path.join(d, "demo.ko"), "demo.ko", key))
+        self.assertIn("-DKLD_MODULE", c.argv)
+        # A header of the kernel and of the module; the kernel's objects
+        # belong to no module.
+        cmds, err = self.discover("sys/h.h")
+        self.assertEqual(sorted(cmds), ["b.o", key])
+        self.assertIsNone(cmds["b.o"].module)
+        self.assertEqual(cmds["b.o"].target, "kernel")
+        return d, key
+
+    def test_module(self):
+        d, key = self.check_module()
+        # Without the modules their directories are not read at all.
+        with mock.patch.object(build, "module_dirs") as dirs:
+            cmds = build.discover_meta(self.obj, [self.src + "/sys/h.h"],
+                                       False)
+            dirs.assert_not_called()
+        self.assertEqual(list(cmds), ["b.o"])
+        _cmds, err = self.discover("kern/unused.c", "kern/a.c")
+        self.assertEqual(err, "kpatch-build: note: no object of the kernel "
+                         "or its modules reads %s/kern/unused.c\n" % self.src)
+        # What the build generates in the module's directory.
+        with self.assertRaisesRegex(
+                build.BuildError, r"generates other files from, not "
+                r"supported: gen.h \(from .*gen.src\), %s \(from" %
+                re.escape(os.path.join(os.path.dirname(key), "vnode_if.h"))):
+            self.discover("kern/gen.src")
+        # The module itself has to be there, as when make is asked.
+        os.unlink(os.path.join(d, "demo.ko"))
+        self.assertEqual(list(self.discover("kern/a.c")[0]), ["a.o"])
+        with self.assertRaisesRegex(build.BuildError, "no module in %s; "
+                                    "build the modules" % re.escape(d)):
+            self.discover("dev/demo/m.c")
+
+    def test_module_with_depend_files(self):
+        self.check_module(filemon=False, depend=True)
+
+    def test_module_that_cannot_tell(self):
+        self.tree()
+        d = self.t.module(metas=False)
+        with self.assertRaisesRegex(bmeta.MetaError, "the module in %s was "
+                                    "not built in meta mode" % re.escape(d)):
+            self.discover("kern/a.c")
+        self.assertEqual(list(build.discover_meta(
+            self.obj, [self.src + "/kern/a.c"], False)), ["a.o"])
+        # Written for another directory.
+        shutil.rmtree(d)
+        d = self.t.module()
+        moved = d + "2"
+        shutil.copytree(d, moved)
+        with self.assertRaisesRegex(bmeta.MetaError,
+                                    "demo.ko.full.meta was written in"):
+            self.discover("kern/a.c")
+        shutil.rmtree(moved)
+        # No dependency data for the module's object.
+        shutil.rmtree(d)
+        self.t.module(filemon=False)
+        with self.assertRaisesRegex(bmeta.MetaError,
+                                    "no dependency data for .*demo/m.o "):
+            self.discover("sys/h.h")
 
     def test_not_built_in_meta_mode(self):
         with self.assertRaises(bmeta.NoMeta):

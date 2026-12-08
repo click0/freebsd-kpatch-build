@@ -199,8 +199,9 @@ class Resolver:
 
 
 def scan(objdir):
-    """The meta files of the targets of objdir (not of directories below
-    it: a kernel's own objects all lie in its build directory)."""
+    """The meta files of the targets of objdir, not of directories below
+    it: a kernel's own objects all lie in its build directory, and those
+    of each module built with it in one of the module's."""
     try:
         names = sorted(n for n in os.listdir(objdir) if n.endswith(SUFFIX))
     except OSError as e:

@@ -32,6 +32,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.dirname(HERE))
 
+import test_bmeta as tb  # noqa: E402
 import test_pipeline as tp  # noqa: E402
 from kpb import build, cli, elf, extract, module  # noqa: E402
 from kpb.kernel import KernelError, KernelImage, ModuleImage  # noqa: E402
@@ -518,6 +519,90 @@ class ModuleBuildTest(ModuleCase):
             "%s:%s" % (objs["module"], objs["module_patched"]))
         self.assertEqual(rc, 1)
         self.assertIn("cannot be built with --buildpatch", err)
+
+
+def write_module_metas(moddir, makefile):
+    """Meta files for the build directory of the module of
+    module_tree(), as bmake writes them with filemon(4)."""
+    link = []
+    for line in tp.sh(["make", "-n", "-B", "-C", moddir, "-f", makefile,
+                       "all"]).splitlines():
+        if " -c " not in line:
+            link.append(line)
+            continue
+        src = line.split()[-1]
+        target = os.path.basename(src)[:-2] + ".o"
+        tb.write(os.path.join(moddir, target + ".meta"), tb.meta_text(
+            moddir, target, [line, ""], oodate=src,
+            filemon=["E 300 /usr/bin/" + tp.CC, "R 300 " + src]))
+    tb.write(os.path.join(moddir, "demo.ko.meta"), tb.meta_text(
+        moddir, "demo.ko", link, filemon=[]))
+
+
+@unittest.skipUnless(NEEDS, "needs clang, ld.lld, objcopy, make, patch")
+class ModuleMetaBuildTest(ModuleBuildTest):
+    """The same builds on a tree built in meta mode: the commands of the
+    kernel's and of the module's objects come from the meta files, and
+    make is not asked about the sources."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        tb.write_metas(cls.objdir, True)
+        write_module_metas(cls.moddir, os.path.join(
+            cls.srcdir, "sys", "modules", "demo", "Makefile"))
+        cls.no_asking = os.path.join(cls.tmp, "make-no-n")
+        with open(cls.no_asking, "w") as fh:
+            fh.write(tb.NO_ASKING % FAKEMAKE)
+        os.chmod(cls.no_asking, 0o755)
+
+    def build(self, **kw):
+        kw.setdefault("commands", "meta")
+        kw.setdefault("make", self.no_asking)
+        return super().build(**kw)
+
+    def test_same_module_as_with_make(self):
+        both = os.path.join(self.tree, "fix-demo.patch")
+        for patches in ([self.patch], [both, self.patch]):
+            ko, log = self.build(patches=patches)
+            self.assertIn("compile commands from the meta files of %s\n" %
+                          self.objdir, log)
+            asked, log = self.build(patches=patches, commands="make",
+                                    make=FAKEMAKE)
+            self.assertNotIn("meta files", log)
+            with open(ko, "rb") as a, open(asked, "rb") as b:
+                self.assertEqual(a.read(), b.read())
+
+    def test_module_without_meta_files(self):
+        metas = [os.path.join(self.moddir, n)
+                 for n in os.listdir(self.moddir) if n.endswith(".meta")]
+        kept = {}
+        for m in metas:
+            with open(m, "rb") as fh:
+                kept[m] = (fh.read(), os.stat(m))
+            os.unlink(m)
+
+        def restore():
+            for m, (data, st) in kept.items():
+                with open(m, "wb") as fh:
+                    fh.write(data)
+                os.utime(m, ns=(st.st_atime_ns, st.st_mtime_ns))
+        try:
+            with self.assertRaisesRegex(
+                    build.BuildError, "--commands meta: the module in %s "
+                    "was not built in meta mode" % self.moddir):
+                self.build()
+            # Make is asked instead, about the kernel too.
+            ko, log = self.build(commands="auto", make=FAKEMAKE)
+            self.assertIn("meta files not used (the module in", log)
+            self.assertNotIn("compile commands from the meta files", log)
+            # The kernel alone does not need them.
+            both = os.path.join(self.tree, "fix-demo.patch")
+            ko, log = self.build(patches=[both, self.patch],
+                                 only=["kernel"])
+            self.assertIn("compile commands from the meta files", log)
+        finally:
+            restore()
 
 
 class ModulePiecesTest(unittest.TestCase):

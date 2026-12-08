@@ -1,9 +1,10 @@
 """test_fuzz_bmeta.py — damaged meta and dependency files (kpatch-build)
 
 The meta files of a small build directory (with filemon data, and
-without it next to .depend files) are damaged, one file at a time, and
-given to the reader (kpb/bmeta.py) and to build.discover_meta().  The
-answer is a set of compile commands or one of the tool's own errors.
+without it next to .depend files), those of a module built with the
+kernel among them, are damaged, one file at a time, and given to the
+reader (kpb/bmeta.py) and to build.discover_meta().  The answer is a set
+of compile commands or one of the tool's own errors.
 
 Author: Vladyslav V. Prodan
 Contact: github.com/click0
@@ -56,18 +57,25 @@ class MetaFuzzTest(fuzzlib.FuzzCase):
                          ("depend", dict(filemon=False, depend=True))):
             t = tb.HandMadeTree(os.path.join(self.tmp, name))
             t.tree(**kw)
+            t.moddir = t.module(**kw)
             self.trees.append(t)
         self.trees.append(RealTree(os.path.join(self.tmp, "real")))
 
     def files(self, t):
-        return sorted(os.path.join(t.obj, n) for n in os.listdir(t.obj)
+        return sorted(os.path.join(d, n)
+                      for d in (t.obj, getattr(t, "moddir", None)) if d
+                      for n in os.listdir(d)
                       if n.endswith(".meta") or n.startswith(".depend."))
 
     def test_seeds_are_accepted(self):
         for t in self.trees:
             cmds = build.discover_meta(t.obj, [t.src + "/sys/h.h",
                                                t.src + "/kern/a.c"])
-            self.assertEqual(sorted(cmds), ["a.o", "b.o"])
+            mod = [os.path.relpath(os.path.join(t.moddir, "m.o"), t.obj)] \
+                if hasattr(t, "moddir") else []
+            self.assertEqual(sorted(cmds), ["a.o", "b.o"] + mod)
+            self.assertEqual([cmds[m].target for m in mod],
+                             ["demo.ko"] * len(mod))
             self.assertGreaterEqual(len(self.files(t)), 4)
 
     def test_damaged_files(self):
@@ -77,7 +85,8 @@ class MetaFuzzTest(fuzzlib.FuzzCase):
             with open(f, "rb") as fh:
                 good[f] = fh.read()
         asked = [["kern/a.c"], ["sys/h.h"], ["amd64/include/m.h", "kern/b.c"],
-                 ["kern/gen.src"], ["kern/unused.c", "kern/a.c"]]
+                 ["kern/gen.src"], ["kern/unused.c", "kern/a.c"],
+                 ["dev/demo/m.c"], ["dev/demo/m.c", "sys/h.h"]]
 
         def generate(rng):
             t, f = rng.choice(targets)
@@ -104,8 +113,9 @@ class MetaFuzzTest(fuzzlib.FuzzCase):
                         for cwd, w in m.mentions() | (m.reads or set()):
                             self.assertTrue(os.path.isabs(cwd) and w)
                 else:
-                    for cwd, w in bmeta.read_depend(f, t.obj):
-                        self.assertTrue(w and cwd == t.obj)
+                    here = os.path.dirname(f)
+                    for cwd, w in bmeta.read_depend(f, here):
+                        self.assertTrue(w and cwd == here)
                 with contextlib.redirect_stderr(io.StringIO()):
                     cmds = build.discover_meta(
                         t.obj, [os.path.join(t.src, x) for x in files])
