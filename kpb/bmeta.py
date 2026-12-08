@@ -32,7 +32,7 @@ asking 'make -n' what the timestamps of a patched tree make out of date.
 
 Author: Vladyslav V. Prodan
 Contact: github.com/click0
-Version: 0.1.0
+Version: 0.2.0
 Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 """
 

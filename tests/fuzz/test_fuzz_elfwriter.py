@@ -4,7 +4,7 @@ Random relocatable objects survive a write/read round trip.
 
 Author: Vladyslav V. Prodan
 Contact: github.com/click0
-Version: 0.1.0
+Version: 0.2.0
 Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 """
 
