@@ -145,6 +145,15 @@ Without it, clang moves the frame setup of functions with an early-exit
 fast path away from the entry point, and that kernel side refuses them.
 `kernel/` does not need it.
 
+The tool runs from a checkout (`./kpatch-build`). For a package there
+is a FreeBSD port of the last release in
+[port/sysutils/kpatch-build](port/sysutils/kpatch-build), not in the
+ports tree: copy the directory to `/usr/ports/sysutils/kpatch-build`,
+then `make install clean` there. It installs the command `kpatch-build`,
+the tool under `share/kpatch-build`, `kernel/` next to it and the
+documentation. `MAINTAINER` is the placeholder `ports@FreeBSD.org`:
+whoever submits the port puts an address there.
+
 ## Usage
 
 ```sh
@@ -328,6 +337,13 @@ pass on `LIVEPATCH-GENERIC` (`GENERIC` with `options LIVEPATCH`).
 `tests/fuzz/fuzz.vm` gives 900 damaged copies of the test modules
 to `kldload` on the debug kernel: none may panic it, stay loaded or leak,
 and those that must be refused are.
+
+`tools/vmtest/port-check.sh` checks the port: the release file against
+`distinfo`, then `make stage` and `make check-plist` in the same VM with
+the framework of the ports tree (`tests/port/stage.vm`). The VM has no
+network and no Python, so the port's dependency is not installed there
+and the staged tool is not run; `tests/test_port.py` runs the tool from
+the directories of the port on the host.
 
 ## Author and license
 

@@ -133,6 +133,15 @@ makeoptions	CONF_CFLAGS="-mllvm -enable-shrink-wrap=false"
 
 `kernel/` цього не потребує.
 
+Інструмент працює просто з робочої копії (`./kpatch-build`). Для пакета
+є порт FreeBSD останнього випуску в
+[port/sysutils/kpatch-build](port/sysutils/kpatch-build), якого немає
+в дереві портів: скопіюйте каталог до
+`/usr/ports/sysutils/kpatch-build`, далі `make install clean` у ньому. Порт
+встановлює команду `kpatch-build`, сам інструмент у
+`share/kpatch-build`, поруч `kernel/` і документацію. `MAINTAINER` —
+заглушка `ports@FreeBSD.org`: адресу вписує той, хто подає порт.
+
 ## Використання
 
 ```sh
@@ -240,6 +249,13 @@ python3 -m unittest discover -s tests -v
 `kldload` 900 зіпсованих копій тестових модулів на налагоджувальному
 ядрі: жодна не має спричинити паніку, лишитися завантаженою чи залишити
 пам'ять, а ті, що мають бути відхилені, відхиляються.
+
+`tools/vmtest/port-check.sh` перевіряє порт: файл випуску проти
+`distinfo`, потім `make stage` і `make check-plist` у тій самій
+віртуальній машині з каркасом дерева портів (`tests/port/stage.vm`). У
+машині немає мережі й Python, тож залежність порту там не
+встановлюється і встановлений інструмент не запускається;
+`tests/test_port.py` запускає інструмент із каталогів порту на хості.
 
 ## Автор і ліцензія
 

@@ -96,7 +96,12 @@ here; the work on this repository's own kernel side has a section below.
 - [ ] arm64 *(upstream; for `kernel/` see below)*.
 - [ ] Integration with release builds: keep the kernel build directory of
       every published kernel, publish patches as release assets next to it.
-- [ ] FreeBSD port (`sysutils/kpatch-build`).
+- [x] FreeBSD port (`sysutils/kpatch-build`): in the repository,
+      `port/sysutils/kpatch-build`, for the last release (2026-12-09;
+      `tools/vmtest/port-check.sh` stages it in the VM,
+      `tests/test_port.py`). Not submitted to the ports tree: that is
+      the owner's step (an address for `MAINTAINER`, `portlint`, a
+      build in poudriere, which this session cannot run).
 
 ## Kernel side (`kernel/`)
 

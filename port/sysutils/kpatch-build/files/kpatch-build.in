@@ -1,0 +1,17 @@
+#!/bin/sh
+#
+# kpatch-build.in -- command of the port: runs the tool in its directory
+# (kpatch-build)
+#
+# Python writes no bytecode next to the tool, so every file under that
+# directory stays one of the package.  'kpatch-build finalize', which the
+# build of a patch module runs, inherits the setting.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.2.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+
+PYTHONDONTWRITEBYTECODE=1
+export PYTHONDONTWRITEBYTECODE
+exec %%PYTHON_CMD%% %%DATADIR%%/kpatch-build "$@"

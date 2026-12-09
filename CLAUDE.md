@@ -64,7 +64,8 @@ tests/                unittest suite, fixtures (filemon/: meta files
                       paths one by one; test_bmeta: builds from meta
                       files; test_modules: a patch for a module;
                       test_docs: the three forms of HOW-IT-WORKS;
-                      test_release: the release script)
+                      test_release: the release script; test_port:
+                      the port, and the tool where it installs it)
 tests/fuzz/           fuzz tests (README.md there): test_fuzz_*.py, one
                       per reader, with fuzzlib.py; and the VM run
                       against kernel/: fuzz.vm, fuzzmod.py (damaged
@@ -101,6 +102,18 @@ tools/vmtest/vm.py    drives a FreeBSD VM in QEMU over the serial console
 tools/vmtest/run-cycle.sh  kernel + live patch + VM test in one command
 tools/vmtest/relaxko.py  copies a module for the transfer disk without
                       the GOT references of the host's clang 18
+tools/vmtest/port-check.sh  the port: the release file against
+                      distinfo, then make stage and check-plist in the
+                      VM (tests/port/stage.vm) with the framework of a
+                      ports tree
+port/sysutils/kpatch-build  FreeBSD port of the last release (not in
+                      the ports tree; MAINTAINER is a placeholder the
+                      owner replaces when submitting): Makefile,
+                      distinfo, pkg-descr, files/kpatch-build.in (the
+                      command, which starts the tool in
+                      share/kpatch-build without bytecode files)
+tools/port-distinfo.sh  points the port at a release: DISTVERSION and
+                      distinfo
 tools/cloud-setup.sh  setup script for cloud sessions (Ubuntu 24.04)
 tools/b10-workaround.sh  boot panic B10 of the upstream branch: check a
                       kern_kpatch.c, or work around it in a local checkout
@@ -338,6 +351,13 @@ releases are refused there; starting a workflow is not). The workflow
    (`tools/release-notes.py`), then creates the tag `vX.Y.Z` on that
    commit and the release.
 3. Wait for the run and look at the release.
+4. Then point the port at it, in a PR of its own:
+   `sh tools/port-distinfo.sh X.Y.Z` (the release file must exist, so
+   this cannot be part of step 1), and check it with
+   `tools/vmtest/port-check.sh` where the VM is set up. The port
+   installs `kpb/*.py`, `kernel/` and the documents of `KPB_DOCS` in
+   its Makefile: a release that adds a subdirectory to `kpb/` or
+   renames one of those documents changes the port too.
 
 Only when the owner asks for a release.
 

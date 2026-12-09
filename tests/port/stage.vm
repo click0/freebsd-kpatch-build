@@ -1,0 +1,84 @@
+# stage.vm — stage the FreeBSD port with the ports framework (kpatch-build)
+#
+# Run by tools/vmtest/port-check.sh, which puts three things on the
+# transfer disk: ports.tar (Mk, Templates and Keywords of a ports tree),
+# port.tar (port/ of this repository) and the distfile the port names.
+# The VM has no network and no Python: the port is checked as far as
+# 'make stage' and the packing list go, with -DNO_DEPENDS (and -DBATCH:
+# no dialog for the options); the tool
+# itself is not run here (tests/test_port.py runs it from the same
+# directories on the host).  KPB_PORT_VERSION is set by port-check.sh.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.2.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+
+mount -t msdosfs /dev/vtbd1 /mnt
+@expect-rc 0
+rm -rf /usr/ports && mkdir -p /usr/ports/distfiles && tar -xf /mnt/ports.tar -C /usr/ports && tar -xf /mnt/port.tar -C /usr/ports && cp /mnt/*.tar.gz /usr/ports/distfiles/
+@expect-rc 0
+cd /usr/ports/sysutils/kpatch-build
+@expect-rc 0
+
+# What the framework makes of the Makefile.
+make -V PKGNAME -V DISTFILES -V WRKSRC:T -V DATADIR -V DOCSDIR
+@expect (?m)^kpatch-build-${KPB_PORT_VERSION}\s*$
+@expect (?m)^click0-freebsd-kpatch-build-v${KPB_PORT_VERSION}_GH0\.tar\.gz\s*$
+@expect (?m)^freebsd-kpatch-build-${KPB_PORT_VERSION}\s*$
+@expect (?m)^/usr/local/share/kpatch-build\s*$
+@expect (?m)^/usr/local/share/doc/kpatch-build\s*$
+make -V RUN_DEPENDS -V BUILD_DEPENDS
+@expect python3\.\d+:lang/python3\d+
+make -V LICENSE -V LICENSE_COMB -V ONLY_FOR_ARCHS -V NO_BUILD
+@expect (?m)^BSD2CLAUSE BSD3CLAUSE\s*$
+
+# The distfile is the one of distinfo (there is no network to fetch
+# another), and the port stages.
+make -DBATCH -DNO_DEPENDS checksum
+@expect-rc 0
+@expect SHA256 Checksum OK
+@timeout 900
+make -DBATCH -DNO_DEPENDS stage
+@expect-rc 0
+
+# What is staged: the command, the tool in its directory, the kernel
+# side for reference, the documentation.
+cd work/stage/usr/local && find . -type f | sort; cd /usr/ports/sysutils/kpatch-build
+@expect (?m)^\./bin/kpatch-build\s*$
+@expect (?m)^\./share/kpatch-build/kpatch-build\s*$
+@expect (?m)^\./share/kpatch-build/kpb/__init__\.py\s*$
+@expect (?m)^\./share/kpatch-build/kpb/cli\.py\s*$
+@expect (?m)^\./share/kpatch-build/kernel/apply\.sh\s*$
+@expect (?m)^\./share/kpatch-build/kernel/sys/kern/kern_livepatch\.c\s*$
+@expect (?m)^\./share/doc/kpatch-build/README\.md\s*$
+@expect (?m)^\./share/doc/kpatch-build/how-it-works\.html\s*$
+find work/stage/usr/local -name '*.pyc' -o -name '*.orig' -o -name '*.bak' | wc -l
+@expect (?m)^\s*0\s*$
+# The command starts the interpreter of the port on the tool, and the
+# tool's own first line names it too.
+grep -c . work/stage/usr/local/bin/kpatch-build; tail -1 work/stage/usr/local/bin/kpatch-build
+@expect (?m)^exec /usr/local/bin/python3\.\d+ /usr/local/share/kpatch-build/kpatch-build "\$@"\s*$
+head -1 work/stage/usr/local/share/kpatch-build/kpatch-build
+@expect ^#!/usr/local/bin/python3\.\d+\s*$
+ls -l work/stage/usr/local/bin/kpatch-build work/stage/usr/local/share/kpatch-build/kpatch-build | cut -c1-10
+@expect (?m)^-r-xr-xr-x\s*\n-r-xr-xr-x\s*$
+sh -n work/stage/usr/local/bin/kpatch-build && sh -n work/stage/usr/local/share/kpatch-build/kernel/apply.sh
+@expect-rc 0
+grep -c 'experimental reference' work/pkg-message
+@expect (?m)^[1-9]
+
+# The packing list names every staged file, and nothing else.
+make -DBATCH -DNO_DEPENDS check-plist
+@expect-rc 0
+@expect No pkg-plist issues found
+# The same without the DOCS option.
+@timeout 900
+make -DBATCH -DNO_DEPENDS OPTIONS_UNSET=DOCS clean stage check-plist > /tmp/nodocs.log 2>&1; echo rc=$?; tail -1 /tmp/nodocs.log
+@expect (?m)^rc=0\s*$
+@expect No pkg-plist issues found
+ls work/stage/usr/local/share/kpatch-build/kpb/cli.py work/stage/usr/local/share/doc/kpatch-build 2>&1
+@expect (?m)^work/stage/usr/local/share/kpatch-build/kpb/cli\.py\s*$
+@expect share/doc/kpatch-build: No such file
+make clean > /dev/null; ls work 2>&1 | head -1
+@expect No such file

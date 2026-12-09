@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- A FreeBSD port of the last release, `port/sysutils/kpatch-build`
+  (not in the ports tree): the command, the tool under
+  `share/kpatch-build`, `kernel/` for reference, the documentation.
+  `tools/port-distinfo.sh X.Y.Z` points it at a release;
+  `tools/vmtest/port-check.sh` stages it in the test VM with the
+  framework of the ports tree.
 - Hooks of a patch for a module that comes and goes: `build
   --obj-coming MODULE.ko=FUNC` and `--obj-going MODULE.ko=FUNC`
   (repeatable; functions of the `--hooks` file). `coming` runs when the

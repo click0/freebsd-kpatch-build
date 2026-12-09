@@ -769,3 +769,29 @@ Not tested: hooks for two modules in one patch other than in the unit
 tests and the fuzz seeds of the host, a hook that sleeps, and a patch
 loaded by the boot loader with hooks for a module that the loader loads
 too.
+
+### 2026-12-09: the port
+
+`port/sysutils/kpatch-build` is a FreeBSD port of release 0.2.0, kept
+in this repository (not submitted to the ports tree). It installs the
+command, the tool under `share/kpatch-build`, `kernel/` for reference
+and the documentation. `tools/vmtest/port-check.sh` checks it in the
+test VM (15.2-STABLE) with `Mk`, `Templates` and `Keywords` of the
+ports tree of that day (`tests/port/stage.vm`, 27 checks):
+
+| Check | Result |
+|---|---|
+| The release file against `distinfo` (on the host and with `make checksum`) | the same |
+| `make -V` of the name, the distfile, the directories, the dependency | `kpatch-build-0.2.0`, the file of the tag `v0.2.0`, `lang/python312` at run time only |
+| `make stage` | the command starts the port's Python on the tool; the tool's first line names it too; no bytecode files |
+| `make check-plist`, with and without the `DOCS` option | no issues |
+
+The first run found that `USES=python` does not put `PYTHON_CMD` on the
+list of substitutions (the command had the placeholder in it); the port
+now does.
+
+Not tested: `portlint`, a build in poudriere, `make package` and
+`make install` (the VM has no network, no `pkg` and no Python, so the
+dependency cannot be installed there and the staged tool is not run;
+`tests/test_port.py` runs the tool from the same directories on the
+host).
