@@ -139,8 +139,8 @@ makeoptions	CONF_CFLAGS="-mllvm -enable-shrink-wrap=false"
 в дереві портів: скопіюйте каталог до
 `/usr/ports/sysutils/kpatch-build`, далі `make install clean` у ньому. Порт
 встановлює команду `kpatch-build`, сам інструмент у
-`share/kpatch-build`, поруч `kernel/` і документацію. `MAINTAINER` —
-заглушка `ports@FreeBSD.org`: адресу вписує той, хто подає порт.
+`share/kpatch-build`, поруч `kernel/` і документацію. До дерева портів
+порт не подано.
 
 ## Використання
 

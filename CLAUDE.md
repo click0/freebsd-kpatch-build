@@ -107,8 +107,7 @@ tools/vmtest/port-check.sh  the port: the release file against
                       VM (tests/port/stage.vm) with the framework of a
                       ports tree
 port/sysutils/kpatch-build  FreeBSD port of the last release (not in
-                      the ports tree; MAINTAINER is a placeholder the
-                      owner replaces when submitting): Makefile,
+                      the ports tree, see the rules below): Makefile,
                       distinfo, pkg-descr, files/kpatch-build.in (the
                       command, which starts the tool in
                       share/kpatch-build without bytecode files)
@@ -210,6 +209,12 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   a Status line: keep their facts current (e.g. when check-upstream
   reports a finding gone), never send them, and leave the status to the
   owner.
+- The port (`port/sysutils/kpatch-build`) stays in this repository: the
+  owner decided (2026-12-09) not to file the request for a new port.
+  Never file it (FreeBSD Bugzilla, Phabricator, a pull request to the
+  ports tree) on the owner's behalf. `MAINTAINER` is the address the
+  owner gave for it; it is the only address of a person in the
+  repository, and belongs in the port's Makefile only.
 - A weekly scheduled task updates docs/ANALYSIS.md and docs/UPSTREAM.md and
   opens PRs (branch `upstream-sync-<date>`) for code changes. Check open PRs
   before starting similar work.

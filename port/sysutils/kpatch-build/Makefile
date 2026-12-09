@@ -3,7 +3,7 @@ DISTVERSIONPREFIX=	v
 DISTVERSION=	0.2.0
 CATEGORIES=	sysutils
 
-MAINTAINER=	ports@FreeBSD.org
+MAINTAINER=	admin@support.od.ua
 COMMENT=	Build kernel live-patch modules from source diffs
 WWW=		https://github.com/click0/freebsd-kpatch-build
 

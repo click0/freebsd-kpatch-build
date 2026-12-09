@@ -151,8 +151,7 @@ is a FreeBSD port of the last release in
 ports tree: copy the directory to `/usr/ports/sysutils/kpatch-build`,
 then `make install clean` there. It installs the command `kpatch-build`,
 the tool under `share/kpatch-build`, `kernel/` next to it and the
-documentation. `MAINTAINER` is the placeholder `ports@FreeBSD.org`:
-whoever submits the port puts an address there.
+documentation. The port has not been submitted to the ports tree.
 
 ## Usage
 

@@ -777,7 +777,7 @@ in this repository (not submitted to the ports tree). It installs the
 command, the tool under `share/kpatch-build`, `kernel/` for reference
 and the documentation. `tools/vmtest/port-check.sh` checks it in the
 test VM (15.2-STABLE) with `Mk`, `Templates` and `Keywords` of the
-ports tree of that day (`tests/port/stage.vm`, 27 checks):
+ports tree of that day (`tests/port/stage.vm`, 28 checks):
 
 | Check | Result |
 |---|---|

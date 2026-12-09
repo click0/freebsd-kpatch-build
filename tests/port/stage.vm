@@ -28,6 +28,9 @@ make -V PKGNAME -V DISTFILES -V WRKSRC:T -V DATADIR -V DOCSDIR
 @expect (?m)^freebsd-kpatch-build-${KPB_PORT_VERSION}\s*$
 @expect (?m)^/usr/local/share/kpatch-build\s*$
 @expect (?m)^/usr/local/share/doc/kpatch-build\s*$
+# The port has a maintainer.
+make -V MAINTAINER | grep -c -i -v 'ports@freebsd\.org'
+@expect (?m)^1\s*$
 make -V RUN_DEPENDS -V BUILD_DEPENDS
 @expect python3\.\d+:lang/python3\d+
 make -V LICENSE -V LICENSE_COMB -V ONLY_FOR_ARCHS -V NO_BUILD

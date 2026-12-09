@@ -93,11 +93,18 @@ class PortTest(unittest.TestCase):
         self.assertIn("the author's subsystem is the primary target", descr)
         self.assertLessEqual(len(self.vars["COMMENT"]), 70)
         self.assertNotRegex(self.vars["COMMENT"], r"^(A|An|The) |\.$")
+        # The maintainer's address, which the owner gave for the port,
+        # is in the Makefile and nowhere else.
+        self.assertRegex(self.vars["MAINTAINER"],
+                         r"^[\w.+-]+@[\w-]+(\.[\w-]+)+$")
+        self.assertNotEqual(self.vars["MAINTAINER"].lower(),
+                            "ports@freebsd.org")
         for name in ("Makefile", "pkg-descr", os.path.join("files",
                      "kpatch-build.in"), os.path.join("files",
                                                       "pkg-message.in")):
-            for addr in re.findall(r"[\w.+-]+@[\w.-]+", read(name)):
-                self.assertEqual(addr, "ports@FreeBSD.org", name)
+            addrs = re.findall(r"[\w.+-]+@[\w.-]+", read(name))
+            self.assertEqual(addrs, [self.vars["MAINTAINER"]]
+                             if name == "Makefile" else [], name)
         self.assertEqual(self.vars["LICENSE"], "BSD2CLAUSE BSD3CLAUSE")
         for var, path in (("LICENSE_FILE_BSD3CLAUSE", "LICENSE"),
                           ("LICENSE_FILE_BSD2CLAUSE", "kernel/LICENSE")):
@@ -251,7 +258,8 @@ class PortTest(unittest.TestCase):
         with open(os.path.join(port, "distinfo")) as fh:
             self.assertRegex(fh.read(), r"\ATIMESTAMP = \d+\n"
                              r"SHA256 \(%s\) = %s\nSIZE \(%s\) = %d\n\Z" %
-                             (re.escape(name), hashlib.sha256(data).hexdigest(),
+                             (re.escape(name),
+                              hashlib.sha256(data).hexdigest(),
                               re.escape(name), len(data)))
         self.assertEqual(sorted(os.listdir(port)),
                          ["Makefile", "distinfo", "files", "pkg-descr"])
