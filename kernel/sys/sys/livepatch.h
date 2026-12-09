@@ -60,6 +60,15 @@
  * the global symbol LIVEPATCH_OBJHOOKS_SYMBOL, an extension too, points to
  * an array of struct livepatch_md_objhook that ends with an entry without
  * a set.
+ *
+ * A set with LIVEPATCH_SET_PERTHREAD, the last extension, is switched
+ * thread by thread (sys/kern/kern_livepatch.c).  While it is, each of its
+ * functions enters through a stub that sends a thread to the old or the
+ * new code.  The kernel writes the stubs, but the patch brings the room
+ * for them, as its code has to be near the kernel's: the global symbol
+ * LIVEPATCH_STUBS_SYMBOL names executable bytes of the module, at least
+ * LIVEPATCH_STUB_SIZE for each function record of the patch (the size of
+ * the symbol says how many).
  */
 #define	LIVEPATCH_MD_SYMBOL	"kpatch_info"
 #define	LIVEPATCH_MD_VERSION	0
@@ -72,6 +81,17 @@
  * transition.
  */
 #define	LIVEPATCH_SET_REPLACE	0x1
+/*
+ * Set flag, also an extension: switch the set thread by thread instead of
+ * all threads at once.  A thread moves to the new state when it is found
+ * outside the code that the switch leaves; until every thread has, old and
+ * new code run side by side, each thread in one of them.  For a function
+ * that is always on some stack; the patch must be one that such a mix does
+ * not break.
+ */
+#define	LIVEPATCH_SET_PERTHREAD	0x2
+#define	LIVEPATCH_STUBS_SYMBOL	"livepatch_stubs"
+#define	LIVEPATCH_STUB_SIZE	48
 #define	LIVEPATCH_OBJS_SYMBOL	"livepatch_objs"
 #define	LIVEPATCH_REPLACES_SYMBOL "livepatch_replaces"
 #define	LIVEPATCH_OBJHOOKS_SYMBOL "livepatch_objhooks"
@@ -221,6 +241,14 @@ void	livepatch_shadow_free(const void *obj, uintptr_t id,
 void	livepatch_shadow_free_all(uintptr_t id, livepatch_shadow_dtor_t *dtor);
 
 /*
+ * A thread that still runs the code of the state that a switch thread by
+ * thread leaves.  Set and cleared only with every CPU stopped; the stubs
+ * test it.  It is one of the bits of td_flags that <sys/proc.h> keeps
+ * free: should that bit be given a use, this no longer compiles.
+ */
+#define	TDF_LIVEPATCH		TDF_UNUSED12
+
+/*
  * Machine-dependent part (e.g. sys/amd64/amd64/livepatch_machdep.c).
  */
 #define	LIVEPATCH_TEXT_MAX	16
@@ -253,6 +281,24 @@ void	livepatch_md_stack(struct thread *td, uintptr_t running_sp,
  */
 bool	livepatch_md_retaddr(uintptr_t v, uintptr_t lo);
 bool	livepatch_md_trappc(const uintptr_t *w, uintptr_t top);
+/*
+ * For a switch thread by thread.  How many of the n bytes at text, the
+ * first of a function, a stub has to run in the function's place: whole
+ * instructions that cover the redirecting one and do the same wherever
+ * they are.  0 when the function does not start with such instructions.
+ * That no jump inside the function aims at one of them after the first is
+ * for the builder of the patch to check (kpatch-build does): this code
+ * reads no more than the entry.
+ */
+size_t	livepatch_md_entry(const uint8_t *text, size_t n);
+/*
+ * The code of the stub at address at (LIVEPATCH_STUB_SIZE bytes): a thread
+ * with TDF_LIVEPATCH goes to on, any other to off.  One of the two may be
+ * 0, the function's own code: the len bytes at entry, then the rest of the
+ * function at resume.  0, or ERANGE for a target out of reach.
+ */
+int	livepatch_md_stub(uint8_t *code, uintptr_t at, uintptr_t on,
+	    uintptr_t off, const uint8_t *entry, size_t len, uintptr_t resume);
 
 #endif /* _KERNEL */
 

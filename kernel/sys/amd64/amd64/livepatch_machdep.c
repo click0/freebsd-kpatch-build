@@ -20,12 +20,26 @@
  * so no CPU can execute them half written; each CPU then executes a
  * serializing instruction before it returns to other code.  No frame
  * layout is assumed: any function of at least 5 bytes qualifies.
+ *
+ * While a set is switched thread by thread, the jump leads to a stub:
+ *
+ *	mov	%gs:pc_curthread, %r11
+ *	testl	$TDF_LIVEPATCH, td_flags(%r11)
+ *	jnz	<code for a thread that has not moved yet>
+ *	jmp	<code for one that has>
+ *
+ * %r11 and the flags hold nothing at the entry of a function.  Where one
+ * of the two is the function's own code, the stub ends with the
+ * instructions that the jump at the entry has replaced and a jump to the
+ * one after them.  That limits such a switch to functions that start with
+ * instructions which can run at another address (livepatch_md_entry()).
  */
 
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/endian.h>
 #include <sys/errno.h>
+#include <sys/pcpu.h>
 #include <sys/proc.h>
 #include <sys/livepatch.h>
 
@@ -41,6 +55,9 @@
 #define	LIVEPATCH_CALL		0xe8	/* call rel32 */
 #define	LIVEPATCH_CALL_LEN	5
 #define	LIVEPATCH_GRP5		0xff	/* call *r/m is ff /2 */
+#define	LIVEPATCH_JCC_LEN	6	/* 0f 8x rel32 */
+#define	LIVEPATCH_JNZ		0x85
+#define	LIVEPATCH_JZ		0x84
 
 int
 livepatch_md_check(uintptr_t addr, size_t size, const char **why)
@@ -201,4 +218,128 @@ livepatch_md_trappc(const uintptr_t *w, uintptr_t top)
 	return (cs == GSEL(GCODE_SEL, SEL_KPL) &&
 	    (rflags & PSL_RESERVED_DEFAULT) != 0 &&
 	    (rflags & ~(uintptr_t)(PSL_ID | (PSL_ID - 1))) == 0);
+}
+
+/*
+ * Length of the instruction at p (n bytes are readable) if it is one a
+ * stub may run in a function's place, else 0.  Only what compilers start
+ * a function with, in forms that neither use nor change the program
+ * counter and have no memory operand: endbr64; push and pop of a register;
+ * mov, add, sub, and, or, xor, cmp and test between registers; the same
+ * arithmetic with an immediate (sub $n, %rsp); mov $imm32 to a register.
+ */
+static size_t
+livepatch_md_movable(const uint8_t *p, size_t n)
+{
+	size_t i;
+	uint8_t op, rex;
+
+	if (n >= 4 && p[0] == 0xf3 && p[1] == 0x0f && p[2] == 0x1e &&
+	    p[3] == 0xfa)
+		return (4);				/* endbr64 */
+	i = 0;
+	rex = 0;
+	if (n > 0 && (p[0] & 0xf0) == 0x40)
+		rex = p[i++];
+	if (i >= n)
+		return (0);
+	op = p[i++];
+	if ((op & 0xf0) == 0x50)			/* push, pop */
+		return ((rex & 0x0e) == 0 ? i : 0);
+	if (op >= 0xb8 && op <= 0xbf)			/* mov $imm32, %r32 */
+		return ((rex & 0x08) == 0 && n - i >= 4 ? i + 4 : 0);
+	if (i >= n || (p[i++] >> 6) != 3)		/* registers only */
+		return (0);
+	switch (op) {
+	case 0x01: case 0x03:				/* add */
+	case 0x09: case 0x0b:				/* or */
+	case 0x21: case 0x23:				/* and */
+	case 0x29: case 0x2b:				/* sub */
+	case 0x31: case 0x33:				/* xor */
+	case 0x39: case 0x3b:				/* cmp */
+	case 0x85:					/* test */
+	case 0x89: case 0x8b:				/* mov */
+		return (i);
+	case 0x83:					/* op $imm8, %reg */
+		return (n - i >= 1 ? i + 1 : 0);
+	case 0x81:					/* op $imm32, %reg */
+		return (n - i >= 4 ? i + 4 : 0);
+	}
+	return (0);
+}
+
+size_t
+livepatch_md_entry(const uint8_t *text, size_t n)
+{
+	size_t len, pos;
+
+	for (pos = 0; pos < LIVEPATCH_JMP_LEN; pos += len) {
+		len = livepatch_md_movable(text + pos, n - pos);
+		if (len == 0)
+			return (0);
+	}
+	/* The function goes on after them. */
+	return (pos < n && pos <= LIVEPATCH_TEXT_MAX ? pos : 0);
+}
+
+static bool
+livepatch_md_rel32(uint8_t *field, uintptr_t next, uintptr_t to)
+{
+	int64_t rel;
+
+	rel = (int64_t)(to - next);
+	if (rel < INT32_MIN || rel > INT32_MAX)
+		return (false);
+	le32enc(field, (uint32_t)(int32_t)rel);
+	return (true);
+}
+
+_Static_assert(9 + 11 + LIVEPATCH_JCC_LEN + LIVEPATCH_TEXT_MAX +
+    LIVEPATCH_JMP_LEN <= LIVEPATCH_STUB_SIZE, "a stub fits its room");
+
+int
+livepatch_md_stub(uint8_t *code, uintptr_t at, uintptr_t on, uintptr_t off,
+    const uint8_t *entry, size_t len, uintptr_t resume)
+{
+	size_t n;
+	bool own;
+
+	own = on == 0 || off == 0;
+	if ((on == 0 && off == 0) || (own && (len < LIVEPATCH_JMP_LEN ||
+	    len > LIVEPATCH_TEXT_MAX)))
+		return (EINVAL);
+	memset(code, LIVEPATCH_INT3, LIVEPATCH_STUB_SIZE);
+	n = 0;
+	/* mov %gs:pc_curthread, %r11 */
+	code[n++] = 0x65;
+	code[n++] = 0x4c;
+	code[n++] = 0x8b;
+	code[n++] = 0x1c;
+	code[n++] = 0x25;
+	le32enc(code + n, offsetof(struct pcpu, pc_curthread));
+	n += 4;
+	/* testl $TDF_LIVEPATCH, td_flags(%r11) */
+	code[n++] = 0x41;
+	code[n++] = 0xf7;
+	code[n++] = 0x83;
+	le32enc(code + n, offsetof(struct thread, td_flags));
+	n += 4;
+	le32enc(code + n, TDF_LIVEPATCH);
+	n += 4;
+	/* The conditional jump to the replacement; the other code follows. */
+	code[n++] = 0x0f;
+	code[n++] = off == 0 || !own ? LIVEPATCH_JNZ : LIVEPATCH_JZ;
+	n += 4;
+	if (!livepatch_md_rel32(code + n - 4, at + n,
+	    off == 0 || !own ? on : off))
+		return (ERANGE);
+	if (own) {
+		memcpy(code + n, entry, len);
+		n += len;
+	}
+	code[n++] = LIVEPATCH_JMP;
+	n += 4;
+	if (!livepatch_md_rel32(code + n - 4, at + n, own ? resume : off))
+		return (ERANGE);
+	return (0);
 }

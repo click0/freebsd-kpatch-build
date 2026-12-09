@@ -42,6 +42,15 @@
  * its code runs (the functions of an enabled set are redirected then),
  * and unbound when it is unloaded.
  *
+ * A set with LIVEPATCH_SET_PERTHREAD is switched thread by thread, for a
+ * function that some thread is always inside (see "Switching a set thread
+ * by thread" below): the entries lead to stubs that send each thread to
+ * the old or the new code, a thread moves over when a scan finds it
+ * outside the code that is left, and the switch is complete when every
+ * thread has.  The write to kern.patch.<set>.enable then returns before
+ * the switch is complete (kern.patch.transition tells how far it is), and
+ * writing the opposite value turns it round.
+ *
  * Not covered: NMI and other IST stacks are not scanned (do not patch
  * functions called from NMI or machine-check handlers); a DTrace FBT
  * probe enabled on a patched function breaks the jump.  See docs/DESIGN.md
@@ -55,6 +64,7 @@
 #include <sys/eventhandler.h>
 #include <sys/gsb_crc32.h>
 #include <sys/kernel.h>
+#include <sys/kthread.h>
 #include <sys/linker.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
@@ -67,6 +77,12 @@
 #include <sys/sx.h>
 #include <sys/sysctl.h>
 #include <sys/livepatch.h>
+
+#include <vm/vm.h>
+#include <vm/vm_param.h>
+#include <vm/pmap.h>
+#include <vm/vm_map.h>
+#include <vm/vm_kern.h>
 
 #include <machine/cpu.h>
 #include <machine/elf.h>
@@ -125,6 +141,7 @@ struct livepatch_func {
 	uintptr_t	old_addr;	/* 0: not bound */
 	size_t		old_size;
 	uintptr_t	new_addr;
+	uintptr_t	stub;		/* its room for a stub; 0: none */
 	size_t		len;		/* bytes replaced */
 	uint8_t		insn[LIVEPATCH_TEXT_MAX];
 	uint8_t		saved[LIVEPATCH_TEXT_MAX];
@@ -138,6 +155,7 @@ struct livepatch_set {
 	size_t			nfuncs;
 	bool			enabled;
 	int			replace;	/* LIVEPATCH_SET_REPLACE (sysctl) */
+	int			perthread;	/* LIVEPATCH_SET_PERTHREAD (sysctl) */
 	size_t			nreplaces;	/* sets named; 0: every one */
 };
 
@@ -157,6 +175,8 @@ struct livepatch_file {
 	size_t			nreplaces;
 	const struct livepatch_md_objhook *objhooks;	/* module memory */
 	size_t			nobjhooks;
+	uintptr_t		stubs;		/* room for stubs; 0: none */
+	size_t			nstubs;
 	bool			linked;		/* livepatch_link_finish() passed */
 	bool			registered;	/* sysctls exist */
 	bool			dying;		/* unload under way */
@@ -169,12 +189,16 @@ static struct sx livepatch_lock;
 SX_SYSINIT(livepatch, &livepatch_lock, "livepatch");
 
 static int livepatch_tries = 20;
+static int livepatch_period = 1000;
 
 SYSCTL_NODE(_kern, OID_AUTO, patch, CTLFLAG_RD | CTLFLAG_MPSAFE, 0,
     "Kernel live patches");
 SYSCTL_INT(_kern_patch, OID_AUTO, transition_tries, CTLFLAG_RWTUN,
     &livepatch_tries, 0,
     "Attempts (100 ms apart) to find every thread outside the patched code");
+SYSCTL_INT(_kern_patch, OID_AUTO, transition_period, CTLFLAG_RWTUN,
+    &livepatch_period, 0,
+    "Milliseconds between two scans of a switch thread by thread");
 
 /*
  * Rendezvous state.  Arrays are indexed by CPU id.
@@ -186,11 +210,15 @@ struct livepatch_range {
 	bool		module;		/* the code of a module being left */
 };
 
+struct livepatch_tr;
+
 struct livepatch_rv {
+	int			(*work)(struct livepatch_rv *);
 	struct livepatch_set	*set;
 	bool			enable;
 	struct livepatch_set	**replaced;	/* enabled sets it replaces */
 	size_t			nreplaced;
+	struct livepatch_tr	*tr;		/* a switch thread by thread */
 	struct thread		*self_td;	/* requester */
 	u_int			master;
 	u_int			ncpus;
@@ -683,6 +711,53 @@ livepatch_read_objhooks(struct livepatch_file *f)
 }
 
 /*
+ * The room for stubs (LIVEPATCH_STUBS_SYMBOL), read after the sets: one
+ * for each function record, in their order.  A set that is switched thread
+ * by thread needs it.  That the room can be executed is seen when it is
+ * first used: the module's protections are not in place yet.
+ */
+static int
+livepatch_read_stubs(struct livepatch_file *f)
+{
+	c_linker_sym_t sym;
+	linker_symval_t val;
+	linker_file_t lf;
+	size_t i, j, n;
+
+	lf = f->lf;
+	if (LINKER_LOOKUP_SYMBOL(lf, LIVEPATCH_STUBS_SYMBOL, &sym) != 0 ||
+	    LINKER_DEBUG_SYMBOL_VALUES(lf, sym, &val) != 0) {
+		for (i = 0; i < f->nsets; i++) {
+			if (f->sets[i].perthread == 0)
+				continue;
+			printf("livepatch: %s: set %s is switched thread by "
+			    "thread, but the patch has no room for stubs\n",
+			    lf->filename, f->sets[i].name);
+			return (EINVAL);
+		}
+		return (0);
+	}
+	n = 0;
+	for (i = 0; i < f->nsets; i++)
+		n += f->sets[i].nfuncs;
+	if (!livepatch_in_file(lf, val.value, val.size) ||
+	    val.size / LIVEPATCH_STUB_SIZE < n) {
+		printf("livepatch: %s: bad room for stubs (%zu bytes for %zu "
+		    "function(s))\n", lf->filename, val.size, n);
+		return (EINVAL);
+	}
+	f->stubs = (uintptr_t)val.value;
+	f->nstubs = n;
+	n = 0;
+	for (i = 0; i < f->nsets; i++) {
+		for (j = 0; j < f->sets[i].nfuncs; j++)
+			f->sets[i].funcs[j].stub = f->stubs +
+			    n++ * LIVEPATCH_STUB_SIZE;
+	}
+	return (0);
+}
+
+/*
  * Run the hooks of an enabled (or just disabled) set for the module t,
  * or for each of its modules that is loaded when t is NULL.
  */
@@ -979,6 +1054,7 @@ livepatch_read(struct livepatch_file *f)
 		s->md = ms;
 		s->name = ms->name;
 		s->replace = (ms->flags & LIVEPATCH_SET_REPLACE) != 0;
+		s->perthread = (ms->flags & LIVEPATCH_SET_PERTHREAD) != 0;
 		s->funcs = mallocarray(ms->funcs_count, sizeof(*s->funcs),
 		    M_LIVEPATCH, M_WAITOK | M_ZERO);
 		/* Counted as it fills, for livepatch_file_free(). */
@@ -1025,6 +1101,9 @@ livepatch_read(struct livepatch_file *f)
 	if (error != 0)
 		return (error);
 	error = livepatch_read_objhooks(f);
+	if (error != 0)
+		return (error);
+	error = livepatch_read_stubs(f);
 	if (error != 0)
 		return (error);
 
@@ -1152,6 +1231,8 @@ livepatch_code_range(struct livepatch_file *f)
 	f->code_hi = hi;
 }
 
+static bool	livepatch_tr_concerns(const struct livepatch_file *f);
+
 /*
  * A module has been linked and none of its code has run yet: bind the
  * records of every loaded patch that names it, and give the code of the
@@ -1180,6 +1261,16 @@ livepatch_coming(linker_file_t lf)
 		}
 		if (t == NULL || f->dying)
 			continue;
+		/*
+		 * Its functions would be neither part of the switch nor
+		 * outside it.
+		 */
+		if (livepatch_tr_concerns(f)) {
+			printf("livepatch: %s is not loaded while a set of "
+			    "the patch %s is being switched\n", lf->filename,
+			    f->lf->filename);
+			return (EBUSY);
+		}
 		if (!livepatch_obj_same(f->lf, t, lf))
 			error = EFTYPE;
 		else
@@ -1393,15 +1484,16 @@ livepatch_set_func(struct livepatch_set *s, uintptr_t old_addr)
 	return (NULL);
 }
 
-/* The function of a set that is being replaced, by its old function. */
+/* The function of one of the sets that are being replaced, by its old one. */
 static struct livepatch_func *
-livepatch_replaced_func(const struct livepatch_rv *rv, uintptr_t old_addr)
+livepatch_replaced_func(struct livepatch_set **replaced, size_t nreplaced,
+    uintptr_t old_addr)
 {
 	struct livepatch_func *fn;
 	size_t i;
 
-	for (i = 0; i < rv->nreplaced; i++) {
-		fn = livepatch_set_func(rv->replaced[i], old_addr);
+	for (i = 0; i < nreplaced; i++) {
+		fn = livepatch_set_func(replaced[i], old_addr);
 		if (fn != NULL)
 			return (fn);
 	}
@@ -1425,41 +1517,28 @@ livepatch_on_cpu(const struct livepatch_rv *rv, const struct thread *td)
 }
 
 /*
- * Runs on one CPU while every other CPU spins in livepatch_rv_action()
- * with interrupts disabled.
+ * Call fn once for every thread that can have kernel code on its stack,
+ * with every other CPU stopped: the threads on a CPU with the stack
+ * pointer they were stopped at, then the others (sp 0), which include
+ * threads that never ran or are done (TDS_INACTIVE).  own, for the
+ * requester: its own frames, below the sysctl handler's, hold pointers to
+ * the hooks it ran and what they left.  EAGAIN, before any call, when a
+ * process lock is owned: the list of its threads may be half updated.
  */
+typedef int livepatch_td_fn(struct livepatch_rv *, struct thread *, uintptr_t,
+    uintptr_t);
+
 static int
-livepatch_rv_master(struct livepatch_rv *rv)
+livepatch_threads(struct livepatch_rv *rv, livepatch_td_fn *fn)
 {
-	struct livepatch_set *s;
-	struct livepatch_func *fn, *o;
 	struct thread *td, *owner;
 	struct proc *p;
-	const char *why;
-	size_t i, j;
 	u_int cpu;
 	int error;
-	bool ok;
 
-	/* Threads on a CPU, from the stack pointer they were stopped at. */
-	CPU_FOREACH(cpu) {
-		if (rv->cpu_td[cpu] == NULL)
-			continue;
-		/*
-		 * The requester's own frames, below the sysctl handler's,
-		 * hold pointers to the hooks it ran and what they left.
-		 */
-		td = rv->cpu_td[cpu];
-		error = livepatch_scan(rv, td, rv->cpu_sp[cpu],
-		    td == rv->self_td ? rv->self_sp : 0);
-		if (error != 0)
-			return (error);
-	}
-	/* Every other thread, from its saved stack pointer. */
 	FOREACH_PROC_IN_SYSTEM(p) {
-		if (p->p_state == PRS_NEW || p->p_state == PRS_ZOMBIE)
+		if (p->p_state == PRS_NEW)
 			continue;
-		/* Its thread list may be half updated: try again later. */
 		owner = mtx_owner(&p->p_mtx);
 		if (owner != NULL) {
 			rv->busy_tid = owner->td_tid;
@@ -1470,15 +1549,61 @@ livepatch_rv_master(struct livepatch_rv *rv)
 			rv->busy_addr = 0;
 			return (EAGAIN);
 		}
+	}
+	CPU_FOREACH(cpu) {
+		td = rv->cpu_td[cpu];
+		if (td == NULL)
+			continue;
+		error = fn(rv, td, rv->cpu_sp[cpu],
+		    td == rv->self_td ? rv->self_sp : 0);
+		if (error != 0)
+			return (error);
+	}
+	/*
+	 * A process that is being created has run no code.  One that has
+	 * exited keeps its last thread, which may still be on its way out.
+	 */
+	FOREACH_PROC_IN_SYSTEM(p) {
+		if (p->p_state == PRS_NEW)
+			continue;
 		FOREACH_THREAD_IN_PROC(p, td) {
-			if (livepatch_on_cpu(rv, td) ||
-			    TD_GET_STATE(td) == TDS_INACTIVE)
+			if (livepatch_on_cpu(rv, td))
 				continue;
-			error = livepatch_scan(rv, td, 0, 0);
+			error = fn(rv, td, 0, 0);
 			if (error != 0)
 				return (error);
 		}
 	}
+	return (0);
+}
+
+/* Is the thread outside the ranges? */
+static int
+livepatch_check_td(struct livepatch_rv *rv, struct thread *td, uintptr_t sp,
+    uintptr_t own)
+{
+	if (sp == 0 && TD_GET_STATE(td) == TDS_INACTIVE)
+		return (0);
+	return (livepatch_scan(rv, td, sp, own));
+}
+
+/*
+ * Runs on one CPU while every other CPU spins in livepatch_rv_action()
+ * with interrupts disabled.
+ */
+static int
+livepatch_rv_master(struct livepatch_rv *rv)
+{
+	struct livepatch_set *s;
+	struct livepatch_func *fn, *o;
+	const char *why;
+	size_t i, j;
+	int error;
+	bool ok;
+
+	error = livepatch_threads(rv, livepatch_check_td);
+	if (error != 0)
+		return (error);
 
 	/*
 	 * Nobody is inside: check the text, then write it.  A function that
@@ -1492,7 +1617,8 @@ livepatch_rv_master(struct livepatch_rv *rv)
 			continue;
 		if (!rv->enable)
 			ok = livepatch_text_is(fn, fn->insn);
-		else if ((o = livepatch_replaced_func(rv, fn->old_addr)) != NULL)
+		else if ((o = livepatch_replaced_func(rv->replaced,
+		    rv->nreplaced, fn->old_addr)) != NULL)
 			ok = o->len == fn->len && livepatch_text_is(o, o->insn);
 		else
 			ok = livepatch_md_check(fn->old_addr, fn->old_size,
@@ -1522,7 +1648,8 @@ livepatch_rv_master(struct livepatch_rv *rv)
 			continue;
 		}
 		/* The original bytes: the replaced set has them. */
-		o = livepatch_replaced_func(rv, fn->old_addr);
+		o = livepatch_replaced_func(rv->replaced, rv->nreplaced,
+		    fn->old_addr);
 		memcpy(fn->saved, o != NULL ? (void *)o->saved :
 		    (void *)fn->old_addr, fn->len);
 		livepatch_md_write(fn->old_addr, fn->insn, fn->len);
@@ -1559,9 +1686,62 @@ livepatch_rv_action(void *arg)
 	}
 	while (atomic_load_acq_int(&rv->arrived) < rv->ncpus - 1)
 		cpu_spinwait();
-	rv->error = livepatch_rv_master(rv);
+	rv->error = rv->work(rv);
 	livepatch_md_sync();
 	atomic_store_rel_int(&rv->done, 1);
+}
+
+/* Stop every CPU and run rv->work on this one. */
+static int
+livepatch_rendezvous(struct livepatch_rv *rv)
+{
+	sx_slock(&allproc_lock);
+	sched_pin();
+	rv->master = curcpu;
+	rv->ncpus = smp_started ? mp_ncpus : 1;
+	rv->arrived = 0;
+	rv->done = 0;
+	rv->error = 0;
+	memset(rv->cpu_td, 0, sizeof(rv->cpu_td));
+	smp_rendezvous(NULL, livepatch_rv_action, NULL, rv);
+	sched_unpin();
+	sx_sunlock(&allproc_lock);
+	return (rv->error);
+}
+
+/* The same, again while a thread is in the way, as often as the tunable. */
+static int
+livepatch_rendezvous_tries(struct livepatch_rv *rv)
+{
+	int error, try, tries;
+
+	tries = MAX(livepatch_tries, 1);
+	for (try = 1;; try++) {
+		error = livepatch_rendezvous(rv);
+		if ((error != EBUSY && error != EAGAIN) || try >= tries)
+			return (error);
+		pause("lpatch", MAX(hz / 10, 1));
+	}
+}
+
+/* Say why a switch of the set did not happen; the error for the caller. */
+static int
+livepatch_report(const struct livepatch_set *s, const struct livepatch_rv *rv,
+    int error)
+{
+	if (error == EBUSY)
+		printf("livepatch: %s: thread %d (pid %d, %s) is in %s "
+		    "(%#jx); try again later\n", s->name, rv->busy_tid,
+		    rv->busy_pid, rv->busy_comm, rv->busy_what,
+		    (uintmax_t)rv->busy_addr);
+	else if (error == EAGAIN) {
+		printf("livepatch: %s: process %d (%s) kept %s\n", s->name,
+		    rv->busy_pid, rv->busy_comm, rv->busy_what);
+		error = EBUSY;
+	} else if (error == EIO)
+		printf("livepatch: %s: the text of %s is not as expected "
+		    "(DTrace probe?)\n", s->name, rv->busy_what);
+	return (error);
 }
 
 /*
@@ -1596,27 +1776,51 @@ livepatch_replaced(struct livepatch_set *s, size_t *np)
 	return (v);
 }
 
-/* The code of a module that the transition leaves, once per module. */
 static void
-livepatch_range_module(struct livepatch_rv *rv, struct livepatch_file *f)
+livepatch_range_add(struct livepatch_range *ranges, size_t *n, uintptr_t lo,
+    uintptr_t hi, const char *name, bool module)
 {
 	struct livepatch_range *r;
 	size_t i;
 
-	for (i = 0; i < rv->nranges; i++) {
-		if (rv->ranges[i].module && rv->ranges[i].lo == f->code_lo)
+	for (i = 0; i < *n; i++) {
+		if (ranges[i].module == module && ranges[i].lo == lo)
 			return;
 	}
-	r = &rv->ranges[rv->nranges++];
-	r->lo = f->code_lo;
-	r->hi = f->code_hi;
-	r->name = f->lf->filename;
-	r->module = true;
+	r = &ranges[(*n)++];
+	r->lo = lo;
+	r->hi = hi;
+	r->name = name;
+	r->module = module;
 }
 
 /*
- * Enable or disable s.  With replace, enabling also disables the enabled
- * sets that s replaces, in the same stop of the CPUs.
+ * The code of a module that a transition leaves, once per module, and its
+ * room for stubs: a thread stopped in a stub is on its way into that code
+ * or out of it.
+ */
+static void
+livepatch_range_stubs(struct livepatch_range *ranges, size_t *n,
+    const struct livepatch_file *f)
+{
+	if (f->nstubs != 0)
+		livepatch_range_add(ranges, n, f->stubs, f->stubs +
+		    f->nstubs * LIVEPATCH_STUB_SIZE, f->lf->filename, true);
+}
+
+static void
+livepatch_range_module(struct livepatch_range *ranges, size_t *n,
+    const struct livepatch_file *f)
+{
+	livepatch_range_add(ranges, n, f->code_lo, f->code_hi,
+	    f->lf->filename, true);
+	livepatch_range_stubs(ranges, n, f);
+}
+
+/*
+ * Enable or disable s with all threads at once.  With replace, enabling
+ * also disables the enabled sets that s replaces, in the same stop of the
+ * CPUs.
  */
 static int
 livepatch_transition(struct livepatch_set *s, bool enable, bool replace,
@@ -1624,64 +1828,34 @@ livepatch_transition(struct livepatch_set *s, bool enable, bool replace,
 {
 	struct livepatch_rv *rv;
 	size_t i;
-	int error, try, tries;
+	int error;
 
 	sx_assert(&livepatch_lock, SA_XLOCKED);
 	rv = malloc(sizeof(*rv), M_LIVEPATCH, M_WAITOK | M_ZERO);
+	rv->work = livepatch_rv_master;
 	rv->set = s;
 	rv->enable = enable;
 	rv->self_sp = self_sp;
 	rv->self_td = curthread;
 	if (enable && replace)
 		rv->replaced = livepatch_replaced(s, &rv->nreplaced);
-	rv->ranges = mallocarray(s->nfuncs + rv->nreplaced + 1,
+	rv->ranges = mallocarray(s->nfuncs + 2 * (rv->nreplaced + 1),
 	    sizeof(*rv->ranges), M_LIVEPATCH, M_WAITOK | M_ZERO);
 	if (enable) {
 		for (i = 0; i < s->nfuncs; i++) {
 			if (s->funcs[i].old_addr == 0)
 				continue;
-			rv->ranges[rv->nranges].lo = s->funcs[i].old_addr;
-			rv->ranges[rv->nranges].hi = s->funcs[i].old_addr +
-			    s->funcs[i].old_size;
-			rv->ranges[rv->nranges].name = s->funcs[i].name;
-			rv->nranges++;
+			livepatch_range_add(rv->ranges, &rv->nranges,
+			    s->funcs[i].old_addr, s->funcs[i].old_addr +
+			    s->funcs[i].old_size, s->funcs[i].name, false);
 		}
 		for (i = 0; i < rv->nreplaced; i++)
-			livepatch_range_module(rv, rv->replaced[i]->file);
+			livepatch_range_module(rv->ranges, &rv->nranges,
+			    rv->replaced[i]->file);
 	} else
-		livepatch_range_module(rv, s->file);
+		livepatch_range_module(rv->ranges, &rv->nranges, s->file);
 
-	tries = MAX(livepatch_tries, 1);
-	for (try = 1;; try++) {
-		sx_slock(&allproc_lock);
-		sched_pin();
-		rv->master = curcpu;
-		rv->ncpus = smp_started ? mp_ncpus : 1;
-		rv->arrived = 0;
-		rv->done = 0;
-		rv->error = 0;
-		memset(rv->cpu_td, 0, sizeof(rv->cpu_td));
-		smp_rendezvous(NULL, livepatch_rv_action, NULL, rv);
-		sched_unpin();
-		sx_sunlock(&allproc_lock);
-		error = rv->error;
-		if ((error != EBUSY && error != EAGAIN) || try >= tries)
-			break;
-		pause("lpatch", MAX(hz / 10, 1));
-	}
-
-	if (error == EBUSY)
-		printf("livepatch: %s: thread %d (pid %d, %s) is in %s "
-		    "(%#jx); try again later\n", s->name, rv->busy_tid,
-		    rv->busy_pid, rv->busy_comm, rv->busy_what,
-		    (uintmax_t)rv->busy_addr);
-	else if (error == EAGAIN) {
-		printf("livepatch: %s: process %d (%s) kept %s\n", s->name,
-		    rv->busy_pid, rv->busy_comm, rv->busy_what);
-		error = EBUSY;
-	} else if (error == EIO)
-		printf("livepatch: %s: the text of %s is not as expected "
-		    "(DTrace probe?)\n", s->name, rv->busy_what);
+	error = livepatch_report(s, rv, livepatch_rendezvous_tries(rv));
 	for (i = 0; error == 0 && i < rv->nreplaced; i++) {
 		rv->replaced[i]->enabled = false;
 		printf("livepatch: %s: replaced by %s\n",
@@ -1691,6 +1865,594 @@ livepatch_transition(struct livepatch_set *s, bool enable, bool replace,
 	free(rv->ranges, M_LIVEPATCH);
 	free(rv, M_LIVEPATCH);
 	return (error);
+}
+
+/*
+ * Switching a set thread by thread (LIVEPATCH_SET_PERTHREAD).
+ *
+ * A switch with all threads at once needs a moment at which no thread is
+ * inside the code it changes.  For a function in which some thread always
+ * sleeps there is none.  Here every thread makes the switch on its own, at
+ * a moment when it is outside that code itself.
+ *
+ * A site is the entry of a function whose code the switch changes: what
+ * runs there before (the function's own code, or the replacement of a set
+ * that is replaced or disabled) and after.  With every CPU stopped, the
+ * entry of each site is made a jump to a stub, and every thread is marked
+ * (TDF_LIVEPATCH).  The stub sends a marked thread to the old code and any
+ * other to the new.  A thread loses the mark when a scan of its stack
+ * finds it outside the old code and outside the stubs; from then on it
+ * runs the new code of every site, and none of the old.  New threads are
+ * not marked.  Scans are repeated (kern.patch.transition_period) until no
+ * thread is marked and none is inside a stub; then the entries get what
+ * they have after the switch, and the stubs are out of use.  A first scan
+ * that finds nobody completes the switch at once.
+ *
+ * Until then the switch can be turned round: threads then get the mark
+ * back when they are outside the new code, and when all have it the
+ * entries get back what they had.  New threads start without it, in the
+ * new code, and are moved like the others.
+ *
+ * Only one such switch is under way at a time, and no other set is
+ * switched meanwhile.  The modules it concerns stay: the patches, and the
+ * modules they change, which cannot be loaded either.  The hooks that
+ * follow a switch run when it is complete, in the thread that scans.
+ */
+#define	LIVEPATCH_TR_SHOWN	4	/* threads in the way that are named */
+
+struct livepatch_site {
+	const char		*name;
+	uintptr_t		addr;		/* the function's entry */
+	size_t			size;
+	struct livepatch_func	*from;		/* NULL: its own code */
+	struct livepatch_func	*to;		/* NULL: its own code */
+	uintptr_t		stub;
+	size_t			len;		/* bytes replaced */
+	size_t			nown;
+	uint8_t			own[LIVEPATCH_TEXT_MAX]; /* its first bytes */
+	uint8_t			jmp[LIVEPATCH_TEXT_MAX]; /* to the stub */
+	uint8_t			code[LIVEPATCH_STUB_SIZE];
+};
+
+struct livepatch_busy {
+	lwpid_t			tid;
+	pid_t			pid;
+	char			comm[MAXCOMLEN + 1];
+	const char		*what;
+};
+
+struct livepatch_tr {
+	struct livepatch_set	*set;
+	bool			enable;		/* what was asked for */
+	bool			back;		/* turned round */
+	bool			started;	/* the entries lead to stubs */
+	struct livepatch_set	**replaced;
+	size_t			nreplaced;
+	struct livepatch_site	*sites;
+	size_t			nsites;
+	struct livepatch_range	*old;		/* the code before the switch */
+	size_t			nold;
+	struct livepatch_range	*new;		/* the code after it */
+	size_t			nnew;
+	struct livepatch_range	*gate;		/* stubs, then entries */
+	size_t			ngate;
+	size_t			nstubs;
+	u_int			scans;
+	u_int			left;		/* threads still to move */
+	struct livepatch_busy	busy[LIVEPATCH_TR_SHOWN];
+};
+
+/* The switch under way, if any; livepatch_lock. */
+static struct livepatch_tr *livepatch_tr;
+static u_int livepatch_tr_gen;
+
+static void
+livepatch_tr_free(struct livepatch_tr *tr)
+{
+	free(tr->replaced, M_LIVEPATCH);
+	free(tr->sites, M_LIVEPATCH);
+	free(tr->old, M_LIVEPATCH);
+	free(tr->new, M_LIVEPATCH);
+	free(tr->gate, M_LIVEPATCH);
+	free(tr, M_LIVEPATCH);
+}
+
+/* Is the patch one of those the switch concerns? */
+static bool
+livepatch_tr_file(const struct livepatch_tr *tr, const struct livepatch_file *f)
+{
+	size_t i;
+
+	if (tr->set->file == f)
+		return (true);
+	for (i = 0; i < tr->nreplaced; i++) {
+		if (tr->replaced[i]->file == f)
+			return (true);
+	}
+	return (false);
+}
+
+static bool
+livepatch_tr_concerns(const struct livepatch_file *f)
+{
+	return (livepatch_tr != NULL && livepatch_tr_file(livepatch_tr, f));
+}
+
+/* The state the set is on its way to. */
+static bool
+livepatch_tr_heading(const struct livepatch_tr *tr)
+{
+	return (tr->enable != tr->back);
+}
+
+/*
+ * Is the room for the stubs of a patch memory that can be executed?  A
+ * symbol can point anywhere in the module.
+ */
+static bool
+livepatch_stubs_exec(const struct livepatch_file *f)
+{
+	vm_map_entry_t entry;
+	vm_offset_t a, end;
+	bool ok;
+
+	a = f->stubs;
+	end = a + f->nstubs * LIVEPATCH_STUB_SIZE;
+	ok = f->nstubs != 0;
+	vm_map_lock_read(kernel_map);
+	while (ok && a < end) {
+		ok = vm_map_lookup_entry(kernel_map, a, &entry) &&
+		    (entry->protection & VM_PROT_EXECUTE) != 0;
+		if (ok)
+			a = entry->end;
+	}
+	vm_map_unlock_read(kernel_map);
+	return (ok);
+}
+
+/* Fill in a site whose from and to are set; NULL, or what is in the way. */
+static const char *
+livepatch_site_init(struct livepatch_site *st, const char *name,
+    uintptr_t addr, size_t size)
+{
+	struct livepatch_func *fn;
+	size_t n;
+
+	st->name = name;
+	st->addr = addr;
+	st->size = size;
+	fn = st->to != NULL ? st->to : st->from;
+	st->stub = fn->stub;
+	if (st->stub == 0)
+		return ("its patch has no room for stubs");
+	st->nown = MIN(size, sizeof(st->own));
+	memcpy(st->own, (const void *)addr, st->nown);
+	if (st->from != NULL)
+		memcpy(st->own, st->from->saved, st->from->len);
+	st->len = livepatch_md_redirect(st->jmp, addr, st->stub);
+	if (st->len == 0 || st->len > size ||
+	    (st->from != NULL && st->from->len != st->len) ||
+	    (st->to != NULL && st->to->len != st->len))
+		return ("its stub is out of reach");
+	n = 0;
+	if (st->from == NULL || st->to == NULL) {
+		n = livepatch_md_entry(st->own, st->nown);
+		if (n == 0)
+			return ("its first instructions cannot run in a stub");
+	}
+	if (livepatch_md_stub(st->code, st->stub,
+	    st->from != NULL ? st->from->new_addr : 0,
+	    st->to != NULL ? st->to->new_addr : 0, st->own, n, addr + n) != 0)
+		return ("its stub is out of reach");
+	return (NULL);
+}
+
+/*
+ * What a switch of s thread by thread takes.  NULL, with a message, when
+ * it cannot be done that way.
+ */
+static struct livepatch_tr *
+livepatch_tr_new(struct livepatch_set *s, bool enable)
+{
+	struct livepatch_tr *tr;
+	struct livepatch_site *st;
+	struct livepatch_func *fn;
+	const char *whom, *why;
+	size_t i, j, n;
+
+	tr = malloc(sizeof(*tr), M_LIVEPATCH, M_WAITOK | M_ZERO);
+	tr->set = s;
+	tr->enable = enable;
+	if (enable && s->replace != 0)
+		tr->replaced = livepatch_replaced(s, &tr->nreplaced);
+	n = s->nfuncs;
+	for (i = 0; i < tr->nreplaced; i++)
+		n += tr->replaced[i]->nfuncs;
+	tr->sites = mallocarray(n, sizeof(*tr->sites), M_LIVEPATCH,
+	    M_WAITOK | M_ZERO);
+	why = NULL;
+	for (i = 0; why == NULL && i < s->nfuncs; i++) {
+		fn = &s->funcs[i];
+		if (fn->old_addr == 0)
+			continue;
+		st = &tr->sites[tr->nsites++];
+		if (enable) {
+			st->from = livepatch_replaced_func(tr->replaced,
+			    tr->nreplaced, fn->old_addr);
+			st->to = fn;
+		} else
+			st->from = fn;
+		why = livepatch_site_init(st, fn->name, fn->old_addr,
+		    fn->old_size);
+	}
+	/* What only a replaced set patched gets its own code back. */
+	for (j = 0; j < tr->nreplaced; j++) {
+		for (i = 0; why == NULL && i < tr->replaced[j]->nfuncs; i++) {
+			fn = &tr->replaced[j]->funcs[i];
+			if (fn->old_addr == 0 ||
+			    livepatch_set_func(s, fn->old_addr) != NULL)
+				continue;
+			st = &tr->sites[tr->nsites++];
+			st->from = fn;
+			why = livepatch_site_init(st, fn->name, fn->old_addr,
+			    fn->old_size);
+		}
+	}
+	whom = why != NULL ? tr->sites[tr->nsites - 1].name : s->name;
+	if (why == NULL && !livepatch_stubs_exec(s->file))
+		why = "its room for stubs cannot be executed";
+	for (j = 0; why == NULL && j < tr->nreplaced; j++) {
+		if (tr->replaced[j]->file->nstubs != 0 &&
+		    !livepatch_stubs_exec(tr->replaced[j]->file)) {
+			whom = tr->replaced[j]->name;
+			why = "its room for stubs cannot be executed";
+		}
+	}
+	if (why != NULL) {
+		printf("livepatch: %s: not switched thread by thread (%s: %s); "
+		    "all threads at once instead\n", s->name, whom, why);
+		livepatch_tr_free(tr);
+		return (NULL);
+	}
+
+	/*
+	 * The code a thread must be outside of to leave the old state, and
+	 * to leave the new one when the switch is turned round; in both
+	 * cases outside the stubs, where it is on neither side yet.
+	 */
+	n = tr->nsites + 2 * (tr->nreplaced + 1);
+	tr->old = mallocarray(n, sizeof(*tr->old), M_LIVEPATCH,
+	    M_WAITOK | M_ZERO);
+	tr->new = mallocarray(n, sizeof(*tr->new), M_LIVEPATCH,
+	    M_WAITOK | M_ZERO);
+	tr->gate = mallocarray(n, sizeof(*tr->gate), M_LIVEPATCH,
+	    M_WAITOK | M_ZERO);
+	for (i = 0; i < tr->nsites; i++) {
+		st = &tr->sites[i];
+		if (st->from == NULL)
+			livepatch_range_add(tr->old, &tr->nold, st->addr,
+			    st->addr + st->size, st->name, false);
+		if (st->to == NULL)
+			livepatch_range_add(tr->new, &tr->nnew, st->addr,
+			    st->addr + st->size, st->name, false);
+	}
+	livepatch_range_module(enable ? tr->new : tr->old, enable ? &tr->nnew :
+	    &tr->nold, s->file);
+	livepatch_range_stubs(enable ? tr->old : tr->new, enable ? &tr->nold :
+	    &tr->nnew, s->file);
+	livepatch_range_stubs(tr->gate, &tr->ngate, s->file);
+	for (j = 0; j < tr->nreplaced; j++) {
+		livepatch_range_module(tr->old, &tr->nold,
+		    tr->replaced[j]->file);
+		livepatch_range_stubs(tr->new, &tr->nnew,
+		    tr->replaced[j]->file);
+		livepatch_range_stubs(tr->gate, &tr->ngate,
+		    tr->replaced[j]->file);
+	}
+	tr->nstubs = tr->ngate;
+	/*
+	 * And where no thread may be stopped when the switch starts: after
+	 * the first of the instructions that the jump to a stub replaces.
+	 */
+	for (i = 0; i < tr->nsites; i++) {
+		st = &tr->sites[i];
+		if (st->from == NULL)
+			livepatch_range_add(tr->gate, &tr->ngate, st->addr,
+			    st->addr + st->len, st->name, false);
+	}
+	return (tr);
+}
+
+static int
+livepatch_tr_mark_td(struct livepatch_rv *rv __unused, struct thread *td,
+    uintptr_t sp __unused, uintptr_t own __unused)
+{
+	td->td_flags |= TDF_LIVEPATCH;
+	return (0);
+}
+
+static int
+livepatch_tr_unmark_td(struct livepatch_rv *rv __unused, struct thread *td,
+    uintptr_t sp __unused, uintptr_t own __unused)
+{
+	td->td_flags &= ~TDF_LIVEPATCH;
+	return (0);
+}
+
+static void
+livepatch_tr_busy(struct livepatch_tr *tr, const struct livepatch_rv *rv)
+{
+	struct livepatch_busy *b;
+
+	if (tr->left < LIVEPATCH_TR_SHOWN) {
+		b = &tr->busy[tr->left];
+		b->tid = rv->busy_tid;
+		b->pid = rv->busy_pid;
+		strlcpy(b->comm, rv->busy_comm, sizeof(b->comm));
+		b->what = rv->busy_what;
+	}
+	tr->left++;
+}
+
+/* Move the thread to the side the switch ends on, if it can go. */
+static int
+livepatch_tr_move_td(struct livepatch_rv *rv, struct thread *td, uintptr_t sp,
+    uintptr_t own)
+{
+	struct livepatch_tr *tr;
+
+	tr = rv->tr;
+	if (((td->td_flags & TDF_LIVEPATCH) != 0) == tr->back)
+		return (0);
+	if (sp != 0 || TD_GET_STATE(td) != TDS_INACTIVE) {
+		rv->ranges = tr->back ? tr->new : tr->old;
+		rv->nranges = tr->back ? tr->nnew : tr->nold;
+		if (livepatch_scan(rv, td, sp, own) != 0) {
+			livepatch_tr_busy(tr, rv);
+			return (0);
+		}
+	}
+	if (tr->back)
+		td->td_flags |= TDF_LIVEPATCH;
+	else
+		td->td_flags &= ~TDF_LIVEPATCH;
+	return (0);
+}
+
+/*
+ * A scan, with every CPU stopped: move the threads that can go.  When all
+ * have gone and none is inside a stub, the switch is complete (0);
+ * EINPROGRESS until then.
+ */
+static int
+livepatch_tr_move(struct livepatch_rv *rv)
+{
+	struct livepatch_tr *tr;
+	struct livepatch_site *st;
+	struct livepatch_func *fn;
+	size_t i;
+	u_int left;
+	int error;
+
+	tr = rv->tr;
+	left = tr->left;
+	tr->left = 0;
+	error = livepatch_threads(rv, livepatch_tr_move_td);
+	if (error != 0) {
+		/* No thread was looked at. */
+		tr->left = left;
+		return (error);
+	}
+	tr->scans++;
+	if (tr->left != 0)
+		return (EINPROGRESS);
+	/* The stubs go out of use: nobody may be left inside one. */
+	rv->ranges = tr->gate;
+	rv->nranges = tr->nstubs;
+	if (livepatch_threads(rv, livepatch_check_td) != 0) {
+		livepatch_tr_busy(tr, rv);
+		return (EINPROGRESS);
+	}
+	for (i = 0; i < tr->nsites; i++) {
+		st = &tr->sites[i];
+		fn = tr->back ? st->from : st->to;
+		if (!tr->back && fn != NULL)
+			memcpy(fn->saved, st->own, st->len);
+		livepatch_md_write(st->addr, fn != NULL ? fn->insn : st->own,
+		    st->len);
+	}
+	if (tr->back)
+		(void)livepatch_threads(rv, livepatch_tr_unmark_td);
+	return (0);
+}
+
+/*
+ * The start, with every CPU stopped: nothing changes unless every site
+ * holds what it should and no thread is stopped where the text changes.
+ * Then the first scan.
+ */
+static int
+livepatch_tr_start(struct livepatch_rv *rv)
+{
+	struct livepatch_tr *tr;
+	struct livepatch_site *st;
+	const char *why;
+	size_t i;
+	int error;
+	bool ok;
+
+	tr = rv->tr;
+	rv->ranges = tr->gate;
+	rv->nranges = tr->ngate;
+	error = livepatch_threads(rv, livepatch_check_td);
+	if (error != 0)
+		return (error);
+	for (i = 0; i < tr->nsites; i++) {
+		st = &tr->sites[i];
+		if (st->from != NULL)
+			ok = livepatch_text_is(st->from, st->from->insn);
+		else
+			ok = memcmp((const void *)st->addr, st->own,
+			    st->nown) == 0 && livepatch_md_check(st->addr,
+			    st->size, &why) == 0;
+		if (!ok) {
+			rv->busy_what = st->name;
+			return (EIO);
+		}
+	}
+	for (i = 0; i < tr->nsites; i++)
+		livepatch_md_write(tr->sites[i].stub, tr->sites[i].code,
+		    LIVEPATCH_STUB_SIZE);
+	(void)livepatch_threads(rv, livepatch_tr_mark_td);
+	for (i = 0; i < tr->nsites; i++)
+		livepatch_md_write(tr->sites[i].addr, tr->sites[i].jmp,
+		    tr->sites[i].len);
+	tr->started = true;
+	return (livepatch_tr_move(rv));
+}
+
+/*
+ * Stop the CPUs for the start of the switch or for a scan.  0: complete;
+ * EINPROGRESS: under way; anything else from the start: nothing changed.
+ */
+static int
+livepatch_tr_run(struct livepatch_tr *tr, uintptr_t self_sp)
+{
+	struct livepatch_rv *rv;
+	int error;
+
+	sx_assert(&livepatch_lock, SA_XLOCKED);
+	rv = malloc(sizeof(*rv), M_LIVEPATCH, M_WAITOK | M_ZERO);
+	rv->tr = tr;
+	rv->set = tr->set;
+	rv->self_sp = self_sp;
+	rv->self_td = curthread;
+	if (!tr->started) {
+		rv->work = livepatch_tr_start;
+		error = livepatch_rendezvous_tries(rv);
+		if (!tr->started)
+			error = livepatch_report(tr->set, rv, error);
+	} else {
+		rv->work = livepatch_tr_move;
+		error = livepatch_rendezvous(rv);
+	}
+	if (tr->started && error != 0)
+		error = EINPROGRESS;
+	free(rv, M_LIVEPATCH);
+	return (error);
+}
+
+/*
+ * The switch is complete, one way or the other.  The hooks of sets that
+ * are replaced do not run: the new set takes their state over.
+ */
+static void
+livepatch_tr_finish(struct livepatch_tr *tr)
+{
+	struct livepatch_md_set *ms;
+	struct livepatch_set *s;
+	size_t i;
+
+	sx_assert(&livepatch_lock, SA_XLOCKED);
+	if (livepatch_tr == tr) {
+		livepatch_tr = NULL;
+		wakeup(&livepatch_tr_gen);
+	}
+	s = tr->set;
+	ms = s->md;
+	if (tr->back) {
+		printf("livepatch: %s: turned back, %s\n", s->name,
+		    tr->enable ? "not enabled" : "still enabled");
+		if (tr->enable && ms->post_patch != NULL)
+			ms->post_patch(ECANCELED);
+		else if (!tr->enable && ms->post_unpatch != NULL)
+			ms->post_unpatch(ECANCELED);
+	} else if (tr->enable) {
+		for (i = 0; i < tr->nreplaced; i++) {
+			tr->replaced[i]->enabled = false;
+			printf("livepatch: %s: replaced by %s\n",
+			    tr->replaced[i]->name, s->name);
+		}
+		s->enabled = true;
+		printf("livepatch: %s: enabled\n", s->name);
+		if (ms->post_patch != NULL)
+			ms->post_patch(0);
+		livepatch_objhooks_run(s, NULL, true);
+	} else {
+		s->enabled = false;
+		printf("livepatch: %s: disabled\n", s->name);
+		livepatch_objhooks_run(s, NULL, false);
+		if (ms->post_unpatch != NULL)
+			ms->post_unpatch(0);
+	}
+	livepatch_tr_free(tr);
+}
+
+/* One more scan of the switch under way; true when that completed it. */
+static bool
+livepatch_tr_step(uintptr_t self_sp)
+{
+	struct livepatch_tr *tr;
+
+	tr = livepatch_tr;
+	if (livepatch_tr_run(tr, self_sp) != 0)
+		return (false);
+	livepatch_tr_finish(tr);
+	return (true);
+}
+
+static int
+livepatch_tr_ticks(void)
+{
+	int ms;
+
+	ms = MIN(MAX(livepatch_period, 10), 3600 * 1000);
+	return (MAX((int)((int64_t)ms * hz / 1000), 1));
+}
+
+/*
+ * The thread that scans until the switch it was started for is complete.
+ * It runs the hooks that follow the switch and ends with it, so that its
+ * stack, with what they leave there, is not one to scan the next time.
+ */
+static void
+livepatch_tr_thread(void *arg)
+{
+	u_int gen;
+
+	gen = (u_int)(uintptr_t)arg;
+	sx_xlock(&livepatch_lock);
+	while (livepatch_tr != NULL && livepatch_tr_gen == gen) {
+		(void)sx_sleep(&livepatch_tr_gen, &livepatch_lock, 0, "lptrans",
+		    livepatch_tr_ticks());
+		if (livepatch_tr == NULL || livepatch_tr_gen != gen)
+			break;
+		if (livepatch_tr_step((uintptr_t)__builtin_frame_address(0)))
+			break;
+	}
+	sx_xunlock(&livepatch_lock);
+	kthread_exit();
+}
+
+/* The switch has started and is not complete: leave it to a thread. */
+static void
+livepatch_tr_begin(struct livepatch_tr *tr)
+{
+	struct livepatch_set *s;
+	int error;
+
+	s = tr->set;
+	livepatch_tr = tr;
+	livepatch_tr_gen++;
+	printf("livepatch: %s: %s thread by thread, %u thread(s) to go\n",
+	    s->name, tr->enable ? "enabling" : "disabling", tr->left);
+	error = kthread_add(livepatch_tr_thread,
+	    (void *)(uintptr_t)livepatch_tr_gen, NULL, NULL, 0, 0,
+	    "livepatch %s", s->name);
+	if (error != 0)
+		printf("livepatch: %s: no thread to go on with (error %d); "
+		    "each write to kern.patch.%s.enable scans once\n", s->name,
+		    error, s->name);
 }
 
 static int
@@ -1734,6 +2496,7 @@ livepatch_set_enable(struct livepatch_set *s, bool enable, uintptr_t self_sp)
 {
 	struct livepatch_md_set *ms;
 	struct livepatch_set *o;
+	struct livepatch_tr *tr;
 	const char *name;
 	int error;
 	bool replace;
@@ -1743,6 +2506,27 @@ livepatch_set_enable(struct livepatch_set *s, bool enable, uintptr_t self_sp)
 	replace = enable && s->replace != 0;
 	if (s->file->dying || !s->file->registered) {
 		error = ENOENT;
+		goto out;
+	}
+	/*
+	 * A switch thread by thread is under way.  For its set, the value
+	 * it is on its way to scans once more; the other turns it round.
+	 */
+	tr = livepatch_tr;
+	if (tr != NULL && tr->set != s) {
+		printf("livepatch: %s: set %s is being switched; try again "
+		    "later\n", s->name, tr->set->name);
+		error = EBUSY;
+		goto out;
+	}
+	if (tr != NULL) {
+		if (livepatch_tr_heading(tr) != enable) {
+			tr->back = !tr->back;
+			printf("livepatch: %s: turned round, %s\n", s->name,
+			    enable ? "enabling" : "disabling");
+		}
+		(void)livepatch_tr_step(self_sp);
+		error = 0;
 		goto out;
 	}
 	if (s->enabled == enable) {
@@ -1769,11 +2553,25 @@ livepatch_set_enable(struct livepatch_set *s, bool enable, uintptr_t self_sp)
 		goto out;
 	}
 
-	/*
-	 * The hooks of sets that are replaced do not run: the new set
-	 * takes their state over.
-	 */
-	error = livepatch_transition(s, enable, replace, self_sp);
+	if (s->perthread != 0 && (tr = livepatch_tr_new(s, enable)) != NULL) {
+		error = livepatch_tr_run(tr, self_sp);
+		if (error == 0) {
+			livepatch_tr_finish(tr);
+			goto out;
+		}
+		if (error == EINPROGRESS) {
+			livepatch_tr_begin(tr);
+			error = 0;
+			goto out;
+		}
+		livepatch_tr_free(tr);
+	} else {
+		/*
+		 * The hooks of sets that are replaced do not run: the new
+		 * set takes their state over.
+		 */
+		error = livepatch_transition(s, enable, replace, self_sp);
+	}
 	if (error == 0) {
 		s->enabled = enable;
 		printf("livepatch: %s: %s\n", s->name,
@@ -1806,7 +2604,11 @@ livepatch_sysctl_enable(SYSCTL_HANDLER_ARGS)
 	int error, val;
 
 	s = arg1;
-	val = s->enabled;
+	/* While the set is switched: where it is on its way to. */
+	sx_slock(&livepatch_lock);
+	val = livepatch_tr != NULL && livepatch_tr->set == s ?
+	    livepatch_tr_heading(livepatch_tr) : s->enabled;
+	sx_sunlock(&livepatch_lock);
 	error = sysctl_handle_int(oidp, &val, 0, req);
 	if (error != 0 || req->newptr == NULL)
 		return (error);
@@ -1817,6 +2619,58 @@ livepatch_sysctl_enable(SYSCTL_HANDLER_ARGS)
 	return (livepatch_set_enable(s, val != 0,
 	    (uintptr_t)__builtin_frame_address(0)));
 }
+
+/* Is the set being switched thread by thread? */
+static int
+livepatch_sysctl_set_transition(SYSCTL_HANDLER_ARGS)
+{
+	struct livepatch_set *s;
+	int val;
+
+	s = arg1;
+	sx_slock(&livepatch_lock);
+	val = livepatch_tr != NULL && livepatch_tr->set == s;
+	sx_sunlock(&livepatch_lock);
+	return (sysctl_handle_int(oidp, &val, 0, req));
+}
+
+/*
+ * The switch thread by thread under way: its set, where it is on its way
+ * to, the threads that the last scan found in the way and what the first
+ * of them were in.  Empty when there is none.
+ */
+static int
+livepatch_sysctl_transition(SYSCTL_HANDLER_ARGS)
+{
+	struct livepatch_tr *tr;
+	struct sbuf sb;
+	u_int i;
+	int error;
+
+	sbuf_new_for_sysctl(&sb, NULL, 256, req);
+	sx_slock(&livepatch_lock);
+	tr = livepatch_tr;
+	if (tr != NULL) {
+		sbuf_printf(&sb, "%s: %s%s, scan %u, %u thread(s) to go",
+		    tr->set->name, tr->back ? "back to " : "",
+		    livepatch_tr_heading(tr) ? (tr->back ? "enabled" :
+		    "enabling") : (tr->back ? "disabled" : "disabling"),
+		    tr->scans, tr->left);
+		for (i = 0; i < MIN(tr->left, LIVEPATCH_TR_SHOWN); i++)
+			sbuf_printf(&sb, "%s %d (pid %d, %s) in %s",
+			    i == 0 ? ":" : ",", tr->busy[i].tid,
+			    tr->busy[i].pid, tr->busy[i].comm,
+			    tr->busy[i].what);
+	}
+	sx_sunlock(&livepatch_lock);
+	error = sbuf_finish(&sb);
+	sbuf_delete(&sb);
+	return (error);
+}
+SYSCTL_PROC(_kern_patch, OID_AUTO, transition,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, NULL, 0,
+    livepatch_sysctl_transition, "A",
+    "The switch thread by thread that is under way");
 
 static int
 livepatch_sysctl_syms(SYSCTL_HANDLER_ARGS)
@@ -1969,6 +2823,13 @@ livepatch_register(struct livepatch_file *f)
 		    "replaces", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE,
 		    s, 0, livepatch_sysctl_replaces, "A",
 		    "Sets that enabling the set disables (*: every one)");
+		SYSCTL_ADD_INT(&f->ctx, SYSCTL_CHILDREN(node), OID_AUTO,
+		    "per_thread", CTLFLAG_RD | CTLFLAG_MPSAFE, &s->perthread,
+		    0, "The set is switched thread by thread");
+		SYSCTL_ADD_PROC(&f->ctx, SYSCTL_CHILDREN(node), OID_AUTO,
+		    "transition", CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+		    s, 0, livepatch_sysctl_set_transition, "I",
+		    "A switch of the set thread by thread is under way");
 	}
 	f->registered = true;
 }
@@ -1988,7 +2849,7 @@ livepatch_kld_load(void *arg __unused, linker_file_t lf)
 static void
 livepatch_kld_unload_try(void *arg __unused, linker_file_t lf, int *error)
 {
-	struct livepatch_file *f;
+	struct livepatch_file *f, *o;
 	size_t i;
 
 	if (*error != 0)
@@ -2002,6 +2863,22 @@ livepatch_kld_unload_try(void *arg __unused, linker_file_t lf, int *error)
 			    lf->filename, f->sets[i].name, f->sets[i].name);
 			*error = EBUSY;
 			break;
+		}
+	}
+	/* A switch thread by thread keeps its patches and their modules. */
+	if (f != NULL && *error == 0 && livepatch_tr_concerns(f)) {
+		printf("livepatch: %s: set %s is being switched\n",
+		    lf->filename, livepatch_tr->set->name);
+		*error = EBUSY;
+	}
+	TAILQ_FOREACH(o, &livepatch_files, link) {
+		for (i = 0; f == NULL && *error == 0 && i < o->ntargets; i++) {
+			if (o->targets[i].lf != lf || !livepatch_tr_concerns(o))
+				continue;
+			printf("livepatch: %s stays while set %s, which "
+			    "changes it, is being switched\n", lf->filename,
+			    livepatch_tr->set->name);
+			*error = EBUSY;
 		}
 	}
 	/* Last handler to run: the unload goes ahead. */
@@ -2024,6 +2901,9 @@ livepatch_link_unload(linker_file_t lf)
 				panic("livepatch: %s unloaded with set %s "
 				    "enabled", lf->filename, f->sets[i].name);
 		}
+		if (livepatch_tr_concerns(f))
+			panic("livepatch: %s unloaded while set %s is being "
+			    "switched", lf->filename, livepatch_tr->set->name);
 		f->dying = true;
 		TAILQ_REMOVE(&livepatch_files, f, link);
 	} else
