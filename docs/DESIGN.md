@@ -787,14 +787,16 @@ open; the branch's form has neither.
     (one boot, then two more for `preload.vm`); also
     on `LIVEPATCH-GENERIC` (`GENERIC`: every driver, DTrace hooks);
   - `tests/fuzz/fuzz.vm` on `LIVEPATCH-DEBUG`: 300 damaged copies
-    of each of three modules, one of them the patch for `cc_dctcp.ko`
+    of each of four modules, one of them the patch for `cc_dctcp.ko`
     with its list of modules, tried with the module loaded before it
-    and after it (`tests/fuzz/fuzzmod.py`: record fields,
+    and after it, one a patch that is switched thread by thread (4.9)
+    (`tests/fuzz/fuzzmod.py`: record fields,
     counters, build-id, the relocations and symbols of the records,
-    strings; the file stays a well-formed object, so the checks of
+    the symbol of the room for stubs, strings; the file stays a well-formed object, so the checks of
     `kernel/` are tested and not the stock linker's trust in section
     headers). Each is given to `kldload`. One that differs only in
-    ignored fields must work when enabled; one whose replacement or hook
+    ignored fields must work when enabled (a set whose flag for 4.9
+    is among them, either way); one whose replacement or hook
     no longer points to the start of a function must be refused; any
     other may load, has its sysctls read and is unloaded. No panic, no
     report naming `kern_livepatch.c`, nothing left loaded, malloc type

@@ -52,6 +52,12 @@ class ModuleMutantTest(unittest.TestCase):
                 "more.ko": {"going": "demo_down"}})
         module.finalize(cls.hooked_ko, [r.local_name
                                         for r in module.reloc_order([ex2])])
+        # A third, whose set is switched thread by thread.
+        helper3 = tp.PipelineTest("test_native_module")
+        ex3, cls.stubs_ko = helper3.build_native_module("mutants_stubs",
+                                                        per_thread=True)
+        module.finalize(cls.stubs_ko, [r.local_name
+                                       for r in module.reloc_order([ex3])])
         cls.out = os.path.join(cls.tmp, "mutants-out")
         cls.lines = fuzzmod.write_mutants(cls.ko, cls.out, max(fuzzlib.N, 300), fuzzlib.SEED)
         with open(cls.ko, "rb") as fh:
@@ -294,6 +300,39 @@ class ModuleMutantTest(unittest.TestCase):
         for k in "elr":
             self.assertGreater(kinds.count(k), 0, k)
 
+    def test_room_for_stubs(self):
+        # The symbol of the room is damaged in a module that has one;
+        # such a mutant is loaded or refused, never enabled.
+        self.assertIsNone(fuzzmod.Seed(self.ko).stubs_sym)
+        self.assertNotIn(module.STUBS_SYMBOL, "\n".join(self.lines))
+        seed = fuzzmod.Seed(self.stubs_ko)
+        ef = elf.ElfFile(self.stubs_ko)
+        self.addCleanup(ef.close)
+        self.assertEqual(ef.symbols[seed.stubs_sym].name,
+                         module.STUBS_SYMBOL)
+        out = os.path.join(self.tmp, "mutants-stubs-out")
+        lines = fuzzmod.write_mutants(self.stubs_ko, out,
+                                      max(fuzzlib.N, 300), fuzzlib.SEED)
+        text = "\n".join(lines)
+        for field in ("size", "value", "section", "st_info"):
+            self.assertIn("%s: %s " % (module.STUBS_SYMBOL, field), text)
+        flags = stubs = 0
+        for line in lines:
+            name, kind, what = line.split(" ", 2)
+            if module.STUBS_SYMBOL in what:
+                self.assertEqual(kind, "l", line)
+                stubs += 1
+            if kind != "e":
+                continue
+            # Enabled thread by thread, or all at once: the flag of the
+            # set is among the fields that may change.
+            pm = module.PatchModule(os.path.join(out, name))
+            flags += not pm.sets[0]["flags"] & module.SET_PERTHREAD
+            self.assertIsNotNone(pm.stubs, name)
+            pm.elf.close()
+        self.assertGreater(stubs, 5)
+        self.assertGreater(flags, 0)
+
     def test_command_line(self):
         out = os.path.join(self.tmp, "mutants-cli")
         script = os.path.join(HERE, "fuzzmod.py")
@@ -321,7 +360,11 @@ class FuzzScriptTest(unittest.TestCase):
         items, mods = vm.parse_script(os.path.join(HERE, "fuzz.vm"), fuzz=fuzz)
         declared = [m[0] for m in mods]
         self.assertEqual(declared, ["hostname_tag", "nanosleep_edom",
-                                    "dctcp_shift"])
+                                    "dctcp_shift", "host_pt"])
+        # One is switched thread by thread: it has room for stubs, behind
+        # a symbol that is damaged too, and its sets go through stubs.
+        self.assertEqual([m[0] for m in mods if "--per-thread" in m],
+                         ["host_pt"])
         # One of them names the sets it replaces: that list is read by
         # the kernel side too, and damaged with the rest.
         self.assertEqual([m[2:] for m in mods if "--replace-set" in m],
@@ -384,10 +427,22 @@ case "$1" in
 	touch "$STATE/enabled" ;;
 *.enable=0) ! grep -q nodisable "$STATE/current" || exit 1
 	rm -f "$STATE/enabled" ;;
+-n)	# a switch thread by thread: 'slow' takes two looks to complete,
+	# 'open' never does
+	if grep -q open "$STATE/current"; then
+		echo "demo: enabling, scan 9, 1 thread(s) to go"
+	elif grep -q slow "$STATE/current" && [ ! -e "$STATE/looked2" ]; then
+		echo "demo: enabling, scan 1, 1 thread(s) to go"
+		[ ! -e "$STATE/looked" ] || touch "$STATE/looked2"
+		touch "$STATE/looked"
+	fi ;;
 esac
 exit 0
 """,
 }
+
+
+TRANSITION = "sysctl -n kern.patch.transition"
 
 
 class FuzzGuestTest(unittest.TestCase):
@@ -445,8 +500,9 @@ class FuzzGuestTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(log.splitlines(), [
             "kldload e0001.ko", "sysctl kern.patch",
-            "sysctl kern.patch.demo.enable=1",
-            "sysctl kern.patch.demo.enable=0", "kldunload e0001.ko",
+            "sysctl kern.patch.demo.enable=1", TRANSITION,
+            "sysctl kern.patch.demo.enable=0", TRANSITION,
+            "kldunload e0001.ko",
             "kldload l0002.ko",
             # loaded, read, unloaded: never enabled
             "kldload l0003.ko", "sysctl kern.patch", "kldunload l0003.ko",
@@ -461,6 +517,28 @@ class FuzzGuestTest(unittest.TestCase):
         self.assertEqual((rc, out), (0, [
             "FUZZ: demo: 1 mutants, 1 loaded, 0 refused, 1 enabled, 0 busy, "
             "0 bad"]))
+
+    def test_switch_thread_by_thread(self):
+        # The guest waits for a switch that goes on after the write, and
+        # reports one that never completes.
+        rc, out, log = self.run_guest([("e0001.ko", "e", "slow")],
+                                      'test -f "$STATE/enabled"')
+        self.assertEqual((rc, out), (0, [
+            "FUZZ: demo: 1 mutants, 1 loaded, 0 refused, 1 enabled, 0 busy, "
+            "0 bad"]))
+        self.assertEqual(log.splitlines(), [
+            "kldload e0001.ko", "sysctl kern.patch",
+            "sysctl kern.patch.demo.enable=1"] + [TRANSITION] * 3 + [
+            "sysctl kern.patch.demo.enable=0", TRANSITION,
+            "kldunload e0001.ko"])
+        os.environ["FUZZ_SETTLE"] = "2"
+        self.addCleanup(os.environ.pop, "FUZZ_SETTLE")
+        rc, out, log = self.run_guest([("e0001.ko", "e", "open")])
+        self.assertEqual((rc, out), (1, [
+            "FUZZ: e0001.ko: the switch stays open (changed open; and more)",
+            "FUZZ: demo: 1 mutants, 1 loaded, 0 refused, 1 enabled, 0 busy, "
+            "1 bad"]))
+        self.assertEqual(log.splitlines().count(TRANSITION), 6)
 
     def test_misbehaving_mutants(self):
         rc, out, _log = self.run_guest([
@@ -494,9 +572,9 @@ class FuzzGuestTest(unittest.TestCase):
         self.assertEqual(log.splitlines(), [
             # enabled before the module comes, disabled after it has gone
             "kldload e0001.ko", "sysctl kern.patch",
-            "sysctl kern.patch.demo.enable=1", "kldload target",
+            "sysctl kern.patch.demo.enable=1", TRANSITION, "kldload target",
             "kldunload target", "sysctl kern.patch.demo.enable=0",
-            "kldunload e0001.ko",
+            TRANSITION, "kldunload e0001.ko",
             "kldload l0002.ko", "sysctl kern.patch", "kldload target",
             "kldunload l0002.ko",
             "kldload l0003.ko", "sysctl kern.patch", "kldload target",

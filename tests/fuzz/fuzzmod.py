@@ -17,8 +17,12 @@ One or two changes per mutant, of these kinds:
     count    one of the counters (sets, functions, relocs)
     flags    a flags or padding field (the kernel side ignores all but
              USING_SYMPOS and, in the flags of a set, REPLACE, which
-             changes nothing while no other set is enabled; a patch
-             that names the sets it replaces is refused without it)
+             changes nothing while no other set is enabled, and
+             PERTHREAD, with which the set is enabled all the same;
+             a patch that names the sets it replaces is refused without
+             the first, one without room for stubs with the second)
+    stubs    the symbol of the room for stubs, when the module has one:
+             its size, value, section or type
     buildid  the build-id or its length
     addend, symbol, offset, type
              a relocation of a record section: another addend, another
@@ -78,7 +82,9 @@ R_64, R_GLOB_DAT, R_JMP_SLOT = 1, 6, 7
 HOOKS = ("pre_patch", "post_patch", "pre_unpatch", "post_unpatch")
 # (kind, field) ignored by the kernel side; (kind, offset, size) of padding.
 # Bit 0 of a set's flags makes it a cumulative set, which is enabled like
-# any other when it is the only one, as the mutants are.
+# any other when it is the only one, as the mutants are.  Bit 1 has it
+# switched thread by thread: the same result, or (without room for stubs
+# in the module) a load that is refused.
 IGNORED_FIELDS = (("set", "flags"), ("func", "flags"), ("reloc", "flags"))
 PADDING = (("info", 4, 4), ("set", 28, 4))
 COUNTS = (("info", "sets_count"), ("info", "relocs_count"),
@@ -166,6 +172,8 @@ class Seed:
                           if s.index and s.shndx == elf.SHN_UNDEF]
         self.info_sym = [s.index for s in ef.symbols
                          if s.name == module.METADATA_SYMBOL][0]
+        self.stubs_sym = ([s.index for s in ef.symbols
+                           if s.name == module.STUBS_SYMBOL] or [None])[0]
         # The records themselves: fields by name.
         self.fields = {}                # (kind, field) -> [file offset]
         self.ignored = []               # (file offset, size)
@@ -393,6 +401,47 @@ def m_info(seed, buf, rng):
     return "%s: st_info %#x -> %#x" % (module.METADATA_SYMBOL, old, new)
 
 
+def m_stubs(seed, buf, rng):
+    index = seed.stubs_sym
+    if index is None:
+        return None
+    name = module.STUBS_SYMBOL
+    pick = rng.randrange(4)
+    if pick == 0:
+        off = seed.sym(index, SYM_SIZE_OFF)
+        old = _get(buf, off, 64)
+        new = rng.choice([v for v in (
+            0, 1, module.STUB_SIZE - 1, module.STUB_SIZE,
+            old - module.STUB_SIZE, old - 1, old + 1, old + module.STUB_SIZE,
+            4096, 1 << 32, 1 << 63, (1 << 64) - 1, rng.getrandbits(64))
+            if 0 <= v != old])
+        _put(buf, off, 64, new)
+        return "%s: size %#x -> %#x" % (name, old, new)
+    if pick == 1:
+        off = seed.sym(index, SYM_VALUE)
+        old = _get(buf, off, 64)
+        new = rng.choice([v for v in (
+            old + 1, old + 8, old + module.STUB_SIZE, 4096, 1 << 32, 1 << 47,
+            1 << 63, 0xFFFFFFFF80000000, (1 << 64) - module.STUB_SIZE,
+            (1 << 64) - 1, rng.getrandbits(64)) if v != old])
+        _put(buf, off, 64, new)
+        return "%s: value %#x -> %#x" % (name, old, new)
+    if pick == 2:
+        off = seed.sym(index, SYM_SHNDX)
+        old = _get(buf, off, 16)
+        new = rng.randrange(1, seed.nsections)
+        if new == old:
+            new = new % (seed.nsections - 1) + 1
+        _put(buf, off, 16, new)
+        return "%s: section %d -> %d" % (name, old, new)
+    off = seed.sym(index, SYM_INFO)
+    old = _get(buf, off, 8)
+    new = rng.choice([v for v in (0x00, 0x01, 0x02, 0x10, 0x11, 0x12, 0x21)
+                      if v != old])
+    _put(buf, off, 8, new)
+    return "%s: st_info %#x -> %#x" % (name, old, new)
+
+
 def m_string(seed, buf, rng):
     if not seed.strings:
         return None
@@ -408,7 +457,8 @@ def m_string(seed, buf, rng):
 # Mutations and their weights.
 MUTATIONS = ((m_field, 5), (m_count, 3), (m_flags, 5), (m_buildid, 1),
              (m_addend, 4), (m_symbol, 3), (m_offset, 2), (m_type, 2),
-             (m_marked, 2), (m_mark, 1), (m_info, 3), (m_string, 4))
+             (m_marked, 2), (m_mark, 1), (m_info, 3), (m_string, 4),
+             (m_stubs, 3))
 
 
 def _not_a_function(seed, buf):

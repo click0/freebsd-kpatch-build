@@ -35,9 +35,9 @@ new reader of the tool gets a target here.
 
 ## In a VM: the kernel side
 
-`fuzz.vm` gives damaged copies of three test modules to `kldload` on a
+`fuzz.vm` gives damaged copies of four test modules to `kldload` on a
 kernel with `kernel/` of this repository (best a debug kernel); one of
-the three is a cumulative patch that names the sets it replaces, so
+the four is a cumulative patch that names the sets it replaces, so
 that list is damaged too; another patches a kernel module
 (`cc_dctcp.ko`) and has hooks for it, so the list of
 target objects, the records that name a module and the list of those
@@ -45,7 +45,9 @@ hooks are damaged too.
 The copies of that one are tried twice: with the module loaded before
 them, and with the module loaded after each of them (`fuzz-guest.sh
 DIR SET CHECK MODULE`), which is when the kernel binds the records and
-applies the relocations of an already loaded patch:
+applies the relocations of an already loaded patch. The fourth is built
+with `--per-thread`: the symbol of its room for stubs is damaged too,
+and its copies that are enabled are switched through stubs:
 
 ```sh
 SRC=$WORK/src-lp SMP=4 tools/vmtest/run-cycle.sh --overlay \
@@ -66,10 +68,13 @@ any module. Each copy is of one of three kinds, the first letter of its
 file name:
 
 - `e`: differs only in fields the kernel side ignores (among them the
-  flags of the set: their one bit with a meaning, a cumulative set,
-  changes nothing while no other set is enabled; a patch that names
-  the sets it replaces is refused without the bit). If it loads, the
-  set is enabled, checked and disabled.
+  flags of the set: of their two bits with a meaning, a cumulative set
+  changes nothing while no other set is enabled, and a set switched
+  thread by thread ends up enabled like any other; a patch that names
+  the sets it replaces is refused without the first bit, one without
+  room for stubs with the second). If it loads, the set is enabled,
+  checked and disabled; a switch thread by thread is given ten seconds
+  to complete.
 - `r`: a replacement function or a hook no longer points to the start of
   a function (a hook for a module only when its list is still read as
   far as its record). It must be refused.

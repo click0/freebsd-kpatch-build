@@ -3,7 +3,7 @@
 # Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh (-s this
 # file) on a tree with kernel/ of this repository, best with a debug
 # kernel (--overlay -k LIVEPATCH-DEBUG, SMP=4).  The @fuzz lines make
-# run-cycle.sh write mutants of the three modules (fuzzmod.py in this
+# run-cycle.sh write mutants of the four modules (fuzzmod.py in this
 # directory: what is changed and why) to /mnt/fuzz/NAME on the transfer
 # disk, with fuzz-guest.sh, which loads each of them.  The second is a
 # cumulative patch that names the sets it replaces (one of them a set
@@ -11,7 +11,10 @@
 # patch for a kernel module (cc_dctcp.ko) with hooks for that module:
 # its mutants also damage the list of the modules it changes and the
 # list of those hooks, and they are loaded twice, with the
-# module there before them and with the module coming after each.  KPB_FUZZ_N and
+# module there before them and with the module coming after each.  The
+# fourth is the first again, built to be switched thread by thread: its
+# mutants also damage the symbol of its room for stubs, and those that are
+# enabled are switched through stubs.  KPB_FUZZ_N and
 # KPB_FUZZ_SEED in the environment of run-cycle.sh override the count and
 # the seed.  No mutant may panic the kernel, stay loaded or leave memory
 # behind; the modules themselves must still work afterwards.
@@ -26,7 +29,9 @@
 @module dctcp_shift ../realkernel/module.patch --hooks ../realkernel/obj-hooks.c --obj-coming cc_dctcp.ko=kpbhook_coming --obj-going cc_dctcp.ko=kpbhook_going
 @fuzz hostname_tag 300
 @fuzz nanosleep_edom 300
+@module host_pt ../realkernel/hostname.patch --per-thread
 @fuzz dctcp_shift 300
+@fuzz host_pt 300
 @include ../realkernel/boot.vm
 # cron sleeps in nanosleep(2) between its minutes.
 service cron onestop
@@ -64,6 +69,14 @@ sh /mnt/fuzz-guest.sh /mnt/fuzz/dctcp_shift dctcp_shift 'test "$(sysctl -n net.i
 @expect FUZZ: dctcp_shift: \d+ mutants, .* [1-9]\d* enabled, \d+ busy, \d+ times cc_dctcp kept out, 0 bad
 kldstat -q -n cc_dctcp.ko
 @expect-rc 1
+@timeout 3600
+sh /mnt/fuzz-guest.sh /mnt/fuzz/host_pt host_pt 'test "$(sysctl -n kern.hostname)" = kpatched-freebsd'
+@expect-rc 0
+@expect FUZZ: host_pt: \d+ mutants, .* [1-9]\d* enabled, \d+ busy, 0 bad
+sysctl -n kern.hostname kern.patch.transition
+@expect (?s)^freebsd\s*$
+procstat -t 0 | grep -c 'livepatch '
+@expect (?m)^0\s*$
 
 # Nothing stays behind: no module, no set, no memory.
 kldstat
@@ -103,5 +116,11 @@ kldload cc_dctcp && kldload /mnt/dctcp_shift.ko && sysctl kern.patch.dctcp_shift
 sysctl -n net.inet.tcp.cc.dctcp.shift_g
 @expect (?m)^4004\s*$
 sysctl kern.patch.dctcp_shift.enable=0 && kldunload dctcp_shift && kldunload cc_dctcp
+@expect-rc 0
+kldload /mnt/host_pt.ko && sysctl kern.patch.host_pt.enable=1
+@expect-rc 0
+sysctl -n kern.patch.host_pt.per_thread kern.hostname
+@expect (?s)^1\s+kpatched-freebsd\s*$
+sysctl kern.patch.host_pt.enable=0 && kldunload host_pt
 @expect-rc 0
 service cron onestart
