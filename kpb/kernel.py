@@ -25,7 +25,7 @@ import re
 import struct
 import zlib
 
-from . import elf
+from . import elf, x86
 
 AMD64_JMP_LEN = 5
 AMD64_PUSH_RBP = 0x55
@@ -207,6 +207,14 @@ class KernelImage:
                              "by the kernel"))
         return problems
 
+    def per_thread_problem(self, sym):
+        """Why kernel/ cannot switch the function thread by thread
+        (x86.per_thread_problem()), or None."""
+        code = self.elf.read_vaddr(sym.value, sym.size)
+        if code is None:
+            return "code bytes not found in image"
+        return x86.per_thread_problem(code)
+
     def functions(self):
         """STT_FUNC symbols with an address, in symbol table order."""
         return [s for s in self.elf.symbols
@@ -219,16 +227,22 @@ class KernelImage:
         'patchable', 'problems' ({code: count}; a function can have more
         than one) and 'first_bytes' ({byte: count} of the functions that
         fail only the 'push %rbp' rule: what the compiler put there
-        instead).
+        instead); for 'livepatch' also 'per_thread', those of the
+        patchable ones that it can switch thread by thread.
         """
         funcs = self.functions()
         stats = {"side": side, "functions": len(funcs),
                  "addresses": len({s.value for s in funcs}),
                  "patchable": 0, "problems": {}, "first_bytes": {}}
+        if side == "livepatch":
+            stats["per_thread"] = 0
         for sym in funcs:
             probs = self.problems(sym, side)
             if not probs:
                 stats["patchable"] += 1
+                if side == "livepatch" and \
+                        self.per_thread_problem(sym) is None:
+                    stats["per_thread"] += 1
             for code, _msg in probs:
                 stats["problems"][code] = stats["problems"].get(code, 0) + 1
             if [c for c, _m in probs] == ["push-rbp"]:
@@ -404,3 +418,14 @@ class ModuleImage:
 
     def check_patchable(self, sym, side=None):
         return [msg for _code, msg in self.problems(sym, side)]
+
+    def per_thread_problem(self, sym):
+        """Like KernelImage.per_thread_problem()."""
+        if not 0 < sym.shndx < len(self.elf.sections):
+            return "code bytes not found in image"
+        sec = self.elf.sec(sym.shndx)
+        if sec.type == elf.SHT_NOBITS or \
+                sym.value + sym.size > len(sec.data):
+            return "code bytes not found in image"
+        return x86.per_thread_problem(
+            bytes(sec.data[sym.value:sym.value + sym.size]))

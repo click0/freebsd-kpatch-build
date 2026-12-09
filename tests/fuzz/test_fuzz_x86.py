@@ -58,11 +58,27 @@ class X86FuzzTest(fuzzlib.FuzzCase):
                 if imm is not None:
                     self.assertTrue(pos < imm[0] <= pos + n - 4, (pos, imm))
                 pos += n
+            # What kernel/ may run in a stub: whole instructions, never
+            # more than the code has, and the same from any offset.
+            for start in range(min(len(code), 6)):
+                n = x86.entry_len(code, start)
+                self.assertTrue(n == 0 or x86.JMP_LEN <= n <= x86.ENTRY_MAX,
+                                (start, n))
+                self.assertLess(start + n, len(code) + (n == 0))
+                self.assertEqual(n, x86.entry_len(code[start:]))
+            why = x86.per_thread_problem(code)
+            self.assertTrue(why is None or isinstance(why, str))
+            if why is None:
+                self.assertGreaterEqual(x86.entry_len(code), x86.JMP_LEN)
             insns = x86.decode(code)        # the whole run, or DecodeError
             self.assertEqual(insns[0].start, 0)
             self.assertEqual(insns[-1].end, len(code))
             for a, b in zip(insns, insns[1:]):
                 self.assertEqual(a.end, b.start)
+            for ins in insns:
+                t = x86.jump_target(code, ins)
+                self.assertTrue(t is None or
+                                -(1 << 31) - 16 <= t <= len(code) + (1 << 31))
             for off in range(len(code)):
                 ins = x86.containing(insns, off)
                 self.assertTrue(ins.start <= off < ins.end)

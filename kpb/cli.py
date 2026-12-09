@@ -71,6 +71,13 @@ def add_hook_args(p):
                    dest="replace_set",
                    help="a cumulative patch that replaces only the set "
                         "SET (repeatable); the other enabled sets stay")
+    p.add_argument("--per-thread", action="store_true", dest="per_thread",
+                   help="the kernel switches the set thread by thread, "
+                        "each one when it is outside the changed code, "
+                        "instead of all at once: for a function that "
+                        "some thread is always inside.  Old and new code "
+                        "then run side by side for a while (kernel with "
+                        "'options LIVEPATCH' of kernel/ only)")
 
 
 def add_patch_args(p):
@@ -298,7 +305,7 @@ def cmd_extract(args):
             args.out, args.name, exs, kimg, hooks, None, args.srcdir, objdir,
             os.path.abspath(args.kernel), [args.hooks] if args.hooks else [],
             args.buildpatch, args.replace or bool(args.replace_set),
-            args.replace_set, build.obj_hooks_of(args))
+            args.replace_set, build.obj_hooks_of(args), args.per_thread)
     with open(os.path.join(args.out, "report.json"), "w") as fh:
         json.dump(build.report_json(diffs, exs, kimg), fh, indent=2)
     bad = [e for d in diffs for e in d.errors] + \
@@ -328,8 +335,9 @@ def cmd_inspect(args):
     res = {"module": args.module, "version": pm.version,
            "build_id": pm.build_id.hex(), "sets": pm.sets,
            "relocs": pm.relocs, "marked": pm.marked, "objs": pm.objs,
-           "replaces": pm.replaces, "objhooks": pm.objhooks}
-    problems, notes = [], []
+           "replaces": pm.replaces, "objhooks": pm.objhooks,
+           "stubs": pm.stubs}
+    problems, notes = module.stub_problems(pm), []
     recs = [("func", f["old_sym"], f["sympos"], f["old_obj"])
             for st in pm.sets for f in st["funcs"]] + \
            [("reloc", r["sym"], r["sympos"], r["obj"]) for r in pm.relocs]
@@ -431,10 +439,11 @@ def cmd_inspect(args):
     for st in pm.sets:
         olds = [r["old"] or "?" for r in pm.replaces
                 if r["set"] == st["name"]]
-        print("set %s:%s%s" % (
+        print("set %s:%s%s%s" % (
             st["name"],
             (" replace" + ("=" + ",".join(olds) if olds else ""))
             if st["flags"] & module.SET_REPLACE else "",
+            " per-thread" if st["flags"] & module.SET_PERTHREAD else "",
             "".join(" %s=%s" % kv for kv in sorted(st["hooks"].items()))))
         for f in st["funcs"]:
             print("  func  %s #%d (%s) -> %s" % (f["old_sym"], f["sympos"],
@@ -515,6 +524,10 @@ def print_function_stats(st):
     print("  %-26s %7d (%d addresses)" % ("functions", n,
                                             st["addresses"]))
     print("  %-26s %7d (%.1f%%)" % ("patchable", st["patchable"], pct))
+    if "per_thread" in st:
+        print("  %-26s %7d (%.1f%%)" % (
+            "thread by thread", st["per_thread"],
+            100.0 * st["per_thread"] / n if n else 0.0))
     for code, label in PROBLEM_NAMES:
         if st["problems"].get(code):
             print("  %-26s %7d" % (label, st["problems"][code]))

@@ -564,6 +564,27 @@ def check_replace(kimg, buildpatch):
                                      "no live-patching code"))
 
 
+def check_per_thread(kimg, buildpatch, extractions=()):
+    """A set that is switched thread by thread (--per-thread) is one
+    more thing only kernel/ of this repository has; and each of its
+    functions must start in a way that allows it."""
+    if buildpatch:
+        raise BuildError("--per-thread cannot be used with --buildpatch: "
+                         "buildpatch(8) writes no set flags")
+    side = kimg.live_patch_side
+    if side != "livepatch":
+        raise BuildError("--per-thread needs a kernel with 'options "
+                         "LIVEPATCH' (kernel/ of kpatch-build); this one "
+                         "has %s" % ("the upstream code, which switches "
+                                     "all threads at once" if side else
+                                     "no live-patching code"))
+    bad = ["'%s' %s" % (f.name, f.per_thread_problem)
+           for x in extractions for f in x.funcs if f.per_thread_problem]
+    if bad:
+        raise BuildError("--per-thread: the kernel cannot switch these "
+                         "thread by thread: %s" % "; ".join(bad))
+
+
 def check_targets(kimg, buildpatch):
     """A patch for a module, like a cumulative one, is something only
     kernel/ of this repository takes."""
@@ -584,13 +605,16 @@ def check_targets(kimg, buildpatch):
 
 def write_module_sources(kmoddir, name, extractions, kimg, hooks, sources,
                          srcdir, objdir, kpath, extra, buildpatch=None,
-                         replace=False, replaces=None, obj_hooks=None):
+                         replace=False, replaces=None, obj_hooks=None,
+                         per_thread=False):
     """kpb_meta.c and Makefile; the kernel's record format unless
     buildpatch names buildpatch(8) (then buildpatch.h records)."""
     objs = [x.out_path for x in extractions]
     targets = bool(module.targets_of(extractions))
     if replace:
         check_replace(kimg, buildpatch)
+    if per_thread:
+        check_per_thread(kimg, buildpatch, extractions)
     if targets:
         check_targets(kimg, buildpatch)
     if obj_hooks and not targets:
@@ -607,16 +631,18 @@ def write_module_sources(kmoddir, name, extractions, kimg, hooks, sources,
     with open(os.path.join(kmoddir, "kpb_meta.c"), "w") as fh:
         fh.write(module.render_meta_c(name, extractions, kimg.build_id,
                                       hooks, sources, replace,
-                                      replaces or (), obj_hooks))
+                                      replaces or (), obj_hooks,
+                                      per_thread))
     with open(os.path.join(kmoddir, module.RELOCS_LIST), "w") as fh:
         fh.write(module.render_relocs_list(extractions))
     with open(os.path.join(kmoddir, "Makefile"), "w") as fh:
         fh.write(module.render_makefile(name, objs, srcdir,
                                         finalize_command(), extra, targets,
-                                        bool(replaces), bool(obj_hooks)))
+                                        bool(replaces), bool(obj_hooks),
+                                        per_thread))
 
 
-def check_module(ko, name, extractions, kimg):
+def check_module(ko, name, extractions, kimg, per_thread=False):
     """Read the finished module back and compare it with what was meant."""
     try:
         pm = module.PatchModule(ko)
@@ -643,6 +669,13 @@ def check_module(ko, name, extractions, kimg):
     want = {r.local_name: i for i, r in enumerate(relocs)}
     if pm.marked != want:
         problems.append("marked symbols %r, expected %r" % (pm.marked, want))
+    problems += module.stub_problems(pm)
+    if per_thread and pm.stubs is None:
+        problems.append("no room for stubs")
+    if per_thread != any(st["flags"] & module.SET_PERTHREAD
+                         for st in pm.sets):
+        problems.append("the set is%s marked as switched thread by thread"
+                        % ("" if not per_thread else " not"))
     if problems:
         raise BuildError("module check of %s failed: %s" %
                          (ko, "; ".join(problems)))
@@ -782,6 +815,9 @@ def build(args):
     if replace:
         check_replace(kimg, args.buildpatch)
         module.check_replaces(args.name, replaces)
+    per_thread = bool(getattr(args, "per_thread", False))
+    if per_thread:
+        check_per_thread(kimg, args.buildpatch)
     only = set(getattr(args, "only", None) or ())
 
     sp = SourcePatch(srcdir, args.patches, args.strip)
@@ -889,7 +925,7 @@ def build(args):
     write_module_sources(kmoddir, args.name, extractions, kimg, hooks,
                          args.patches, srcdir, objdir, kpath, extra,
                          None if native else args.buildpatch, replace,
-                         replaces, obj_hooks)
+                         replaces, obj_hooks, per_thread)
     if args.no_module:
         log("module sources left in %s (--no-module)" % kmoddir)
         return kmoddir
@@ -906,7 +942,7 @@ def build(args):
     ko = os.path.join(kmoddir, args.name + ".ko")
     if not os.path.exists(ko):
         raise BuildError("module build did not produce %s" % ko)
-    check_module(ko, args.name, extractions, kimg)
+    check_module(ko, args.name, extractions, kimg, per_thread)
     os.makedirs(args.output_dir, exist_ok=True)
     dest = os.path.join(args.output_dir, args.name + ".ko")
     shutil.copy(ko, dest)

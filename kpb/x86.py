@@ -334,3 +334,106 @@ def branch(code, ins):
                              signed=True)
         return ("jmp", ins.end + rel)
     return None
+
+
+# -- the entry of a function, for a switch thread by thread (kernel/) -------
+
+JMP_LEN = 5             # the jump that redirects a function
+ENTRY_MAX = 16          # LIVEPATCH_TEXT_MAX of the kernel side
+_REG_OPS = frozenset((0x01, 0x03, 0x09, 0x0B, 0x21, 0x23, 0x29, 0x2B,
+                      0x31, 0x33, 0x39, 0x3B, 0x85, 0x89, 0x8B))
+
+
+def movable(code, pos, end):
+    """Length of the instruction at code[pos:end] if a stub of kernel/ may
+    run it in a function's place, else 0.  The rule of
+    livepatch_md_movable() there, which must stay the same: endbr64; push
+    and pop of a register; mov, add, sub, and, or, xor, cmp and test
+    between registers; the same arithmetic with an immediate; mov $imm32
+    to a register."""
+    n = end - pos
+    if n >= 4 and bytes(code[pos:pos + 4]) == b"\xf3\x0f\x1e\xfa":
+        return 4
+    i = 0
+    rex = 0
+    if n > 0 and code[pos] & 0xF0 == 0x40:
+        rex = code[pos]
+        i = 1
+    if i >= n:
+        return 0
+    op = code[pos + i]
+    i += 1
+    if op & 0xF0 == 0x50:
+        return i if rex & 0x0E == 0 else 0
+    if 0xB8 <= op <= 0xBF:
+        return i + 4 if rex & 0x08 == 0 and n - i >= 4 else 0
+    if i >= n or code[pos + i] >> 6 != 3:
+        return 0
+    i += 1
+    if op in _REG_OPS:
+        return i
+    if op == 0x83:
+        return i + 1 if n - i >= 1 else 0
+    if op == 0x81:
+        return i + 4 if n - i >= 4 else 0
+    return 0
+
+
+def entry_len(code, start=0, end=None):
+    """How many bytes at the start of the function code[start:end] a stub
+    runs in its place (livepatch_md_entry() of kernel/): whole movable
+    instructions that cover the jump.  0 when it does not start so."""
+    end = len(code) if end is None else end
+    lim = min(end, start + ENTRY_MAX)
+    pos = start
+    while pos - start < JMP_LEN:
+        n = movable(code, pos, lim)
+        if n == 0:
+            return 0
+        pos += n
+    return pos - start if pos < lim else 0
+
+
+def jump_target(code, ins):
+    """The offset a direct jump at ins aims at (jmp, jcc, loop, jcxz with
+    a rel8 or rel32), else None.  Meaningful only when no relocation
+    applies to the field."""
+    pos = ins.start
+    while pos < ins.end and (code[pos] in PREFIXES or
+                             0x40 <= code[pos] <= 0x4F):
+        pos += 1
+    if pos >= ins.end:
+        return None
+    op = code[pos]
+    size = 0
+    if op == 0xE9 or (op == 0x0F and pos + 1 < ins.end and
+                      0x80 <= code[pos + 1] <= 0x8F):
+        size = 4
+    elif op == 0xEB or 0x70 <= op <= 0x7F or 0xE0 <= op <= 0xE3:
+        size = 1
+    if size == 0 or ins.end - size <= pos:
+        return None
+    rel = int.from_bytes(code[ins.end - size:ins.end], "little", signed=True)
+    return ins.end + rel
+
+
+def per_thread_problem(code):
+    """Why kernel/ cannot switch the function with this code thread by
+    thread, or None.  Its first instructions then run in a stub while the
+    rest runs in place: they must be movable, and no jump of the function
+    may aim at one of them after the first (the kernel side cannot see
+    that: it reads the entry only)."""
+    n = entry_len(code)
+    if n == 0:
+        return ("does not start with instructions that can run in a stub "
+                "(%s)" % bytes(code[:8]).hex())
+    try:
+        insns = decode(code)
+    except DecodeError as e:
+        return "its code cannot be decoded (%s)" % e
+    for ins in insns:
+        t = jump_target(code, ins)
+        if t is not None and 0 < t < n:
+            return ("a jump at +%#x aims at +%#x, one of its first %d "
+                    "bytes, which run in a stub" % (ins.start, t, n))
+    return None

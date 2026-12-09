@@ -19,6 +19,7 @@ Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 """
 
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -217,6 +218,12 @@ class PipelineTest(unittest.TestCase):
             self.assertIn("\n%s rules (" % side, text)
         self.assertIn("no 'push %rbp' first", text)
         self.assertIn("first byte instead: %#04x" % first, text)
+        # Only the rules of kernel/ have a count of the functions that
+        # can be switched thread by thread.
+        self.assertEqual(len(re.findall(r"(?m)^  thread by thread +\d+ "
+                                        r"\(\d+\.\d%\)$", text)), 1)
+        self.assertRegex(text, r"(?s)\nlivepatch rules \(.*"
+                               r"\n  thread by thread")
 
     # -- diff ---------------------------------------------------------------
 
@@ -506,7 +513,8 @@ class PipelineTest(unittest.TestCase):
 
     # -- module in the kernel's record format (no buildpatch) ---------------
 
-    def build_native_module(self, tag="native", replaces=(), obj_hooks=None):
+    def build_native_module(self, tag="native", replaces=(), obj_hooks=None,
+                            per_thread=False):
         ex = self.run_extract()
         d = os.path.join(self.tmp, tag)
         os.makedirs(d, exist_ok=True)
@@ -539,7 +547,8 @@ class PipelineTest(unittest.TestCase):
                                           self.kimg.build_id,
                                           replace=bool(replaces),
                                           replaces=replaces,
-                                          obj_hooks=obj_hooks))
+                                          obj_hooks=obj_hooks,
+                                          per_thread=per_thread))
         mo = os.path.join(d, "kpb_meta.o")
         sh([CC, "-c"] + KFLAGS + ["-I", os.path.join(HERE, "stubs"), mc,
                                   "-o", mo])

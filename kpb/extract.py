@@ -43,6 +43,8 @@ class PatchedFunc:
         self.srcfile = srcfile
         self.local = local
         self.obj = obj          # KERNEL, or the file name of a module
+        # Why kernel/ cannot switch it thread by thread, or None.
+        self.per_thread_problem = None
 
 
 class LocalReloc:
@@ -358,9 +360,10 @@ class _Extractor:
                 self.res.errors.append("'%s' cannot be patched: %s" %
                                        (name, p))
             wsym = self.define_included_func(sym)
-            self.res.funcs.append(PatchedFunc(name, wsym.name, pos,
-                                              self.obj.srcfile, sym.local,
-                                              self.objname))
+            func = PatchedFunc(name, wsym.name, pos, self.obj.srcfile,
+                               sym.local, self.objname)
+            func.per_thread_problem = self.t.per_thread_problem(ksym)
+            self.res.funcs.append(func)
         for name in self.d.new_funcs:
             self.define_included_func(fsyms[name])
         while self.queue:

@@ -59,6 +59,12 @@ class ElfFuzzTest(fuzzlib.FuzzCase):
                 "demo.ko": {"coming": "demo_up", "going": "demo_down"}})
         module.finalize(cls.hooked_ko,
                         [r.local_name for r in module.reloc_order([ex3])])
+        # One whose set is switched thread by thread: room for stubs.
+        helper4 = tp.PipelineTest("test_native_module")
+        ex4, cls.stubs_ko = helper4.build_native_module("fuzz_stubs",
+                                                        per_thread=True)
+        module.finalize(cls.stubs_ko,
+                        [r.local_name for r in module.reloc_order([ex4])])
         cls.work = os.path.join(cls.tmp, "fuzz-work")
         os.makedirs(cls.work)
         cls.kimg = KernelImage(cls.kernel)
@@ -98,6 +104,10 @@ class ElfFuzzTest(fuzzlib.FuzzCase):
         self.walk_elf(self.kernel)
         self.walk_elf(self.ko)
         self.assertEqual(len(module.PatchModule(self.ko).sets), 1)
+        pm = module.PatchModule(self.stubs_ko)
+        self.assertEqual(pm.stubs["size"],
+                         len(pm.sets[0]["funcs"]) * module.STUB_SIZE)
+        self.assertEqual(module.stub_problems(pm), [])
         self.walk_kernel(self.kernel)
         self.assertEqual(self.walk_module(self.module), 4)
         self.assertEqual(self.run_diff(self.orig, self.patched), 2)
@@ -236,12 +246,18 @@ class ElfFuzzTest(fuzzlib.FuzzCase):
         def run(_m):
             pm = module.PatchModule(path)
             repr((pm.version, pm.build_id, pm.sets, pm.relocs, pm.marked,
-                  pm.objs, pm.replaces, pm.objhooks))
+                  pm.objs, pm.replaces, pm.objhooks, pm.stubs,
+                  module.stub_problems(pm)))
         self.campaign("patch module", gen, run,
                       (elf.ElfError, module.ModuleError))
         # One with hooks for a module: two more lists to read.
         path, gen = self.mutants(self.hooked_ko)
         self.campaign("patch module with module hooks", gen, run,
+                      (elf.ElfError, module.ModuleError),
+                      n=max(1, fuzzlib.N // 2))
+        # And one with room for stubs behind a symbol.
+        path, gen = self.mutants(self.stubs_ko)
+        self.campaign("patch module with stubs", gen, run,
                       (elf.ElfError, module.ModuleError),
                       n=max(1, fuzzlib.N // 2))
 

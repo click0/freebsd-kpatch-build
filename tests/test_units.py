@@ -220,6 +220,21 @@ class KernelImageTest(TmpCase):
         stats = k.function_stats("kpatch")
         self.assertEqual(stats["functions"], 7)
         self.assertEqual(stats["first_bytes"], {0x90: 1})
+        self.assertNotIn("per_thread", stats)
+        # Thread by thread: none of these starts with instructions that
+        # a stub can run ('good' is a push and zeroes).
+        self.assertEqual(k.function_stats("livepatch")["per_thread"], 0)
+        self.assertRegex(k.per_thread_problem(k.find("good")[1]),
+                         "does not start with instructions that can run in "
+                         "a stub")
+        code = b"\x90" * 16 + bytes.fromhex("554889e5535b5dc3") + bytes(40)
+        k = KernelImage(image(self.path("k2"), [
+            ("good", 16, 8, FUNC, GLOBAL),
+            ("short", 16, 5, FUNC, GLOBAL),
+            ("nops", 8, 8, FUNC, GLOBAL)], code=code))
+        self.assertIsNone(k.per_thread_problem(k.find("good")[1]))
+        stats = k.function_stats("livepatch")
+        self.assertEqual((stats["patchable"], stats["per_thread"]), (3, 1))
 
 
 def fake_extraction(funcs=(("f", 0),), relocs=(), target=None):
@@ -297,6 +312,26 @@ class ModuleWriterTest(TmpCase):
                       module.render_makefile("p", ["/w/kpb_tu0.o"],
                                              "/usr/src", "py tool finalize",
                                              replaces=True))
+
+    def test_render_per_thread(self):
+        # The set flag, and room for one stub for each function.
+        ex = fake_extraction(funcs=(("f", 0), ("g", 1), ("h", 0)))
+        text = module.render_meta_c("p", [ex], bytes(20), per_thread=True)
+        self.assertIn('{ "p", kpb_funcs, 3, 2, 0, 0, 0, 0 },', text)
+        self.assertIn('.pushsection .text.livepatch_stubs,\\"ax\\",'
+                      '@progbits\\n"', text)
+        self.assertIn('"\t.globl\tlivepatch_stubs\\n"', text)
+        self.assertIn('"\t.fill\t144, 1, 0xcc\\n"', text)
+        self.assertIn('"\t.size\tlivepatch_stubs, 144\\n"', text)
+        both = module.render_meta_c("p", [ex], bytes(20), replace=True,
+                                    per_thread=True)
+        self.assertIn('{ "p", kpb_funcs, 3, 3, 0, 0, 0, 0 },', both)
+        self.assertNotIn(module.STUBS_SYMBOL,
+                         module.render_meta_c("p", [ex], bytes(20)))
+        self.assertIn("EXPORT_SYMS=\tkpatch_info livepatch_stubs\n",
+                      module.render_makefile("p", ["/w/kpb_tu0.o"],
+                                             "/usr/src", "py tool finalize",
+                                             stubs=True))
 
     def ko(self, name, syms, etype=elf.ET_REL):
         return image(self.path(name), syms, etype=etype)
@@ -450,6 +485,51 @@ class ReaderCornersTest(TmpCase):
         ins = x86.decode(b"\x90\xc3")
         self.assertEqual(len(ins), 2)
         self.assertRegex(repr(ins[1]), r"^<Insn 0x1\+1>$")
+
+    def test_x86_entry(self):
+        # The start of a function that a stub of kernel/ can run in its
+        # place (tests/test_kernel_side.py holds the rule to the kernel's).
+        h = bytes.fromhex
+        self.assertEqual(x86.entry_len(h("554889e5415741564154")), 6)
+        self.assertEqual(x86.entry_len(h("f30f1efa554889e5")), 5)
+        self.assertEqual(x86.entry_len(h("4883ec184889f8c3")), 7)
+        for code in ("", "55", "554889e5", "554889e5c3", "e800000000c3",
+                     "488b0500000000c3", "b801000000"):
+            self.assertEqual(x86.entry_len(h(code)), 0, code)
+        # Inside a larger buffer, and never past 16 bytes of it.
+        buf = h("9090") + h("554889e553") + h("c3")
+        self.assertEqual(x86.entry_len(buf, 2), 5)
+        self.assertEqual(x86.entry_len(buf, 2, 7), 0)
+        self.assertEqual(x86.movable(h("41b801000000"), 0, 5), 0)
+
+        def target(code):
+            return x86.jump_target(code, x86.decode(code)[0])
+        self.assertEqual(target(h("eb10")), 0x12)
+        self.assertEqual(target(h("74fe")), 0)
+        self.assertEqual(target(h("e9fbffffff")), 0)
+        self.assertEqual(target(h("0f8500010000")), 0x106)
+        self.assertEqual(target(h("e2fc")), -2)
+        self.assertEqual(target(h("2e7402")), 5)
+        for code in ("e800000000", "c3", "ffe0", "4889e5", "0f1f00"):
+            self.assertIsNone(target(h(code)), code)
+
+        ok = h("554889e553") + h("31c0") + h("ebfc") + h("5b5dc3")
+        self.assertIsNone(x86.per_thread_problem(ok))
+        # A loop that starts over at the function's entry is as good.
+        self.assertIsNone(x86.per_thread_problem(
+            h("554889e553") + h("5b5d") + h("ebf7")))
+        self.assertRegex(x86.per_thread_problem(h("31c0c3")),
+                         r"does not start with instructions that can run "
+                         r"in a stub \(31c0c3\)")
+        # The loop head is the third instruction: it would run in the
+        # stub the first time and be jumped at, in place, the next.
+        loop = h("554889e531c0") + h("ffc0") + h("ebfa") + h("5dc3")
+        self.assertEqual(x86.entry_len(loop), 6)
+        self.assertRegex(x86.per_thread_problem(loop),
+                         r"a jump at \+0x8 aims at \+0x4, one of its first "
+                         r"6 bytes")
+        self.assertRegex(x86.per_thread_problem(h("554889e553") + h("0f38")),
+                         r"its code cannot be decoded \(truncated")
 
     def test_patchmap_missing_source(self):
         pmaps = patchmap.parse("--- a/sys/x.c\n+++ b/sys/x.c\n"
@@ -866,6 +946,147 @@ class BuildTest(BuildCase):
         # Without it the flags stay 0, as the upstream side expects.
         ko, _log = self.build()
         self.assertEqual(module.PatchModule(ko).sets[0]["flags"], 0)
+
+    def test_per_thread(self):
+        # --per-thread is a set flag of kernel/, like --replace.
+        with self.assertRaisesRegex(
+                build.BuildError, "--per-thread needs a kernel with "
+                "'options LIVEPATCH'.*this one has no live-patching code"):
+            self.build(per_thread=True)
+        side = mock.patch.object(KernelImage, "live_patch_side",
+                                 new_callable=mock.PropertyMock)
+        with side as prop:
+            prop.return_value = "kpatch-jmp"
+            with self.assertRaisesRegex(
+                    build.BuildError, "has the upstream code, which "
+                    "switches all threads at once"):
+                self.build(per_thread=True)
+            prop.return_value = "livepatch"
+            with self.assertRaisesRegex(
+                    build.BuildError, "--per-thread cannot be used with "
+                    "--buildpatch"):
+                self.build(per_thread=True, buildpatch="auto")
+            # A function that does not start as a stub needs it to.
+            why = mock.patch.object(
+                KernelImage, "per_thread_problem",
+                side_effect=lambda sym: "starts badly"
+                if sym.name == "demo_helper" else None)
+            with why, self.assertRaisesRegex(
+                    build.BuildError, "--per-thread: the kernel cannot "
+                    "switch these thread by thread: 'demo_helper' starts "
+                    "badly$"):
+                self.build(per_thread=True)
+            free = mock.patch.object(KernelImage, "per_thread_problem",
+                                     return_value=None)
+            with free:
+                ko, _log = self.build(per_thread=True, name="by_thread")
+                both, _log = self.build(per_thread=True, replace=True,
+                                        name="by_both")
+            plain, _log = self.build()
+        pm = module.PatchModule(ko)
+        n = len(pm.sets[0]["funcs"])
+        self.assertGreater(n, 1)
+        self.assertEqual(pm.sets[0]["flags"], module.SET_PERTHREAD)
+        self.assertEqual(pm.stubs, {"size": n * module.STUB_SIZE,
+                                    "exec": True})
+        self.assertEqual(module.stub_problems(pm), [])
+        rc, out, _err = main("inspect", ko)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("set by_thread: per-thread\n", out)
+        rc, out, _err = main("inspect", "--json", ko)
+        self.assertEqual(json.loads(out)["stubs"]["size"],
+                         n * module.STUB_SIZE)
+        self.assertEqual(module.PatchModule(both).sets[0]["flags"],
+                         module.SET_REPLACE | module.SET_PERTHREAD)
+        rc, out, _err = main("inspect", both)
+        self.assertIn("set by_both: replace per-thread\n", out)
+        # The room is the kernel's to fill: breakpoints until then, in a
+        # section of its own that can be executed, behind a global symbol
+        # the module keeps.
+        ef = elf.ElfFile(ko)
+        sym, = [s for s in ef.symbols if s.name == module.STUBS_SYMBOL]
+        self.assertEqual((sym.bind, sym.type), (GLOBAL, OBJECT))
+        sec = ef.sec(sym.shndx)
+        self.assertEqual(sec.name, ".text.livepatch_stubs")
+        self.assertEqual(bytes(sec.data[sym.value:sym.value + sym.size]),
+                         b"\xcc" * (n * module.STUB_SIZE))
+        # Without the option: no flag, no room, nothing to say.
+        pm0 = module.PatchModule(plain)
+        self.assertIsNone(pm0.stubs)
+        self.assertEqual(module.stub_problems(pm0), [])
+        self.assertFalse([s for s in elf.ElfFile(plain).symbols
+                          if s.name == module.STUBS_SYMBOL])
+
+        # What the kernel side refuses, inspect reports.
+        def damaged(src, name, change):
+            with open(src, "rb") as fh:
+                data = bytearray(fh.read())
+            change(data, module.PatchModule(src), elf.ElfFile(src))
+            out = os.path.join(self.tmp, name)
+            with open(out, "wb") as fh:
+                fh.write(data)
+            return out
+
+        def set_flag(data, pm, ef):
+            _kind, sec, off = [s for s in pm.spans if s[0] == "set"][0]
+            struct.pack_into("<i", data, sec.offset + off +
+                             module.LAYOUT["set"][1]["flags"],
+                             module.SET_PERTHREAD)
+
+        def shrink(data, pm, ef):
+            s, = [s for s in ef.symbols if s.name == module.STUBS_SYMBOL]
+            struct.pack_into("<Q", data, ef.symtab.offset + s.index * 24 +
+                             16, module.STUB_SIZE)
+
+        def no_exec(data, pm, ef):
+            s, = [s for s in ef.symbols if s.name == module.STUBS_SYMBOL]
+            shoff, = struct.unpack_from("<Q", data, 0x28)
+            at = shoff + s.shndx * 64 + 8
+            flags, = struct.unpack_from("<Q", data, at)
+            struct.pack_into("<Q", data, at, flags & ~elf.SHF_EXECINSTR)
+
+        def too_long(data, pm, ef):
+            s, = [s for s in ef.symbols if s.name == module.STUBS_SYMBOL]
+            struct.pack_into("<Q", data, ef.symtab.offset + s.index * 24 +
+                             16, 1 << 20)
+
+        rc, out, _err = main("inspect", damaged(plain, "flag.ko", set_flag))
+        self.assertEqual(rc, 1)
+        self.assertIn("problem: set fix_demo is switched thread by thread, "
+                      "but the module has no room for stubs "
+                      "('livepatch_stubs')\n", out)
+        rc, out, _err = main("inspect", damaged(ko, "small.ko", shrink))
+        self.assertEqual(rc, 1)
+        self.assertIn("problem: room for 1 stub(s) (48 bytes), but %d "
+                      "function(s)\n" % n, out)
+        rc, out, _err = main("inspect", damaged(ko, "noexec.ko", no_exec))
+        self.assertEqual(rc, 1)
+        self.assertIn("problem: the room for stubs ('livepatch_stubs') is "
+                      "not in a section that can be executed\n", out)
+        rc, _out, err = main("inspect", damaged(ko, "long.ko", too_long))
+        self.assertEqual(rc, 1)
+        self.assertRegex(err, r"'livepatch_stubs' does not fit in section "
+                              r"\.text\.livepatch_stubs")
+        # And the build's own look at what it made.
+        with open(os.path.join(os.path.dirname(os.path.dirname(ko)), "work",
+                               "report.json")) as fh:
+            rep = json.load(fh)
+        ex = fake_extraction(
+            funcs=[(f["name"], f["sympos"])
+                   for f in rep["patched_functions"]],
+            relocs=[(r["name"], r["sympos"])
+                    for r in rep["static_references"]])
+        for r, rr in zip(ex.relocs, rep["static_references"]):
+            r.local_name = rr["symbol"]
+        build.check_module(ko, "by_thread", [ex], self.kimg, True)
+        with self.assertRaisesRegex(
+                build.BuildError, "the set is marked as switched thread by "
+                "thread$"):
+            build.check_module(ko, "by_thread", [ex], self.kimg)
+        with self.assertRaisesRegex(
+                build.BuildError, "no room for stubs; the set is not marked "
+                "as switched thread by thread$"):
+            build.check_module(plain, "fix_demo", [ex], self.kimg, True)
 
     def test_cumulative_patch_for_chosen_sets(self):
         # --replace-set makes a cumulative patch too, and asks of the
