@@ -81,6 +81,8 @@ _Static_assert(sizeof(struct livepatch_md_reloc) == 24, "livepatch_md_reloc");
 _Static_assert(sizeof(struct livepatch_md_obj) == 16, "livepatch_md_obj");
 _Static_assert(sizeof(struct livepatch_md_replace) == 16,
     "livepatch_md_replace");
+_Static_assert(sizeof(struct livepatch_md_objhook) == 32,
+    "livepatch_md_objhook");
 #endif
 
 #define	LIVEPATCH_MAX_SETS	32
@@ -88,6 +90,7 @@ _Static_assert(sizeof(struct livepatch_md_replace) == 16,
 #define	LIVEPATCH_MAX_RELOCS	4096
 #define	LIVEPATCH_MAX_OBJS	16	/* modules a patch changes */
 #define	LIVEPATCH_MAX_REPLACES	64	/* sets a patch names to replace */
+#define	LIVEPATCH_MAX_OBJHOOKS	64	/* hooks of sets for modules */
 #define	LIVEPATCH_MAX_SYM	256	/* longest symbol name */
 #define	LIVEPATCH_MAX_NAME	64	/* longest set name */
 #define	LIVEPATCH_PREFIX	"livepatch_"
@@ -152,6 +155,8 @@ struct livepatch_file {
 	size_t			ntargets;
 	const struct livepatch_md_replace *replaces;	/* module memory */
 	size_t			nreplaces;
+	const struct livepatch_md_objhook *objhooks;	/* module memory */
+	size_t			nobjhooks;
 	bool			linked;		/* livepatch_link_finish() passed */
 	bool			registered;	/* sysctls exist */
 	bool			dying;		/* unload under way */
@@ -614,6 +619,100 @@ livepatch_read_replaces(struct livepatch_file *f)
 	return (0);
 }
 
+/*
+ * The hooks of the sets for the modules the patch changes
+ * (LIVEPATCH_OBJHOOKS_SYMBOL), read after the sets and the modules.  That
+ * the hooks are functions of the patch is checked once its relocations
+ * are applied (livepatch_link_finish()).
+ */
+static int
+livepatch_read_objhooks(struct livepatch_file *f)
+{
+	const struct livepatch_md_objhook *mh;
+	c_linker_sym_t sym;
+	linker_symval_t val;
+	linker_file_t lf;
+	size_t i, j;
+	bool ok;
+
+	lf = f->lf;
+	if (LINKER_LOOKUP_SYMBOL(lf, LIVEPATCH_OBJHOOKS_SYMBOL, &sym) != 0 ||
+	    LINKER_DEBUG_SYMBOL_VALUES(lf, sym, &val) != 0)
+		return (0);
+	mh = (const struct livepatch_md_objhook *)val.value;
+	for (i = 0;; i++) {
+		if (i > LIVEPATCH_MAX_OBJHOOKS ||
+		    !livepatch_in_file(lf, &mh[i], sizeof(*mh))) {
+			printf("livepatch: %s: bad list of module hooks\n",
+			    lf->filename);
+			return (EINVAL);
+		}
+		if (mh[i].set == NULL)
+			break;
+		ok = i < LIVEPATCH_MAX_OBJHOOKS &&
+		    livepatch_set_name_ok(lf, mh[i].set) &&
+		    livepatch_str_ok(lf, mh[i].obj, LIVEPATCH_MAX_SYM) &&
+		    (mh[i].coming != NULL || mh[i].going != NULL);
+		for (j = 0; ok && j < f->nsets; j++) {
+			if (strcmp(f->sets[j].name, mh[i].set) == 0)
+				break;
+		}
+		ok = ok && j < f->nsets;
+		for (j = 0; ok && j < f->ntargets; j++) {
+			if (strcmp(f->targets[j].name, mh[i].obj) == 0)
+				break;
+		}
+		if (!ok || j == f->ntargets) {
+			printf("livepatch: %s: bad module hook record %zu\n",
+			    lf->filename, i);
+			return (EINVAL);
+		}
+		for (j = 0; j < i; j++) {
+			if (strcmp(mh[j].set, mh[i].set) == 0 &&
+			    strcmp(mh[j].obj, mh[i].obj) == 0) {
+				printf("livepatch: %s: set %s: hooks for %s "
+				    "listed twice\n", lf->filename, mh[i].set,
+				    mh[i].obj);
+				return (EINVAL);
+			}
+		}
+	}
+	f->objhooks = mh;
+	f->nobjhooks = i;
+	return (0);
+}
+
+/*
+ * Run the hooks of an enabled (or just disabled) set for the module t,
+ * or for each of its modules that is loaded when t is NULL.
+ */
+static void
+livepatch_objhooks_run(const struct livepatch_set *s,
+    const struct livepatch_target *t, bool coming)
+{
+	const struct livepatch_md_objhook *mh;
+	const struct livepatch_file *f;
+	size_t i, j;
+
+	f = s->file;
+	for (i = 0; i < f->nobjhooks; i++) {
+		mh = &f->objhooks[i];
+		if (strcmp(mh->set, s->name) != 0)
+			continue;
+		for (j = 0; j < f->ntargets; j++) {
+			if (strcmp(f->targets[j].name, mh->obj) == 0)
+				break;
+		}
+		if (j == f->ntargets || f->targets[j].lf == NULL ||
+		    (t != NULL && t != &f->targets[j]))
+			continue;
+		if (coming && mh->coming != NULL)
+			mh->coming();
+		else if (!coming && mh->going != NULL)
+			mh->going();
+	}
+}
+
 /* Would enabling s, a cumulative set, replace o? */
 static bool
 livepatch_replaces(const struct livepatch_set *s,
@@ -925,6 +1024,9 @@ livepatch_read(struct livepatch_file *f)
 	error = livepatch_read_replaces(f);
 	if (error != 0)
 		return (error);
+	error = livepatch_read_objhooks(f);
+	if (error != 0)
+		return (error);
 
 	error = livepatch_bind(f, NULL, linker_kernel_file);
 	for (i = 0; error == 0 && i < f->ntargets; i++) {
@@ -1110,6 +1212,10 @@ livepatch_coming(linker_file_t lf)
 		}
 		printf("livepatch: %s: %s is loaded, %zu function(s) "
 		    "redirected\n", f->lf->filename, lf->filename, n);
+		for (i = 0; i < f->nsets; i++) {
+			if (f->sets[i].enabled)
+				livepatch_objhooks_run(&f->sets[i], t, true);
+		}
 	}
 	return (0);
 }
@@ -1122,13 +1228,18 @@ static void
 livepatch_going(linker_file_t lf)
 {
 	struct livepatch_file *f;
-	size_t i;
+	size_t i, j;
 
 	sx_assert(&livepatch_lock, SA_XLOCKED);
 	TAILQ_FOREACH(f, &livepatch_files, link) {
 		for (i = 0; i < f->ntargets; i++) {
 			if (f->targets[i].lf != lf)
 				continue;
+			for (j = 0; j < f->nsets; j++) {
+				if (f->sets[j].enabled)
+					livepatch_objhooks_run(&f->sets[j],
+					    &f->targets[i], false);
+			}
 			livepatch_unbind(f, &f->targets[i]);
 			f->targets[i].lf = NULL;
 			printf("livepatch: %s: %s is unloaded\n",
@@ -1181,6 +1292,17 @@ livepatch_link_finish(linker_file_t lf)
 			error = livepatch_redirect(s, fn);
 			if (error != 0)
 				break;
+		}
+	}
+	for (i = 0; f != NULL && error == 0 && i < f->nobjhooks; i++) {
+		if ((f->objhooks[i].coming != NULL && !livepatch_func_ok(lf,
+		    (uintptr_t)f->objhooks[i].coming)) ||
+		    (f->objhooks[i].going != NULL && !livepatch_func_ok(lf,
+		    (uintptr_t)f->objhooks[i].going))) {
+			printf("livepatch: %s: set %s: hook for %s is not a "
+			    "function of the module\n", lf->filename,
+			    f->objhooks[i].set, f->objhooks[i].obj);
+			error = EINVAL;
 		}
 	}
 	if (f != NULL && error == 0) {
@@ -1657,10 +1779,15 @@ livepatch_set_enable(struct livepatch_set *s, bool enable, uintptr_t self_sp)
 		printf("livepatch: %s: %s\n", s->name,
 		    enable ? "enabled" : "disabled");
 	}
+	/* The hooks for the modules that are loaded: inside the set's own. */
+	if (error == 0 && !enable)
+		livepatch_objhooks_run(s, NULL, false);
 	if (enable && ms->post_patch != NULL)
 		ms->post_patch(error);
 	else if (!enable && ms->post_unpatch != NULL)
 		ms->post_unpatch(error);
+	if (error == 0 && enable)
+		livepatch_objhooks_run(s, NULL, true);
 out:
 	sx_xunlock(&livepatch_lock);
 	return (error);

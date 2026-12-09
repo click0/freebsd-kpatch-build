@@ -51,6 +51,18 @@ def add_hook_args(p):
     for h in meta.HOOK_NAMES:
         p.add_argument("--" + h.replace("_", "-"), dest=h, metavar="FUNC",
                        help="name of the %s callback in --hooks" % h)
+    for h in module.OBJHOOK_NAMES:
+        p.add_argument("--obj-" + h, action="append", dest="obj_" + h,
+                       metavar="MODULE.ko=FUNC",
+                       help="function of --hooks to run when the patch's "
+                            "functions in that module %s (repeatable; "
+                            "kernel/ only)" % (
+                                "come into effect: the patch is enabled "
+                                "with the module loaded, or the module is "
+                                "loaded with the patch enabled"
+                                if h == "coming" else
+                                "go out of effect: the patch is disabled, "
+                                "or the module unloaded"))
     p.add_argument("--replace", action="store_true",
                    help="a cumulative patch: enabling it disables every "
                         "other enabled set in the same transition (kernel "
@@ -281,7 +293,7 @@ def cmd_extract(args):
             args.out, args.name, exs, kimg, hooks, None, args.srcdir, objdir,
             os.path.abspath(args.kernel), [args.hooks] if args.hooks else [],
             args.buildpatch, args.replace or bool(args.replace_set),
-            args.replace_set)
+            args.replace_set, build.obj_hooks_of(args))
     with open(os.path.join(args.out, "report.json"), "w") as fh:
         json.dump(build.report_json(diffs, exs, kimg), fh, indent=2)
     bad = [e for d in diffs for e in d.errors] + \
@@ -311,12 +323,21 @@ def cmd_inspect(args):
     res = {"module": args.module, "version": pm.version,
            "build_id": pm.build_id.hex(), "sets": pm.sets,
            "relocs": pm.relocs, "marked": pm.marked, "objs": pm.objs,
-           "replaces": pm.replaces}
+           "replaces": pm.replaces, "objhooks": pm.objhooks}
     problems, notes = [], []
     recs = [("func", f["old_sym"], f["sympos"], f["old_obj"])
             for st in pm.sets for f in st["funcs"]] + \
            [("reloc", r["sym"], r["sympos"], r["obj"]) for r in pm.relocs]
     listed = {o["name"]: o for o in pm.objs}
+    for i, r in enumerate(pm.objhooks):
+        if r["set"] not in {st["name"] for st in pm.sets}:
+            problems.append("module hook record %d: %s is not a set of "
+                            "the patch" % (i, r["set"]))
+        if r["obj"] not in listed:
+            problems.append("module hook record %d: %s is not in the "
+                            "patch's list of modules" % (i, r["obj"]))
+        if not (r["coming"] or r["going"]):
+            problems.append("module hook record %d: no function" % i)
     # The kernel side refuses a list of replaced sets like these.
     cumulative = {st["name"] for st in pm.sets
                   if st["flags"] & module.SET_REPLACE}
@@ -413,6 +434,11 @@ def cmd_inspect(args):
         for f in st["funcs"]:
             print("  func  %s #%d (%s) -> %s" % (f["old_sym"], f["sympos"],
                                                  f["old_obj"], f["new_sym"]))
+        for r in pm.objhooks:
+            if r["set"] == st["name"]:
+                print("  hooks %s:%s" % (r["obj"], "".join(
+                    " %s=%s" % (h, r[h]) for h in module.OBJHOOK_NAMES
+                    if r[h])))
     for i, r in enumerate(pm.relocs):
         users = [n for n, v in pm.marked.items() if v == i]
         print("  reloc %d: %s #%d (%s) <- %s" % (i, r["sym"], r["sympos"],

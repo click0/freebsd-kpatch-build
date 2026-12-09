@@ -806,6 +806,13 @@ class BuildTest(BuildCase):
         self.assertEqual(rc, 0)
         self.assertIn("set hooked: post_unpatch=my_post pre_patch=my_pre",
                       out)
+        self.assertEqual(pm.objhooks, [])
+        # Hooks for a module belong to a patch that changes it.
+        with self.assertRaisesRegex(
+                build.BuildError, "hooks for a.ko, b.ko, but the patch "
+                "changes no module"):
+            self.build(hooks=hooks, obj_coming=["b.ko=my_pre"],
+                       obj_going=["a.ko=my_pre"])
 
     def test_cumulative_patch(self):
         # --replace is a set flag of kernel/: not for a kernel without

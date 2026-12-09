@@ -533,6 +533,22 @@ def finalize_command():
     return "%s %s finalize" % (shlex.quote(sys.executable), shlex.quote(tool))
 
 
+def obj_hooks_of(args):
+    """{module: {"coming": function, "going": function}} from the
+    --obj-coming and --obj-going arguments (MODULE.ko=FUNC)."""
+    res = {}
+    for h in module.OBJHOOK_NAMES:
+        for item in getattr(args, "obj_" + h, None) or ():
+            obj, sep, fn = item.partition("=")
+            if not sep or not obj or not fn:
+                raise BuildError("--obj-%s %r: MODULE.ko=FUNC expected" %
+                                 (h, item))
+            if h in res.setdefault(obj, {}):
+                raise BuildError("--obj-%s given twice for %s" % (h, obj))
+            res[obj][h] = fn
+    return res
+
+
 def check_replace(kimg, buildpatch):
     """A cumulative patch (--replace) is a set flag that only kernel/ of
     this repository knows and only the tool's own writer sets."""
@@ -568,7 +584,7 @@ def check_targets(kimg, buildpatch):
 
 def write_module_sources(kmoddir, name, extractions, kimg, hooks, sources,
                          srcdir, objdir, kpath, extra, buildpatch=None,
-                         replace=False, replaces=None):
+                         replace=False, replaces=None, obj_hooks=None):
     """kpb_meta.c and Makefile; the kernel's record format unless
     buildpatch names buildpatch(8) (then buildpatch.h records)."""
     objs = [x.out_path for x in extractions]
@@ -577,6 +593,9 @@ def write_module_sources(kmoddir, name, extractions, kimg, hooks, sources,
         check_replace(kimg, buildpatch)
     if targets:
         check_targets(kimg, buildpatch)
+    if obj_hooks and not targets:
+        raise BuildError("hooks for %s, but the patch changes no module" %
+                         ", ".join(sorted(obj_hooks)))
     if buildpatch:
         with open(os.path.join(kmoddir, "kpb_meta.c"), "w") as fh:
             fh.write(meta.render_meta_c(name, extractions, hooks, sources))
@@ -588,13 +607,13 @@ def write_module_sources(kmoddir, name, extractions, kimg, hooks, sources,
     with open(os.path.join(kmoddir, "kpb_meta.c"), "w") as fh:
         fh.write(module.render_meta_c(name, extractions, kimg.build_id,
                                       hooks, sources, replace,
-                                      replaces or ()))
+                                      replaces or (), obj_hooks))
     with open(os.path.join(kmoddir, module.RELOCS_LIST), "w") as fh:
         fh.write(module.render_relocs_list(extractions))
     with open(os.path.join(kmoddir, "Makefile"), "w") as fh:
         fh.write(module.render_makefile(name, objs, srcdir,
                                         finalize_command(), extra, targets,
-                                        bool(replaces)))
+                                        bool(replaces), bool(obj_hooks)))
 
 
 def check_module(ko, name, extractions, kimg):
@@ -757,6 +776,7 @@ def build(args):
             raise BuildError("running kernel build-id %s differs from %s" %
                              (rid, kimg.build_id_hex))
     target = args.make_target or os.path.basename(kpath)
+    obj_hooks = obj_hooks_of(args)
     replaces = list(getattr(args, "replace_set", None) or ())
     replace = bool(getattr(args, "replace", False)) or bool(replaces)
     if replace:
@@ -869,7 +889,7 @@ def build(args):
     write_module_sources(kmoddir, args.name, extractions, kimg, hooks,
                          args.patches, srcdir, objdir, kpath, extra,
                          None if native else args.buildpatch, replace,
-                         replaces)
+                         replaces, obj_hooks)
     if args.no_module:
         log("module sources left in %s (--no-module)" % kmoddir)
         return kmoddir

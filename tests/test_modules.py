@@ -475,6 +475,80 @@ class ModuleBuildTest(ModuleCase):
                           module.PatchModule(ko).sets[0]["funcs"]},
                          {"demo.ko"})
 
+    def test_module_hooks(self):
+        """--obj-coming and --obj-going: functions of the hooks file to
+        run when the module's part of the patch comes into effect and
+        when it goes."""
+        w = self.work()
+        os.makedirs(w)
+        hooks = os.path.join(w, "hooks.c")
+        with open(hooks, "w") as fh:
+            fh.write("static int n;\n"
+                     "void demo_coming(void) { n++; }\n"
+                     "void demo_going(void) { n--; }\n")
+        ko, _log = self.build(hooks=hooks, name="hooked_module",
+                              obj_coming=["demo.ko=demo_coming"],
+                              obj_going=["demo.ko=demo_going"])
+        pm = module.PatchModule(ko)
+        self.assertEqual(pm.objhooks, [{
+            "set": "hooked_module", "obj": "demo.ko",
+            "coming": "demo_coming", "going": "demo_going"}])
+        self.assertIn("objhook", {k for k, _s, _o in pm.spans})
+        with open(os.path.join(os.path.dirname(os.path.dirname(ko)), "work",
+                               "kmod", "Makefile")) as fh:
+            self.assertIn("EXPORT_SYMS=\tkpatch_info livepatch_objs "
+                          "livepatch_objhooks\n", fh.read())
+        rc, out, _err = main("inspect", "--kernel", self.kernel, ko)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("  hooks demo.ko: coming=demo_coming "
+                      "going=demo_going\n", out)
+        self.assertNotIn("problem:", out)
+        rc, out, _err = main("inspect", "--json", ko)
+        self.assertEqual(json.loads(out)["objhooks"], pm.objhooks)
+        self.assertEqual(json.loads(out)["problems"], [])
+
+        # One of the two is enough.
+        ko, _log = self.build(hooks=hooks, name="hooked_module",
+                              obj_going=["demo.ko=demo_going"])
+        self.assertEqual(module.PatchModule(ko).objhooks, [{
+            "set": "hooked_module", "obj": "demo.ko",
+            "coming": None, "going": "demo_going"}])
+        rc, out, _err = main("inspect", ko)
+        self.assertIn("  hooks demo.ko: going=demo_going\n", out)
+        # inspect names the records the kernel side would refuse.
+        bad = [{"set": "other", "obj": "demo.ko", "coming": "f",
+                "going": None},
+               {"set": "hooked_module", "obj": "gone.ko", "coming": None,
+                "going": None}]
+        with mock.patch.object(module.PatchModule, "_objhooks",
+                               return_value=bad):
+            rc, out, _err = main("inspect", ko)
+        self.assertEqual(rc, 1)
+        for line in ("module hook record 0: other is not a set of the patch",
+                     "module hook record 1: gone.ko is not in the patch's "
+                     "list of modules",
+                     "module hook record 1: no function"):
+            self.assertIn("problem: %s\n" % line, out)
+
+        for kw, exc, why in (
+                ({"obj_coming": ["other.ko=demo_coming"]}, module.ModuleError,
+                 "hooks for other.ko, which is not a module the patch "
+                 "changes"),
+                ({"obj_coming": ["demo.ko=demo-coming"]}, module.ModuleError,
+                 "invalid name of a hook function for demo.ko: "
+                 "'demo-coming'"),
+                ({"obj_going": ["demo.ko"]}, build.BuildError,
+                 "--obj-going 'demo.ko': MODULE.ko=FUNC expected"),
+                ({"obj_going": ["=demo_going"]}, build.BuildError,
+                 "MODULE.ko=FUNC expected"),
+                ({"obj_coming": ["demo.ko="]}, build.BuildError,
+                 "MODULE.ko=FUNC expected"),
+                ({"obj_coming": ["demo.ko=demo_coming",
+                                 "demo.ko=demo_going"]}, build.BuildError,
+                 "--obj-coming given twice for demo.ko")):
+            with self.assertRaisesRegex(exc, why):
+                self.build(hooks=hooks, **kw)
+
     def test_refusals(self):
         with self.assertRaisesRegex(build.BuildError, "a patch for a module "
                                     "cannot be built with --buildpatch"):
@@ -518,6 +592,27 @@ class ModuleBuildTest(ModuleCase):
                          r'\t\{ "demo\.ko", 8, 0x[0-9a-f]{8} \},\n'
                          r'\t\{ 0, 0, 0 \},')
         self.assertIn('"mod_run", "demo.ko", 0, 1 }', meta_c)
+        self.assertNotIn(module.OBJHOOKS_SYMBOL, meta_c)
+        # Hooks for the module, on the command line.
+        rc, text, err = main(
+            "extract", "--kernel", self.kernel, "--target", self.ko,
+            "-n", "fix_module", "-o", out, "--hooks", "hooks.c",
+            "--obj-coming", "demo.ko=demo_up", "--obj-going",
+            "demo.ko=demo_down",
+            "mod_main.c:%s:%s" % (objs["module"], objs["module_patched"]))
+        self.assertEqual(rc, 0, text + err)
+        with open(os.path.join(out, "kpb_meta.c")) as fh:
+            meta_c = fh.read()
+        self.assertIn('\t{ "fix_module", "demo.ko", demo_up, demo_down },\n'
+                      '\t{ 0, 0, 0, 0 },\n', meta_c)
+        with open(os.path.join(out, "Makefile")) as fh:
+            self.assertIn(" livepatch_objs livepatch_objhooks\n", fh.read())
+        rc, _text, err = main(
+            "extract", "--kernel", self.kernel, "--target", self.ko,
+            "-n", "fix_module", "-o", out, "--obj-coming", "demo.ko",
+            "mod_main.c:%s:%s" % (objs["module"], objs["module_patched"]))
+        self.assertEqual(rc, 1)
+        self.assertIn("--obj-coming 'demo.ko': MODULE.ko=FUNC expected", err)
         rc, _text, err = main(
             "extract", "--kernel", self.kernel, "--target", self.ko,
             "--buildpatch", "auto", "-n", "x", "-o", out,
@@ -725,6 +820,59 @@ class ModulePiecesTest(unittest.TestCase):
         self.assertIn("EXPORT_SYMS=\tkpatch_info livepatch_objs\n",
                       module.render_makefile("p", ["/w/o"], "/usr/src", "f",
                                              (), True))
+
+    def test_module_hook_records(self):
+        def ex_for(*names):
+            return [types.SimpleNamespace(
+                srcfile="x.c", out_path="/w/o%d" % i,
+                funcs=[extract.PatchedFunc("f", "__kpb_new_%d_f" % i, 0,
+                                           "x.c", True, name)],
+                relocs=[],
+                target=types.SimpleNamespace(name=name,
+                                             func_id=lambda: (1, 1)))
+                for i, name in enumerate(names)]
+
+        text = module.render_meta_c("p", ex_for("foo.ko", "bar.ko"),
+                                    bytes(20), obj_hooks={
+            "foo.ko": {"coming": "up", "going": "down"},
+            "bar.ko": {"going": "down"}})
+        # One declaration for a function used twice; the modules in
+        # the order of their names.
+        self.assertEqual(text.count("void down(void);"), 1)
+        self.assertIn("void up(void);", text)
+        self.assertRegex(text, r'struct kpb_objhook livepatch_objhooks\[\] '
+                               r'.*"\.kpatch\.objhooks".* = \{\n'
+                               r'\t\{ "p", "bar\.ko", 0, down \},\n'
+                               r'\t\{ "p", "foo\.ko", up, down \},\n'
+                               r'\t\{ 0, 0, 0, 0 \},\n\};\n')
+        self.assertIn("_Static_assert(sizeof(struct kpb_objhook) == 32",
+                      text)
+        self.assertNotIn(module.OBJHOOKS_SYMBOL,
+                         module.render_meta_c("p", ex_for("foo.ko"),
+                                              bytes(20)))
+        for hooks, why in (
+                ({"baz.ko": {"coming": "up"}},
+                 "hooks for baz.ko, which is not a module the patch "
+                 "changes"),
+                ({"kernel": {"coming": "up"}}, "hooks for kernel, which is "
+                 "not a module"),
+                ({"foo.ko": {"coming": "1up"}},
+                 "invalid name of a hook function for foo.ko: '1up'"),
+                ({"foo.ko": {"going": "a b"}}, "invalid name of a hook"),
+                ({"foo.ko": {}}, "no hook function for foo.ko"),
+                ({"foo.ko": {"coming": None, "going": ""}},
+                 "no hook function for foo.ko")):
+            with self.assertRaisesRegex(module.ModuleError, why):
+                module.render_meta_c("p", ex_for("foo.ko"), bytes(20),
+                                     obj_hooks=hooks)
+        self.assertIn("EXPORT_SYMS=\tkpatch_info livepatch_objs "
+                      "livepatch_objhooks\n",
+                      module.render_makefile("p", ["/w/o"], "/usr/src", "f",
+                                             (), True, obj_hooks=True))
+        self.assertIn("EXPORT_SYMS=\tkpatch_info livepatch_objs "
+                      "livepatch_replaces livepatch_objhooks\n",
+                      module.render_makefile("p", ["/w/o"], "/usr/src", "f",
+                                             (), True, True, True))
 
 
 if __name__ == "__main__":

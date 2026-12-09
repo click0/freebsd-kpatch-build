@@ -53,6 +53,12 @@ class ElfFuzzTest(fuzzlib.FuzzCase):
         helper2 = tp.PipelineTest("test_native_module")
         _ex, raw = helper2.build_native_module("fuzz_raw")   # not finalized
         shutil.copy(raw, cls.raw_ko)
+        helper3 = tp.PipelineTest("test_native_module")
+        ex3, cls.hooked_ko = helper3.build_native_module(
+            "fuzz_hooked", obj_hooks={
+                "demo.ko": {"coming": "demo_up", "going": "demo_down"}})
+        module.finalize(cls.hooked_ko,
+                        [r.local_name for r in module.reloc_order([ex3])])
         cls.work = os.path.join(cls.tmp, "fuzz-work")
         os.makedirs(cls.work)
         cls.kimg = KernelImage(cls.kernel)
@@ -230,9 +236,14 @@ class ElfFuzzTest(fuzzlib.FuzzCase):
         def run(_m):
             pm = module.PatchModule(path)
             repr((pm.version, pm.build_id, pm.sets, pm.relocs, pm.marked,
-                  pm.objs, pm.replaces))
+                  pm.objs, pm.replaces, pm.objhooks))
         self.campaign("patch module", gen, run,
                       (elf.ElfError, module.ModuleError))
+        # One with hooks for a module: two more lists to read.
+        path, gen = self.mutants(self.hooked_ko)
+        self.campaign("patch module with module hooks", gen, run,
+                      (elf.ElfError, module.ModuleError),
+                      n=max(1, fuzzlib.N // 2))
 
     def test_finalize(self):
         path, gen = self.mutants(self.raw_ko)

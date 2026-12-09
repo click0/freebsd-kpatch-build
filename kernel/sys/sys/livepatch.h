@@ -53,6 +53,13 @@
  * LIVEPATCH_REPLACES_SYMBOL, another extension, points to an array of
  * struct livepatch_md_replace that ends with an entry without a set.  A
  * set with entries there replaces the sets they name and no other.
+ *
+ * The hooks of a set run when the set is switched.  A module that the
+ * patch changes may be loaded and unloaded while the set is enabled, with
+ * none of them running; for that the patch can have hooks for a module:
+ * the global symbol LIVEPATCH_OBJHOOKS_SYMBOL, an extension too, points to
+ * an array of struct livepatch_md_objhook that ends with an entry without
+ * a set.
  */
 #define	LIVEPATCH_MD_SYMBOL	"kpatch_info"
 #define	LIVEPATCH_MD_VERSION	0
@@ -67,6 +74,7 @@
 #define	LIVEPATCH_SET_REPLACE	0x1
 #define	LIVEPATCH_OBJS_SYMBOL	"livepatch_objs"
 #define	LIVEPATCH_REPLACES_SYMBOL "livepatch_replaces"
+#define	LIVEPATCH_OBJHOOKS_SYMBOL "livepatch_objhooks"
 
 struct livepatch_md_func {
 	void		*new_addr;	/* replacement, inside the module */
@@ -110,6 +118,29 @@ struct livepatch_md_obj {
 struct livepatch_md_replace {
 	const char	*set;		/* a set of this patch */
 	const char	*old;		/* the set it replaces */
+};
+
+/*
+ * Hooks of a set for one of the modules it changes.  They run with the
+ * module loaded, under the lock of the subsystem (they may sleep; they
+ * must not load or unload a module or switch a set), and cannot refuse.
+ *
+ * coming(): the set's functions in the module have come into effect:
+ *	the set was enabled with the module loaded (after post_patch), or
+ *	the module was loaded with the set enabled; then its functions are
+ *	redirected already and none of its code has run.
+ * going(): they are out of effect, or about to be: the set was disabled
+ *	with the module loaded (before post_unpatch), or the module is
+ *	being unloaded with the set enabled; its code no longer runs then.
+ *
+ * Like the hooks of a set they do not run for a set that a cumulative
+ * set replaces.
+ */
+struct livepatch_md_objhook {
+	const char	*set;		/* a set of this patch */
+	const char	*obj;		/* "foo.ko", a module the patch lists */
+	void		(*coming)(void);
+	void		(*going)(void);
 };
 
 struct livepatch_md {

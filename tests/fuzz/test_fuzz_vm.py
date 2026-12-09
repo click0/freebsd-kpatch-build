@@ -44,6 +44,14 @@ class ModuleMutantTest(unittest.TestCase):
                                                 ["fix_a", "fix_b"])
         module.finalize(cls.ko, [r.local_name
                                  for r in module.reloc_order([ex])])
+        # A second seed, with hooks for a module.
+        helper2 = tp.PipelineTest("test_native_module")
+        ex2, cls.hooked_ko = helper2.build_native_module(
+            "mutants_hooked", obj_hooks={
+                "demo.ko": {"coming": "demo_up", "going": "demo_down"},
+                "more.ko": {"going": "demo_down"}})
+        module.finalize(cls.hooked_ko, [r.local_name
+                                        for r in module.reloc_order([ex2])])
         cls.out = os.path.join(cls.tmp, "mutants-out")
         cls.lines = fuzzmod.write_mutants(cls.ko, cls.out, max(fuzzlib.N, 300), fuzzlib.SEED)
         with open(cls.ko, "rb") as fh:
@@ -232,6 +240,60 @@ class ModuleMutantTest(unittest.TestCase):
                               (seed.ignored[0][0], "<B", 0x55)), "l")
         self.assertEqual(kind((seed.ignored[0][0], "<B", 0x55)), "e")
 
+    def test_hooks_for_a_module(self):
+        # The same for the hooks of a set for a module, which are read
+        # only when the list of them is read as far as their record.
+        seed = fuzzmod.Seed(self.hooked_ko)
+        pm = module.PatchModule(self.hooked_ko)
+        self.addCleanup(pm.elf.close)
+        self.assertEqual([(r["obj"], r["coming"], r["going"])
+                          for r in pm.objhooks],
+                         [("demo.ko", "demo_up", "demo_down"),
+                          ("more.ko", None, "demo_down")])
+        size, f = module.LAYOUT["objhook"]
+        base = [sec.offset + off for k, sec, off in pm.spans
+                if k == "objhook"]
+        self.assertEqual(base[1] - base[0], size)
+        places = [b + f[h] for b in base for h in module.OBJHOOK_NAMES]
+        self.assertEqual([p for p, hook in seed.code if hook][-4:], places)
+        entry = {}
+        for off, (toff, _size) in seed.relas:
+            entry[toff + struct.unpack_from("<Q", seed.data, off)[0]] = off
+        self.assertNotIn(places[2], entry)      # more.ko has no coming()
+        self.assertEqual(seed.reached[places[0]], [entry[base[0]]])
+        self.assertEqual(seed.reached[places[3]],
+                         [entry[base[0]], entry[base[1]]])
+
+        def kind(*changes):
+            buf = bytearray(seed.data)
+            for off, fmt, value in changes:
+                struct.pack_into(fmt, buf, off, value)
+            return fuzzmod.classify(seed, bytes(buf))
+
+        self.assertEqual(kind(), "e")
+        for place in (places[0], places[1], places[3]):
+            self.assertEqual(kind((entry[place] + 16, "<q", 1)), "r")
+            # Without its relocation the hook is none: allowed.
+            self.assertEqual(kind((entry[place], "<Q", 2 * size + 8)), "l")
+        # A relocation put on the hook that is none.
+        self.assertEqual(kind((entry[base[0] + f["obj"]], "<Q",
+                               size + f["coming"])), "r")
+        # The list may end before the record: nothing is certain then.
+        going = entry[places[3]]
+        self.assertEqual(kind((going + 16, "<q", 1),
+                              (entry[base[1]], "<Q", 2 * size + 8)), "l")
+        self.assertEqual(kind((going + 16, "<q", 1),
+                              (entry[base[0]] + 16, "<q", 1)), "l")
+        self.assertEqual(kind((entry[places[0]] + 16, "<q", 1),
+                              (entry[base[1]] + 16, "<q", 1)), "r")
+        # The mutants of such a module: every kind, the hooks included.
+        out = os.path.join(self.tmp, "mutants-hooked-out")
+        lines = fuzzmod.write_mutants(self.hooked_ko, out,
+                                      max(fuzzlib.N, 300), fuzzlib.SEED)
+        kinds = [line.split(" ", 2)[1] for line in lines]
+        for k in "elr":
+            self.assertGreater(kinds.count(k), 0, k)
+
     def test_command_line(self):
         out = os.path.join(self.tmp, "mutants-cli")
         script = os.path.join(HERE, "fuzzmod.py")
@@ -265,6 +327,10 @@ class FuzzScriptTest(unittest.TestCase):
         self.assertEqual([m[2:] for m in mods if "--replace-set" in m],
                          [("--replace-set", "hostname_tag", "--replace-set",
                            "no_such_set")])
+        # The patch for a module has hooks for it: one more list.
+        self.assertEqual([m[0] for m in mods if "--obj-coming" in m and
+                          "--obj-going" in m and "--hooks" in m],
+                         ["dctcp_shift"])
         self.assertEqual([f[0] for f in fuzz], declared)
         lines = [line for _label, line in items]
         for name, _count, _seed in fuzz:

@@ -8,8 +8,9 @@
 # disk, with fuzz-guest.sh, which loads each of them.  The second is a
 # cumulative patch that names the sets it replaces (one of them a set
 # that does not exist): its mutants also damage that list.  The third is a
-# patch for a kernel module (cc_dctcp.ko): its mutants also damage the
-# list of the modules it changes, and they are loaded twice, with the
+# patch for a kernel module (cc_dctcp.ko) with hooks for that module:
+# its mutants also damage the list of the modules it changes and the
+# list of those hooks, and they are loaded twice, with the
 # module there before them and with the module coming after each.  KPB_FUZZ_N and
 # KPB_FUZZ_SEED in the environment of run-cycle.sh override the count and
 # the seed.  No mutant may panic the kernel, stay loaded or leave memory
@@ -22,7 +23,7 @@
 
 @module hostname_tag ../realkernel/hostname.patch
 @module nanosleep_edom ../realkernel/nanosleep.patch --replace-set hostname_tag --replace-set no_such_set
-@module dctcp_shift ../realkernel/module.patch
+@module dctcp_shift ../realkernel/module.patch --hooks ../realkernel/obj-hooks.c --obj-coming cc_dctcp.ko=kpbhook_coming --obj-going cc_dctcp.ko=kpbhook_going
 @fuzz hostname_tag 300
 @fuzz nanosleep_edom 300
 @fuzz dctcp_shift 300

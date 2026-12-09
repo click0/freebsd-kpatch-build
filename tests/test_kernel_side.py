@@ -41,7 +41,8 @@ CC = os.environ.get("CC", "clang")
 # Tool name (kpb/module.py) -> kernel struct.
 STRUCTS = {"info": "livepatch_md", "set": "livepatch_md_set",
            "func": "livepatch_md_func", "reloc": "livepatch_md_reloc",
-           "obj": "livepatch_md_obj", "replace": "livepatch_md_replace"}
+           "obj": "livepatch_md_obj", "replace": "livepatch_md_replace",
+           "objhook": "livepatch_md_objhook"}
 
 
 def read(path):
@@ -95,6 +96,9 @@ class KernelSideTest(unittest.TestCase):
         self.assertRegex(read(MI), r"#define\tLIVEPATCH_MAX_OBJS\t+%d\s" %
                          module.MAX_OBJS)
         self.assertIn('"%s"' % module.REPLACES_SYMBOL, read(HEADER))
+        self.assertIn('"%s"' % module.OBJHOOKS_SYMBOL, read(HEADER))
+        self.assertRegex(read(MI), r"#define\tLIVEPATCH_MAX_OBJHOOKS\t+%d\s"
+                         % module.MAX_OBJHOOKS)
         self.assertRegex(read(MI), r"#define\tLIVEPATCH_MAX_REPLACES\t+%d\s"
                          % module.MAX_REPLACES)
 
@@ -145,6 +149,8 @@ class KernelSideTest(unittest.TestCase):
                      os.path.join(rk, "replace.vm"),
                      os.path.join(rk, "replace-set.vm"),
                      os.path.join(rk, "busy.vm"),
+                     os.path.join(rk, "objhooks.vm"),
+                     os.path.join(rk, "obj-hooks.c"),
                      os.path.join(rk, "shadow-hooks.c"),
                      os.path.join(rk, "stress-upstream.vm")):
             text = read(path)[:3000]

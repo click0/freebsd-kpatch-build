@@ -62,7 +62,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
 from kpb import elf, module  # noqa: E402
 
 RECORD_SECTIONS = (".kpatch.info", ".kpatch.sets", ".kpatch.funcs",
-                   ".kpatch.relocs", ".kpatch.objs", ".kpatch.replaces")
+                   ".kpatch.relocs", ".kpatch.objs", ".kpatch.replaces",
+                   ".kpatch.objhooks")
 SYM_SIZE = 24                   # Elf64_Sym: name, info, other, shndx, value,
 SYM_INFO, SYM_SHNDX, SYM_VALUE, SYM_SIZE_OFF = 4, 6, 8, 16      # size
 RELA_SIZE = 24                  # Elf64_Rela: offset, info, addend
@@ -138,12 +139,25 @@ class Seed:
                        if s.type == elf.STT_FUNC and
                        0 < s.shndx < len(ef.sections)}
         self.code = []
+        # A hook for a module is looked at only when the list is read as
+        # far as its record: with the set names up to there as they are.
+        # reached: place of the hook -> the relocation entries of those.
+        entry = {}
+        for off, (toff, _tsize) in self.relas:
+            entry[toff + struct.unpack_from("<Q", self.data, off)[0]] = off
+        self.reached = {}
+        names = []
         for kind, sec, off in pm.spans:
             f = module.LAYOUT[kind][1]
             if kind == "func":
                 self.code.append((sec.offset + off + f["new_addr"], False))
             elif kind == "set":
                 self.code += [(sec.offset + off + f[h], True) for h in HOOKS]
+            elif kind == "objhook":
+                names.append(entry[sec.offset + off + f["set"]])
+                for h in module.OBJHOOK_NAMES:
+                    self.code.append((sec.offset + off + f[h], True))
+                    self.reached[self.code[-1][0]] = list(names)
         self.symoff = ef.symtab.offset
         self.nsyms = ef.symtab.size // SYM_SIZE
         self.marked = [s.index for s in ef.symbols
@@ -401,12 +415,16 @@ def _not_a_function(seed, buf):
     """With only relocations changed: does a replacement or a hook of buf
     point to something else than the start of a function?  True only when
     that is certain: a place written by one whole 64-bit relocation, or by
-    none, and a target inside its section."""
+    none, a target inside its section, and for a hook for a module the
+    list read as far as its record."""
     relas = []                          # (file offset of the place, ...)
     for off, (toff, _tsize) in seed.relas:
         r_off, info, addend = struct.unpack_from("<QQq", buf, off)
         relas.append((toff + r_off, info >> 32, info & 0xFFFFFFFF, addend))
     for place, hook in seed.code:
+        if any(buf[o:o + RELA_SIZE] != seed.data[o:o + RELA_SIZE]
+               for o in seed.reached.get(place, ())):
+            continue                    # perhaps not read at all
         near = [r for r in relas if abs(r[0] - place) < 8]
         if not near:
             # NULL (or whatever the file holds): fine for a hook only.
