@@ -1,0 +1,23 @@
+--- a/sys/netinet/cc/cc_dctcp.c
++++ b/sys/netinet/cc/cc_dctcp.c
+@@ -436,6 +436,9 @@
+ 	int error;
+ 
+ 	new = V_dctcp_shift_g;
++	/* kpatch-build test: make the live patch visible on read. */
++	if (req->newptr == NULL)
++		new += 4000;
+ 	error = sysctl_handle_int(oidp, &new, 0, req);
+ 	if (error == 0 && req->newptr != NULL) {
+ 		if (new > DCTCP_SHIFT)
+--- a/sys/modules/kpbmod/kpbmod_a.c
++++ b/sys/modules/kpbmod/kpbmod_a.c
+@@ -73,6 +73,8 @@
+ 	int error, gen, v;
+ 
+ 	v = atomic_load_int(&kpbmod_held);
++	/* kpatch-build test: a thread can be kept in this new code. */
++	v += 5000;
+ 	error = sysctl_handle_int(oidp, &v, 0, req);
+ 	if (error != 0 || req->newptr == NULL)
+ 		return (error);

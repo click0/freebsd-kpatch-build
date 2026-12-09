@@ -21,5 +21,6 @@
 @include twomodules.vm
 @include busy.vm
 @include objhooks.vm
+@include perthread.vm
 @include stress.vm
 @include preload.vm

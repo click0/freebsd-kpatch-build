@@ -159,7 +159,8 @@ class VmScriptsTest(unittest.TestCase):
                           "cumulative", "only_shadow", "dctcp_shift",
                           "cc_both",
                           "mod_statics", "mod_two", "mod_hold",
-                          "hold_all", "mod_objhook"])
+                          "hold_all", "mod_objhook", "pt_hold", "pt_all",
+                          "pt_two", "host_pt", "nano_pt"])
         items, mods = vm.parse_script(os.path.join(RK, "suite-upstream.vm"))
         self.assertEqual([m[0] for m in mods], ["hostname_tag"])
         files = {label.split(":")[0] for label, _ in items}
