@@ -720,3 +720,52 @@ and 76 loaded, the third again with its target loaded after it, 97);
 Not tested: a module with more than one set, of which one is replaced
 (the tool writes one set per module), and a list with more entries than
 the kernel side takes other than through the fuzzers.
+
+### 2026-12-09: hooks of a set for a module that comes and goes
+
+The four hooks of a set run when the set is switched; a module that
+came later was patched without any of them running (DESIGN.md 6 listed
+it as a limitation). A set can now have two hooks for each module it
+changes: `kpatch-build build --obj-coming MODULE.ko=FUNC --obj-going
+MODULE.ko=FUNC` (functions of the `--hooks` file) writes a list behind
+the global symbol `livepatch_objhooks` (`struct livepatch_md_objhook`:
+set, module, `coming`, `going`), and `kernel/` runs `coming` when the
+set's functions in that module have come into effect and `going` when
+they go, by a switch of the set or by the module's load and unload
+(DESIGN.md 4.8). They take no argument and cannot refuse. `inspect`
+prints them and reports a list the kernel side would refuse;
+`hooks-template --module MODULE.ko` writes the two functions. The
+upstream side does not look for the symbol.
+
+`tests/realkernel/objhooks.vm`, part of `--suite` (`module-two.patch`,
+which changes `kpbmod.ko` and `cc_dctcp.ko`, with hooks for the first
+that count their calls, `tests/realkernel/obj-hooks.c`):
+
+| Step | Calls of `coming`, `going` |
+|---|---|
+| The patch is loaded and enabled, neither module is | 0, 0 |
+| `kldload kpbmod` | 1, 0; the console has `kpbmod.ko is loaded, 1 function(s) redirected`, then the hook's line; the patched handler answers |
+| `cc_dctcp.ko`, which has no hooks, comes and goes | 1, 0 |
+| `kldunload kpbmod` | 1, 1; the hook's line, then `kpbmod.ko is unloaded` |
+| The module again; the set disabled, enabled, disabled | 2, 1; 2, 2; 3, 2; 3, 3 |
+| The module goes and comes under the disabled set | 3, 3 |
+| The set enabled, then replaced by a cumulative set; the module unloaded | 4, 3 and no more |
+
+The suite with it passes with 233 checks on `LIVEPATCH-DEBUG` (4 CPUs;
+`WITNESS` and `INVARIANTS` have nothing to say about a hook run under
+the lock of the subsystem from the linker's hooks) and
+`LIVEPATCH-GENERIC` (4 CPUs); the script alone on `LIVEPATCH-MINI`
+(2 CPUs). The list is one more thing the kernel side reads from a
+module: `tests/fuzz/fuzz.vm` builds its patch for `cc_dctcp.ko` with
+both hooks, and `fuzzmod.py` damages the new section, its strings and
+its relocations: 900 damaged modules on `LIVEPATCH-DEBUG`, none bad
+(69, 76 and 81 of each 300 loaded; of the third, with its target loaded
+after it, 101, and `cc_dctcp.ko` was kept out 20 times). In the two
+runs of the third module 45 loads were refused for the list (`bad
+module hook record`) and 13 for a hook that is not the start of a
+function of the patch module.
+
+Not tested: hooks for two modules in one patch other than in the unit
+tests and the fuzz seeds of the host, a hook that sleeps, and a patch
+loaded by the boot loader with hooks for a module that the loader loads
+too.

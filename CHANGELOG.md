@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Hooks of a patch for a module that comes and goes: `build
+  --obj-coming MODULE.ko=FUNC` and `--obj-going MODULE.ko=FUNC`
+  (repeatable; functions of the `--hooks` file). `coming` runs when the
+  patch's functions in that module have come into effect (the patch is
+  enabled with the module loaded, or the module is loaded under the
+  enabled patch, before any of its code), `going` when they go (the
+  patch is disabled, or the module is unloaded). In the module they
+  are a list behind the symbol `livepatch_objhooks` (`kernel/` only);
+  `inspect` prints them, `hooks-template --module MODULE.ko` writes
+  the two functions to start from. `tests/realkernel/objhooks.vm` (in
+  `--suite`); the fuzz run of the kernel side damages the list too.
 - `build --replace-set SET` (repeatable): a cumulative patch that takes
   the place of the sets it names and leaves the other enabled ones
   alone, so that independent fixes can be updated one at a time. In the

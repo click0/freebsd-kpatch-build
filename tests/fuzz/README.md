@@ -39,8 +39,9 @@ new reader of the tool gets a target here.
 kernel with `kernel/` of this repository (best a debug kernel); one of
 the three is a cumulative patch that names the sets it replaces, so
 that list is damaged too; another patches a kernel module
-(`cc_dctcp.ko`), so the list of
-target objects and the records that name a module are damaged too.
+(`cc_dctcp.ko`) and has hooks for it, so the list of
+target objects, the records that name a module and the list of those
+hooks are damaged too.
 The copies of that one are tried twice: with the module loaded before
 them, and with the module loaded after each of them (`fuzz-guest.sh
 DIR SET CHECK MODULE`), which is when the kernel binds the records and
@@ -57,7 +58,9 @@ transfer disk with `fuzz-guest.sh`, which loads them in the guest.
 
 `fuzzmod.py` keeps a copy a well-formed relocatable object and changes
 only what the kernel side itself reads (record fields, counters,
-build-id, the list of target objects, the list of replaced sets, the relocations and symbols of the record sections, strings):
+build-id, the list of target objects, the list of replaced sets, the
+list of hooks for modules, the relocations and symbols of the record
+sections, strings):
 the stock module linker trusts section headers and relocation offsets of
 any module. Each copy is of one of three kinds, the first letter of its
 file name:
@@ -68,7 +71,8 @@ file name:
   the sets it replaces is refused without the bit). If it loads, the
   set is enabled, checked and disabled.
 - `r`: a replacement function or a hook no longer points to the start of
-  a function. It must be refused.
+  a function (a hook for a module only when its list is still read as
+  far as its record). It must be refused.
 - `l`: anything else. Loaded when the kernel takes it, its sysctls are
   read, and it is unloaded; never enabled.
 

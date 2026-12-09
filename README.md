@@ -179,6 +179,7 @@ kldunload fix_foo
 | `-j, --jobs` | parallel compiles |
 | `--buildpatch PATH\|auto` | pack the module with `buildpatch(8)` of the author's branch (`auto`: from `$PATH` or built from the tree) instead of writing the records itself |
 | `--hooks FILE.c` + `--pre-patch/--post-patch/--pre-unpatch/--post-unpatch FUNC` | callbacks run around enabling and disabling (`hooks-template` writes a file to start from) |
+| `--obj-coming MODULE.ko=FUNC`, `--obj-going MODULE.ko=FUNC` | functions of `--hooks` to run when the patch's functions in that module come into effect and when they go out of it: around a switch with the module loaded, and when the module is loaded or unloaded under the enabled patch; can be repeated (`kernel/` only) |
 | `--replace` | a cumulative patch: enabling it disables every other enabled patch in the same switch (`kernel/` only) |
 | `--replace-set SET` | a cumulative patch that takes the place of the patch `SET` only and leaves the other enabled ones alone; can be repeated (`kernel/` only) |
 | `--only OBJECT` | patch only this object: `kernel`, or a module by its file name (`cc_dctcp.ko`); can be repeated (default: the kernel and every module built with it that the patch changes) |
@@ -218,6 +219,14 @@ its code runs. Module and patch must be the same build; of two that do
 not fit, the one loaded second is refused. For a file that is compiled into the kernel and into modules,
 `--only kernel` (or `--only foo.ko`) picks what the patch is for
 ([docs/DESIGN.md](docs/DESIGN.md#48-modules-as-targets)).
+The four callbacks of a patch run when it is enabled or disabled, not
+when a module comes or goes. State that the new code keeps for a module
+gets hooks of its own: `--obj-coming foo.ko=FUNC` runs when the patch's
+functions in `foo.ko` come into effect (the patch is enabled with the
+module loaded, or the module is loaded under the enabled patch, before
+any of its code runs), `--obj-going foo.ko=FUNC` when they go (the
+patch is disabled, or the module is unloaded). `hooks-template --module
+foo.ko` writes both to start from.
 
 Lower-level subcommands, useful for debugging and on non-FreeBSD hosts:
 
@@ -309,7 +318,9 @@ the patch is loaded, alone and together with a function of the kernel;
 two files with statics of the same name (`tests/realkernel/kpbmod`);
 `busy.vm` keeps a thread asleep in the code a switch would change, old
 or new, and checks that enabling, replacing and disabling fail with
-`EBUSY` and change nothing;
+`EBUSY` and change nothing; `objhooks.vm` counts the calls of a
+patch's hooks for a module as the module comes and goes and the patch
+is switched;
 `preload.vm` has the boot loader load the patch.
 `run-cycle.sh --suite` runs all of them in one run of the VM (one boot,
 and two more for `preload.vm`); they also

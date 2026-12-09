@@ -442,9 +442,15 @@ alone or together with functions of the kernel. The module may come and go while
     <li><b><span lang="en">the module initializes</span><span lang="uk">модуль ініціалізується</span></b><small><span lang="en">its first call already runs the patched function</span><span lang="uk">уже перший виклик виконує виправлену функцію</span></small></li>
   </ol>
   <figcaption><span lang="en">While the module is absent its records have no addresses and nothing of it is redirected.
-  Of a module and a patch that do not fit, the one loaded second is refused.</span><span lang="uk">Поки модуля немає,
+  Of a module and a patch that do not fit, the one loaded second is refused. A patch can have two more
+  callbacks for each module (<code>build --obj-coming</code>, <code>--obj-going</code>): they run when its
+  functions in that module come into effect and when they go, whether it is the patch that is switched or the
+  module that is loaded or unloaded.</span><span lang="uk">Поки модуля немає,
   його записи не мають адрес і нічого з нього не перенаправлено. З модуля і патча, які не пасують один до одного,
-  відмову отримує той, кого завантажують другим.</span></figcaption>
+  відмову отримує той, кого завантажують другим. Патч може мати ще два зворотні виклики для кожного модуля
+  (<code>build --obj-coming</code>, <code>--obj-going</code>): вони виконуються, коли його функції в цьому
+  модулі набувають чинності і коли її втрачають, хай то перемикають патч чи завантажують або вивантажують
+  модуль.</span></figcaption>
 </figure>
 
 <h2 id="s11">11. <span lang="en">The commands</span><span lang="uk">Команди</span></h2>

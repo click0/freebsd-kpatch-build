@@ -108,6 +108,7 @@ cumulative patch that names the sets it replaces):
 | `struct livepatch_md_reloc` (24) | `.kpatch.relocs` | symbol the patch uses by position: name, object, sympos, flags |
 | `struct livepatch_md_obj` (16) | `.kpatch.objs` | `kernel/` only, behind the global symbol `livepatch_objs`: a module the patch changes and what identifies its build (4.8) |
 | `struct livepatch_md_replace` (16) | `.kpatch.replaces` | `kernel/` only, behind the global symbol `livepatch_replaces`: a cumulative set of the patch and the name of a set it replaces (4.6) |
+| `struct livepatch_md_objhook` (32) | `.kpatch.objhooks` | `kernel/` only, behind the global symbol `livepatch_objhooks`: a set of the patch, a module it changes, and two optional hooks for that module's coming and going (4.8) |
 
 A new function usually refers to static functions and variables of the
 running kernel, which the module linker cannot find by name (they are
@@ -410,6 +411,29 @@ only `kernel`. What is different about a module:
   the set is enabled or disabled, not when a module comes or goes (a
   hooks file is ordinary module code and has no records of its own, so
   it does not refer to a module that may be absent).
+- For what must happen as a module comes and goes, a set can have
+  hooks for a module (`build --obj-coming foo.ko=FUNC`, `--obj-going
+  foo.ko=FUNC`; `livepatch_objhooks`, an array of `struct
+  livepatch_md_objhook`: set, module, two functions, at least one).
+  `coming()` runs when the set's functions in the module have come
+  into effect: after an enable with the module loaded (after
+  `post_patch`, which sees the result of the switch first), and after
+  the module's functions are redirected when it is loaded under the
+  enabled set, before any of its code. `going()` runs when they go:
+  after a disable with the module loaded (before `post_unpatch`, so
+  that the set's own hooks are the outer pair), and when the module
+  is unloaded under the enabled set, after its last code and before
+  its records are unbound. Neither runs for a failed switch, for a
+  module that is absent, or for a set that a cumulative set replaces
+  (4.6: the new set takes the state over). They take no argument and
+  cannot refuse: a module's load is not something a patch should
+  veto after its relocations are done, and the build of the module
+  was checked before. They run under the lock of the subsystem, as
+  the hooks of a set do. The list is read with the module's records:
+  a set that is not of the patch, a module the patch does not list, a
+  record without a function or a pair listed twice refuses the patch,
+  and so does a hook that is not the start of a function of the patch
+  module.
 - A live patch is not a target itself.
 
 The transition is the one of 4.3: the old functions are ranges of text
@@ -481,10 +505,10 @@ safe trap handling first (A1, B1, B2); see the roadmap.
   it** (4.8): there is no way to load both and leave that module
   unpatched. A patch for a file that is part of the kernel and of
   modules names all of them unless `build --only` limits it.
-- **No per-module callbacks.** Linux livepatch runs a patch's
-  callbacks for each object as it comes and goes; here the hooks belong
-  to the set, and a module that is loaded later is patched without any
-  of them running.
+- **The hooks for a module cannot refuse and get no argument.** Linux
+  livepatch runs four callbacks for each object, and its pre-patch one
+  can keep a module from loading; here the four hooks belong to the
+  set, and a module has the pair of 4.8, which run after the fact.
 - **Modules as relocatable objects only.** Coming and going is hooked
   in `link_elf_obj.c`, the linker of amd64 modules; a module the other
   linker class loads (`link_elf.c`) is never seen.
@@ -592,6 +616,14 @@ safe trap handling first (A1, B1, B2); see the roadmap.
     cumulative patch has included.  With more attempts
     (`kern.patch.transition_tries`) the same replace waits and goes
     through once the thread has left;
+  - `tests/realkernel/objhooks.vm`: a patch for `kpbmod.ko` and
+    `cc_dctcp.ko` with hooks for the first, which count their calls:
+    none while that module is absent or the other one comes; `coming`
+    after the module's load under the enabled set, with its function
+    redirected first, and after an enable with the module loaded;
+    `going` before the unload under the enabled set and after a
+    disable; neither under a disabled set, nor when a cumulative set
+    replaces theirs;
   - `tests/realkernel/preload.vm`: the boot loader loads the patch,
     alone (the module comes later) and together with its module;
   - `--suite` (`tests/realkernel/suite.vm`): all of them in one run of the VM

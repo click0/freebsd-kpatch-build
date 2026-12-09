@@ -124,9 +124,11 @@ not a plan to replace the author's subsystem.
       `tests/realkernel/busy.vm`, `debug.kpbmod.hold` of the test
       module; docs/UPSTREAM.md).
 - [x] Module targets (see above).
-- [ ] Hooks for a module that comes and goes: today the hooks belong
-      to the set, and a module that is loaded later is patched without
-      any of them running (docs/DESIGN.md 6).
+- [x] Hooks for a module that comes and goes: `build --obj-coming
+      MODULE.ko=FUNC`, `--obj-going MODULE.ko=FUNC`,
+      `livepatch_objhooks` in the module (2026-12-09;
+      `tests/realkernel/objhooks.vm`; docs/DESIGN.md 4.8). They
+      cannot refuse a module's load (docs/DESIGN.md 6).
 - [ ] arm64.
 
 ## Upstream items worth tracking
