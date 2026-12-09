@@ -33,6 +33,11 @@ Script format (one item per line):
 The run stops at the first failed @expect or @expect-rc (exit status 1).
 A kernel panic or a ddb prompt stops it as well: the driver runs 'bt'
 and 'show registers' in ddb, saves the output and exits with status 3.
+A command that does not end in its time stops the run too (status 2);
+the log then gets what can tell why: the command is interrupted and the
+state of the system read (HANG_COMMANDS), or, when the guest no longer
+answers, an NMI from the QEMU monitor takes it into ddb for the
+processes, the CPUs and the locks held (HANG_DDB).
 
 Needs python3-pexpect (tools/cloud-setup.sh installs it).  This helper runs
 on the Linux test host only; the tool itself stays standard library only.
@@ -60,6 +65,22 @@ PROMPT = "KPB> "
 SET_PROMPT = "PS1='KPB''> '; export PS1; stty -echoctl cols 300 2>/dev/null"
 PANIC = re.compile(r"(panic: .*|Fatal trap \d+.*|\bdb> )")
 RC = re.compile(r"__KPB_RC=(\d+)")
+# After a command that did not end: what the guest is asked, if it still
+# answers, and what ddb is asked when it does not.
+HANG_COMMANDS = (
+    "sysctl kern.patch",
+    "dmesg | tail -n 30",
+    "ps -axl | tail -n 40",
+    "procstat -kk -a | grep -v -e ' idle ' -e ' intr ' | tail -n 60",
+)
+HANG_DDB = ("ps", "show allpcpu", "show alllocks", "bt")
+# A line goes to the guest in pieces of this many characters, PAUSE
+# seconds apart.  The guest's uart(4) keeps 384 received characters for
+# its tty; QEMU hands it a whole line at once, and what is over is lost
+# with the newline: the command then never runs, which looks like a
+# guest that hangs.
+PIECE = 96
+PAUSE = 0.05
 
 
 class VMError(Exception):
@@ -123,6 +144,14 @@ class VM:
             raise Panic(self.child.match.group(0))
         return i - 1
 
+    def sendline(self, text):
+        """Type a line into the guest, slowly enough for its console."""
+        text += "\n"
+        for i in range(0, len(text), PIECE):
+            if i:
+                time.sleep(PAUSE)
+            self.child.send(text[i:i + PIECE])
+
     def login(self):
         self.note("waiting for login prompt")
         self.expect([r"login: "], self.args.boot_timeout)
@@ -136,7 +165,7 @@ class VM:
         self.note("logged in")
 
     def run(self, cmd, timeout):
-        self.child.sendline("%s; echo __KPB_RC=$?" % cmd)
+        self.sendline("%s; echo __KPB_RC=$?" % cmd)
         self.expect([RC], timeout)
         rc = int(self.child.match.group(1))
         out = self.child.before
@@ -157,6 +186,39 @@ class VM:
                 self.child.expect([r"db> "], timeout=60)
             except (pexpect.TIMEOUT, pexpect.EOF):
                 return
+
+    def hang(self):
+        """After a command that did not end: put into the log what can
+        tell why.  Never raises: the run is over either way."""
+        try:
+            self.child.send("\x03")
+            try:
+                self.child.expect([re.escape(PROMPT)], timeout=30)
+            except pexpect.TIMEOUT:
+                self.child.sendline("")
+                self.child.expect([re.escape(PROMPT)], timeout=30)
+            self.note("the guest answers; its state:")
+            for c in HANG_COMMANDS:
+                self.sendline("%s; echo __KPB_RC=$?" % c)
+                self.child.expect([RC], timeout=60)
+                self.child.expect([re.escape(PROMPT)], timeout=30)
+            return
+        except (pexpect.TIMEOUT, pexpect.EOF):
+            pass
+        self.note("the guest does not answer; NMI from the monitor")
+        try:
+            # -nographic: Ctrl-A c goes to the monitor and back.
+            self.child.send("\x01c")
+            self.child.expect([r"\(qemu\) "], timeout=20)
+            self.child.sendline("nmi")
+            self.child.expect([r"\(qemu\) "], timeout=20)
+            self.child.send("\x01c")
+            self.child.expect([r"db> "], timeout=60)
+            for c in ("set $lines = 0",) + HANG_DDB:
+                self.child.sendline(c)
+                self.child.expect([r"db> "], timeout=120)
+        except (pexpect.TIMEOUT, pexpect.EOF):
+            self.note("no ddb prompt either")
 
     def stop(self):
         if self.child is not None and self.child.isalive():
@@ -271,7 +333,7 @@ def main(argv=None):
                 if s.startswith("@reboot"):
                     cmd = s[len("@reboot"):].strip() or "reboot"
                     vm.note("%s: %s, then waiting for login" % (n, cmd))
-                    vm.child.sendline(cmd)
+                    vm.sendline(cmd)
                     vm.login()
                     continue
                 if s.startswith("@expect-rc"):
@@ -307,6 +369,8 @@ def main(argv=None):
             status = 3
         except VMError as e:
             vm.note("ERROR: %s" % e)
+            if str(e).startswith("timeout") and vm.child.isalive():
+                vm.hang()
             status = 2
         finally:
             if status == 0:

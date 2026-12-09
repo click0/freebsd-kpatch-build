@@ -13,6 +13,7 @@ Version: 0.2.0
 Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 """
 
+import io
 import os
 import re
 import shutil
@@ -166,6 +167,93 @@ class VmScriptsTest(unittest.TestCase):
         files = {label.split(":")[0] for label, _ in items}
         self.assertEqual(files, {"boot.vm", "hostname.vm",
                                  "stress-upstream.vm"})
+
+
+class FakeGuest:
+    """What vm.VM types into, in place of the QEMU process: answers the
+    patterns its test names and lets the others run out of time."""
+
+    def __init__(self, answers=()):
+        self.sent = []
+        self.answers = list(answers)
+        self.match = None
+        self.before = ""
+
+    def send(self, text):
+        self.sent.append(text)
+
+    def sendline(self, text=""):
+        self.sent.append(text + "\n")
+
+    def expect(self, patterns, timeout=None):
+        for i, pat in enumerate(patterns):
+            pat = getattr(pat, "pattern", pat)
+            if pat in self.answers:
+                return i
+        raise vm.pexpect.TIMEOUT("no answer")
+
+    def isalive(self):
+        return True
+
+
+class VmConsoleTest(unittest.TestCase):
+    """What vm.VM sends to the guest."""
+
+    def machine(self, answers=()):
+        self.log = io.StringIO()
+        m = vm.VM(None, self.log)
+        m.child = FakeGuest(answers)
+        return m
+
+    def setUp(self):
+        self.pause, vm.PAUSE = vm.PAUSE, 0
+        self.err, sys.stderr = sys.stderr, io.StringIO()
+
+    def tearDown(self):
+        vm.PAUSE = self.pause
+        sys.stderr = self.err
+
+    def test_a_line_goes_in_pieces(self):
+        # Less at a time than the guest's console keeps (384 characters).
+        self.assertLessEqual(vm.PIECE * 3, 384)
+        m = self.machine()
+        for n in (0, 1, vm.PIECE - 1, vm.PIECE, vm.PIECE + 1, 1000):
+            m.child.sent = []
+            line = "".join(chr(ord("a") + i % 26) for i in range(n))
+            m.sendline(line)
+            self.assertEqual("".join(m.child.sent), line + "\n")
+            self.assertTrue(all(0 < len(s) <= vm.PIECE
+                                for s in m.child.sent))
+        # The longest command of the scripts is one that needs it.
+        longest = max(len(line) for name in scripts()
+                      for _, line in vm.parse_script(
+                          os.path.join(RK, name))[0])
+        self.assertGreater(longest, 384 - len("; echo __KPB_RC=$?\n"))
+
+    @unittest.skipIf(vm.pexpect is None, "needs python3-pexpect")
+    def test_hang_guest_answers(self):
+        m = self.machine([re.escape(vm.PROMPT), vm.RC.pattern])
+        m.hang()
+        sent = "".join(m.child.sent)
+        self.assertTrue(sent.startswith("\x03"))
+        for c in vm.HANG_COMMANDS:
+            self.assertIn(c + "; echo __KPB_RC=$?\n", sent)
+        self.assertNotIn("nmi", sent)
+        self.assertIn("the guest answers", self.log.getvalue())
+
+    @unittest.skipIf(vm.pexpect is None, "needs python3-pexpect")
+    def test_hang_guest_silent(self):
+        m = self.machine([r"\(qemu\) ", r"db> "])
+        m.hang()
+        sent = "".join(m.child.sent)
+        self.assertIn("\x01cnmi\n\x01c", sent)
+        for c in vm.HANG_DDB:
+            self.assertIn(c + "\n", sent)
+        self.assertIn("does not answer", self.log.getvalue())
+        # Neither the shell nor ddb: it ends all the same.
+        m = self.machine()
+        m.hang()
+        self.assertIn("no ddb prompt either", self.log.getvalue())
 
 
 class TestModuleTest(unittest.TestCase):
