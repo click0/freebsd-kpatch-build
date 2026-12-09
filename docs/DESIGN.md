@@ -98,7 +98,9 @@ by the test suite).
 
 A live patch is an ordinary `.ko` with a global symbol `kpatch_info` and
 four sections (a fifth for a patch that changes a module, a sixth for a
-cumulative patch that names the sets it replaces):
+cumulative patch that names the sets it replaces, a seventh for hooks
+for a module; a patch whose set is switched thread by thread also
+brings room for code, 4.9):
 
 | Record | Section | Contents |
 |---|---|---|
@@ -109,6 +111,7 @@ cumulative patch that names the sets it replaces):
 | `struct livepatch_md_obj` (16) | `.kpatch.objs` | `kernel/` only, behind the global symbol `livepatch_objs`: a module the patch changes and what identifies its build (4.8) |
 | `struct livepatch_md_replace` (16) | `.kpatch.replaces` | `kernel/` only, behind the global symbol `livepatch_replaces`: a cumulative set of the patch and the name of a set it replaces (4.6) |
 | `struct livepatch_md_objhook` (32) | `.kpatch.objhooks` | `kernel/` only, behind the global symbol `livepatch_objhooks`: a set of the patch, a module it changes, and two optional hooks for that module's coming and going (4.8) |
+| 48 bytes for each function record, filled with `int3` | `.text.livepatch_stubs` | `kernel/` only, behind the global symbol `livepatch_stubs`: executable room in which the kernel writes the stubs of a switch thread by thread (4.9); the records are not changed |
 
 A new function usually refers to static functions and variables of the
 running kernel, which the module linker cannot find by name (they are
@@ -169,10 +172,15 @@ kern.patch.<set>.file         module that holds the set
 kern.patch.<set>.replace      1: a cumulative set (4.6), read-only
 kern.patch.<set>.replaces     the sets it replaces: their names, or "*"
 kern.patch.shadow_count       shadow variables in use (4.7)
+kern.patch.<set>.per_thread   1: the set is switched thread by thread (4.9)
+kern.patch.<set>.transition   1: such a switch of the set is under way
+kern.patch.transition         that switch: direction, scans, who is left
+kern.patch.transition_period  milliseconds between its scans (default 1000)
 ```
 
 The names follow the upstream branch, so its tests and habits carry
-over; `replace`, `replaces` and `shadow_count` are additions. A function
+over; `replace`, `replaces`, `shadow_count` and the four of 4.9 are
+additions. A function
 can be patched by one enabled set at a time; enabling a second one fails
 with `EBUSY` and names the first, unless the second is a cumulative set
 (4.6) that takes the place of the first.
@@ -223,9 +231,11 @@ Details that keep the scan honest without changing lock semantics
 
 - A process whose lock is held is not walked in that attempt (its thread
   list may be half updated on a stopped CPU); the attempt is retried.
-- New (`PRS_NEW`) and zombie processes and inactive threads are skipped;
-  a thread that is on a CPU is always scanned from its recorded stack
-  pointer, whatever its process state.
+- New (`PRS_NEW`) processes and inactive threads are skipped (a
+  process that has exited keeps its last thread, which may still be on
+  its way out, so zombies are walked); a thread that is on a CPU is
+  always scanned from its recorded stack pointer, whatever its process
+  state.
 - The requesting thread's own frames, below the frame of the sysctl
   handler, are not matched against the code of a module that is being
   left: they hold pointers to the hooks the transition ran and what
@@ -451,11 +461,124 @@ the records of a module with `--target foo.ko`, or finds the module in
 the build directory of `--kernel`. A patch with a module in it is
 refused with `--buildpatch` and for a kernel without `kernel/`.
 
+### 4.9 A switch thread by thread
+
+The transition of 4.3 needs one moment at which no thread is in the
+code it changes. A function that some thread always sleeps in
+(`kern_clock_nanosleep()` on a system with a `sleep 300` somewhere, the
+main loop of a kernel thread) never has that moment, and the switch
+fails with `EBUSY` however often it is tried (finding A6). A set built
+with `build --per-thread` (`LIVEPATCH_SET_PERTHREAD`, bit 1 of the set
+flags) is switched differently: every thread moves to the other code at
+a moment that is safe for that thread, and the switch is complete when
+the last one has moved. This is the consistency model of Linux
+livepatch, in the form that fits here:
+
+- **A bit for each thread.** `TDF_LIVEPATCH` (the unused bit
+  `TDF_UNUSED12` of `td_flags`) marks a thread that still runs the code
+  the switch leaves. It is set and cleared only with every CPU stopped
+  in the rendezvous: `td_flags` is otherwise changed under spin locks,
+  with interrupts off, so no CPU is stopped half-way through an update
+  of the word. A new thread starts without the bit: it runs the code the
+  switch goes to.
+- **A stub for each function.** While the switch is under way, the
+  entry of each function holds a `jmp` to a stub, 48 bytes of the room
+  the patch module brings (`livepatch_stubs`, one for each function
+  record):
+
+  ```
+  mov  %gs:pc_curthread, %r11
+  testl $TDF_LIVEPATCH, td_flags(%r11)
+  jnz  <the code the switch leaves>     ; or jz to the one it goes to
+  <the function's first instructions>   ; when one of the two is the
+  jmp  <function + their length>        ; function's own code
+  ```
+
+  `%r11` is free at the entry of a function (the ABI gives it to
+  nobody), and the flags are dead there. When one of the two is the
+  function's own code, its first instructions, which the jump at the
+  entry has overwritten, run in the stub; so they must be instructions
+  that do the same anywhere (`endbr64`, `push`/`pop` of a register,
+  `mov`, arithmetic and tests between registers, `sub $imm,%rsp` and
+  the like; no memory operand, nothing relative to `%rip`), whole
+  instructions that cover the five bytes of the jump within sixteen,
+  and no jump of the function may aim into them. On the test kernel
+  (`LIVEPATCH-MINI`, frame pointers) 13112 of the 17164 patchable
+  functions start so, 76%; most of the others read `curthread` or a
+  global first. `kpatch-build` checks both rules when it builds the
+  patch (`kpb/x86.py`, held to the kernel's own decoder by a test that
+  compiles `livepatch_machdep.c` on the host) and refuses
+  `--per-thread` for a function that fails them; the kernel checks the
+  first again and cannot check the second, which is the builder's.
+- **The start**, one rendezvous: nothing may be stopped inside the
+  first instructions of a function whose own code is one of the two
+  (it would resume in the middle of the jump); the text is checked as
+  in 4.3; the stubs are written, every thread is marked, the entries
+  get their jumps to the stubs. Then the first scan.
+- **A scan**, one rendezvous each: a marked thread whose stack shows
+  none of the code the switch leaves (4.3: return addresses and the
+  program counters of trap frames; the stubs count as that code too)
+  loses its mark. From its next call of a patched function on, it runs
+  the other code; a thread cannot run old and new functions of one set
+  mixed, because it moves only while it is in none of them.
+- **The end**: when no thread is marked and none is stopped in a stub,
+  the entries get their final contents in the same rendezvous: the
+  `jmp` to the new function, or the original bytes. The stubs are then
+  unused.
+
+If the first scan already ends it, the write to `enable` returns with
+the switch complete, exactly as before. If not, it returns 0 all the
+same; the console says `livepatch: <set>: enabling thread by thread, 2
+thread(s) to go`, and a kernel thread (`livepatch <set>`) scans again
+every `kern.patch.transition_period` milliseconds until the switch is
+complete (`livepatch: <set>: enabled`), then runs the `post_` hook and
+the hooks for modules, and exits. Meanwhile:
+
+```
+# sysctl kern.patch.transition
+kern.patch.transition: fix: enabling, scan 7, 1 thread(s) to go: 100097 (pid 1436, sleep) in kern_clock_nanosleep
+```
+
+- `kern.patch.<set>.enable` reads the state the switch is heading for
+  and `kern.patch.<set>.transition` reads 1. Writing the same value
+  scans once more at once; writing the other value **turns the switch
+  round**: the threads that have moved move back, one by one in the
+  same way, and the end is the state before the switch (`turned back,
+  not enabled`; the `post_` hook gets `ECANCELED`). That is the way
+  out when a thread never leaves.
+- One switch at a time: enabling or disabling any other set fails with
+  `EBUSY` (`set <name> is being switched; try again later`), the patch
+  module and the modules it changes cannot be unloaded, and a module
+  the patch changes cannot be loaded (its functions would have to join
+  a switch that is half done).
+- A cumulative set (4.6) that is switched thread by thread replaces
+  the sets it replaces in the same switch: a marked thread runs the
+  code of the replaced sets, an unmarked one the new set's, and a
+  function the new set no longer has, its original code. The stub of
+  such a function is one of the replaced set's patch: if that patch
+  was built without `--per-thread`, the replace is done as in 4.6, all
+  threads at once.
+
+When a function of the set cannot be done this way on the running
+kernel (its first instructions, a stub out of reach of a `jmp`, room
+that is not executable), the set is switched as in 4.3, all threads at
+once, and the console says why (`not switched thread by thread (...);
+all threads at once instead`).
+
+What it does not do: wake or signal a thread to get it out of a
+function (Linux sends a fake signal to tasks that stay); a thread
+that sleeps in a patched function for good keeps the switch open until
+somebody turns it round. And the model protects a thread from seeing
+two versions of the set's functions in one call chain, not data: a
+patch that changes what a shared structure means must still be
+written so that old and new code can run side by side, here for as
+long as the switch takes.
+
 ## 5. Why not the upstream branch's approach
 
 | Branch / D59491 | Here | Reason |
 |---|---|---|
-| `int3` at the entry, a trap handler and an RB tree per call (per-task model, WIP) | direct `jmp`, one stop-the-world switch | no trap path to keep consistent (B1, B2, B6); a finished, testable state |
+| `int3` at the entry, a trap handler and an RB tree per call (per-task model, WIP) | direct `jmp`, one stop-the-world switch; for a set that asks for it, a `jmp` to a stub that tests a bit of the thread (4.9) | no trap path to keep consistent (B1, B2, B6); a finished, testable state |
 | entry must be `push %rbp` (branch); needs `-enable-shrink-wrap=false`, without which 7.5% of the functions of `GENERIC-NODEBUG` are refused | any function of 5+ bytes | B3 |
 | stack check by frame-pointer walk (`stack_save_td()`) | scan of the whole live stack for return addresses and trap-frame PCs | sees interrupted PCs (A1) |
 | disable checks old functions only | disable checks the module's code | A2 |
@@ -466,8 +589,14 @@ refused with `--buildpatch` and for a kernel without `kernel/`.
 
 The per-task consistency model of the branch (each thread switches to the
 new code when it leaves the kernel) is the better model for functions
-that are always on some stack. It needs the `int3`-first text protocol and
-safe trap handling first (A1, B1, B2); see the roadmap.
+that are always on some stack. There it needs the `int3`-first text
+protocol and safe trap handling first (A1, B1, B2). 4.9 is an experiment
+with the same model in another form, for comparison: the choice between
+old and new code is made in a stub the entry jumps to, not in a trap
+handler, and a thread moves when a scan finds it outside the code, not
+on its way out of the kernel. That costs a rule about the first
+instructions of a function and a scan every second while a switch is
+open; the branch's form has neither.
 
 ## 6. Limitations
 
@@ -480,7 +609,17 @@ safe trap handling first (A1, B1, B2); see the roadmap.
   shared "text owner" registry with FBT and kinst).
 - **Always-busy functions** (the scheduler, sleep queues, idle loops,
   long-lived kernel threads, the sysctl path) cannot be patched with a
-  stop-the-world check (A6).
+  stop-the-world check (A6). A set built with `--per-thread` (4.9) is
+  switched without that moment, for the functions that start with
+  instructions a stub can run; but a function that a thread never
+  leaves (the main loop of a kernel thread, an idle loop) keeps such a
+  switch from ever completing, and nothing wakes a thread that sleeps
+  in one. What the stubs themselves run (`curthread`, a flag test)
+  cannot be patched in any way.
+- **One switch thread by thread at a time**, and while it is under way
+  no other set is switched and the modules it concerns neither come
+  nor go (4.9). The check that no jump of a function aims into its
+  first instructions is the tool's, not the kernel's.
 - **Conservative scan.** A stale return address (left by a call that has
   returned, in a slot the current frames do not overwrite) still counts
   and makes an attempt fail; the retries get past it unless an idle
@@ -534,8 +673,11 @@ safe trap handling first (A1, B1, B2); see the roadmap.
    a switch; keep the filtered scan for the parts the walk cannot see.
 3. `-fpatchable-function-entry` NOPs and the `int3`-first protocol
    (`text_poke_bp` in Linux): patch without stopping every CPU.
-4. Per-task consistency model, asynchronous transitions (kthread),
-   unloading by reference count instead of a stack check.
+4. Per-task consistency model, asynchronous transitions (done: 4.9,
+   `build --per-thread`); what is left of it: a way to get a sleeping
+   thread out of a function, more first instructions a stub can run
+   (a load of `curthread`), unloading by reference count instead of a
+   stack check.
 5. Text ownership shared with DTrace FBT and kinst.
 6. Atomic replace (a cumulative patch replaces all earlier ones), shadow
    variables for new data (done: 4.6, 4.7).
@@ -624,6 +766,21 @@ safe trap handling first (A1, B1, B2); see the roadmap.
     `going` before the unload under the enabled set and after a
     disable; neither under a disabled set, nor when a cumulative set
     replaces theirs;
+  - `tests/realkernel/perthread.vm`: the patches of `busy.vm` built
+    with `--per-thread`. With a thread asleep in the old function the
+    enable returns and the switch stays open: other threads run the
+    new code, the sleeper the old, `kern.patch.transition` names it,
+    no other set is switched, the patch and its module do not go; the
+    switch completes by itself when the thread leaves. A disable over
+    a thread in the new code is turned round and ends as enabled; a
+    cumulative patch replaces a set thread by thread; an enable is
+    turned round and ends as not enabled; a module the patch changes
+    cannot be loaded during the switch. Then the hostname patch is
+    switched 120 times under four reading loops (every read is the old
+    or the new name), and the patch of `nanosleep.vm` is enabled while
+    a `sleep 300` sleeps in the function (a new `sleep` runs the new
+    code at once) and switched 80 times among four loops of short
+    sleeps; nothing stays allocated and no thread is left;
   - `tests/realkernel/preload.vm`: the boot loader loads the patch,
     alone (the module comes later) and together with its module;
   - `--suite` (`tests/realkernel/suite.vm`): all of them in one run of the VM

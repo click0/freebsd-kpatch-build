@@ -40,7 +40,8 @@ README.uk.md is the Ukrainian README.
 ```
 kpatch-build          launcher script (python3)
 kpb/elf.py            ELF64 reader/writer, stdlib only
-kpb/x86.py            x86-64 instruction length decoder (PC-relative bias)
+kpb/x86.py            x86-64 instruction length decoder (PC-relative bias;
+                      the entry rule of a switch thread by thread)
 kpb/kernel.py         kernel.full: build-id, compiler, sympos (kernel rules);
                       ModuleImage: a foo.ko as the target of a patch
 kpb/diff.py           per-function object comparison, normalized relocations
@@ -74,7 +75,7 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       LIVEPATCH-DEBUG, LIVEPATCH-GENERIC configs; patches
                       (hostname, nanosleep, shadow, cumulative, module,
                       module-kernel, module-two, module-statics,
-                      module-hold, module-hold-all);
+                      module-hold, module-hold-all, module-hold-two);
                       obj-hooks.c: hooks for a module that count
                       their calls;
                       kpbmod/: a test module of two files with the
@@ -93,6 +94,8 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       that find a thread in the code they change;
                       objhooks.vm: the hooks of a set for a module
                       that comes and goes;
+                      perthread.vm: sets switched thread by thread,
+                      over sleeping threads and turned round;
                       preload.vm: the
                       patch loaded by the boot loader;
                       stress.vm: switching and load cycles under load;
@@ -240,7 +243,7 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   code; disable checks the module's functions. Test changes there with
   `run-cycle.sh --overlay -k LIVEPATCH-DEBUG --suite` (`SMP=4`): hostname,
   nanosleep, shadow, replace, replace-set, module, twomodules, busy,
-  objhooks and stress in one boot,
+  objhooks, perthread and stress in one boot,
   then preload with two more. After a
   change to what it reads from a module (`livepatch_read()`, the link
   hooks), also run
@@ -262,12 +265,27 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   `livepatch_objhooks`, `struct livepatch_md_objhook`; they run when
   the set's functions in that module come into effect and go, by a
   switch or by the module's load and unload, cannot refuse, and
-  `hooks-template --module MODULE.ko` writes them)
+  `hooks-template --module MODULE.ko` writes them),
+  a set switched thread by thread (`build --per-thread`,
+  `LIVEPATCH_SET_PERTHREAD` = `module.SET_PERTHREAD`, bit 1 of the set
+  flags; docs/DESIGN.md 4.9: the patch brings 48 bytes of executable
+  room for each function record behind `livepatch_stubs`, the kernel
+  writes stubs there that choose the code by `TDF_LIVEPATCH` of the
+  thread, a scan in a kernel thread moves the threads one by one, and
+  `kern.patch.transition` shows the switch; one at a time, and it can
+  be turned round by writing the other value to `enable`)
   and shadow variables (`livepatch_shadow_*()`; a patch that uses them
   includes `<sys/livepatch.h>` and loads on `kernel/` only). The hooks
   of a replaced set do not run. `tests/realkernel/shadow-hooks.c` is
   the text of `hooks-template --shadow -n kpbtest` (a unit test
   compares them): change `kpb/hooks.py` and the file together.
+- The first instructions of a function that a stub may run in its
+  place are decided twice, by `livepatch_md_entry()` in
+  `kernel/sys/amd64/amd64/livepatch_machdep.c` and by `x86.entry_len()`:
+  change the two together (`tests/test_kernel_side.py` compiles the
+  kernel's function on the host and compares them on random code).
+  That no jump of the function aims into those instructions only the
+  tool checks (`x86.per_thread_problem()`).
 - Patches must be compiled with the same compiler as the kernel (checked
   against `.comment`); run `build` inside `make buildenv` of the same tree.
 - Targets: the `kernel` object on every side; on `kernel/` also a

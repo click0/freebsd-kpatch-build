@@ -263,6 +263,33 @@ Disabling is the same step in reverse: the saved bytes are written
 back. Here the scan looks for threads inside **any** function of the
 module, so that after `kldunload` nobody can return into freed memory.
 
+### Thread by thread
+
+A function that some thread is always asleep in never has that moment.
+A patch built with `build --per-thread` does not wait for it: the entry
+of the function gets a jump to a small piece of code in the patch
+module, a *stub*, which asks one question of the thread that runs it.
+
+```mermaid
+flowchart LR
+    C["caller"] --> E["old_function:<br/>jmp stub"]
+    E --> S{"stub in fix.ko:<br/>is this thread marked?"}
+    S -- "yes: it was inside<br/>when the switch began" --> O["the old code<br/>(its first instructions run in the stub)"]
+    S -- "no" --> N["new_function"]
+    K["kernel thread, once a second:<br/>stop the CPUs, scan the stacks"]
+    K -.->|"a marked thread is outside<br/>the old code: clear its mark"| S
+    K -.->|"nobody is marked:<br/>the entry becomes jmp new_function"| E
+```
+
+The write to `enable` returns at once. Every thread starts out marked,
+and loses the mark as soon as a scan finds it outside the old code, for
+most of them the first scan; a new thread is never marked. A thread
+that sleeps in the old function finishes it there and moves afterwards,
+so no thread sees old and new functions of one patch mixed.
+`sysctl kern.patch.transition` shows who is left; writing the other
+value to `enable` turns the switch round. The functions must start with
+instructions that do the same wherever they run (three of four do).
+
 ## 8. The life of a set
 
 ```mermaid
@@ -435,7 +462,8 @@ flowchart TD
   (shadow variables are the way around the last one).
 - Patch assembly sources, or what the build generates other files from.
 - Patch a function that some thread never leaves: the switch gives
-  `EBUSY` and names the thread.
+  `EBUSY` and names the thread, or, thread by thread, stays open until
+  it is turned round.
 - Other architectures than amd64.
 
 The full list, with reasons, is in [DESIGN.md](DESIGN.md), section 6.

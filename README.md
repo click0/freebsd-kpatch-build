@@ -190,6 +190,7 @@ kldunload fix_foo
 | `--obj-coming MODULE.ko=FUNC`, `--obj-going MODULE.ko=FUNC` | functions of `--hooks` to run when the patch's functions in that module come into effect and when they go out of it: around a switch with the module loaded, and when the module is loaded or unloaded under the enabled patch; can be repeated (`kernel/` only) |
 | `--replace` | a cumulative patch: enabling it disables every other enabled patch in the same switch (`kernel/` only) |
 | `--replace-set SET` | a cumulative patch that takes the place of the patch `SET` only and leaves the other enabled ones alone; can be repeated (`kernel/` only) |
+| `--per-thread` | a patch that is switched thread by thread: enabling and disabling do not fail while threads are in the functions, each thread moves to the other code when it has left them (`kernel/` only) |
 | `--only OBJECT` | patch only this object: `kernel`, or a module by its file name (`cc_dctcp.ko`); can be repeated (default: the kernel and every module built with it that the patch changes) |
 | `--check-running` | require the running kernel to have the same build-id |
 | `--skip-compiler-check` | do not compare compiler versions (not recommended) |
@@ -216,6 +217,23 @@ and the new one does not get their original code back. With
 it takes the place of `fix_foo` (and of each other set named the same
 way) and leaves every other enabled patch as it is, so independent
 fixes can be updated one at a time.
+
+A patch for a function that some thread is always in. Enabling a
+patch waits for a moment at which no thread is in the functions it
+changes, and fails with `EBUSY` when there is none in a few seconds: a
+function that threads sleep in (`kern_clock_nanosleep()` while any
+`sleep` runs) may never have one. A patch built with `--per-thread` is
+switched thread by thread instead: `sysctl kern.patch.fix_foo.enable=1`
+returns at once, every thread that is outside the functions runs the
+new code from then on, and a thread that is in one finishes it in the
+old code and moves when it has left. `kern.patch.transition` shows who
+is left; writing the other value to `enable` turns the switch round.
+Until it is complete no other patch can be switched. The functions
+must start with instructions the kernel can run elsewhere (three of
+four do on a kernel with frame pointers; `build` names the ones that
+do not, `kernel-info --functions` counts the ones that do). This needs
+`kernel/`
+([docs/DESIGN.md](docs/DESIGN.md#49-a-switch-thread-by-thread)).
 
 Kernel modules. When the modules were built with the kernel (their
 build directories are under `modules/` of the kernel's), `build` also
@@ -257,9 +275,11 @@ kpatch-build inspect --kernel kernel.full fix.ko             # records, checked
   supports only the kernel itself as a target (`kernel/` patches
   modules too, whenever they are loaded);
 * functions the kernel side refuses (see above), and functions that are
-  always on some thread's stack (the scheduler, sleep queues, idle loops),
-  until a per-task consistency model is finished; functions called from NMI
-  handlers ([docs/DESIGN.md](docs/DESIGN.md#6-limitations)).
+  always on some thread's stack (the scheduler, sleep queues, idle
+  loops): `--per-thread` on `kernel/` gets past the ones that every
+  thread leaves now and then, not past a loop that a kernel thread
+  never leaves; functions called from NMI handlers
+  ([docs/DESIGN.md](docs/DESIGN.md#6-limitations)).
 
 A change to an inline function shows up as changes to all its callers, and
 they are all patched, which is what you want. Kernels with `WITNESS` or
@@ -328,7 +348,9 @@ two files with statics of the same name (`tests/realkernel/kpbmod`);
 or new, and checks that enabling, replacing and disabling fail with
 `EBUSY` and change nothing; `objhooks.vm` counts the calls of a
 patch's hooks for a module as the module comes and goes and the patch
-is switched;
+is switched; `perthread.vm` switches the same patches thread by thread
+(`--per-thread`): over a sleeping thread the switch starts, stays open
+until the thread has left, and can be turned round;
 `preload.vm` has the boot loader load the patch.
 `run-cycle.sh --suite` runs all of them in one run of the VM (one boot,
 and two more for `preload.vm`); they also

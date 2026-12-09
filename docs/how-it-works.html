@@ -365,6 +365,34 @@ the old function at that moment. Press the button to see the step.</p>
   самий крок навпаки, і шукає потоки всередині будь-якої функції модуля, щоб після <code>kldunload</code> ніхто не
   повернувся у звільнену пам'ять.</span></figcaption>
 </figure>
+<h3><span lang="en">Thread by thread</span><span lang="uk">Потік за потоком</span></h3>
+<p lang="en">A function that some thread is always asleep in never has that moment. A patch built with
+<code>build --per-thread</code> does not wait for it: the entry of the function gets a jump to a small piece of
+code in the patch module, a <em>stub</em>, which asks one question of the thread that runs it: is it marked?
+The write to <code>enable</code> returns at once.</p>
+<p lang="uk">У функції, де якийсь потік завжди спить, такої миті немає. Патч, зібраний з
+<code>build --per-thread</code>, її не чекає: на початку функції з'являється перехід на невеликий шматок коду
+в модулі патча, <em>заглушку</em>, яка ставить потокові, що її виконує, одне запитання: чи його позначено?
+Запис у <code>enable</code> повертається одразу.</p>
+<figure>
+  <table>
+    <tr><th><span lang="en">thread</span><span lang="uk">потік</span></th><th><span lang="en">at <code>old_function</code></span><span lang="uk">у <code>old_function</code></span></th><th><span lang="en">runs</span><span lang="uk">виконує</span></th></tr>
+    <tr><td><span lang="en">was inside the function when the switch began</span><span lang="uk">був усередині функції, коли почалося перемикання</span><br><small><span lang="en">marked</span><span lang="uk">позначений</span></small></td><td>→ <code>jmp</code> → <span class="tag u"><span lang="en">stub</span><span lang="uk">заглушка</span></span></td><td>→ <span class="tag c"><span lang="en">the old code</span><span lang="uk">старий код</span></span></td></tr>
+    <tr><td><span lang="en">any other thread, and every new one</span><span lang="uk">будь-який інший потік і кожен новий</span><br><small><span lang="en">not marked</span><span lang="uk">не позначений</span></small></td><td>→ <code>jmp</code> → <span class="tag u"><span lang="en">stub</span><span lang="uk">заглушка</span></span></td><td>→ <span class="tag n">new_function</span></td></tr>
+    <tr><td><span lang="en">the marked one, once a scan finds it outside the old code</span><span lang="uk">позначений, щойно перегляд застав його поза старим кодом</span><br><small><span lang="en">mark cleared</span><span lang="uk">позначку знято</span></small></td><td>→ <code>jmp</code> → <span class="tag u"><span lang="en">stub</span><span lang="uk">заглушка</span></span></td><td>→ <span class="tag n">new_function</span></td></tr>
+    <tr><td><span lang="en">everyone, when nobody is marked any more</span><span lang="uk">усі, коли позначених не лишилося</span><br><small><span lang="en">the switch is complete</span><span lang="uk">перемикання завершено</span></small></td><td>→ <code>jmp new_function</code></td><td>→ <span class="tag n">new_function</span></td></tr>
+  </table>
+  <figcaption><span lang="en">A kernel thread scans the stacks once a second, with the CPUs stopped as above.
+  A thread that sleeps in the old function finishes it there and moves afterwards, so no thread sees old and new
+  functions of one patch mixed. <code>sysctl kern.patch.transition</code> shows who is left; writing the other
+  value to <code>enable</code> turns the switch round. The functions must start with instructions that do the same
+  wherever they run (three of four do): the stub runs them for the old code.</span><span lang="uk">Потік ядра
+  переглядає стеки раз на секунду, зупинивши процесори, як описано вище. Потік, що спить у старій функції,
+  закінчує її там і переходить опісля, тож жоден потік не бачить старих і нових функцій одного патча впереміш.
+  <code>sysctl kern.patch.transition</code> показує, хто лишився; запис протилежного значення в
+  <code>enable</code> розвертає перемикання назад. Функції мають починатися з інструкцій, які роблять те саме,
+  хоч би де їх виконували (так починаються три з чотирьох): для старого коду їх виконує заглушка.</span></figcaption>
+</figure>
 
 <h2 id="s8">8. <span lang="en">The life of a set</span><span lang="uk">Життя набору</span></h2>
 <figure>
@@ -484,13 +512,13 @@ kldunload fix_foo</pre>
 <ul lang="en">
   <li>Change data: static variables, initializers, structure layouts (shadow variables are the way around the last one).</li>
   <li>Patch assembly sources, or what the build generates other files from.</li>
-  <li>Patch a function that some thread never leaves: the switch gives <code>EBUSY</code> and names the thread.</li>
+  <li>Patch a function that some thread never leaves: the switch gives <code>EBUSY</code> and names the thread, or, thread by thread, stays open until it is turned round.</li>
   <li>Other architectures than amd64.</li>
 </ul>
 <ul lang="uk">
   <li>Змінювати дані: статичні змінні, ініціалізатори, розкладку структур (для останнього є тіньові змінні).</li>
   <li>Патчити асемблерні файли або те, з чого збирання генерує інші файли.</li>
-  <li>Патчити функцію, з якої якийсь потік ніколи не виходить: перемикання повертає <code>EBUSY</code> і називає потік.</li>
+  <li>Патчити функцію, з якої якийсь потік ніколи не виходить: перемикання повертає <code>EBUSY</code> і називає потік, а потік за потоком лишається відкритим, доки його не розвернуть назад.</li>
   <li>Інші архітектури, крім amd64.</li>
 </ul>
 <p lang="en">The full list, with reasons, is in <a href="DESIGN.md">DESIGN.md</a>, section 6.</p>

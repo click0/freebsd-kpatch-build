@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- `build --per-thread`: a patch that is switched thread by thread
+  (`kernel/` only). Enabling and disabling such a set do not wait for a
+  moment at which no thread is in its functions, and do not fail with
+  `EBUSY` when there is none: the write to `enable` returns, every
+  thread outside the functions runs the other code from then on, a
+  thread inside one finishes it in the code it is in, and a kernel
+  thread completes the switch when the last one has left.
+  `kern.patch.transition` shows the switch and who is left
+  (`kern.patch.<set>.transition`, `.per_thread`,
+  `kern.patch.transition_period`); writing the other value to `enable`
+  turns it round. In the module: bit 1 of the set flags
+  (`LIVEPATCH_SET_PERTHREAD`) and 48 bytes of executable room for each
+  function behind the symbol `livepatch_stubs`, where the kernel writes
+  the stubs that choose the code by a bit of the running thread
+  (`TDF_LIVEPATCH`). A function must start with instructions that can
+  run in a stub and no jump may aim into them: `build` checks both and
+  names the functions that fail, `kernel-info --functions` counts the
+  ones that pass (76% of the test kernel's), `inspect` prints
+  `per-thread` and checks the room. A cumulative patch can be switched
+  so too. `tests/realkernel/perthread.vm` (in `--suite`);
+  docs/DESIGN.md 4.9.
 - A FreeBSD port of the last release, `port/sysutils/kpatch-build`
   (not in the ports tree): the command, the tool under
   `share/kpatch-build`, `kernel/` for reference, the documentation.

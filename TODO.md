@@ -111,8 +111,20 @@ not a plan to replace the author's subsystem.
 
 - [ ] `-fpatchable-function-entry` NOPs and the `int3`-first protocol:
       patch without stopping every CPU.
-- [ ] Per-task consistency model with asynchronous transitions, for
-      functions that are always on some stack.
+- [x] Per-task consistency model with asynchronous transitions, for
+      functions that are always on some stack: `build --per-thread`,
+      `LIVEPATCH_SET_PERTHREAD`, stubs in the patch module that choose
+      the code by a bit of the thread, a kernel thread that moves the
+      threads one by one (2026-12-09; `tests/realkernel/perthread.vm`;
+      docs/DESIGN.md 4.9).
+- [ ] What is left of it: get a thread that sleeps in a patched
+      function out of it (Linux sends a fake signal; here the switch
+      stays open until it is turned round); more first instructions a
+      stub can run (a load of `curthread` through `%gs`, with which
+      most of the remaining quarter of the functions start); a check
+      in the kernel that no jump of a function aims into the
+      instructions the stub runs (now the tool's only); more than one
+      switch at a time.
 - [ ] Text ownership shared with DTrace FBT and kinst (A3).
 - [ ] Scan NMI/IST stacks, or refuse functions reachable from them.
 - [ ] Unwind frame pointers where the chain is intact, so that a stale
