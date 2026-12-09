@@ -10,6 +10,11 @@ With shadow=True the template also shows a shadow variable: data that a
 fix keeps for an existing object without changing its structure.  That
 needs the kernel side of this repository (kernel/, <sys/livepatch.h>).
 
+With modules the template also has the two hooks of a set for each of
+those modules, which run as the module's part of the patch comes into
+effect and goes ('build --obj-coming MODULE.ko=NAME --obj-going ...',
+kernel/ only).
+
 Author: Vladyslav V. Prodan
 Contact: github.com/click0
 Version: 0.2.0
@@ -119,6 +124,38 @@ void
 %(free)s}
 """
 
+_OBJ = """\
+
+/*
+ * Hooks for %(obj)s, a module the patch changes.  Build with
+ *
+ *	--obj-coming %(obj)s=%(name)s_%(stem)s_coming \\
+ *	--obj-going %(obj)s=%(name)s_%(stem)s_going
+ *
+ * The functions of the patch in %(obj)s have come into effect: the
+ * patch was enabled with the module loaded (this runs after
+ * %(name)s_post_patch()), or the module was loaded with the patch
+ * enabled; then none of the module's code has run yet.  It cannot
+ * refuse, may sleep, and must not load or unload a module or switch a
+ * patch.
+ */
+void
+%(name)s_%(stem)s_coming(void)
+{
+}
+
+/*
+ * They are out of effect: the patch was disabled with the module loaded
+ * (this runs before %(name)s_post_unpatch()), or the module is being
+ * unloaded with the patch enabled.  Free here what the new code keeps
+ * for the module.
+ */
+void
+%(name)s_%(stem)s_going(void)
+{
+}
+"""
+
 
 def shadow_id(name):
     """An id for the shadow variable of a patch: the same for the same
@@ -126,12 +163,23 @@ def shadow_id(name):
     return "0x%08x" % (zlib.crc32(name.encode()) or 1)
 
 
-def render(name, shadow=False):
-    """The text of the template; name prefixes the functions."""
+def render(name, shadow=False, modules=()):
+    """The text of the template; name prefixes the functions.  modules:
+    file names of modules ("foo.ko") to write hooks for."""
     if not NAME_RE.match(name):
         raise ValueError("%r cannot start the name of a C function" % name)
+    stems = []
+    for obj in modules:
+        stem = re.sub(r"[^A-Za-z0-9_]", "_", obj[:-3])
+        if not obj.endswith(".ko") or not stem or stem in stems:
+            raise ValueError("%r: a module by its file name (foo.ko), "
+                             "once" % obj)
+        stems.append(stem)
     v = {"name": name, "upper": name.upper(), "version": __version__,
          "shadow_id": shadow_id(name),
          "free": "\tlivepatch_shadow_free_all(%s_SHADOW_ID, NULL);\n" %
                  name.upper() if shadow else ""}
-    return (_HEAD + (_SHADOW_HEAD if shadow else "") + _BODY) % v
+    text = (_HEAD + (_SHADOW_HEAD if shadow else "") + _BODY) % v
+    for obj, stem in zip(modules, stems):
+        text += _OBJ % {"name": name, "obj": obj, "stem": stem}
+    return text

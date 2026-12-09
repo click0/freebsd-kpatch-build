@@ -202,6 +202,11 @@ def main(argv=None):
                    help="write to a new file instead of standard output")
     t.add_argument("--shadow", action="store_true",
                    help="also show a shadow variable (kernel/ only)")
+    t.add_argument("--module", action="append", default=[],
+                   metavar="MODULE.ko",
+                   help="also write the two hooks for a module the patch "
+                        "changes, for build --obj-coming and --obj-going "
+                        "(repeatable; kernel/ only)")
 
     k = sub.add_parser("kernel-info", help="inspect a kernel image")
     k.add_argument("kernel")
@@ -459,7 +464,7 @@ def cmd_inspect(args):
 
 
 def cmd_hooks_template(args):
-    text = hooks.render(args.name, args.shadow)
+    text = hooks.render(args.name, args.shadow, args.module)
     if args.output:
         with open(args.output, "x") as fh:
             fh.write(text)

@@ -636,11 +636,22 @@ class HooksTemplateTest(TmpCase):
     @unittest.skipUnless(tp.have(tp.CC), "needs clang")
     def test_template_compiles(self):
         inc = self.stubs()
-        for name, shadow in (("livepatch", False), ("fix_42", True)):
-            text = hooks.render(name, shadow)
+        for name, shadow, mods in (("livepatch", False, ()),
+                                   ("fix_42", True, ()),
+                                   ("fix_m", False, ("cc_dctcp.ko",
+                                                     "if-x.ko"))):
+            text = hooks.render(name, shadow, mods)
             for h in meta.HOOK_NAMES:
                 self.assertRegex(text, r"(?m)^%s_%s\((void|int error)\)$" %
                                  (name, h))
+            # The hooks for a module, under the names the text tells
+            # build to use.
+            self.assertEqual(text.count("--obj-coming"), len(mods))
+            for obj, stem in zip(mods, ("cc_dctcp", "if_x")):
+                for h in module.OBJHOOK_NAMES:
+                    fn = "%s_%s_%s" % (name, stem, h)
+                    self.assertIn("--obj-%s %s=%s" % (h, obj, fn), text)
+                    self.assertIn("\nvoid\n%s(void)\n{\n}\n" % fn, text)
             self.assertEqual("livepatch_shadow_free_all(" in text, shadow)
             self.assertEqual("<sys/livepatch.h>" in text, shadow)
             for line in text.splitlines():
@@ -661,6 +672,11 @@ class HooksTemplateTest(TmpCase):
         for bad in ("", "9lives", "a-b", "a b", "x" * 49):
             with self.assertRaisesRegex(ValueError, "cannot start the name"):
                 hooks.render(bad)
+        for bad in (["foo"], ["kernel"], [".ko"], ["a.ko", "a.ko"],
+                    ["a-b.ko", "a_b.ko"]):
+            with self.assertRaisesRegex(ValueError, "a module by its file "
+                                        r"name \(foo\.ko\), once"):
+                hooks.render("fix", False, bad)
 
     def test_command(self):
         rc, out, _err = main("hooks-template")
@@ -678,6 +694,13 @@ class HooksTemplateTest(TmpCase):
         rc, _out, err = main("hooks-template", "-n", "a-b")
         self.assertEqual(rc, 1)
         self.assertIn("cannot start the name of a C function", err)
+        rc, out, _err = main("hooks-template", "--module", "a.ko",
+                             "--module", "b.ko")
+        self.assertEqual((rc, out), (0, hooks.render(
+            "livepatch", False, ["a.ko", "b.ko"])))
+        rc, _out, err = main("hooks-template", "--module", "a")
+        self.assertEqual(rc, 1)
+        self.assertIn("'a': a module by its file name (foo.ko), once", err)
 
     def test_file_of_the_vm_tests(self):
         # shadow-hooks.c of the real-kernel tests is the template, so the
