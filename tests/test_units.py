@@ -41,6 +41,7 @@ import test_pipeline as tp  # noqa: E402
 from kpb import (build, cli, diff, elf, extract, hooks, meta,  # noqa: E402
                  module,
                  patchmap, x86)
+from kpb import kernel  # noqa: E402
 from kpb.kernel import KernelError, KernelImage  # noqa: E402
 
 FAKEMAKE = "%s %s" % (sys.executable, os.path.join(HERE, "stubs",
@@ -210,6 +211,17 @@ class KernelImageTest(TmpCase):
         self.assertEqual(codes("livepatch_enable", "livepatch"),
                          ["protected"])
         self.assertEqual(codes("livepatch_enable", "kpatch"), [])
+        # What an NMI runs before kernel/ can hold it back.
+        n = KernelImage(image(self.path("kn"), [
+            (name, 16, 8, FUNC, GLOBAL)
+            for name in kernel.NMI_PATH + ("trap_pfault",)], code=code))
+        for name in kernel.NMI_PATH:
+            sym = n.find(name)[1]
+            self.assertEqual([c for c, _m in n.problems(sym, "livepatch")],
+                             ["protected"], name)
+            self.assertEqual(n.problems(sym, "kpatch-jmp"), [], name)
+        self.assertEqual(n.problems(n.find("trap_pfault")[1], "livepatch"),
+                         [])
         # No side in the image: the strictest rules.
         self.assertIsNone(k.live_patch_side)
         self.assertEqual(codes("nopush", None), ["push-rbp"])
