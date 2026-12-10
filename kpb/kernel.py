@@ -441,9 +441,11 @@ class ModuleImage:
             glob_, loc = loc[-1:], loc[:-1]
         if not want_local:
             picked = glob_
-        elif self._files is not None:
+        elif self._files is not None and (
+                len(loc) < 2 or all(s.index in self._files
+                                    for _p, s in loc)):
             picked = [(p, s) for p, s in loc
-                      if self._files.get(s.index) == srcfile][:1]
+                      if self._files.get(s.index, srcfile) == srcfile][:1]
         elif len(loc) > 1:
             raise KernelError(
                 "symbol '%s' is ambiguous in %s (%d static symbols; "
