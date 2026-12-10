@@ -73,9 +73,11 @@
 #include <sys/queue.h>
 #include <sys/sbuf.h>
 #include <sys/sched.h>
+#include <sys/sdt.h>
 #include <sys/smp.h>
 #include <sys/sx.h>
 #include <sys/sysctl.h>
+#include <sys/textown.h>
 #include <sys/livepatch.h>
 
 #include <vm/vm.h>
@@ -145,6 +147,8 @@ struct livepatch_func {
 	size_t		len;		/* bytes replaced */
 	uint8_t		insn[LIVEPATCH_TEXT_MAX];
 	uint8_t		saved[LIVEPATCH_TEXT_MAX];
+	uint8_t		ntps;		/* DTrace SDT tracepoints in its */
+	uint8_t		tps[3];		/* first bytes: where */
 };
 
 struct livepatch_set {
@@ -228,6 +232,9 @@ struct livepatch_rv {
 	struct livepatch_set	**replaced;	/* enabled sets it replaces */
 	size_t			nreplaced;
 	struct livepatch_tr	*tr;		/* a switch thread by thread */
+	struct livepatch_file	*file;		/* a patch and a module */
+	struct livepatch_target	*target;	/* it changes, just linked */
+	size_t			count;
 	struct thread		*self_td;	/* requester */
 	u_int			master;
 	u_int			ncpus;
@@ -245,6 +252,11 @@ struct livepatch_rv {
 	uintptr_t		busy_addr;
 	struct thread		*cpu_td[MAXCPU];
 	uintptr_t		cpu_sp[MAXCPU];
+	/* Room for the claims on the text after the stop, and the old. */
+	struct text_claim	*claims;
+	size_t			claims_max;
+	bool			claims_kept;
+	const struct text_claim	*claims_old;
 };
 
 /*
@@ -874,6 +886,48 @@ livepatch_redirect(struct livepatch_set *s, struct livepatch_func *fn)
 }
 
 /*
+ * Note the DTrace SDT tracepoints in the first bytes of a bound function:
+ * nops that sdt makes a jump while a probe is enabled.  Once the bytes are
+ * ours it leaves them alone (sys/textown.h), so they must be nops when we
+ * save them: with the jump among them, the probe would come back enabled
+ * for good when the patch is disabled.
+ */
+static void
+livepatch_tracepoints(linker_file_t tlf, struct livepatch_func *fn)
+{
+#if defined(KDTRACE_HOOKS) && defined(_SDT_TRACEPOINT_SET)
+	struct sdt_tracepoint *tp, *start, *stop;
+#endif
+
+	fn->ntps = 0;
+#if defined(KDTRACE_HOOKS) && defined(_SDT_TRACEPOINT_SET)
+	if (linker_file_lookup_set(tlf, __XSTRING(_SDT_TRACEPOINT_SET),
+	    &start, &stop, NULL) != 0)
+		return;
+	for (tp = start; tp < stop; tp++) {
+		if (tp->patchpoint >= fn->old_addr &&
+		    tp->patchpoint - fn->old_addr < LIVEPATCH_TEXT_MAX &&
+		    fn->ntps < nitems(fn->tps))
+			fn->tps[fn->ntps++] = tp->patchpoint - fn->old_addr;
+	}
+#endif
+}
+
+/* Is one of them a jump now, in the len bytes that would be replaced? */
+static bool
+livepatch_tracepoint_on(const struct livepatch_func *fn, size_t len)
+{
+	u_int i;
+
+	for (i = 0; i < fn->ntps; i++) {
+		if (fn->tps[i] < len &&
+		    livepatch_md_tracepoint_on(fn->old_addr + fn->tps[i]))
+			return (true);
+	}
+	return (false);
+}
+
+/*
  * Forget the addresses of the records that name t.  What the code of the
  * patch holds of them is no longer used: it is reached only from the
  * functions of t.
@@ -949,12 +1003,13 @@ livepatch_bind(struct livepatch_file *f, struct livepatch_target *t,
 				return (error == ENOENT ? ENOENT : EINVAL);
 			}
 			error = livepatch_md_check(fn->old_addr, fn->old_size,
-			    &why);
+			    0, &why);
 			if (error != 0) {
 				printf("livepatch: %s: set %s: %s: %s\n",
 				    lf->filename, s->name, fn->name, why);
 				return (error);
 			}
+			livepatch_tracepoints(tlf, fn);
 			for (k = 0; k < j; k++) {
 				if (s->funcs[k].old_addr == fn->old_addr) {
 					printf("livepatch: %s: set %s: %s "
@@ -1242,22 +1297,93 @@ livepatch_code_range(struct livepatch_file *f)
 
 static bool	livepatch_tr_concerns(const struct livepatch_file *f);
 
+static int	livepatch_rendezvous(struct livepatch_rv *rv);
+
+/*
+ * With every CPU stopped: redirect what the enabled sets of rv->file
+ * patch in rv->target, a module that has been linked and has not run.
+ * Nobody is inside.  The CPUs stop for the other writers of kernel text:
+ * none of them writes between the look at the entries and the jumps, and
+ * from the end of the stop they are kept out (livepatch_claims()).
+ */
+static int
+livepatch_rv_coming(struct livepatch_rv *rv)
+{
+	struct livepatch_set *s;
+	struct livepatch_func *fn;
+	const char *why;
+	size_t i, j;
+	int pass;
+
+	for (pass = 0; pass < 2; pass++) {
+		for (i = 0; i < rv->file->nsets; i++) {
+			s = &rv->file->sets[i];
+			for (j = 0; s->enabled && j < s->nfuncs; j++) {
+				fn = &s->funcs[j];
+				if (fn->target != rv->target)
+					continue;
+				if (pass == 0) {
+					if (livepatch_md_check(fn->old_addr,
+					    fn->old_size, fn->len, &why) == 0 &&
+					    !livepatch_tracepoint_on(fn, fn->len))
+						continue;
+					rv->busy_what = fn->name;
+					return (EIO);
+				}
+				memcpy(fn->saved, (void *)fn->old_addr, fn->len);
+				livepatch_md_write(fn->old_addr, fn->insn,
+				    fn->len);
+				rv->count++;
+			}
+		}
+	}
+	return (0);
+}
+
+/* With every CPU stopped: nothing but the claims on the text. */
+static int
+livepatch_rv_sync(struct livepatch_rv *rv __unused)
+{
+	return (0);
+}
+
+/* Stop the CPUs for the work; ours of f in the module t, if any. */
+static int
+livepatch_rv_simple(int (*work)(struct livepatch_rv *),
+    struct livepatch_file *f, struct livepatch_target *t, size_t *countp,
+    const char **whatp)
+{
+	struct livepatch_rv *rv;
+	int error;
+
+	rv = malloc(sizeof(*rv), M_LIVEPATCH, M_WAITOK | M_ZERO);
+	rv->work = work;
+	rv->file = f;
+	rv->target = t;
+	rv->self_td = curthread;
+	error = livepatch_rendezvous(rv);
+	if (countp != NULL)
+		*countp = rv->count;
+	if (whatp != NULL)
+		*whatp = rv->busy_what;
+	free(rv, M_LIVEPATCH);
+	return (error);
+}
+
 /*
  * A module has been linked and none of its code has run yet: bind the
  * records of every loaded patch that names it, and give the code of the
  * patch the addresses.  What an enabled set patches is redirected here,
- * so the module never runs it unpatched; nobody is inside, and no CPU has
- * to stop.  A module that is not the build a patch was made for is not
- * loaded.
+ * so the module never runs it unpatched.  A module that is not the build
+ * a patch was made for is not loaded.
  */
 static int
 livepatch_coming(linker_file_t lf)
 {
 	struct livepatch_file *f;
 	struct livepatch_target *t;
-	struct livepatch_set *s;
-	struct livepatch_func *fn;
-	size_t i, j, n;
+	const char *what;
+	size_t i, n;
 	int error;
 
 	sx_assert(&livepatch_lock, SA_XLOCKED);
@@ -1294,22 +1420,23 @@ livepatch_coming(linker_file_t lf)
 			    lf->filename, f->lf->filename);
 			return (error);
 		}
-		t->lf = lf;
-		n = 0;
 		for (i = 0; i < f->nsets; i++) {
-			s = &f->sets[i];
-			for (j = 0; s->enabled && j < s->nfuncs; j++) {
-				fn = &s->funcs[j];
-				if (fn->target != t)
-					continue;
-				spinlock_enter();
-				memcpy(fn->saved, (void *)fn->old_addr, fn->len);
-				livepatch_md_write(fn->old_addr, fn->insn,
-				    fn->len);
-				spinlock_exit();
-				n++;
-			}
+			if (f->sets[i].enabled)
+				break;
 		}
+		n = 0;
+		what = NULL;
+		if (i < f->nsets && livepatch_rv_simple(livepatch_rv_coming,
+		    f, t, &n, &what) != 0) {
+			livepatch_unbind(f, t);
+			printf("livepatch: %s: %s of %s has a DTrace probe "
+			    "where the enabled patch redirects it; %s is "
+			    "not loaded\n",
+			    f->lf->filename, what, lf->filename,
+			    lf->filename);
+			return (EBUSY);
+		}
+		t->lf = lf;
 		printf("livepatch: %s: %s is loaded, %zu function(s) "
 		    "redirected\n", f->lf->filename, lf->filename, n);
 		for (i = 0; i < f->nsets; i++) {
@@ -1322,13 +1449,17 @@ livepatch_coming(linker_file_t lf)
 
 /*
  * A module is unloaded and none of its code runs any more: its records
- * wait for the next load.  The jumps go with its text.
+ * wait for the next load.  The jumps go with its text, and the claims on
+ * them now: the addresses may be another module's soon.
  */
 static void
 livepatch_going(linker_file_t lf)
 {
 	struct livepatch_file *f;
 	size_t i, j;
+	bool claims;
+
+	claims = false;
 
 	sx_assert(&livepatch_lock, SA_XLOCKED);
 	TAILQ_FOREACH(f, &livepatch_files, link) {
@@ -1342,10 +1473,14 @@ livepatch_going(linker_file_t lf)
 			}
 			livepatch_unbind(f, &f->targets[i]);
 			f->targets[i].lf = NULL;
+			claims = true;
 			printf("livepatch: %s: %s is unloaded\n",
 			    f->lf->filename, lf->filename);
 		}
 	}
+	if (claims)
+		(void)livepatch_rv_simple(livepatch_rv_sync, NULL, NULL, NULL,
+		    NULL);
 }
 
 int
@@ -1633,7 +1768,8 @@ livepatch_rv_master(struct livepatch_rv *rv)
 			ok = o->len == fn->len && livepatch_text_is(o, o->insn);
 		else
 			ok = livepatch_md_check(fn->old_addr, fn->old_size,
-			    &why) == 0;
+			    fn->len, &why) == 0 &&
+			    !livepatch_tracepoint_on(fn, fn->len);
 		if (!ok) {
 			rv->busy_what = fn->name;
 			return (EIO);
@@ -1678,6 +1814,47 @@ livepatch_rv_master(struct livepatch_rv *rv)
 	return (0);
 }
 
+/*
+ * With every CPU stopped: tell the other writers of kernel text (DTrace's
+ * fbt and kinst, sys/textown.h) what to keep out of from now on.  That is
+ * every entry that holds a jump of ours: to the replacement of a function
+ * record, or to a stub of the switch that is under way.  Worked out from
+ * the text itself each time the CPUs are stopped, whatever they were
+ * stopped for and however that went.
+ */
+static size_t	livepatch_tr_claims(const struct livepatch_rv *rv,
+		    struct text_claim *c, size_t n);
+
+static void
+livepatch_claims(struct livepatch_rv *rv)
+{
+	struct livepatch_file *f;
+	struct livepatch_func *fn;
+	struct text_claim *c;
+	size_t i, j, n;
+
+	c = rv->claims;
+	n = 0;
+	TAILQ_FOREACH(f, &livepatch_files, link) {
+		for (i = 0; i < f->nsets; i++) {
+			for (j = 0; j < f->sets[i].nfuncs; j++) {
+				fn = &f->sets[i].funcs[j];
+				if (fn->old_addr == 0 || fn->len == 0 ||
+				    n == rv->claims_max ||
+				    !livepatch_text_is(fn, fn->insn))
+					continue;
+				c[n].lo = fn->old_addr;
+				c[n].hi = fn->old_addr + fn->len;
+				n++;
+			}
+		}
+	}
+	n = livepatch_tr_claims(rv, c, n);
+	/* Without a claim nothing is kept (and nothing stays allocated). */
+	rv->claims_old = text_claims_set(n != 0 ? c : NULL, n);
+	rv->claims_kept = n != 0;
+}
+
 static void
 livepatch_rv_action(void *arg)
 {
@@ -1698,6 +1875,7 @@ livepatch_rv_action(void *arg)
 	while (atomic_load_acq_int(&rv->arrived) < rv->ncpus - 1)
 		cpu_spinwait();
 	rv->error = rv->work(rv);
+	livepatch_claims(rv);
 	livepatch_md_sync();
 	atomic_store_rel_int(&rv->done, 1);
 }
@@ -1706,6 +1884,18 @@ livepatch_rv_action(void *arg)
 static int
 livepatch_rendezvous(struct livepatch_rv *rv)
 {
+	struct livepatch_file *f;
+	size_t i;
+
+	/* Each function record may hold one entry, and a switch as many. */
+	sx_assert(&livepatch_lock, SA_XLOCKED);
+	rv->claims_max = 0;
+	TAILQ_FOREACH(f, &livepatch_files, link) {
+		for (i = 0; i < f->nsets; i++)
+			rv->claims_max += 2 * f->sets[i].nfuncs;
+	}
+	rv->claims = mallocarray(rv->claims_max + 1, sizeof(*rv->claims),
+	    M_LIVEPATCH, M_WAITOK);
 	sx_slock(&allproc_lock);
 	sched_pin();
 	rv->master = curcpu;
@@ -1718,6 +1908,10 @@ livepatch_rendezvous(struct livepatch_rv *rv)
 	smp_rendezvous(NULL, livepatch_rv_action, NULL, rv);
 	sched_unpin();
 	sx_sunlock(&allproc_lock);
+	/* Nobody reads the old claims any more: that takes interrupts off. */
+	free(__DECONST(void *, rv->claims_old), M_LIVEPATCH);
+	if (!rv->claims_kept)
+		free(rv->claims, M_LIVEPATCH);
 	return (rv->error);
 }
 
@@ -1987,6 +2181,28 @@ livepatch_tr_free(struct livepatch_tr *tr)
 	free(tr->new, M_LIVEPATCH);
 	free(tr->gate, M_LIVEPATCH);
 	free(tr, M_LIVEPATCH);
+}
+
+/*
+ * The entries that lead to the stubs of the switch that is under way,
+ * for livepatch_claims(): n claims at c, and how many there are then.
+ */
+static size_t
+livepatch_tr_claims(const struct livepatch_rv *rv, struct text_claim *c,
+    size_t n)
+{
+	const struct livepatch_tr *tr;
+	size_t i;
+
+	tr = rv->tr != NULL ? rv->tr : livepatch_tr;
+	if (tr == NULL || !tr->started || tr->final)
+		return (n);
+	for (i = 0; i < tr->nsites && n < rv->claims_max; i++) {
+		c[n].lo = tr->sites[i].addr;
+		c[n].hi = tr->sites[i].addr + tr->sites[i].len;
+		n++;
+	}
+	return (n);
 }
 
 /* Is the patch one of those the switch concerns? */
@@ -2402,7 +2618,7 @@ livepatch_tr_start(struct livepatch_rv *rv)
 		else
 			ok = memcmp((const void *)st->addr, st->own,
 			    st->nown) == 0 && livepatch_md_check(st->addr,
-			    st->size, &why) == 0;
+			    st->size, st->len, &why) == 0;
 		if (!ok) {
 			rv->busy_what = st->name;
 			return (EIO);

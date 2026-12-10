@@ -59,18 +59,10 @@
 #define	LIVEPATCH_JNZ		0x85
 #define	LIVEPATCH_JZ		0x84
 
-int
-livepatch_md_check(uintptr_t addr, size_t size, const char **why)
+bool
+livepatch_md_tracepoint_on(uintptr_t addr)
 {
-	if (size < LIVEPATCH_JMP_LEN) {
-		*why = "function shorter than 5 bytes";
-		return (EINVAL);
-	}
-	if (*(const volatile uint8_t *)addr == LIVEPATCH_INT3) {
-		*why = "breakpoint at the entry (DTrace FBT probe?)";
-		return (EBUSY);
-	}
-	return (0);
+	return (*(const volatile uint8_t *)addr == LIVEPATCH_JMP);
 }
 
 size_t
@@ -311,6 +303,46 @@ bool
 livepatch_md_entry_single(const uint8_t *text, size_t n)
 {
 	return (livepatch_md_movable(text, n) >= LIVEPATCH_JMP_LEN);
+}
+
+/*
+ * May the first len bytes of the function at addr, size bytes long, be
+ * replaced?  Not when one of them is a breakpoint: somebody else put it
+ * there over the first byte of an instruction (DTrace's fbt and kinst
+ * do), and would do the work of the instruction it saved and go on in the
+ * middle of ours, or put the saved byte back over it.  Looked for where
+ * an instruction starts as long as the instructions can be told apart
+ * (livepatch_md_movable()), and in every byte from there on.  A len of 0
+ * asks about the first byte alone.
+ */
+int
+livepatch_md_check(uintptr_t addr, size_t size, size_t len, const char **why)
+{
+	uint8_t text[LIVEPATCH_TEXT_MAX];
+	size_t n, pos, step;
+
+	if (size < LIVEPATCH_JMP_LEN) {
+		*why = "function shorter than 5 bytes";
+		return (EINVAL);
+	}
+	if (len > sizeof(text) || len > size) {
+		*why = "more bytes to replace than can be";
+		return (EINVAL);
+	}
+	n = MIN(size, sizeof(text));
+	memcpy(text, (const void *)addr, n);
+	step = 1;
+	for (pos = 0; pos < MAX(len, 1); pos += MAX(step, 1)) {
+		if (text[pos] == LIVEPATCH_INT3) {
+			*why = pos == 0 ?
+			    "breakpoint at the entry (DTrace probe?)" :
+			    "breakpoint in the first bytes (DTrace probe?)";
+			return (EBUSY);
+		}
+		if (step != 0)
+			step = livepatch_md_movable(text + pos, n - pos);
+	}
+	return (0);
 }
 
 static bool

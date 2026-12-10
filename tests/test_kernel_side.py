@@ -41,6 +41,9 @@ HEADER = os.path.join(KERNEL, "sys", "sys", "livepatch.h")
 MI = os.path.join(KERNEL, "sys", "kern", "kern_livepatch.c")
 MD = os.path.join(KERNEL, "sys", "amd64", "amd64", "livepatch_machdep.c")
 DIFF = os.path.join(KERNEL, "patches", "link_elf_obj.c.diff")
+SDT_DIFF = os.path.join(KERNEL, "patches", "sdt_machdep.c.diff")
+TEXTOWN_H = os.path.join(KERNEL, "sys", "sys", "textown.h")
+TEXTOWN_C = os.path.join(KERNEL, "sys", "kern", "subr_textown.c")
 APPLY = os.path.join(KERNEL, "apply.sh")
 CC = os.environ.get("CC", "clang")
 
@@ -158,6 +161,7 @@ class KernelSideTest(unittest.TestCase):
         """Compile livepatch_md_entry() and livepatch_md_stub() as they
         are in the kernel file into a program that answers on stdin:
         'E HEX' with the length and whether one instruction makes it,
+        'C SIZE LEN HEX' with the error of livepatch_md_check(),
         'S AT ON OFF HEX RESUME' with the error and the code."""
         md = read(MD)
         defines = re.findall(r"(?m)^#define\tLIVEPATCH_\w+\t.*$", md)
@@ -179,6 +183,8 @@ class KernelSideTest(unittest.TestCase):
 struct thread { char pad[%d]; int td_flags; };
 struct pcpu { struct thread *pc_curthread; };
 #define TDF_LIVEPATCH %#x
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
 static void le32enc(void *p, uint32_t v) { memcpy(p, &v, 4); }
 %s
 %s
@@ -196,7 +202,8 @@ int main(void)
 	char line[512], hex[256];
 	uint8_t in[64], code[LIVEPATCH_STUB_SIZE];
 	unsigned long at, on, off, resume;
-	size_t i, n;
+	const char *why;
+	size_t i, len, n, size;
 	int error;
 
 	while (fgets(line, sizeof(line), stdin) != NULL) {
@@ -204,6 +211,12 @@ int main(void)
 			n = unhex(hex, in, sizeof(in));
 			printf("%%zu %%d\\n", livepatch_md_entry(in, n),
 			    (int)livepatch_md_entry_single(in, n));
+		} else if (sscanf(line, "C %%zu %%zu %%255s", &size, &len,
+		    hex) == 3) {
+			memset(in, 0x90, sizeof(in));
+			unhex(hex, in, sizeof(in));
+			printf("%%d\\n", livepatch_md_check((uintptr_t)in, size,
+			    len, &why));
 		} else if (sscanf(line, "S %%lx %%lx %%lx %%255s %%lx", &at, &on,
 		    &off, hex, &resume) == 5) {
 			n = unhex(hex, in, sizeof(in));
@@ -233,6 +246,42 @@ int main(void)
             self.assertEqual(len(out), len(lines))
             return out
         return ask
+
+    @unittest.skipUnless(shutil.which(CC), "needs clang")
+    def test_breakpoint_in_the_bytes_to_replace(self):
+        # DTrace's fbt and kinst put a breakpoint over the first byte of
+        # an instruction.  One in the bytes a jump would replace refuses
+        # the function; the same byte inside an instruction does not, as
+        # long as the instructions can be told apart.
+        import errno
+        cases = (
+            (4, 0, "554889e5", errno.EINVAL),           # too short
+            (64, 17, "554889e5", errno.EINVAL),         # more than fits
+            (6, 7, "554889e5", errno.EINVAL),           # more than it has
+            (64, 0, "554889e54157", 0),
+            (64, 0, "cc4889e54157", errno.EBUSY),       # at the entry
+            (64, 0, "55cc89e54157", 0),                 # first byte only
+            (64, 5, "55cc89e54157", errno.EBUSY),       # second instruction
+            (64, 5, "554889e5cc57", errno.EBUSY),       # third
+            (64, 5, "554889e541cc", 0),         # the jump ends before it
+            (64, 6, "554889e54157cc", 0),
+            (64, 7, "554889e54157cc", errno.EBUSY),
+            (6, 5, "b8cc000000c3", 0),                  # mov $0xcc, %eax
+            (64, 5, "4881eccc000000", 0),               # sub $0xcc, %rsp
+            (64, 5, "0f1f440000cc", 0),                 # after the nop
+            (64, 6, "0f1f440000cc", errno.EBUSY),
+            # call rel32 is not known here: every byte from there on.
+            (64, 5, "55e8cc000000", errno.EBUSY),
+            (64, 5, "55e800000000cc", 0),
+        )
+        tmp = tempfile.mkdtemp(prefix="kpb-ks.")
+        try:
+            ask = self.md_harness(tmp)
+            out = ask(["C %d %d %s" % c[:3] for c in cases])
+            for c, got in zip(cases, out):
+                self.assertEqual(int(got), c[3], c)
+        finally:
+            shutil.rmtree(tmp)
 
     @unittest.skipUnless(shutil.which(CC), "needs clang")
     def test_entry_rule_is_the_tool_s(self):
@@ -401,7 +450,8 @@ int main(void)
 
     def test_file_headers(self):
         rk = os.path.join(ROOT, "tests", "realkernel")
-        for path in (HEADER, MI, MD, DIFF, APPLY,
+        for path in (HEADER, MI, MD, DIFF, APPLY, SDT_DIFF, TEXTOWN_H,
+                     TEXTOWN_C,
                      os.path.join(rk, "LIVEPATCH-MINI"),
                      os.path.join(rk, "LIVEPATCH-DEBUG"),
                      os.path.join(rk, "LIVEPATCH-GENERIC"),
@@ -433,7 +483,7 @@ int main(void)
         self.assertTrue(lic.startswith("BSD 2-Clause License\n"))
         self.assertIn("\n2. Redistributions in binary form", lic)
         self.assertNotIn("\n3. ", lic)
-        for path in (HEADER, MI, MD, APPLY):
+        for path in (HEADER, MI, MD, APPLY, TEXTOWN_H, TEXTOWN_C):
             head = read(path)[:400]
             self.assertRegex(head, r"Copyright \(c\) 20\d\d Vladyslav V\. "
                              r"Prodan\n( \*|#)\n( \*|#) SPDX-License-"
@@ -444,6 +494,12 @@ int main(void)
             self.assertNotIn("BSD-3-Clause", text, path)
             self.assertNotIn("@", head, path)          # no e-mail address
         self.assertIn("BSD-2-Clause", read(DIFF)[:1200])
+        self.assertIn("BSD-2-Clause", read(SDT_DIFF)[:1200])
+        # The providers under the CDDL get their lines from apply.sh:
+        # no text of theirs is kept here but the lines it looks for.
+        for name in os.listdir(os.path.join(KERNEL, "patches")):
+            self.assertNotIn("cddl", read(os.path.join(KERNEL, "patches",
+                                                       name)), name)
 
     @unittest.skipUnless(shutil.which("sh"), "needs sh")
     def test_apply_refuses_other_directories(self):
@@ -457,6 +513,137 @@ int main(void)
             self.assertIn("not a FreeBSD source tree", p.stdout)
         finally:
             shutil.rmtree(tmp)
+
+
+class ApplyTest(unittest.TestCase):
+    """kernel/apply.sh on a tree made up here: what it does to the other
+    writers of kernel text (sys/sys/textown.h)."""
+
+    FBT = "sys/cddl/dev/fbt/x86/fbt_isa.c"
+    KINST = "sys/cddl/dev/kinst/amd64/kinst_isa.c"
+    SDT = "sys/x86/x86/sdt_machdep.c"
+    # The lines apply.sh looks for, in something like their places.
+    PROVIDER = """\
+#include <sys/param.h>
+#include <sys/other.h>
+
+void
+patch(struct probe *%(p)s, val_t val)
+{
+	intr = intr_disable();
+	*%(p)s->%(f)s = val;
+	intr_restore(intr);
+}
+
+int
+provide(linker_symval_t *symval)
+{
+	instr = (uint8_t *)symval->value;
+	limit = (uint8_t *)%(sp)ssymval->value + symval->size;
+	return (walk(instr, limit));
+}
+"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="kpb-apply.")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.put("sys/kern/link_elf_obj.c",
+                 "/* link_elf_obj_livepatch_relocate() is here */\n")
+        self.put("sys/conf/files.amd64", "")
+        self.put("sys/conf/files", "kern/subr_trap.c\t\tstandard\n")
+        self.put("sys/conf/options", "")
+        self.put("sys/sys/elf_common.h",
+                 "#define\tSHN_FREEBSD_CACHED\t(SHN_LOOS + 0)\n")
+        os.makedirs(os.path.join(self.tmp, "sys/amd64/amd64"))
+        self.put(self.FBT, self.PROVIDER % {
+            "p": "fbt", "f": "fbtp_patchpoint", "sp": " "})
+        self.put(self.KINST, self.PROVIDER % {
+            "p": "kp", "f": "kp_patchpoint", "sp": ""})
+        # The file the diff was made against, as far as the diff shows it.
+        before = []
+        for line in read(SDT_DIFF).split("\n"):
+            if line[:1] in (" ", "-") and not line.startswith("--- "):
+                before.append(line[1:])
+            elif line.startswith("@@") and before:
+                before.append("/* ... */")
+        self.put(self.SDT, "\n".join(before) + "\n")
+
+    def put(self, rel, text):
+        path = os.path.join(self.tmp, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+
+    def get(self, rel):
+        return read(os.path.join(self.tmp, rel))
+
+    def apply(self, *args):
+        p = subprocess.run(["sh", APPLY] + list(args) + [self.tmp],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           universal_newlines=True)
+        return p.returncode, p.stdout
+
+    @unittest.skipUnless(shutil.which("patch"), "needs patch")
+    def test_other_writers_of_text(self):
+        rc, out = self.apply("-n")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("DTrace sdt: todo, fbt: todo, kinst: todo", out)
+        self.assertNotIn("text_claimed", self.get(self.FBT))
+        rc, out = self.apply()
+        self.assertEqual(rc, 0, out)
+        for rel, ptr in ((self.FBT, "fbt->fbtp_patchpoint"),
+                         (self.KINST, "kp->kp_patchpoint")):
+            text = self.get(rel)
+            self.assertIn("#include <sys/param.h>\n"
+                          "#include <sys/textown.h>\n", text, rel)
+            # The store is asked for, with interrupts off already.
+            self.assertIn(
+                "\tintr = intr_disable();\n"
+                "\tif (!text_claimed((uintptr_t)%s, sizeof(val)))\n"
+                "\t\t*%s = val;\n\tintr_restore(intr);\n" % (ptr, ptr),
+                text, rel)
+            # No probes for a function whose entry is not its own.
+            self.assertRegex(
+                text, r"\tlimit = .*;\n"
+                r"\tif \(text_claimed\(\(uintptr_t\)instr, 1\)\)\n"
+                r"\t\treturn \(0\);\n\treturn \(walk", rel)
+            self.assertFalse(os.path.exists(
+                os.path.join(self.tmp, rel + ".orig")))
+        sdt = self.get(self.SDT)
+        self.assertEqual(sdt.count("text_claimed(patchpoint, "), 2)
+        self.assertIn("#include <sys/textown.h>\n", sdt)
+        self.assertIn("\nkern/subr_textown.c\t\tstandard\n",
+                      self.get("sys/conf/files"))
+        for rel in ("sys/sys/textown.h", "sys/kern/subr_textown.c"):
+            self.assertEqual(self.get(rel),
+                             read(os.path.join(KERNEL, rel)))
+        # Again: nothing changes.
+        files = (self.FBT, self.KINST, self.SDT, "sys/conf/files")
+        first = [self.get(rel) for rel in files]
+        rc, out = self.apply("-n")
+        self.assertIn("DTrace sdt: done, fbt: done, kinst: done", out)
+        rc, out = self.apply()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual([self.get(rel) for rel in files], first)
+
+    @unittest.skipUnless(shutil.which("patch"), "needs patch")
+    def test_a_tree_that_is_different(self):
+        # No kinst, no sdt tracepoints: an older tree.  They are left out.
+        os.unlink(os.path.join(self.tmp, self.KINST))
+        os.unlink(os.path.join(self.tmp, self.SDT))
+        rc, out = self.apply("-n")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("DTrace sdt: none, fbt: todo, kinst: none", out)
+        # fbt that writes in another way: nothing is changed at all.
+        self.put(self.FBT, self.get(self.FBT).replace(
+            "*fbt->fbtp_patchpoint = val;", "poke(fbt, val);"))
+        for args in (("-n",), ()):
+            rc, out = self.apply(*args)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("cddl/dev/fbt/x86/fbt_isa.c is not as expected",
+                          out)
+        self.assertFalse(os.path.exists(
+            os.path.join(self.tmp, "sys/kern/kern_livepatch.c")))
 
 
 if __name__ == "__main__":

@@ -1,0 +1,49 @@
+# sdt_machdep.c.diff — DTrace SDT tracepoints ask who owns the text (kpatch-build)
+#
+# Applied by kernel/apply.sh to sys/x86/x86/sdt_machdep.c of a FreeBSD
+# source tree (made against main, 2026).  The sdt provider writes a jump
+# over the nops of a tracepoint when a probe is enabled, and nops when it
+# is disabled.  Where a live patch has replaced those bytes (a tracepoint
+# in the first bytes of a patched function), it now writes neither
+# (sys/sys/textown.h).  Both functions run with every CPU stopped and
+# interrupts disabled, as the question needs.
+#
+# License: the changed file is BSD-2-Clause (Mark Johnston); these changes
+# are contributed under the same terms, as the FreeBSD license guide
+# expects for changes to an existing file, without a copyright line of
+# their own.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.2.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+#
+--- a/sys/x86/x86/sdt_machdep.c
++++ b/sys/x86/x86/sdt_machdep.c
+@@ -6,6 +6,7 @@
+ 
+ #include <sys/systm.h>
+ #include <sys/sdt.h>
++#include <sys/textown.h>
+ 
+ #include <vm/vm.h>
+ #include <vm/pmap.h>
+@@ -56,6 +57,9 @@
+ 	disp = target - (patchpoint + SDT_PATCH_SIZE);
+ 	memcpy(&instr[1], &disp, sizeof(disp));
+ 
++	/* Somebody else has changed these bytes and will put them back. */
++	if (text_claimed(patchpoint, sizeof(instr)))
++		return;
+ 	old_wp = disable_wp();
+ 	memcpy((void *)patchpoint, instr, sizeof(instr));
+ 	restore_wp(old_wp);
+@@ -78,6 +82,8 @@
+ 	for (int i = 0; i < SDT_PATCH_SIZE; i++)
+ 		instr[i] = 0x90;
+ 
++	if (text_claimed(patchpoint, sizeof(instr)))
++		return;
+ 	old_wp = disable_wp();
+ 	memcpy((void *)patchpoint, instr, sizeof(instr));
+ 	restore_wp(old_wp);

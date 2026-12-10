@@ -12,6 +12,17 @@
 # sys/sys/livepatch.h into SRCDIR, declares 'options LIVEPATCH' in
 # sys/conf/options and sys/conf/files.amd64, defines SHN_FREEBSD_KPATCH in
 # sys/sys/elf_common.h when missing, and applies patches/link_elf_obj.c.diff.
+#
+# Then the other writers of kernel text learn to leave patched entries
+# alone: sys/kern/subr_textown.c and sys/sys/textown.h are copied (in every
+# kernel: sys/conf/files), patches/sdt_machdep.c.diff is applied, and
+# DTrace's fbt and kinst (sys/cddl/dev/fbt/x86/fbt_isa.c,
+# sys/cddl/dev/kinst/amd64/kinst_isa.c) get the question before their
+# writes and before they make probes for a function.  Those two files are
+# under the CDDL, so no diff of them is kept here: the lines are put in by
+# sed, next to lines that must be there.  A tree without one of the three
+# files is left as it is for that provider.
+#
 # Running it again on the same tree is safe.  -n only checks that the tree
 # can take the changes.  Then add 'options LIVEPATCH' to the kernel config.
 #
@@ -51,16 +62,53 @@ else
 	(cd "$1" && patch -p1 -N -s --dry-run < "$DIFF") > /dev/null ||
 	    die "patches/link_elf_obj.c.diff does not apply to $1"
 fi
+
+# The other writers of kernel text (sys/sys/textown.h).
+SDT=$SYS/x86/x86/sdt_machdep.c
+SDTDIFF=$HERE/patches/sdt_machdep.c.diff
+if [ ! -f "$SDT" ]; then
+	SDTS=none
+elif grep -q text_claimed "$SDT"; then
+	SDTS=done
+else
+	SDTS=todo
+	(cd "$1" && patch -p1 -N -s --dry-run < "$SDTDIFF") > /dev/null ||
+	    die "patches/sdt_machdep.c.diff does not apply to $1"
+fi
+# FILE, then the lines that must be there once each: the store, and the
+# end of the function's range where probes are made.
+FBT=$SYS/cddl/dev/fbt/x86/fbt_isa.c
+FBT_STORE='^	\*fbt->fbtp_patchpoint = val;$'
+FBT_RANGE='^	limit = (uint8_t \*) symval->value + symval->size;$'
+KINST=$SYS/cddl/dev/kinst/amd64/kinst_isa.c
+KINST_STORE='^	\*kp->kp_patchpoint = val;$'
+KINST_RANGE='^	limit = (uint8_t \*)symval->value + symval->size;$'
+provider() {	# FILE STORE RANGE: none, done or todo
+	[ -f "$1" ] || { echo none; return; }
+	if grep -q text_claimed "$1"; then
+		echo done
+		return
+	fi
+	[ "$(grep -c "$2" "$1")" = 1 ] && [ "$(grep -c "$3" "$1")" = 1 ] &&
+	    [ "$(grep -c '^#include <sys/param\.h>$' "$1")" = 1 ] ||
+	    die "${1#"$SYS"/} is not as expected: cannot keep DTrace out" \
+	    "of patched entries"
+	echo todo
+}
+FBTS=$(provider "$FBT" "$FBT_STORE" "$FBT_RANGE")
+KINSTS=$(provider "$KINST" "$KINST_STORE" "$KINST_RANGE")
 if [ "$CHECK" = 1 ]; then
-	say "$1 can take the changes (linker hooks: $HOOKS)"
+	say "$1 can take the changes (linker hooks: $HOOKS; DTrace sdt:" \
+	    "$SDTS, fbt: $FBTS, kinst: $KINSTS)"
 	exit 0
 fi
 
 for f in sys/kern/kern_livepatch.c sys/amd64/amd64/livepatch_machdep.c \
-    sys/sys/livepatch.h; do
+    sys/sys/livepatch.h sys/kern/subr_textown.c sys/sys/textown.h; do
 	cp "$HERE/$f" "$1/$f"
 done
-say "copied kern_livepatch.c, livepatch_machdep.c, livepatch.h"
+say "copied kern_livepatch.c, livepatch_machdep.c, livepatch.h," \
+    "subr_textown.c, textown.h"
 
 if ! grep -q '^LIVEPATCH[[:space:]]' "$SYS/conf/options"; then
 	printf '\n# Kernel live patching (kpatch-build kernel/)\nLIVEPATCH\t\topt_livepatch.h\n' \
@@ -88,4 +136,35 @@ if [ "$HOOKS" = todo ]; then
 	rm -f "$SYS/kern/link_elf_obj.c.orig"
 	say "patched sys/kern/link_elf_obj.c"
 fi
+
+if ! grep -q 'kern/subr_textown\.c' "$SYS/conf/files"; then
+	printf '%s\n' 'kern/subr_textown.c		standard' >> "$SYS/conf/files"
+	say "added subr_textown.c to sys/conf/files"
+fi
+if [ "$SDTS" = todo ]; then
+	(cd "$1" && patch -p1 -N -s < "$SDTDIFF")
+	rm -f "$SDT.orig"
+	say "patched sys/x86/x86/sdt_machdep.c"
+fi
+# The question before the store of FILE (its pointer: PTR), and before
+# probes are made for a function.
+ask() {	# FILE STORE RANGE PTR
+	sed -i.orig -e '/^#include <sys\/param\.h>$/a\
+#include <sys/textown.h>
+' -e "/$2/i\\
+	if (!text_claimed((uintptr_t)$4, sizeof(val)))
+" -e "/$2/s/^/	/" -e "/$3/a\\
+	if (text_claimed((uintptr_t)instr, 1))\\
+		return (0);
+" "$1"
+	rm -f "$1.orig"
+	[ "$(grep -c text_claimed "$1")" = 2 ] &&
+	    grep -q '^#include <sys/textown\.h>$' "$1" ||
+	    die "cannot change ${1#"$SYS"/}"
+	say "${1#"$SYS"/} asks before it writes"
+}
+[ "$FBTS" != todo ] ||
+    ask "$FBT" "$FBT_STORE" "$FBT_RANGE" 'fbt->fbtp_patchpoint'
+[ "$KINSTS" != todo ] ||
+    ask "$KINST" "$KINST_STORE" "$KINST_RANGE" 'kp->kp_patchpoint'
 say "done; add 'options LIVEPATCH' to the kernel config"

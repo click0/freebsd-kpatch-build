@@ -254,10 +254,15 @@ void	livepatch_shadow_free_all(uintptr_t id, livepatch_shadow_dtor_t *dtor);
 #define	LIVEPATCH_TEXT_MAX	16
 
 /*
- * Can the function at addr (size bytes) be redirected?  0, or an errno
- * and a reason.  Reads the function's first bytes.
+ * Can the first len bytes of the function at addr (size bytes) be
+ * replaced?  0, or an errno and a reason: a function too short, or a
+ * breakpoint of somebody else in those bytes.  With a len of 0, the
+ * question is about the first byte.  Reads the function's first bytes.
  */
-int	livepatch_md_check(uintptr_t addr, size_t size, const char **why);
+int	livepatch_md_check(uintptr_t addr, size_t size, size_t len,
+	    const char **why);
+/* Is the DTrace SDT tracepoint at addr a jump now, and not its nops? */
+bool	livepatch_md_tracepoint_on(uintptr_t addr);
 /* Instruction that redirects from to to; returns its length or 0. */
 size_t	livepatch_md_redirect(uint8_t *insn, uintptr_t from, uintptr_t to);
 /* Write text; called with every CPU stopped and interrupts disabled. */
