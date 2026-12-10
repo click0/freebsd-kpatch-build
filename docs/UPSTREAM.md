@@ -795,3 +795,57 @@ Not tested: `portlint`, a build in poudriere, `make package` and
 dependency cannot be installed there and the staged tool is not run;
 `tests/test_port.py` runs the tool from the same directories on the
 host).
+
+### 2026-12-10: sets switched thread by thread
+
+`kernel/` can switch a set without a moment at which no thread is in
+the code it changes (`build --per-thread`, docs/DESIGN.md 4.9): each
+thread moves on its own, when a scan finds it outside that code. The
+upstream branch has no counterpart yet (its switch is the one of
+finding A6); the names and the format stay compatible, the bit of the
+set flags is one it ignores.
+
+| Run | Result |
+|---|---|
+| `perthread.vm` on `LIVEPATCH-MINI` (2 CPUs) | 71 checks: a set enabled and disabled over a thread that sleeps in the old code, turned round in both directions, 60 switches under load without a wait, 40 against sleepers |
+| `--suite` on `LIVEPATCH-DEBUG` (4 CPUs, `WITNESS`, `INVARIANTS`) | 304 checks; no lock order report that names this code |
+| `--suite` on `LIVEPATCH-GENERIC` (4 CPUs) | 304 checks |
+| `--suite` on `LIVEPATCH-NOP` (2 CPUs) | 304 checks |
+| `fuzz.vm` on `LIVEPATCH-DEBUG` | 1200 damaged modules, 300 of them of a patch built with `--per-thread` and enabled through its stubs (44 of those meant to enable): none bad |
+
+A scan reads the stacks of the threads that are off the CPUs one by
+one, under their thread locks, with nothing stopped; the CPUs stop only
+for the threads that were running, and only when no other is in the
+way. Over a switch held open by a sleeper for 107 scans,
+`kern.patch.stops` did not move.
+
+**A nop at the entry.** A kernel built with
+`makeoptions CONF_CFLAGS="-fpatchable-function-entry=5"`
+(`tests/realkernel/LIVEPATCH-NOP`) starts every C function with one nop
+of five bytes. The jump to a stub then replaces one instruction, no
+thread can be stopped inside what is replaced, and the start of a
+switch reads no stack at all:
+
+| | `LIVEPATCH-MINI` | `LIVEPATCH-NOP` |
+|---|---|---|
+| functions | 17341 | 17341 |
+| can be switched thread by thread | 13116 (75.6 %) | 17115 (98.7 %) |
+| of them, by one instruction | 153 | 17100 |
+| text | 8115930 bytes | 8197517 (+1 %) |
+
+`nop.vm` there (2 CPUs, 83 checks): enabling a set read 4 stacks of 82
+threads with the CPUs stopped, the ones that were on a CPU or could not
+be read otherwise; disabling it the same.
+
+**A finding about the test rig, not the kernel.** The first run of the
+suite on the debug kernel stopped at a command of 441 characters: the
+guest's uart(4) keeps 384 characters of input, and the rest of a line
+typed faster than the shell reads is lost with its newline. `vm.py` now
+types a line in pieces of 96 characters, and when a command does not
+end it says what the console shows and asks the guest's debugger for
+the threads.
+
+Not tested: a switch thread by thread on real hardware or with KVM (the
+VM is emulated, so the timing of the scans is not that of a real
+machine), more than 4 CPUs, and a kernel with the nop entries under the
+debug options.
