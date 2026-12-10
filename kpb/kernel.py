@@ -294,8 +294,8 @@ class ModuleImage:
         self._by_name = {}
         for sym in self._defined(self.elf):
             self._by_name.setdefault(sym.name, []).append(sym)
-        self._files = self._file_names()
         self._globals = None
+        self._files = self._file_names()
 
     @staticmethod
     def _defined(ef):
@@ -305,7 +305,8 @@ class ModuleImage:
 
     def _file_names(self):
         """{symbol index: source file} of the local symbols, from the
-        unstripped module when there is one; None when nothing tells."""
+        unstripped module when there is one, else from the objects next
+        to the module; None when nothing tells."""
         own = self._defined(self.elf)
         for path in (self.path + ".full", self.path):
             if not os.path.exists(path):
@@ -318,7 +319,65 @@ class ModuleImage:
                 raise KernelError("%s does not have the symbols of %s; "
                                   "rebuild the module" % (path, self.path))
             return {o.index: s.file for o, s in zip(own, syms)}
-        return None
+        return self._files_from_objects(own)
+
+    def _files_from_objects(self, own):
+        """The same for a module built without debug data, as a port
+        builds one: it has no file symbols and no foo.ko.full.  The
+        linker lays the local symbols of each object down together and
+        in the object's order, so the objects next to the module are
+        fitted to its local symbols, one run after the other; what is
+        left at the end are the global symbols the build made local.  A
+        symbol whose file comes out the same in every way of fitting
+        them has that file; None when they do not fit at all."""
+        def sig(s):
+            return (s.name, s.size, s.type)
+
+        runs = {}
+        pattern = os.path.join(glob.escape(os.path.dirname(
+            os.path.abspath(self.path))), "*.o")
+        for path in sorted(glob.glob(pattern)):
+            try:
+                loc = [s for s in self._defined(elf.ElfFile(path))
+                       if s.local]
+            except elf.ElfError:
+                continue
+            if loc:
+                runs.setdefault(tuple(sig(s) for s in loc), []).append(
+                    tuple(s.file or None for s in loc))
+        mine = [s for s in own if s.local]
+        sigs = [sig(s) for s in mine]
+        fits, left = [], dict(runs)
+        budget = [4096]
+
+        def fit(i, files):
+            budget[0] -= 1
+            if budget[0] < 0 or len(fits) > 16:
+                return
+            try:
+                rest_ok = all(s.name in self._object_globals()
+                              for s in mine[i:])
+            except KernelError:
+                rest_ok = False
+            if rest_ok:
+                fits.append(files + [None] * (len(mine) - i))
+            for run in sorted(left):
+                if not left[run] or tuple(sigs[i:i + len(run)]) != run:
+                    continue
+                names = left[run]
+                left[run] = names[1:]
+                # Objects with the same symbols: their file only when
+                # they agree on it.
+                fit(i + len(run), files + [
+                    f if all(n[k] == f for n in runs[run]) else None
+                    for k, f in enumerate(names[0])])
+                left[run] = names
+
+        fit(0, [])
+        if not fits or budget[0] < 0 or len(fits) > 16:
+            return None
+        return {s.index: fs[0] for s, fs in zip(mine, zip(*fits))
+                if fs[0] is not None and all(f == fs[0] for f in fs)}
 
     def _object_globals(self):
         """Names the module's objects define as global symbols: the
@@ -387,9 +446,9 @@ class ModuleImage:
                       if self._files.get(s.index) == srcfile][:1]
         elif len(loc) > 1:
             raise KernelError(
-                "symbol '%s' is ambiguous in %s (%d static symbols, and "
-                "no %s.full to tell their files)" %
-                (name, self.path, len(loc), self.name))
+                "symbol '%s' is ambiguous in %s (%d static symbols; "
+                "neither %s.full nor the objects next to the module tell "
+                "their files)" % (name, self.path, len(loc), self.name))
         else:
             picked = loc
         if not picked:

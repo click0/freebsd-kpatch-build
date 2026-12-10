@@ -4,9 +4,10 @@
 Given to 'kpatch-build build' as --make by tests/test_units.py.  With
 '-C DIR' and a module Makefile written by kpb/module.py in DIR it does
 what bsd.kmod.mk and the Makefile's finalize rule do: compile SRCS, link
-them with OBJS into KMOD.ko (ld -r), run KPB_FINALIZE.  Every other
-invocation ('make -n kernel.full' in the kernel build directory) goes to
-the real make.
+them with OBJS into KMOD.ko (ld -r), run KPB_FINALIZE.  '-V .OBJDIR'
+answers as bmake would where nothing sets an object directory: with the
+directory it runs in.  Every other invocation ('make -n kernel.full' in
+the kernel build directory) goes to the real make.
 
 Environment: CC, LD, KPB_TEST_CFLAGS (compiler flags), and
 KPB_FAKEMAKE=no-ko (build nothing), no-finalize (skip the finalize rule).
@@ -36,6 +37,12 @@ def variables(path):
 
 
 def main(argv):
+    if "-V" in argv:
+        if argv[argv.index("-V") + 1:] != [".OBJDIR"]:
+            sys.stderr.write("fakemake: -V %s\n" % argv[-1])
+            return 1
+        print(os.environ.get("KPB_FAKE_OBJDIR") or os.getcwd())
+        return 0
     if "-C" not in argv:
         os.execvp("make", ["make"] + argv)
     d = argv[argv.index("-C") + 1]
