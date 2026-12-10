@@ -528,6 +528,9 @@ def print_function_stats(st):
         print("  %-26s %7d (%.1f%%)" % (
             "thread by thread", st["per_thread"],
             100.0 * st["per_thread"] / n if n else 0.0))
+        print("  %-26s %7d (%.1f%%)" % (
+            "of them, one instruction", st["entry_single"],
+            100.0 * st["entry_single"] / n if n else 0.0))
     for code, label in PROBLEM_NAMES:
         if st["problems"].get(code):
             print("  %-26s %7d" % (label, st["problems"][code]))

@@ -223,7 +223,8 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(len(re.findall(r"(?m)^  thread by thread +\d+ "
                                         r"\(\d+\.\d%\)$", text)), 1)
         self.assertRegex(text, r"(?s)\nlivepatch rules \(.*"
-                               r"\n  thread by thread")
+                               r"\n  thread by thread +\d+ \(\d+\.\d%\)"
+                               r"\n  of them, one instruction +\d+ ")
 
     # -- diff ---------------------------------------------------------------
 

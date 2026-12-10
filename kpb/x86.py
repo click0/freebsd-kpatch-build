@@ -350,11 +350,35 @@ def movable(code, pos, end):
     livepatch_md_movable() there, which must stay the same: endbr64; push
     and pop of a register; mov, add, sub, and, or, xor, cmp and test
     between registers; the same arithmetic with an immediate; mov $imm32
-    to a register."""
+    to a register; nop in its forms of one to ten bytes (90 and 0f 1f /0,
+    after up to two 66), which -fpatchable-function-entry puts first."""
     n = end - pos
     if n >= 4 and bytes(code[pos:pos + 4]) == b"\xf3\x0f\x1e\xfa":
         return 4
     i = 0
+    while i < 2 and i < n and code[pos + i] == 0x66:
+        i += 1
+    if i < n and code[pos + i] == 0x90:
+        return i + 1
+    if n - i >= 3 and code[pos + i] == 0x0F and code[pos + i + 1] == 0x1F \
+            and code[pos + i + 2] & 0x38 == 0:
+        m = code[pos + i + 2]
+        i += 3
+        if m >> 6 != 3 and m & 7 == 4:
+            if i >= n:
+                return 0
+            if m >> 6 == 0 and code[pos + i] & 7 == 5:
+                i += 4
+            i += 1
+        elif m >> 6 == 0 and m & 7 == 5:
+            i += 4
+        if m >> 6 == 1:
+            i += 1
+        elif m >> 6 == 2:
+            i += 4
+        return i if i <= n else 0
+    if i:
+        return 0
     rex = 0
     if n > 0 and code[pos] & 0xF0 == 0x40:
         rex = code[pos]
@@ -392,6 +416,16 @@ def entry_len(code, start=0, end=None):
             return 0
         pos += n
     return pos - start if pos < lim else 0
+
+
+def entry_single(code, start=0, end=None):
+    """Whether the first instruction of the function code[start:end] makes
+    room for the jump alone (livepatch_md_entry_single() of kernel/), as
+    the nop of -fpatchable-function-entry=5 does: no thread can then be
+    stopped inside what the jump replaces, and a switch thread by thread
+    starts without reading the stacks."""
+    end = len(code) if end is None else end
+    return movable(code, start, min(end, start + ENTRY_MAX)) >= JMP_LEN
 
 
 def jump_target(code, ins):

@@ -310,11 +310,15 @@ class TestModuleTest(unittest.TestCase):
 
     def test_configs_name_it(self):
         for conf in ("LIVEPATCH-MINI", "LIVEPATCH-DEBUG",
-                     "LIVEPATCH-GENERIC"):
+                     "LIVEPATCH-GENERIC", "LIVEPATCH-NOP"):
             with open(os.path.join(RK, conf)) as f:
-                m = re.search(r'(?m)^makeoptions\s+MODULES_OVERRIDE="([^"]*)"',
-                              f.read())
+                text = f.read()
+            m = re.search(r'(?m)^makeoptions\s+MODULES_OVERRIDE="([^"]*)"',
+                          text)
             self.assertIn("kpbmod", m.group(1).split(), conf)
+            # One of them has a nop at every function's entry.
+            self.assertEqual("-fpatchable-function-entry=5" in text,
+                             conf == "LIVEPATCH-NOP", conf)
         with open(os.path.join(ROOT, "tools", "vmtest", "run-cycle.sh")) as f:
             self.assertIn("tests/realkernel/kpbmod", f.read())
 

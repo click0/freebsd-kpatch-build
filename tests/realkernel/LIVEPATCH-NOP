@@ -1,0 +1,30 @@
+#
+# LIVEPATCH-NOP — LIVEPATCH-MINI with a nop at every function's entry (kpatch-build)
+#
+# -fpatchable-function-entry=5 makes the compiler start each C function
+# with one nop of five bytes: room for the jump that redirects it, in one
+# instruction.  The kernel side then never finds a thread stopped inside
+# what the jump replaces, and a switch thread by thread starts without
+# reading the stacks (docs/DESIGN.md 4.9); and every such function can be
+# switched thread by thread, whatever its own first instructions are.
+# The upstream branch cannot use such a kernel: its rule wants
+# 'push %rbp' as the first byte.
+#
+# Otherwise as LIVEPATCH-MINI: the same modules, for the same scripts.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.2.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+#
+
+include		MINIMAL-NODEBUG
+ident		LIVEPATCH-NOP
+
+nomakeoptions	WITH_CTF		# no ctfconvert pass: faster builds
+makeoptions	MODULES_OVERRIDE="cc/cc_dctcp cc/cc_htcp kpbmod"	# module.vm, twomodules.vm
+makeoptions	CONF_CFLAGS="-fpatchable-function-entry=5"
+
+options 	LIVEPATCH		# kernel live patching (kernel/)
+options 	FFS			# root of the BASIC-CI image (ufs.ko in MINIMAL)
+options 	MSDOSFS			# transfer disk with the kernel and patches

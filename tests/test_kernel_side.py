@@ -157,8 +157,8 @@ class KernelSideTest(unittest.TestCase):
     def md_harness(self, tmp):
         """Compile livepatch_md_entry() and livepatch_md_stub() as they
         are in the kernel file into a program that answers on stdin:
-        'E HEX' with the length, 'S AT ON OFF HEX RESUME' with the error
-        and the code."""
+        'E HEX' with the length and whether one instruction makes it,
+        'S AT ON OFF HEX RESUME' with the error and the code."""
         md = read(MD)
         defines = re.findall(r"(?m)^#define\tLIVEPATCH_\w+\t.*$", md)
         header = read(HEADER)
@@ -202,7 +202,8 @@ int main(void)
 	while (fgets(line, sizeof(line), stdin) != NULL) {
 		if (sscanf(line, "E %%255s", hex) == 1) {
 			n = unhex(hex, in, sizeof(in));
-			printf("%%zu\\n", livepatch_md_entry(in, n));
+			printf("%%zu %%d\\n", livepatch_md_entry(in, n),
+			    (int)livepatch_md_entry_single(in, n));
 		} else if (sscanf(line, "S %%lx %%lx %%lx %%255s %%lx", &at, &on,
 		    &off, hex, &resume) == 5) {
 			n = unhex(hex, in, sizeof(in));
@@ -246,10 +247,29 @@ int main(void)
                  ("41b80100000090", 6), ("5531c031c0c3", 5),
                  ("554889e5", 0), ("55488b4508c3", 0), ("", 0),
                  ("554889e54157", 0), ("4055405540554055405590", 6),
-                 ("4855", 0), ("ebfe9090909090", 0), ("cc4889e5415741", 0)]
+                 ("4855", 0), ("ebfe9090909090", 0), ("cc4889e5415741", 0),
+                 # nop: what -fpatchable-function-entry=5 puts first, and
+                 # the other forms of it
+                 ("0f1f440008554889e5", 5), ("0f1f440000c3", 5),
+                 ("0f1f440000", 0), ("9090909090c3", 5), ("90909090c3", 0),
+                 ("66900f1f00c3", 5), ("0f1f4000905d", 5),
+                 ("660f1f440000c3", 6), ("0f1f8000000000c3", 7),
+                 ("0f1f840000000000c3", 8), ("660f1f840000000000c3", 9),
+                 ("66660f1f840000000000c3", 10), ("0f1f0500000000c3", 7),
+                 ("0f1f042500000000c3", 8), ("0f1fc09090c3", 5),
+                 ("0f1f4800909090", 0), ("6666669090909090c3", 0),
+                 ("419090909090c3", 0), ("6689c8909090c3", 0),
+                 ("0f1f44", 0), ("0f1f84000000", 0)]
+        single = {"41b80100000090", "b801000000c3", "4881ec00010000c3",
+                  "b801000000", "0f1f440000",
+                  "0f1f440008554889e5", "0f1f440000c3", "660f1f440000c3",
+                  "0f1f8000000000c3", "0f1f840000000000c3",
+                  "660f1f840000000000c3", "66660f1f840000000000c3",
+                  "0f1f0500000000c3", "0f1f042500000000c3"}
         rng = random.Random(1)
         pool = bytes.fromhex("55 48 89 e5 41 57 56 53 83 81 ec 31 c0 85 5d "
-                             "c3 f3 0f 1e fa b8 e8 e9 8b 05 4c 4d 49 00 10")
+                             "c3 f3 0f 1e fa b8 e8 e9 8b 05 4c 4d 49 00 10 "
+                             "0f 1f 44 66 90 0f 1f 84 80 40")
         cases = [bytes.fromhex(h) for h, _n in known]
         for _ in range(3000):
             n = rng.randrange(0, 20)
@@ -262,7 +282,8 @@ int main(void)
             "f30f1efa", "5d", "415f", "b801000000", "41b802000000",
             "4883e4f0", "c3", "90", "0f1f00", "e800000000", "eb02",
             "488b0500000000", "48890424", "48b80000000000000000", "cc",
-            "65488b042500000000", "6690")]
+            "65488b042500000000", "6690", "0f1f440008", "0f1f440000",
+            "0f1f4000", "660f1f440000", "0f1f8000000000")]
         for _ in range(3000):
             cases.append(b"".join(rng.choice(parts)
                                   for _ in range(rng.randrange(1, 7))))
@@ -272,11 +293,19 @@ int main(void)
                                         for c in cases])
         finally:
             shutil.rmtree(tmp)
+        got = [tuple(int(x) for x in g.split()) for g in got]
         for (h, want), g in zip(known, got):
-            self.assertEqual(int(g), want, h)
-        hits = 0
-        for c, g in zip(cases, got):
-            self.assertEqual(x86.entry_len(c), int(g), c.hex())
+            self.assertEqual(g, (want, int(h in single)), h)
+        hits = ones = 0
+        for c, (g, one) in zip(cases, got):
+            self.assertEqual(x86.entry_len(c), g, c.hex())
+            # One instruction that makes room for the jump: asked of any
+            # start, it says so of the functions the rule takes.
+            self.assertEqual(x86.entry_single(c), bool(one), c.hex())
+            if g and one:
+                ones += 1
+                self.assertEqual(x86.decode(c, 0, g)[0].end, g, c.hex())
+            g = str(g)
             if int(g):
                 hits += 1
                 # Whole instructions, as the tool's decoder sees them.
@@ -285,6 +314,7 @@ int main(void)
                 self.assertGreaterEqual(int(g), x86.JMP_LEN)
                 self.assertLess(int(g), len(c))
         self.assertGreater(hits, 500)
+        self.assertGreater(ones, 100)
 
     @unittest.skipUnless(shutil.which(CC), "needs clang")
     def test_stub_code(self):
@@ -375,6 +405,7 @@ int main(void)
                      os.path.join(rk, "LIVEPATCH-MINI"),
                      os.path.join(rk, "LIVEPATCH-DEBUG"),
                      os.path.join(rk, "LIVEPATCH-GENERIC"),
+                     os.path.join(rk, "LIVEPATCH-NOP"),
                      os.path.join(rk, "KPATCH-DEBUG"),
                      os.path.join(ROOT, "tests", "fuzz", "fuzz-guest.sh"),
                      os.path.join(ROOT, "tests", "fuzz", "fuzzmod.py"),

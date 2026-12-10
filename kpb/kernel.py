@@ -215,6 +215,12 @@ class KernelImage:
             return "code bytes not found in image"
         return x86.per_thread_problem(code)
 
+    def entry_single(self, sym):
+        """Whether one instruction makes room for the jump at the start
+        of the function (x86.entry_single())."""
+        code = self.elf.read_vaddr(sym.value, sym.size)
+        return code is not None and x86.entry_single(code)
+
     def functions(self):
         """STT_FUNC symbols with an address, in symbol table order."""
         return [s for s in self.elf.symbols
@@ -228,7 +234,9 @@ class KernelImage:
         than one) and 'first_bytes' ({byte: count} of the functions that
         fail only the 'push %rbp' rule: what the compiler put there
         instead); for 'livepatch' also 'per_thread', those of the
-        patchable ones that it can switch thread by thread.
+        patchable ones that it can switch thread by thread, and
+        'entry_single', those of them that start with one instruction
+        which makes room for the jump (-fpatchable-function-entry=5).
         """
         funcs = self.functions()
         stats = {"side": side, "functions": len(funcs),
@@ -236,6 +244,7 @@ class KernelImage:
                  "patchable": 0, "problems": {}, "first_bytes": {}}
         if side == "livepatch":
             stats["per_thread"] = 0
+            stats["entry_single"] = 0
         for sym in funcs:
             probs = self.problems(sym, side)
             if not probs:
@@ -243,6 +252,8 @@ class KernelImage:
                 if side == "livepatch" and \
                         self.per_thread_problem(sym) is None:
                     stats["per_thread"] += 1
+                    if self.entry_single(sym):
+                        stats["entry_single"] += 1
             for code, _msg in probs:
                 stats["problems"][code] = stats["problems"].get(code, 0) + 1
             if [c for c, _m in probs] == ["push-rbp"]:

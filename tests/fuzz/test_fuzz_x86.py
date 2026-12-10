@@ -66,6 +66,16 @@ class X86FuzzTest(fuzzlib.FuzzCase):
                                 (start, n))
                 self.assertLess(start + n, len(code) + (n == 0))
                 self.assertEqual(n, x86.entry_len(code[start:]))
+                # One instruction that makes room for the jump: then
+                # it is all of the entry, and what the decoder sees.
+                one = x86.entry_single(code, start)
+                self.assertEqual(one, x86.entry_single(code[start:]))
+                if one:
+                    m = x86.movable(code, start,
+                                    min(len(code), start + x86.ENTRY_MAX))
+                    self.assertTrue(x86.JMP_LEN <= m <= 10, (start, m))
+                    self.assertIn(n, (0, m))
+                    self.assertEqual(x86.insn_length(code, start), m)
             why = x86.per_thread_problem(code)
             self.assertTrue(why is None or isinstance(why, str))
             if why is None:

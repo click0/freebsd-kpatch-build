@@ -226,18 +226,43 @@ livepatch_md_trappc(const uintptr_t *w, uintptr_t top)
  * a function with, in forms that neither use nor change the program
  * counter and have no memory operand: endbr64; push and pop of a register;
  * mov, add, sub, and, or, xor, cmp and test between registers; the same
- * arithmetic with an immediate (sub $n, %rsp); mov $imm32 to a register.
+ * arithmetic with an immediate (sub $n, %rsp); mov $imm32 to a register;
+ * and nop in its forms of one to ten bytes (90 and 0f 1f /0, after up to
+ * two 66), which is what -fpatchable-function-entry puts first.
  */
 static size_t
 livepatch_md_movable(const uint8_t *p, size_t n)
 {
 	size_t i;
-	uint8_t op, rex;
+	uint8_t m, op, rex;
 
 	if (n >= 4 && p[0] == 0xf3 && p[1] == 0x0f && p[2] == 0x1e &&
 	    p[3] == 0xfa)
 		return (4);				/* endbr64 */
-	i = 0;
+	for (i = 0; i < 2 && i < n && p[i] == 0x66; i++)
+		;
+	if (i < n && p[i] == 0x90)			/* nop */
+		return (i + 1);
+	if (n - i >= 3 && p[i] == 0x0f && p[i + 1] == 0x1f &&
+	    (p[i + 2] & 0x38) == 0) {			/* nop r/m */
+		m = p[i + 2];
+		i += 3;
+		if ((m >> 6) != 3 && (m & 7) == 4) {	/* SIB */
+			if (i >= n)
+				return (0);
+			if ((m >> 6) == 0 && (p[i] & 7) == 5)
+				i += 4;
+			i++;
+		} else if ((m >> 6) == 0 && (m & 7) == 5)
+			i += 4;
+		if ((m >> 6) == 1)
+			i += 1;
+		else if ((m >> 6) == 2)
+			i += 4;
+		return (i <= n ? i : 0);
+	}
+	if (i != 0)
+		return (0);
 	rex = 0;
 	if (n > 0 && (p[0] & 0xf0) == 0x40)
 		rex = p[i++];
@@ -280,6 +305,12 @@ livepatch_md_entry(const uint8_t *text, size_t n)
 	}
 	/* The function goes on after them. */
 	return (pos < n && pos <= LIVEPATCH_TEXT_MAX ? pos : 0);
+}
+
+bool
+livepatch_md_entry_single(const uint8_t *text, size_t n)
+{
+	return (livepatch_md_movable(text, n) >= LIVEPATCH_JMP_LEN);
 }
 
 static bool

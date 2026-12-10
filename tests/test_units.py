@@ -221,9 +221,11 @@ class KernelImageTest(TmpCase):
         self.assertEqual(stats["functions"], 7)
         self.assertEqual(stats["first_bytes"], {0x90: 1})
         self.assertNotIn("per_thread", stats)
-        # Thread by thread: none of these starts with instructions that
-        # a stub can run ('good' is a push and zeroes).
-        self.assertEqual(k.function_stats("livepatch")["per_thread"], 0)
+        # Thread by thread: only the one made of nops starts with
+        # instructions that a stub can run ('good' is a push and zeroes).
+        stats = k.function_stats("livepatch")
+        self.assertEqual((stats["per_thread"], stats["entry_single"]),
+                         (1, 0))
         self.assertRegex(k.per_thread_problem(k.find("good")[1]),
                          "does not start with instructions that can run in "
                          "a stub")
@@ -234,7 +236,19 @@ class KernelImageTest(TmpCase):
             ("nops", 8, 8, FUNC, GLOBAL)], code=code))
         self.assertIsNone(k.per_thread_problem(k.find("good")[1]))
         stats = k.function_stats("livepatch")
-        self.assertEqual((stats["patchable"], stats["per_thread"]), (3, 1))
+        self.assertEqual((stats["patchable"], stats["per_thread"],
+                          stats["entry_single"]), (3, 2, 0))
+        # A nop of five bytes first, as -fpatchable-function-entry=5
+        # writes it: one instruction makes room for the jump.
+        code = bytes(16) + bytes.fromhex(
+            "0f1f440008" "65488b042500000000" "c3") + bytes(33)
+        k = KernelImage(image(self.path("k3"), [
+            ("entry", 16, 15, FUNC, GLOBAL),
+            ("bare", 16, 5, FUNC, GLOBAL)], code=code))
+        self.assertTrue(k.entry_single(k.find("entry")[1]))
+        stats = k.function_stats("livepatch")
+        self.assertEqual((stats["patchable"], stats["per_thread"],
+                          stats["entry_single"]), (2, 1, 1))
 
 
 def fake_extraction(funcs=(("f", 0),), relocs=(), target=None):
@@ -501,6 +515,30 @@ class ReaderCornersTest(TmpCase):
         self.assertEqual(x86.entry_len(buf, 2), 5)
         self.assertEqual(x86.entry_len(buf, 2, 7), 0)
         self.assertEqual(x86.movable(h("41b801000000"), 0, 5), 0)
+        # nop: -fpatchable-function-entry=5 starts a function with one of
+        # five bytes, which makes room for the jump alone.
+        for code, n in (("90", 1), ("6690", 2), ("0f1f00", 3),
+                        ("0f1f4000", 4), ("0f1f440000", 5),
+                        ("0f1f440008", 5), ("660f1f440000", 6),
+                        ("0f1f8000000000", 7), ("0f1f840000000000", 8),
+                        ("660f1f840000000000", 9),
+                        ("66660f1f840000000000", 10), ("0f1fc0", 3),
+                        ("0f1f0500000000", 7), ("4190", 0), ("6689c8", 0),
+                        ("0f1f08", 0), ("0f1f44", 0), ("6666", 0),
+                        ("66666690", 0)):
+            self.assertEqual(x86.movable(h(code), 0, len(code) // 2), n,
+                             code)
+        nop = h("0f1f440008")
+        self.assertEqual(x86.entry_len(nop + h("e800000000c3")), 5)
+        self.assertEqual(x86.entry_len(nop), 0)        # nothing follows
+        self.assertTrue(x86.entry_single(nop + h("c3")))
+        self.assertFalse(x86.entry_single(h("554889e553c3")))
+        self.assertFalse(x86.entry_single(h("9090909090c3")))
+        self.assertTrue(x86.entry_single(h("4881ec00010000c3")))
+        self.assertFalse(x86.entry_single(b""))
+        # Whatever follows the nop: a load through %gs, a call.
+        self.assertIsNone(x86.per_thread_problem(
+            nop + h("65488b042500000000") + h("c3")))
 
         def target(code):
             return x86.jump_target(code, x86.decode(code)[0])

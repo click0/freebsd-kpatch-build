@@ -292,6 +292,12 @@ bool	livepatch_md_trappc(const uintptr_t *w, uintptr_t top);
  */
 size_t	livepatch_md_entry(const uint8_t *text, size_t n);
 /*
+ * Whether the first of those instructions covers the redirecting one
+ * alone, as the nop of -fpatchable-function-entry=5 does: then no thread
+ * can be stopped inside what the redirecting instruction replaces.
+ */
+bool	livepatch_md_entry_single(const uint8_t *text, size_t n);
+/*
  * The code of the stub at address at (LIVEPATCH_STUB_SIZE bytes): a thread
  * with TDF_LIVEPATCH goes to on, any other to off.  One of the two may be
  * 0, the function's own code: the len bytes at entry, then the rest of the
