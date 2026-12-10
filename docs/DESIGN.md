@@ -153,8 +153,10 @@ symbols, so a name lookup never returns a reloc index as an address. A
 kernel without `options LIVEPATCH` refuses such symbols instead of using
 their index as an address.
 
-Nothing else in the kernel changes: no fields in `struct linker_file` or
-`struct thread`, no change to `kern_linker.c` or the trap path. The rest
+Nothing else in the linker or the scheduler changes: no fields in
+`struct linker_file` or `struct thread`, no change to `kern_linker.c` or
+the trap path. (The other writers of kernel text get a question to ask
+before they write, 4.10: a few lines in three DTrace providers.) The rest
 uses existing interfaces: the `kld_load` event (sysctls appear once the
 module is fully loaded), the `kld_unload_try` event (veto while a set is
 enabled), a SYSINIT for
@@ -178,11 +180,13 @@ kern.patch.transition         that switch: direction, scans, who is left
 kern.patch.transition_period  milliseconds between its scans (default 1000)
 kern.patch.stops              times that every CPU was stopped (4.9)
 kern.patch.stop_stacks        stacks that were read meanwhile
+kern.text_claims              entries DTrace is kept out of now (4.10)
+kern.text_refusals            times it was
 ```
 
 The names follow the upstream branch, so its tests and habits carry
-over; `replace`, `replaces`, `shadow_count` and the four of 4.9 are
-additions. A function
+over; `replace`, `replaces`, `shadow_count`, the four of 4.9 and the
+two of 4.10 are additions. A function
 can be patched by one enabled set at a time; enabling a second one fails
 with `EBUSY` and names the first, unless the second is a cumulative set
 (4.6) that takes the place of the first.
@@ -261,8 +265,10 @@ and nothing else: no `push %rbp` at the entry, no compiler options
 - Old functions are `STT_FUNC` (finding B9), at least 5 bytes long, not
   `livepatch_*`, not listed twice; new functions lie in the module and
   are within `jmp rel32` range.
-- No enable over an `int3` (an enabled DTrace FBT probe); no disable if
-  the entry no longer holds our `jmp` (`EIO`).
+- No enable over a probe of DTrace in the bytes the `jmp` replaces (a
+  breakpoint of fbt or kinst, the jump of an enabled sdt tracepoint),
+  and no probe written there afterwards (4.10); no disable if the entry
+  no longer holds our `jmp` (`EIO`).
 - `kldunload` is refused while any set of the module is enabled; once
   the unload goes ahead the sets cannot be enabled again.
 - A record never points outside its module; counts are bounded
@@ -634,6 +640,81 @@ patch that changes what a shared structure means must still be
 written so that old and new code can run side by side, here for as
 long as the switch takes.
 
+### 4.10 Other writers of kernel text
+
+A live patch is not the only code that changes the kernel's text while
+it runs. DTrace's fbt puts a breakpoint over the first byte of
+`push %rbp` at the entry of a function and over its `ret`; kinst puts
+one over any instruction; sdt writes a jump over the five nops of a
+tracepoint when a probe is enabled, and nops when it is disabled. Each
+remembers the bytes it replaced and puts them back later, and each
+takes for granted that nobody wrote there in between. Two writers at
+one place break that (finding A3): a breakpoint over the first byte of
+our jump, after which the provider does the work of the instruction it
+saved and goes on in the middle of the displacement; a saved byte
+written back over the jump; our saved bytes written back over a probe
+that its owner believes gone.
+
+Both orders are closed.
+
+- **A probe first.** With the CPUs stopped and before it writes, the
+  kernel side looks at the bytes a jump would replace: a breakpoint
+  where an instruction starts refuses the function (the instructions
+  are told apart with the rule of 4.9; from the first one that rule
+  does not know, a breakpoint byte anywhere refuses it), and so does an
+  sdt tracepoint in those bytes that is a jump at that moment (the
+  tracepoints of a function are noted when its record is bound, from
+  the linker set sdt itself reads). Nothing is saved that is not the
+  function's own code. A patch that is loaded while a probe sits on the
+  first byte of one of its functions does not load.
+- **The patch first.** `sys/kern/subr_textown.c` (in every kernel, with
+  or without `options LIVEPATCH`) keeps a list of claims: ranges of text that their owner has
+  changed and will restore itself. `text_claimed(addr, len)` asks. The
+  three providers ask before each write, with interrupts disabled as
+  they already are there, and leave a claimed place alone, for setting
+  a probe and for removing it alike. fbt and kinst also make no probes
+  for a function whose entry is claimed at that moment: its first bytes
+  are not instructions of its own, and the walk over them would end
+  anywhere.
+
+The claims are every entry that holds a jump of ours: of a function
+record whose set is enabled, and of a switch thread by thread while its
+entries lead to stubs. They are worked out from the text itself, at the
+end of every stop of the CPUs, whatever the stop was for and however it
+went, and replaced as a whole. That is what makes the question safe to
+ask without a lock: the list changes only while every CPU is stopped,
+which cannot happen while the asker has interrupts disabled, so the
+answer holds until its write is done. The old list is freed after the
+stop. A module that comes with an enabled patch for it has its entries
+written in such a stop for that reason (4.8; the stop reads no stack,
+nobody runs the module yet), and one that goes is followed by one, so
+that no claim is left on addresses that another module may get.
+
+What a user of DTrace sees: a probe in the first bytes of a patched
+function can be enabled and does not fire (`kern.text_refusals` counts
+the writes that were left out, `kern.text_claims` the entries claimed).
+That is what the probe would do anyway: the code there no longer runs.
+Probes further into the old function are written as before and are not
+reached either. The replacement in the patch module has fbt and kinst
+probes of its own, under the module's name; the sdt probe sites of a
+changed function are not carried into the patch (the tool says so when
+it builds one), so those probes are silent in the new code. A probe
+that was enabled while the function was patched stays silent after the
+patch is disabled, until it is enabled again; and fbt loaded while a
+function was patched has no probes for it until fbt is loaded again.
+
+On a kernel with a nop at every entry (4.9) the jump replaces that nop
+and nothing else. fbt's entry probe and a tracepoint at the start of a
+function come after it: they and a patch do not meet at all.
+
+`kernel/apply.sh` puts the question into the providers. fbt and kinst
+are under the CDDL, so no diff of them is kept here: it inserts its own
+lines next to lines it finds (the store, and the place where the
+function's range is known), and stops if a file is not as expected.
+For sdt (`sys/x86/x86/sdt_machdep.c`, BSD-2-Clause) there is
+`kernel/patches/sdt_machdep.c.diff`. The upstream branch has no
+counterpart; a registry like this one is what finding A3 suggests.
+
 ## 5. Why not the upstream branch's approach
 
 | Branch / D59491 | Here | Reason |
@@ -662,11 +743,13 @@ open; the branch's form has neither.
 
 - **NMI and other IST stacks are not scanned.** Do not patch functions
   that NMI, machine-check or double-fault handlers call.
-- **DTrace FBT on a patched function.** Enabling an FBT entry probe on a
-  function after it was patched puts `int3` over the `jmp` opcode; the
-  probe then resumes inside the displacement. The kernel refuses to patch
-  over an enabled probe but cannot stop a later one (finding A3; needs a
-  shared "text owner" registry with FBT and kinst).
+- **DTrace on a patched function** (4.10). A probe in the bytes of the
+  jump does not fire while the function is patched, and one enabled
+  then stays silent until it is enabled again. The sdt probes compiled
+  into a changed function do not fire in its new code. Only the three
+  providers of the base system ask before they write; anything else
+  that writes kernel text (a debugger's breakpoints, another module's
+  hot patching) is not kept out.
 - **Always-busy functions** (the scheduler, sleep queues, idle loops,
   long-lived kernel threads, the sysctl path) cannot be patched with a
   stop-the-world check (A6). A set built with `--per-thread` (4.9) is
@@ -740,7 +823,9 @@ open; the branch's form has neither.
    thread out of a function, more first instructions a stub can run
    (a load of `curthread`), unloading by reference count instead of a
    stack check.
-5. Text ownership shared with DTrace FBT and kinst.
+5. Text ownership shared with DTrace fbt, kinst and sdt (done: 4.10);
+   what is left: the sdt probe sites of a changed function in the patch
+   module, and probes that come back by themselves when a patch goes.
 6. Atomic replace (a cumulative patch replaces all earlier ones), shadow
    variables for new data (done: 4.6, 4.7).
 7. Functions of modules as targets (done: 4.8); arm64.
@@ -850,6 +935,20 @@ open; the branch's form has neither.
     a sleeper, read fewer stacks with the CPUs stopped than a quarter
     of the threads (4 of 83 in the first run); then all of
     `perthread.vm`;
+  - `tests/realkernel/dtrace.vm` (4.10), with the guest's `dtrace` and
+    the DTrace modules the `LIVEPATCH-*` configs build: a patch is
+    refused over an enabled kinst probe at the entry of its function
+    (at the load) and over an fbt probe enabled after the load (at the
+    enable); with the patch enabled first a kinst probe at the entry
+    is not made, an fbt probe is enabled and neither written nor
+    fired, the patched function keeps working and the patch can be
+    disabled under the probe; fbt loaded under the patch has no probe
+    for the function, and has one again once the patch is gone; the
+    same two orders for an sdt tracepoint at the entry of
+    `cache_purge()`; `kern.text_claims` follows the enabled entries
+    and `kern.text_refusals` counts each write kept out. On
+    `LIVEPATCH-NOP` the jump takes the nop only, and the script
+    expects the probes behind it to work;
   - `tests/realkernel/preload.vm`: the boot loader loads the patch,
     alone (the module comes later) and together with its module;
   - `--suite` (`tests/realkernel/suite.vm`): all of them in one run of the VM

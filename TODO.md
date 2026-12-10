@@ -135,7 +135,21 @@ not a plan to replace the author's subsystem.
       in the kernel that no jump of a function aims into the
       instructions the stub runs (now the tool's only); more than one
       switch at a time.
-- [ ] Text ownership shared with DTrace FBT and kinst (A3).
+- [x] Text ownership shared with DTrace fbt, kinst and sdt (A3): the
+      kernel side refuses a function with a probe in the bytes of its
+      jump, and the providers ask before they write and leave patched
+      entries alone (`sys/sys/textown.h`, `kern.text_claims`;
+      2026-12-10; `tests/realkernel/dtrace.vm`; docs/DESIGN.md 4.10).
+      Found on the way: the tool refused every changed function with
+      an SDT probe in it (its tracepoint records move with the code);
+      it now patches them and warns.
+- [ ] What is left of it: carry the SDT tracepoint records of a
+      changed function into the patch module, so that its probes fire
+      in the new code (now they are silent there); have a probe that
+      was enabled while its function was patched come back when the
+      patch goes (now it stays silent until it is enabled again, and
+      fbt loaded meanwhile has no probes for the function); arm64 and
+      the other providers' machine-dependent files.
 - [ ] Scan NMI/IST stacks, or refuse functions reachable from them.
 - [ ] Unwind frame pointers where the chain is intact, so that a stale
       return address left in an unused slot does not block a switch.

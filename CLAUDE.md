@@ -59,6 +59,11 @@ kpb/build.py          FreeBSD pipeline: patch, meta files or make -n
 kpb/cli.py            subcommands: build, diff, extract, finalize, inspect,
                       kernel-info, hooks-template
 kernel/               kernel side: sys/ overlay, link_elf_obj.c.diff, apply.sh
+                      (sys/kern/subr_textown.c, sys/sys/textown.h: the
+                      patched entries, which other writers of kernel
+                      text ask about; patches/sdt_machdep.c.diff puts
+                      the question into sdt, and apply.sh inserts it
+                      into fbt and kinst)
 tests/                unittest suite, fixtures (filemon/: meta files
                       from a FreeBSD host), stubs, fetch_upstream.sh
                       (test_pipeline: the good path; test_units: error
@@ -77,7 +82,8 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       -fpatchable-function-entry=5) configs; patches
                       (hostname, nanosleep, shadow, cumulative, module,
                       module-kernel, module-two, module-statics,
-                      module-hold, module-hold-all, module-hold-two);
+                      module-hold, module-hold-all, module-hold-two,
+                      cache-purge: a function with SDT probes);
                       obj-hooks.c: hooks for a module that count
                       their calls;
                       kpbmod/: a test module of two files with the
@@ -102,6 +108,9 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       stacks read while the CPUs were stopped
                       (-k LIVEPATCH-NOP -s tests/realkernel/nop.vm;
                       not in the suite);
+                      dtrace.vm: probes of fbt, kinst and sdt on a
+                      function before and after its patch, with the
+                      DTrace modules the LIVEPATCH-* configs build;
                       preload.vm: the
                       patch loaded by the boot loader;
                       stress.vm: switching and load cycles under load;
@@ -249,7 +258,7 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   code; disable checks the module's functions. Test changes there with
   `run-cycle.sh --overlay -k LIVEPATCH-DEBUG --suite` (`SMP=4`): hostname,
   nanosleep, shadow, replace, replace-set, module, twomodules, busy,
-  objhooks, perthread and stress in one boot,
+  objhooks, perthread, dtrace and stress in one boot,
   then preload with two more. After a
   change to what it reads from a module (`livepatch_read()`, the link
   hooks), also run
@@ -301,6 +310,30 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   function with one of five bytes (`livepatch_md_entry_single()`,
   `x86.entry_single()`: no thread can be stopped inside what the jump
   replaces, and the start of a switch reads no stack).
+- `kernel/` and DTrace share the entries of functions by a list of
+  claims (docs/DESIGN.md 4.10): `text_claimed()` of
+  `sys/kern/subr_textown.c`, which is in every kernel, answers whether
+  an address is in the bytes of an enabled patch's jump or of a switch
+  in flight; the list is worked out from the text at the end of every
+  stop (`livepatch_claims()`), so a module that comes or goes under an
+  enabled patch does so in a stop too. fbt, kinst and sdt ask before
+  they write and write nothing there. The other way round
+  `livepatch_md_check()` refuses a function with a breakpoint where an
+  instruction starts in the bytes of the jump (at bind in the whole
+  16-byte window, at the write in what is replaced), and
+  `livepatch_tracepoint_on()` one with an enabled sdt tracepoint
+  there. fbt and kinst are under the CDDL: no file or diff of them
+  belongs in this repository, `kernel/apply.sh` inserts its own lines
+  by their anchors and stops before it changes anything when the
+  anchors are not there (`ApplyTest` in `tests/test_kernel_side.py`
+  runs it on a made-up tree). On LIVEPATCH-NOP the jump replaces the
+  nop only and the probes behind it stay usable: `dtrace.vm` expects
+  that by `kern.ident`.
+- A changed function's SDT probe sites are records of
+  `set_sdt_tracepoint_set` (32 bytes, the site's address at offset 8)
+  that move with its code. `diff.diff_tracepoints()` compares that set
+  function by function; the patch does not carry the records, so the
+  probes are silent in the new code, and `build` warns.
 - Patches must be compiled with the same compiler as the kernel (checked
   against `.comment`); run `build` inside `make buildenv` of the same tree.
 - Targets: the `kernel` object on every side; on `kernel/` also a

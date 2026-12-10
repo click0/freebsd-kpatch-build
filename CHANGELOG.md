@@ -41,6 +41,28 @@
   (4 stacks of 83 threads for a whole switch in the test).
   `kernel-info --functions` counts the functions with such an entry.
   `tests/realkernel/nop.vm`; docs/DESIGN.md 4.9.
+- DTrace and a live patch no longer write over each other (`kernel/`,
+  finding A3). The kernel side does not redirect a function with a
+  probe in the bytes its jump replaces (a breakpoint of fbt or kinst
+  where an instruction starts, an enabled sdt tracepoint), and the
+  three providers leave the entries it has patched alone: a probe
+  there can be enabled, is not written and does not fire.
+  `sys/kern/subr_textown.c` and `sys/sys/textown.h` (in every kernel)
+  keep the list of those entries, worked out from the text whenever the
+  CPUs are stopped; `kern.text_claims` and `kern.text_refusals` show
+  it. `kernel/apply.sh` puts the question into the providers:
+  `patches/sdt_machdep.c.diff` for sdt, and lines of its own inserted
+  into fbt and kinst, which are under the CDDL (no diff of them is kept
+  here). A module that comes under an enabled patch is now redirected
+  with the CPUs stopped. `tests/realkernel/dtrace.vm` (in `--suite`)
+  runs the guest's `dtrace` against both orders; the `LIVEPATCH-*`
+  configs build the DTrace modules for it. docs/DESIGN.md 4.10.
+- A changed function with DTrace SDT probes in it can be patched. Its
+  probe sites are records of a linker set that move with its code,
+  which `build` took for a change of the set and refused. They are now
+  compared function by function; those of a changed function are left
+  out of the patch, with a warning that the probes do not fire in the
+  new code (`tests/realkernel/cache-purge.patch`).
 - `tools/vmtest/vm.py` types long command lines in pieces (the guest's
   console kept 384 characters of a line that came at once and lost the
   rest), and says why a command did not end: the state of the guest,

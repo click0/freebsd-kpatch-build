@@ -23,11 +23,19 @@ leave any idea from it.
 | `sys/kern/kern_livepatch.c` | `sys/kern/` | records, sysctls, transitions (rendezvous + stack scan), cumulative sets, modules as targets, shadow variables |
 | `sys/amd64/amd64/livepatch_machdep.c` | `sys/amd64/amd64/` | `jmp rel32`, text write, stack bounds |
 | `patches/link_elf_obj.c.diff` | `sys/kern/link_elf_obj.c` | four hooks in the module linker, one function for the live-patching code |
+| `sys/sys/textown.h`, `sys/kern/subr_textown.c` | `sys/sys/`, `sys/kern/` | who writes the kernel's text where: the entries that hold a jump of a patch, and the question other writers ask before they write (in every kernel) |
+| `patches/sdt_machdep.c.diff` | `sys/x86/x86/sdt_machdep.c` | DTrace's sdt asks that question |
 | `apply.sh` | | puts all of the above in place |
 
 `apply.sh` also declares `options LIVEPATCH` (`sys/conf/options`,
-`sys/conf/files.amd64`) and defines `SHN_FREEBSD_KPATCH` in
-`sys/sys/elf_common.h` when the tree lacks it.
+`sys/conf/files.amd64`), adds `subr_textown.c` to `sys/conf/files`,
+defines `SHN_FREEBSD_KPATCH` in `sys/sys/elf_common.h` when the tree
+lacks it, and makes DTrace's fbt and kinst ask the same question
+(`sys/cddl/dev/fbt/x86/fbt_isa.c`, `sys/cddl/dev/kinst/amd64/kinst_isa.c`).
+Those two files are under the CDDL, so there is no diff of them here:
+it inserts four lines of its own into each, next to lines it looks for,
+and stops without changing anything if a file is not as it expects. A
+tree without kinst or without sdt tracepoints is left as it is there.
 
 ## Install
 
@@ -160,6 +168,30 @@ about three of four, those that start with instructions which can run
 elsewhere), and the start of a switch reads no stack at all. See
 `../docs/DESIGN.md`, 4.9.
 
+### DTrace
+
+DTrace changes the kernel's text too: fbt and kinst put a breakpoint
+over an instruction, sdt a jump over the nops of a tracepoint. A probe
+and a patch at the same bytes are kept apart, in both orders:
+
+```
+# dtrace -n 'kinst::sysctl_hostname:0' &
+# kldload ./fix_host.ko
+livepatch: fix_host.ko: set fix_host: sysctl_hostname: breakpoint at the entry (DTrace probe?)
+```
+
+and with the patch enabled first, a probe in the bytes of its jump can
+be enabled but is not written, and does not fire: the code there no
+longer runs. `sysctl kern.text_claims` shows how many entries are kept
+that way, `kern.text_refusals` how often a provider was kept out. Such
+a probe stays silent after the patch is disabled, until it is enabled
+again; fbt loaded while a function is patched has no probes for it
+until fbt is loaded again; and the sdt probes compiled into a function
+do not fire in its replacement (`kpatch-build` says so when it builds
+the patch). On a kernel with a `nop` at every entry (above) the jump
+takes the place of that `nop` alone, and fbt's entry probe and a patch
+do not meet. See `../docs/DESIGN.md`, 4.10.
+
 ### Shadow variables
 
 New state for an existing object, without a new field in its structure
@@ -188,16 +220,19 @@ contributions; the rest of the kpatch-build repository is BSD 3-Clause.
 Each file starts with the FreeBSD template for new files (copyright line
 and `SPDX-License-Identifier: BSD-2-Clause`), followed by the repository's
 own header, which can be dropped for a submission. The changes in
-`patches/link_elf_obj.c.diff` are contributed under that file's
-BSD-2-Clause terms.
+`patches/link_elf_obj.c.diff` and `patches/sdt_machdep.c.diff` are
+contributed under those files' BSD-2-Clause terms. The lines that
+`apply.sh` inserts into the two DTrace providers under the CDDL are
+this project's own; the files they go into stay under their license.
 
 ## Tested on
 
 The base of `gsoc-livepatch` (FreeBSD main, October 2026) with the
 branch's own kernel changes reverted, `LIVEPATCH-MINI` and the debug
 kernel `LIVEPATCH-DEBUG` (`WITNESS`, `INVARIANTS`; stress run with 4
-CPUs, shadow variables, cumulative sets, a patch for a module and
-switches thread by thread included, and 1200 damaged modules given to
+CPUs, shadow variables, cumulative sets, a patch for a module,
+switches thread by thread and DTrace's fbt, kinst and sdt at patched
+functions included, and 1200 damaged modules given to
 `kldload`: `tests/fuzz/fuzz.vm`), `LIVEPATCH-GENERIC` and
 `LIVEPATCH-NOP` (a `nop` at every function's entry), all in
 `tests/realkernel/`, QEMU; see `../docs/UPSTREAM.md` for the log.

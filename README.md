@@ -44,8 +44,9 @@ Three kernel sides can load the modules this tool writes:
   review's findings: a `jmp` at the entry of any function of 5+ bytes, a
   stop-the-world switch that scans every kernel stack, unloading only when
   no thread can still run the module; cumulative patches that replace the
-  enabled ones in one switch, and shadow variables for new per-object
-  state ([docs/DESIGN.md](docs/DESIGN.md)).
+  enabled ones in one switch, shadow variables for new per-object
+  state, and DTrace kept out of the entries it has patched
+  ([docs/DESIGN.md](docs/DESIGN.md)).
 
 `kernel/` is an **experimental reference implementation**. It exists to
 test the tool on a kernel side this project controls and to try out the
@@ -115,7 +116,9 @@ Checks before anything is built:
   [docs/ANALYSIS.md](docs/ANALYSIS.md));
 * changes that a live patch cannot express are refused: modified static data
   or initializers, linker sets (SYSINIT, SYSCTL, MODULE, DPCPU, VNET),
-  assembly sources. A changed SYSINIT callback gets a warning.
+  assembly sources. A changed SYSINIT callback gets a warning, and so
+  does a changed function with DTrace SDT probes in it: it is patched,
+  and those probes do not fire in its new code.
 
 ## Requirements
 
@@ -288,6 +291,15 @@ kpatch-build inspect --kernel kernel.full fix.ko             # records, checked
   never leaves; functions called from NMI handlers
   ([docs/DESIGN.md](docs/DESIGN.md#6-limitations)).
 
+DTrace and a live patch can want the same bytes: fbt and kinst put a
+breakpoint over an instruction, sdt a jump over a tracepoint. `kernel/`
+keeps them apart: it does not patch over a probe, and a probe in the
+bytes of its jump is not written while the function is patched, so it
+does not fire (`kern.text_claims`, `kern.text_refusals`;
+[docs/DESIGN.md](docs/DESIGN.md#410-other-writers-of-kernel-text)).
+The upstream kernel side has no such rule yet (finding A3): do not
+enable fbt or kinst probes on a function it has patched.
+
 A change to an inline function shows up as changes to all its callers, and
 they are all patched, which is what you want. Kernels with `WITNESS` or
 `INVARIANTS` pass `__LINE__` to lock and assertion functions, so a patch
@@ -359,6 +371,9 @@ is switched; `perthread.vm` switches the same patches thread by thread
 (`--per-thread`): over a sleeping thread the switch starts, stays open
 until the thread has left, and can be turned round, and nothing is
 stopped while it waits;
+`dtrace.vm` runs the guest's `dtrace` with fbt, kinst and sdt probes at
+patched functions, the probe first and the patch first: the one that
+comes second is refused or kept out, and neither breaks the other;
 `nop.vm`, for the kernel `LIVEPATCH-NOP` with a `nop` at every
 function's entry, checks that a switch there reads only a few stacks
 with the CPUs stopped, and then runs `perthread.vm`;
