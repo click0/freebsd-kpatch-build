@@ -127,8 +127,11 @@ while read -r d; do
 		cmp -s "$f" "$c/$(basename "$f")" || cp "$f" "$c/" ||
 		    fail "copying $f"
 	done
-	sed -i "s| --module-dir $d\\( \\|\$\\)| --module-dir $c\\1|" \
-	    "$WORK/modules.txt"
+	awk -v d="$d" -v c="$c" '{ for (i = 3; i < NF; i++)
+		if ($i == "--module-dir" && $(i + 1) == d) $(i + 1) = c
+		print }' "$WORK/modules.txt" > "$WORK/modules.txt.new" &&
+	    mv "$WORK/modules.txt.new" "$WORK/modules.txt" ||
+	    fail "rewriting modules.txt"
 	EXT+=("$c")
 done < <(awk '{ for (i = 3; i < NF; i++)
 	if ($i == "--module-dir") print $(i + 1) }' "$WORK/modules.txt" |
