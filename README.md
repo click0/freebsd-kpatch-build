@@ -208,8 +208,10 @@ comment on when it runs and what it may do; keep the ones the fix needs
 and name them with `--hooks` and `--pre-patch` etc. With `--shadow` the
 file also shows a *shadow variable*: data the fix keeps for an existing
 kernel object (found by the object's address and an id) instead of a new
-structure field, which a live patch cannot add; the `post_unpatch`
-callback frees them. Shadow variables need `kernel/`
+structure field, which a live patch cannot add. Its `pre_patch`
+callback has the kernel free each of them when the memory of its
+object is freed, so the fix needs no patched destructor, and the
+`post_unpatch` callback frees the rest. Shadow variables need `kernel/`
 ([kernel/README.md](kernel/README.md#shadow-variables)).
 
 A cumulative patch (`--replace`) is the diff of *all* fixes against the
@@ -374,7 +376,8 @@ static at the right address; `tests/realkernel/stress.vm` switches a set
 200 times under load and loads and unloads it 30 times, best on the
 `LIVEPATCH-DEBUG` kernel (`WITNESS`, `INVARIANTS`) with `SMP=4`;
 `shadow.vm` keeps a counter in a shadow variable of each jail's prison
-and frees it from a callback; `replace.vm` lets a cumulative patch take
+and frees it from a callback; in `follow.vm` the variable of a jail
+goes with the jail, by itself and past a destructor; `replace.vm` lets a cumulative patch take
 the place of two enabled ones (and 60 times under load);
 `replace-set.vm` has one take the place of the set it names only;
 `module.vm`

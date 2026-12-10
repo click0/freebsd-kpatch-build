@@ -176,8 +176,16 @@ not a plan to replace the author's subsystem.
       --replace-set NAME`, `livepatch_replaces` in the module
       (2026-12-08; `tests/realkernel/replace-set.vm`; docs/DESIGN.md
       4.6).
-- [ ] Free shadow variables with their object without a patched
-      destructor.
+- [x] Free shadow variables with their object without a patched
+      destructor (2026-12-10; `livepatch_shadow_follow()`,
+      `patches/kern_malloc.c.diff`, `patches/uma_core.c.diff`;
+      `tests/realkernel/follow.vm`; docs/DESIGN.md 4.7).
+- [ ] What is left of it: the table has a fixed number of chains
+      (1024), and every free walks one while an id is followed; an
+      object that is not the start of an allocation (a structure
+      inside another, an item of a per-CPU zone) is not followed;
+      memory given back without `free(9)` or `uma_zfree(9)` is not
+      seen.
 - [x] A VM test of a replace that fails as busy: a thread kept in the
       new code of the set that is replaced (2026-12-08;
       `tests/realkernel/busy.vm`, `debug.kpbmod.hold` of the test

@@ -174,6 +174,8 @@ kern.patch.<set>.file         module that holds the set
 kern.patch.<set>.replace      1: a cumulative set (4.6), read-only
 kern.patch.<set>.replaces     the sets it replaces: their names, or "*"
 kern.patch.shadow_count       shadow variables in use (4.7)
+kern.patch.shadow_followed    ids whose variables are freed with their objects
+kern.patch.shadow_freed       variables that were
 kern.patch.<set>.per_thread   1: the set is switched thread by thread (4.9)
 kern.patch.<set>.transition   1: such a switch of the set is under way
 kern.patch.transition         that switch: direction, scans, who is left
@@ -351,21 +353,72 @@ void  livepatch_shadow_free_all(uintptr_t id, livepatch_shadow_dtor_t *dtor);
 variable (or `M_NOWAIT` fails); `get_or_alloc` returns the one that is
 there, so that two threads that get there together end up with the
 same variable. The memory is aligned for any type. A hash of the
-object's address (256 chains) finds it under a spin mutex, so a lookup
+object's address (1024 chains) finds it under a spin mutex, so a lookup
 works wherever the patched code runs; memory is allocated and freed
 outside the mutex (`alloc` with `M_WAITOK` may sleep, the others do
 not). The data itself is the patch's to lock, as a field would be.
 
-The kernel does not know when an object dies: the patch frees the
-variable where the object is freed (a patched destructor), and frees
-all of them with `free_all` in its `post_unpatch` hook when the
-transition succeeded, where no thread runs the new code any more.
-`kpatch-build hooks-template --shadow` writes that hook, with an id
-made from the name (CRC-32). A cumulative set keeps the id of the set
-it replaces and so takes its variables over. `kern.patch.shadow_count`
-and the malloc type `livepatch_shadow` show what is in use; variables
-left behind by an unloaded patch stay allocated, and a later patch
-that uses the same id finds them.
+A variable has to go when its object does: left behind, it is found
+again by whatever is allocated at that address next. The patch can
+free it where the object is freed (`livepatch_shadow_free()` in a
+patched destructor), but that place is often out of its reach: code
+the fix has no other reason to touch, or a `free()` in many callers.
+So the patch can have an id *followed* instead, and the allocators
+tell:
+
+```c
+void  livepatch_shadow_follow(uintptr_t id, livepatch_shadow_dtor_t *dtor);
+void  livepatch_shadow_unfollow(uintptr_t id);
+```
+
+`free(9)`, `zfree(9)`, `uma_zfree(9)` and `uma_zfree_smr(9)` report
+the address they are given (`LIVEPATCH_OBJECT_FREED()`, put there by
+`kernel/patches/kern_malloc.c.diff` and `uma_core.c.diff`), and a
+variable of a followed id at that address is freed, after `dtor`, if
+there is one, has seen it. What that costs every free in the kernel:
+
+- with no id followed, one read of a variable that hardly ever
+  changes (`livepatch_shadow_followed`);
+- with one followed, a read of the head of the address's hash chain,
+  without a lock; the spin mutex is taken only when some variable
+  hashes there. An item of a malloc(9) zone is looked up twice, by
+  `free()` under the address its caller knows (a debugging allocator
+  may hand another one on) and by `uma_zfree()`.
+
+What "its object" means here is the address that is freed. A structure
+inside another is not freed by itself, an item of a per-CPU zone is
+known to its users by another address, and a `realloc(9)` that moves
+an object frees its variables: none of these is followed usefully.
+Memory that goes back another way (`kmem_free()`, pages, objects that
+a subsystem keeps and hands out again without freeing them) is not
+seen at all. In an SMR zone the variable goes when the item is handed
+to `uma_zfree_smr()`; a reader that still sees the item finds no
+variable and must not make one.
+
+The destructor runs in the thread that frees, before the memory goes,
+so it can read the object; it cannot sleep and may run with that
+thread's locks held. Its code is in a patch module, which must not be
+unloaded under it: every variable on its way out is counted in the
+record of its id, and `unfollow`, a second `follow` (which replaces
+the destructor with no gap) and `free_all` wait for that count to
+reach zero. A set that is replaced by a cumulative one leaves without
+its hooks; when its module is unloaded, the ids whose destructor lies
+in that module are followed no longer (a line in the log says so),
+and their variables are left to the set that took them over.
+
+Whatever is left the patch frees with `free_all` in its `post_unpatch`
+hook when the transition succeeded, where no thread runs the new code
+any more; that also ends the following of the id.
+`kpatch-build hooks-template --shadow` writes the hooks: `pre_patch`
+has the id followed, `post_patch` takes that back when the switch
+failed, `post_unpatch` frees; the id is made from the name (CRC-32).
+A cumulative set keeps the id of the set it replaces and so takes its
+variables over. `kern.patch.shadow_count` and the malloc type
+`livepatch_shadow` show what is in use, `kern.patch.shadow_followed`
+how many ids are followed and `kern.patch.shadow_freed` how many
+variables went with their objects; variables left behind by an
+unloaded patch stay allocated, and a later patch that uses the same
+id finds them.
 
 ### 4.8 Modules as targets
 
@@ -960,7 +1013,10 @@ open; the branch's form has neither.
    what is left: the sdt probe sites of a changed function in the patch
    module, and probes that come back by themselves when a patch goes.
 6. Atomic replace (a cumulative patch replaces all earlier ones), shadow
-   variables for new data (done: 4.6, 4.7).
+   variables for new data, freed with their objects when the patch
+   asks (done: 4.6, 4.7); what is left: a table that grows with the
+   number of variables, objects that are not the start of an
+   allocation.
 7. Functions of modules as targets (done: 4.8); arm64.
 8. NMIs held back while a switch is made (done: 4.11); what is left:
    machine checks.
@@ -995,6 +1051,14 @@ open; the branch's form has neither.
     apart; a removed jail leaves its variable); the `post_unpatch` hook
     of `shadow-hooks.c` (the text of `hooks-template --shadow`) frees
     them, and nothing stays allocated;
+  - `tests/realkernel/follow.vm`: the same patch with the template's
+    `pre_patch` hook, which has the variables followed: the variable
+    of a jail goes when the jail does, 40 jails that come and go leave
+    none; then a destructor (`follow-hooks.c`) that names the prison
+    it sees freed and the count in its variable, and whose module is
+    unloaded after a cumulative patch took its set's place: the id is
+    followed no longer, and a jail removed afterwards leaves its
+    variable to the new set;
   - `tests/realkernel/replace.vm`: a cumulative patch takes the place of
     two enabled sets (one function redirected anew with its shadow
     variable taken over, one given back its code), the replaced modules

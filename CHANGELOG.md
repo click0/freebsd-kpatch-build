@@ -76,6 +76,23 @@
   `kern.patch.unwind=0` turns the test off. `tests/realkernel/stale.vm`
   (in `--suite`) makes such a sleeper with the test module and
   switches a set past it both ways. docs/DESIGN.md 4.12.
+- Shadow variables can go with their objects (`kernel/`). A variable
+  left behind when its object is freed is found again by whatever is
+  allocated at that address next, and until now only the patch could
+  free it, in a destructor it had to change for that.
+  `livepatch_shadow_follow(id, dtor)` has the kernel do it: `free(9)`,
+  `zfree(9)`, `uma_zfree(9)` and `uma_zfree_smr(9)` report the address
+  they are given while an id is followed (`patches/kern_malloc.c.diff`,
+  `patches/uma_core.c.diff`; one read of a variable when none is), and
+  a variable of a followed id at that address is freed after its
+  destructor, which can still read the object.
+  `livepatch_shadow_unfollow()` ends it, and so do
+  `livepatch_shadow_free_all()` and the unload of the destructor's
+  module; all of them wait for destructors under way.
+  `kern.patch.shadow_followed`, `kern.patch.shadow_freed`.
+  `hooks-template --shadow` writes a `pre_patch` callback that follows
+  the id and a `post_patch` that takes it back after a failed switch.
+  `tests/realkernel/follow.vm` (in `--suite`); docs/DESIGN.md 4.7.
 - NMIs are held back while a switch is made (`kernel/`). An NMI does
   not wait for the stopped CPUs, and its handlers (hwpmc(4) profiling,
   a watchdog, a request to stop) could run a function whose entry was
