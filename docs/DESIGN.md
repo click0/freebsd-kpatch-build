@@ -51,6 +51,7 @@ fix.patch --kpatch-build--> fix.ko --kldload--> link_elf_obj.c hooks
 | build tool | `kpatch-build`, `kpb/` | diff, extraction, module writing (`kpb/module.py`), checks against `kernel.full` |
 | module format | `kernel/sys/sys/livepatch.h`, `kpb/module.py` | records the kernel reads; same layout as the upstream branch |
 | kernel side | `kernel/` | overlay for a stock source tree, `options LIVEPATCH` |
+| published kernels | `kpb/snapshot.py`, `kpb/index.py` | what later patches need of a build directory, as one archive with the list of sources the build read; a list of patch modules by the kernel's build-id ([PUBLISHING.md](PUBLISHING.md)) |
 
 Functions whose code differs only because the patch moved lines
 (`__LINE__` in lock and assertion macros of `WITNESS`/`INVARIANTS`

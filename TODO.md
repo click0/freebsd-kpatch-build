@@ -106,8 +106,16 @@ here; the work on this repository's own kernel side has a section below.
       kernel side has no such flag and treats the module as a plain
       set.)*
 - [ ] arm64 *(upstream; for `kernel/` see below)*.
-- [ ] Integration with release builds: keep the kernel build directory of
-      every published kernel, publish patches as release assets next to it.
+- [x] Integration with release builds: `kpatch-build snapshot` keeps of
+      the kernel build directory of a published kernel what later
+      patches need (one archive, with the sources the build read by
+      their SHA-256), and `kpatch-build index` lists the published
+      patches by the kernel's build-id (2026-12-10;
+      docs/PUBLISHING.md; `tests/test_publish.py`).
+- [ ] Published kernels, what is left: a run in a real `make release`
+      on a FreeBSD host; a snapshot of a kernel that was not built in
+      meta mode; the compiler of the build (not in the snapshot);
+      signatures for the list of patches (it is a description only).
 - [x] FreeBSD port (`sysutils/kpatch-build`): in the repository,
       `port/sysutils/kpatch-build`, for the last release (2026-12-09;
       `tools/vmtest/port-check.sh` stages it in the VM,

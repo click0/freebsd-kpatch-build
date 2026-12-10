@@ -5,6 +5,8 @@ Subcommands:
   diff         compare two objects of one source file and print the result
   extract      diff + write patch objects, metadata and Makefile (no make)
   kernel-info  build-id, compiler and symbol lookups in a kernel image
+  snapshot     an archive of what later patches need of a build directory
+  index        a list of patch modules for publishing; those of one kernel
 
 Author: Vladyslav V. Prodan
 Contact: github.com/click0
@@ -19,8 +21,8 @@ import re
 import sys
 import tempfile
 
-from . import (__version__, build, diff, elf, extract, hooks, meta, module,
-               patchmap)
+from . import (__version__, build, diff, elf, extract, hooks, index, meta,
+               module, patchmap, snapshot)
 from .kernel import SIDES, KernelError, KernelImage, ModuleImage
 
 
@@ -233,6 +235,47 @@ def main(argv=None):
                    help="also write the two hooks for a module the patch "
                         "changes, for build --obj-coming and --obj-going "
                         "(repeatable; kernel/ only)")
+
+    s = sub.add_parser(
+        "snapshot", help="save what later patches need of a kernel build "
+        "directory", description="Write an archive of the kernel build "
+        "directory without what a later 'build' does not read (the "
+        "kernel's objects, the split debug files), with a list of the "
+        "sources the build read.  For a kernel built in meta mode "
+        "(WITH_META_MODE).  Unpack it later where the directory was "
+        "(tar -xf ARCHIVE -C OBJDIR), with the source tree where it was.")
+    s.add_argument("-s", "--srcdir", default="/usr/src")
+    s.add_argument("-k", "--kernconf", default="GENERIC")
+    s.add_argument("-d", "--objdir", help="kernel build directory (default "
+                   "as for build)")
+    s.add_argument("--no-modules", action="store_true",
+                   help="leave the modules out: for patches of the kernel "
+                        "itself only")
+    s.add_argument("-o", "--output", required=True, metavar="ARCHIVE",
+                   help="NAME.tar, .tar.gz or .tar.xz")
+
+    n = sub.add_parser(
+        "index", help="describe patch modules for publishing; pick those "
+        "for a kernel", description="Write a list of patch modules (file, "
+        "size, SHA-256, the kernel's build-id, sets, modules), list the "
+        "entries for one kernel, or compare downloaded files with it.")
+    n.add_argument("files", nargs="+", metavar="FILE",
+                   help="patch modules; with --select and --verify, the "
+                        "index file")
+    n.add_argument("-o", "--output", metavar="INDEX.json")
+    n.add_argument("--update", action="store_true",
+                   help="keep the entries INDEX.json already has, but for "
+                        "files of the same names")
+    n.add_argument("--base-url", metavar="URL",
+                   help="where the files are published: each entry gets "
+                        "URL/FILE")
+    n.add_argument("--select", metavar="BUILD-ID",
+                   help="print the entries for the kernel with this "
+                        "build-id ('running': sysctl kern.build_id), one a "
+                        "line: file, SHA-256, sets, URL")
+    n.add_argument("--verify", metavar="DIR",
+                   help="compare the files in DIR with the index (with "
+                        "--select: those of that kernel)")
 
     k = sub.add_parser("kernel-info", help="inspect a kernel image")
     k.add_argument("kernel")
@@ -491,6 +534,65 @@ def cmd_inspect(args):
     return 1 if problems else 0
 
 
+def cmd_snapshot(args):
+    if args.objdir is None:
+        args.objdir = default_objdir(args.srcdir, args.kernconf)
+    moddirs = [] if args.no_modules else build.module_dirs(args.objdir)
+    man, count, size, left = snapshot.save(
+        args.srcdir, args.objdir, args.output, moddirs,
+        not args.no_modules)
+    print("%s: kernel %s%s, %d file(s), %.1f MB (%.1f MB left out), "
+          "%d source file(s) listed" % (
+              args.output, man["build_id"],
+              " of revision %s" % man["revision"] if man["revision"]
+              else "", count, size / 1e6, left / 1e6, len(man["sources"])))
+    print("unpack: mkdir -p %s && tar -xf %s -C %s" % (
+        man["objdir"], os.path.basename(args.output), man["objdir"]))
+    return 0
+
+
+def cmd_index(args):
+    reading = args.select is not None or args.verify is not None
+    if reading:
+        if args.output or args.update or args.base_url:
+            raise ValueError("--select and --verify read an index; -o, "
+                             "--update and --base-url write one")
+        if len(args.files) != 1:
+            raise ValueError("--select and --verify take one index file")
+        entries = index.read(args.files[0])
+        if args.select is not None:
+            bid = args.select
+            if bid == "running":
+                bid = build.running_build_id()
+                if bid is None:
+                    raise ValueError("no kern.build_id here: name the "
+                                     "build-id")
+            entries = index.select(entries, bid)
+            if not entries:
+                print("kpatch-build: no patch for the kernel %s in %s" %
+                      (bid, args.files[0]), file=sys.stderr)
+        if args.verify is not None:
+            problems = index.verify(entries, args.verify)
+            for line in problems:
+                print("problem: " + line)
+            if problems:
+                return 1
+        for e in entries:
+            print("\t".join([e["file"], e["sha256"],
+                             ",".join(s["name"] for s in e["sets"]),
+                             e.get("url", "-")]))
+        return 0
+    if not args.output:
+        raise ValueError("index: -o INDEX.json, or --select, or --verify")
+    entries = index.write(
+        args.output, [index.entry(f, args.base_url) for f in args.files],
+        args.update)
+    kernels = {e["build_id"] for e in entries}
+    print("%s: %d patch(es) for %d kernel(s)" %
+          (args.output, len(entries), len(kernels)))
+    return 0
+
+
 def cmd_hooks_template(args):
     text = hooks.render(args.name, args.shadow, args.module)
     if args.output:
@@ -563,4 +665,5 @@ def print_function_stats(st):
 COMMANDS = {"build": cmd_build, "diff": cmd_diff, "extract": cmd_extract,
             "finalize": cmd_finalize, "inspect": cmd_inspect,
             "hooks-template": cmd_hooks_template,
-            "kernel-info": cmd_kernel_info}
+            "kernel-info": cmd_kernel_info, "snapshot": cmd_snapshot,
+            "index": cmd_index}

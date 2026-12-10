@@ -1,0 +1,676 @@
+"""test_publish.py — snapshots of build directories, lists of patches (kpatch-build)
+
+'kpatch-build snapshot' keeps of a kernel build directory what a later
+build reads; a build in the directory unpacked from it gives the module
+that the whole directory gave, and refuses a source tree that is not the
+one of the build.  'kpatch-build index' describes patch modules for
+whoever publishes them and picks those of one kernel.
+
+Author: Vladyslav V. Prodan
+Contact: github.com/click0
+Version: 0.2.0
+Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+"""
+
+import contextlib
+import io
+import json
+import os
+import shutil
+import sys
+import tarfile
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+sys.path.insert(0, HERE)
+
+import test_bmeta as tb  # noqa: E402
+import test_modules as tm  # noqa: E402
+import test_pipeline as tp  # noqa: E402
+import test_units as tu  # noqa: E402
+from kpb import build, cli, index, module, snapshot  # noqa: E402
+
+
+def run(*argv):
+    """cli.main(): (status, stdout, stderr)."""
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        rc = cli.main(list(argv))
+    return rc, out.getvalue(), err.getvalue()
+
+
+@contextlib.contextmanager
+def unpacked(archive, objdir):
+    """objdir as tar gives it back from the archive; the directory of
+    the build comes back afterwards."""
+    aside = objdir + ".whole"
+    os.rename(objdir, aside)
+    try:
+        os.mkdir(objdir)
+        extract(archive, objdir)
+        yield
+    finally:
+        shutil.rmtree(objdir, ignore_errors=True)
+        os.rename(aside, objdir)
+
+
+def extract(archive, where):
+    """As tar(1) does it: links to absolute paths included."""
+    with tarfile.open(archive) as tar:
+        if hasattr(tarfile, "tar_filter"):
+            tar.extractall(where, filter="tar")
+        else:
+            tar.extractall(where)
+
+
+def read(path):
+    with open(path, "rb") as fh:
+        return fh.read()
+
+
+@unittest.skipUnless(tp.have(tp.CC) and tp.have(tp.LD),
+                     "needs clang and ld.lld")
+class SnapshotTest(tu.BuildCase):
+    """A kernel built in meta mode, its snapshot, a build from that."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        tb.write_metas(cls.objdir, False)
+        cls.no_asking = os.path.join(cls.tmp, "make-no-n")
+        with open(cls.no_asking, "w") as fh:
+            fh.write(tb.NO_ASKING % tu.FAKEMAKE)
+        os.chmod(cls.no_asking, 0o755)
+        # What a build leaves and no later build reads.
+        tb.write(os.path.join(cls.objdir, "kernel.debug"), "debug data\n")
+        os.symlink(os.path.join(cls.srcdir, "sys"),
+                   os.path.join(cls.objdir, "machine"))
+        cls.tar = os.path.join(cls.tmp, "GENERIC.tar.gz")
+        cls.saved = snapshot.save(cls.srcdir, cls.objdir, cls.tar)
+        cls.left = sum(os.path.getsize(os.path.join(cls.objdir, n))
+                       for n in os.listdir(cls.objdir)
+                       if n.endswith(".o") and not n.startswith(".")
+                       or n == "kernel.debug")
+        os.unlink(os.path.join(cls.objdir, "machine"))
+        os.unlink(os.path.join(cls.objdir, "kernel.debug"))
+
+    def args(self, **kw):
+        kw.setdefault("commands", "auto")
+        kw.setdefault("make", self.no_asking)
+        return super().args(**kw)
+
+    def plain(self, **kw):
+        """A build without the look at the objects afterwards: a
+        directory from a snapshot has none."""
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            return build.build(self.args(**kw)), err.getvalue()
+
+    def test_what_is_kept(self):
+        man, count, size, left = self.saved
+        with tarfile.open(self.tar) as tar:
+            names = tar.getnames()
+            first = json.loads(tar.extractfile(names[0]).read().decode())
+            link = tar.getmember("machine")
+        self.assertEqual(names[0], snapshot.MANIFEST)
+        self.assertEqual(first, man)
+        self.assertEqual(count, len(names) - 1)
+        self.assertEqual(sorted(names[1:]), names[1:])
+        self.assertIn("kernel.full", names)
+        self.assertIn("kern_demo.o.meta", names)
+        self.assertIn(".depend.kern_demo.o", names)
+        self.assertIn("Makefile", names)
+        self.assertTrue(link.issym())
+        self.assertEqual(link.linkname, os.path.join(self.srcdir, "sys"))
+        # The kernel's objects and the debug file stay behind.
+        self.assertFalse([n for n in names if n.endswith(".debug") or
+                          n.endswith(".o") and not n.startswith(".depend.")])
+        self.assertEqual(left, self.left)
+        self.assertGreater(size, os.path.getsize(self.kernel))
+
+    def test_manifest(self):
+        man = self.saved[0]
+        self.assertEqual(man["format"], 1)
+        self.assertEqual(man["objdir"], self.objdir)
+        self.assertEqual(man["srcdir"], self.srcdir)
+        self.assertEqual(man["build_id"], self.kimg.build_id_hex)
+        self.assertIs(man["modules"], True)
+        self.assertIsNone(man["revision"])      # not a git checkout
+        self.assertEqual(sorted(man["sources"]), [
+            "sys/kern/" + n for n in sorted(
+                os.listdir(os.path.join(self.srcdir, "sys", "kern")))])
+        self.assertEqual(man["sources"]["sys/kern/kern_demo.c"],
+                         snapshot.sha256(self.src))
+
+    def test_revision(self):
+        res = mock.Mock(returncode=0, stdout="0123abcd\n")
+        dirty = mock.Mock(returncode=0, stdout=" M sys/kern/x.c\n")
+        with mock.patch("subprocess.run", side_effect=[res, dirty]) as r:
+            self.assertEqual(snapshot.revision("/s"), "0123abcd+")
+        self.assertEqual(r.call_args_list[0][0][0][:3], ["git", "-C", "/s"])
+        clean = mock.Mock(returncode=0, stdout="")
+        with mock.patch("subprocess.run", side_effect=[res, clean]):
+            self.assertEqual(snapshot.revision("/s"), "0123abcd")
+        with mock.patch("subprocess.run", side_effect=OSError("no git")):
+            self.assertIsNone(snapshot.revision("/s"))
+        with mock.patch("subprocess.run",
+                        return_value=mock.Mock(returncode=128, stdout="")):
+            self.assertIsNone(snapshot.revision("/s"))
+
+    def test_build_from_a_snapshot(self):
+        whole, _log = self.build()
+        with unpacked(self.tar, self.objdir):
+            self.assertFalse(os.path.exists(
+                os.path.join(self.objdir, "kern_demo.o")))
+            ko, log = self.plain()
+            self.assertIn("build directory from a snapshot: 5 source "
+                          "file(s) are as the build read them\n", log)
+            self.assertIn("compile commands from the meta files", log)
+            self.assertEqual(read(ko), read(whole))
+            # Make has nothing to compare there.
+            with self.assertRaisesRegex(
+                    build.BuildError, "--commands make: a snapshot has no "
+                    "objects for make to compare"):
+                self.plain(commands="make", make=tu.FAKEMAKE)
+            # Meta files that cannot tell are an error there, where
+            # make cannot be asked instead.
+            meta = os.path.join(self.objdir, "kern_other.o.meta")
+            tb.write(meta, "damaged\n")
+            with self.assertRaisesRegex(build.BuildError,
+                                        "--commands meta: .*not a meta file"):
+                self.plain(make=tu.FAKEMAKE)
+
+    def test_other_sources(self):
+        other = os.path.join(self.srcdir, "sys", "kern", "kern_other.c")
+        old, st = read(other), os.stat(other)
+
+        def restore():
+            with open(other, "wb") as fh:
+                fh.write(old)
+            os.utime(other, ns=(st.st_atime_ns, st.st_mtime_ns))
+        self.addCleanup(restore)
+        with unpacked(self.tar, self.objdir):
+            with open(other, "ab") as fh:
+                fh.write(b"/* another revision */\n")
+            with self.assertRaisesRegex(
+                    snapshot.SnapshotError, "%s is not the source tree "
+                    r"this kernel was built from: sys/kern/kern_other\.c "
+                    r"differs from what the build read$" % self.srcdir):
+                self.plain()
+            os.unlink(other)
+            with self.assertRaisesRegex(snapshot.SnapshotError,
+                                        r"kern_other\.c differs"):
+                self.plain()
+            restore()
+            # The revision of the build, when the manifest has it.
+            path = os.path.join(self.objdir, snapshot.MANIFEST)
+            man = json.loads(read(path).decode())
+            man["revision"] = "0123abcd+"
+            for rel in man["sources"]:
+                man["sources"][rel] = "0" * 64
+            tb.write(path, json.dumps(man))
+            with self.assertRaisesRegex(
+                    snapshot.SnapshotError, r"kern_demo\.c and 2 more differ "
+                    "from what the build read; check out revision "
+                    "0123abcd$"):
+                self.plain()
+
+    def test_another_place(self):
+        there = os.path.join(self.tmp, "elsewhere")
+        os.mkdir(there)
+        self.addCleanup(shutil.rmtree, there)
+        extract(self.tar, there)
+        with self.assertRaisesRegex(
+                snapshot.SnapshotError, "%s holds a snapshot of a build "
+                "with its build directory in %s: the commands of that "
+                "build name the directory, put it there" %
+                (there, self.objdir)):
+            self.plain(objdir=there)
+        with unpacked(self.tar, self.objdir):
+            tree = os.path.join(self.tmp, "othertree")
+            os.makedirs(os.path.join(tree, "sys"))
+            self.addCleanup(shutil.rmtree, tree)
+            with self.assertRaisesRegex(
+                    snapshot.SnapshotError, "with its sources in %s" %
+                    self.srcdir):
+                self.plain(srcdir=tree)
+            # Another kernel in the place of the snapshot's.
+            path = os.path.join(self.objdir, snapshot.MANIFEST)
+            man = json.loads(read(path).decode())
+            man["build_id"] = "ab" * 20
+            tb.write(path, json.dumps(man))
+            with self.assertRaisesRegex(
+                    snapshot.SnapshotError, "the snapshot is of the kernel "
+                    "(ab){20}, kernel.full there is %s" %
+                    self.kimg.build_id_hex):
+                self.plain()
+
+    def test_without_modules(self):
+        tar = os.path.join(self.tmp, "kernel-only.tar")
+        man = snapshot.save(self.srcdir, self.objdir, tar, modules=False)[0]
+        self.assertIs(man["modules"], False)
+        with unpacked(tar, self.objdir):
+            ko, log = self.plain()
+            self.assertIn("as the build read them; the modules are not "
+                          "in it\n", log)
+            with self.assertRaisesRegex(
+                    build.BuildError, r"--only demo\.ko: the snapshot was "
+                    "made without the modules"):
+                self.plain(only=["demo.ko", "kernel"])
+
+    def test_refusals(self):
+        with self.assertRaisesRegex(snapshot.SnapshotError,
+                                    "name the archive .tar, .tar.gz"):
+            snapshot.save(self.srcdir, self.objdir,
+                          os.path.join(self.tmp, "x.zip"))
+        # Another tree than the build's.
+        tree = os.path.join(self.tmp, "empty")
+        os.mkdir(tree)
+        self.addCleanup(shutil.rmtree, tree)
+        with self.assertRaisesRegex(
+                snapshot.SnapshotError, "name no file of %s: is it the "
+                "tree this kernel was built from" % tree):
+            snapshot.save(tree, self.objdir, os.path.join(self.tmp, "x.tar"))
+        # A source that was changed after the build.
+        other = os.path.join(self.srcdir, "sys", "kern", "kern_other.c")
+        st = os.stat(other)
+        self.addCleanup(os.utime, other, ns=(st.st_atime_ns, st.st_mtime_ns))
+        late = os.stat(self.kernel).st_mtime_ns + 10 ** 9
+        os.utime(other, ns=(late, late))
+        with self.assertRaisesRegex(
+                snapshot.SnapshotError, r"^sys/kern/kern_other\.c changed "
+                "after the kernel was built: .* take it right after the "
+                "build$"):
+            snapshot.save(self.srcdir, self.objdir,
+                          os.path.join(self.tmp, "x.tar"))
+        os.utime(other, ns=(st.st_atime_ns, st.st_mtime_ns))
+        # Nowhere to write: nothing is left behind.
+        out = os.path.join(self.tmp, "nodir", "x.tar")
+        with self.assertRaisesRegex(snapshot.SnapshotError, "nodir/x.tar"):
+            snapshot.save(self.srcdir, self.objdir, out)
+        self.assertFalse(os.path.exists(os.path.dirname(out)))
+        # A damaged meta file.
+        meta = os.path.join(self.objdir, "kern_aaa.o.meta")
+        old, st = read(meta), os.stat(meta)
+
+        def restore():
+            with open(meta, "wb") as fh:
+                fh.write(old)
+            os.utime(meta, ns=(st.st_atime_ns, st.st_mtime_ns))
+        self.addCleanup(restore)
+        tb.write(meta, "damaged\n")
+        with self.assertRaisesRegex(snapshot.SnapshotError,
+                                    "kern_aaa.o.meta: not a meta file"):
+            snapshot.save(self.srcdir, self.objdir,
+                          os.path.join(self.tmp, "x.tar"))
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "x.tar")))
+
+    def test_command_line(self):
+        out = os.path.join(self.tmp, "cli.tar.xz")
+        rc, text, err = run("snapshot", "-s", self.srcdir, "-d", self.objdir,
+                            "-o", out)
+        self.assertEqual((rc, err), (0, ""))
+        self.assertRegex(text, r"cli\.tar\.xz: kernel %s, \d+ file\(s\), "
+                         r"\d+\.\d MB \(\d+\.\d MB left out\), 5 source "
+                         r"file\(s\) listed\nunpack: mkdir -p %s && tar -xf "
+                         r"cli\.tar\.xz -C %s\n$" % (
+                             self.kimg.build_id_hex, self.objdir,
+                             self.objdir))
+        with tarfile.open(out) as tar, tarfile.open(self.tar) as first:
+            # (The class's archive also has what setUpClass took away.)
+            self.assertEqual(tar.getnames(), [
+                n for n in first.getnames() if n != "machine"])
+        rc, text, err = run("snapshot", "-s", self.srcdir, "-d", self.objdir,
+                            "-o", os.path.join(self.tmp, "x.rar"))
+        self.assertEqual((rc, text), (1, ""))
+        self.assertIn("kpatch-build: error: ", err)
+        self.assertEqual(err.count("\n"), 1)
+
+
+@unittest.skipUnless(tp.have(tp.CC) and tp.have(tp.LD),
+                     "needs clang and ld.lld")
+class NoMetaSnapshotTest(tu.BuildCase):
+
+    def test_not_built_in_meta_mode(self):
+        out = os.path.join(self.tmp, "x.tar")
+        with self.assertRaisesRegex(
+                snapshot.SnapshotError, "%s was not built in meta mode "
+                r"\(WITH_META_MODE\): .* keep those instead" % self.objdir):
+            snapshot.save(self.srcdir, self.objdir, out)
+        self.assertFalse(os.path.exists(out))
+        # A build directory as ever: no manifest, nothing to check.
+        self.assertIsNone(snapshot.load(self.objdir))
+        ko, log = self.build()
+        self.assertNotIn("snapshot", log)
+
+
+@unittest.skipUnless(tm.NEEDS, "needs clang, ld.lld, objcopy, make, patch")
+class ModuleSnapshotTest(tm.ModuleBuildTest):
+    """The modules built with the kernel are in the snapshot: a patch
+    for the kernel and a module from it."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        tb.write_metas(cls.objdir, True)
+        tm.write_module_metas(cls.moddir, os.path.join(
+            cls.srcdir, "sys", "modules", "demo", "Makefile"))
+
+    def test_build_from_a_snapshot(self):
+        tar = os.path.join(self.tmp, "with-modules.tar")
+        both = [os.path.join(self.tree, "fix-demo.patch"), self.patch]
+        whole, _log = self.build(patches=both, commands="meta")
+        man, count, size, left = snapshot.save(
+            self.srcdir, self.objdir, tar, build.module_dirs(self.objdir))
+        self.assertIn("sys/dev/demo/mod_main.c", man["sources"])
+        self.assertIn("sys/kern/kern_demo.c", man["sources"])
+        with tarfile.open(tar) as tar_:
+            names = tar_.getnames()
+        rel = os.path.relpath(self.moddir, self.objdir)
+        for n in ("demo.ko", "demo.ko.full", "mod_main.o",
+                  "mod_main.o.meta"):
+            self.assertIn(os.path.join(rel, n), names)
+        self.assertNotIn("kern_demo.o", names)
+        with unpacked(tar, self.objdir):
+            w = self.work()
+            a = dict(srcdir=self.srcdir, objdir=self.objdir,
+                     workdir=os.path.join(w, "work"), patches=both,
+                     strip=1, jobs=2, name="fix_module", make_target=None,
+                     make="false", skip_compiler_check=False,
+                     check_running=False, no_module=False, hooks=None,
+                     buildpatch=None, output_dir=os.path.join(w, "out"),
+                     keep_line_only=False, pre_patch=None, post_patch=None,
+                     pre_unpatch=None, post_unpatch=None, only=None)
+            # The make of the patch module is the only one that runs.
+            a["make"] = tm.FAKEMAKE
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                ko = build.build(tu.argparse.Namespace(**a))
+            self.assertIn("build directory from a snapshot", err.getvalue())
+            self.assertEqual(read(ko), read(whole))
+
+    def test_kept_without_modules(self):
+        with_, _s, _l = snapshot.kept(self.objdir)
+        without, _s, _l = snapshot.kept(self.objdir, modules=False)
+        self.assertTrue([n for n in with_ if n.startswith("modules/")])
+        self.assertEqual(without,
+                         [n for n in with_ if not n.startswith("modules/")])
+
+
+class ManifestTest(tu.TmpCase):
+    """The manifest is read from a directory somebody unpacked."""
+
+    GOOD = {"format": 1, "objdir": "/usr/obj/sys/GENERIC",
+            "srcdir": "/usr/src", "build_id": "ab12", "modules": True,
+            "revision": None,
+            "sources": {"sys/kern/kern_mib.c": "0" * 64}}
+
+    def load(self, doc, raw=None):
+        d = os.path.join(self.tmp, "obj")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, snapshot.MANIFEST), "wb") as fh:
+            fh.write(json.dumps(doc).encode() if raw is None else raw)
+        return snapshot.load(d)
+
+    def test_good(self):
+        self.assertEqual(self.load(self.GOOD), self.GOOD)
+        self.assertEqual(self.load(dict(self.GOOD, revision="12ab+")
+                                   )["revision"], "12ab+")
+        # A manifest without the word on the revision has none.
+        self.assertIsNone(self.load(
+            {k: v for k, v in self.GOOD.items() if k != "revision"}
+        )["revision"])
+        self.assertIsNone(snapshot.load(self.tmp))
+
+    def test_bad(self):
+        def without(key):
+            return {k: v for k, v in self.GOOD.items() if k != key}
+        for doc, what in (
+                ([], "not a snapshot manifest"),
+                (dict(self.GOOD, format=2), "format 2, this tool reads 1"),
+                (dict(self.GOOD, format=True), "format True"),
+                (without("format"), "format None"),
+                (dict(self.GOOD, objdir="obj"), "no objdir"),
+                (dict(self.GOOD, srcdir=5), "no srcdir"),
+                (dict(self.GOOD, build_id="xyz"), "no build-id"),
+                (without("build_id"), "no build-id"),
+                (dict(self.GOOD, modules="yes"), "no word on modules"),
+                (dict(self.GOOD, revision="HEAD"), "bad revision"),
+                (dict(self.GOOD, sources={}), "no list of sources"),
+                (dict(self.GOOD, sources=[]), "no list of sources"),
+                (dict(self.GOOD, sources={"../x": "0" * 64}),
+                 "bad source path '../x'"),
+                (dict(self.GOOD, sources={"/etc/passwd": "0" * 64}),
+                 "bad source path"),
+                (dict(self.GOOD, sources={"a//b": "0" * 64}),
+                 "bad source path"),
+                (dict(self.GOOD, sources={"a.c": "0" * 63}),
+                 "bad digest of a.c"),
+                (dict(self.GOOD, sources={"a.c": None}),
+                 "bad digest of a.c")):
+            with self.assertRaisesRegex(snapshot.SnapshotError, what):
+                self.load(doc)
+        for raw in (b"", b"{", b"\xff\xfe", b"[" * 100000):
+            with self.assertRaisesRegex(snapshot.SnapshotError,
+                                        "not a snapshot manifest"):
+                self.load(None, raw)
+        with mock.patch.object(snapshot, "MAX_MANIFEST", 10):
+            with self.assertRaisesRegex(snapshot.SnapshotError,
+                                        "too large for a manifest"):
+                self.load(self.GOOD)
+
+    def test_kept(self):
+        d = os.path.join(self.tmp, "o")
+        os.makedirs(os.path.join(d, "modules", "m"))
+        os.makedirs(os.path.join(d, "empty"))
+        for n in ("kernel.full", "a.o", "a.o.meta", "kernel.debug",
+                  snapshot.MANIFEST, "modules/m/m.ko", "modules/m/m.o",
+                  "modules/m/m.ko.debug"):
+            tb.write(os.path.join(d, n), "x" * 10)
+        os.symlink("/nowhere", os.path.join(d, "machine"))
+        os.symlink(d, os.path.join(d, "modules", "m", "x86"))
+        os.mkfifo(os.path.join(d, "pipe"))
+        keep, size, left = snapshot.kept(d)
+        self.assertEqual(keep, ["a.o.meta", "kernel.full", "machine",
+                                "modules/m/m.ko", "modules/m/m.o",
+                                "modules/m/x86"])
+        self.assertEqual((size, left), (40, 40))
+
+
+@unittest.skipUnless(tp.have(tp.CC) and tp.have(tp.LD),
+                     "needs clang and ld.lld")
+class IndexTest(tu.BuildCase):
+    """'kpatch-build index': the list of published patches."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.out = os.path.join(cls.tmp, "published")
+        os.mkdir(cls.out)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), \
+                mock.patch.object(tu.KernelImage, "live_patch_side",
+                                  new_callable=mock.PropertyMock,
+                                  return_value="livepatch"):
+            me = cls("test_entry")
+            cls.ko = build.build(me.args(name="fix_demo",
+                                         output_dir=cls.out))
+            cls.all = build.build(me.args(
+                name="fix_all", output_dir=cls.out, replace=True,
+                replace_set=["fix_demo", "older"]))
+        cls.bid = cls.kimg.build_id_hex
+
+    def test_entry(self):
+        e = index.entry(self.ko, "https://example.org/patches/")
+        self.assertEqual(e, {
+            "file": "fix_demo.ko", "size": os.path.getsize(self.ko),
+            "sha256": snapshot.sha256(self.ko), "build_id": self.bid,
+            "url": "https://example.org/patches/fix_demo.ko",
+            "sets": [{"name": "fix_demo",
+                      "functions": len(module.PatchModule(
+                          self.ko).sets[0]["funcs"]),
+                      "cumulative": False, "replaces": [],
+                      "per_thread": False}],
+            "modules": []})
+        e = index.entry(self.all)
+        self.assertNotIn("url", e)
+        self.assertEqual((e["sets"][0]["cumulative"],
+                          e["sets"][0]["replaces"]),
+                         (True, ["fix_demo", "older"]))
+        odd = os.path.join(self.tmp, "odd name.ko")
+        shutil.copy(self.ko, odd)
+        with self.assertRaisesRegex(index.IndexFileError, "a file name of"):
+            index.entry(odd)
+        with self.assertRaisesRegex(module.ModuleError, "no 'kpatch_info'"):
+            index.entry(self.kernel)
+
+    def test_write_read_select(self):
+        path = os.path.join(self.tmp, "index.json")
+        index.write(path, [index.entry(self.all), index.entry(self.ko)])
+        entries = index.read(path)
+        self.assertEqual([e["file"] for e in entries],
+                         ["fix_all.ko", "fix_demo.ko"])
+        self.assertEqual(index.select(entries, self.bid.upper() + "\n"),
+                         entries)
+        self.assertEqual(index.select(entries, "00"), [])
+        with self.assertRaisesRegex(index.IndexFileError,
+                                    "is not a build-id"):
+            index.select(entries, "running?")
+        # A second kernel's patch joins the list; the same file again
+        # takes the place of its entry.
+        other = dict(index.entry(self.ko), file="other.ko", build_id="00ff")
+        index.write(path, [other], update=True)
+        self.assertEqual([e["file"] for e in index.read(path)],
+                         ["other.ko", "fix_all.ko", "fix_demo.ko"])
+        index.write(path, [dict(other, size=1)], update=True)
+        got = index.read(path)
+        self.assertEqual(len(got), 3)
+        self.assertEqual(got[0]["size"], 1)
+        index.write(path, [other])
+        self.assertEqual(len(index.read(path)), 1)
+        with self.assertRaisesRegex(index.IndexFileError,
+                                    "other.ko: two modules of one file name"):
+            index.write(path, [other, other])
+        with self.assertRaisesRegex(index.IndexFileError, "nodir/i.json"):
+            index.write(os.path.join(self.tmp, "nodir", "i.json"), [other])
+
+    def test_verify(self):
+        entries = [index.entry(self.ko), index.entry(self.all)]
+        self.assertEqual(index.verify(entries, self.out), [])
+        d = os.path.join(self.tmp, "fetched")
+        os.mkdir(d)
+        self.addCleanup(shutil.rmtree, d)
+        data = bytearray(read(self.ko))
+        data[-1] ^= 1
+        tb.write(os.path.join(d, "fix_all.ko"), "short")
+        with open(os.path.join(d, "fix_demo.ko"), "wb") as fh:
+            fh.write(data)
+        self.assertEqual(index.verify(entries, d), [
+            "fix_demo.ko: another file than the index describes (SHA-256)",
+            "fix_all.ko: 5 bytes, the index says %d" %
+            os.path.getsize(self.all)])
+        os.unlink(os.path.join(d, "fix_all.ko"))
+        self.assertEqual(index.verify(entries[1:], d),
+                         ["fix_all.ko: not there"])
+
+    def test_bad_index(self):
+        good = index.entry(self.ko)
+        path = os.path.join(self.tmp, "bad.json")
+
+        def load(doc, raw=None):
+            with open(path, "wb") as fh:
+                fh.write(json.dumps(doc).encode() if raw is None else raw)
+            return index.read(path)
+        self.assertEqual(load({"format": 1, "patches": [good]}), [good])
+        for doc, what in (
+                ([], "not an index of patches"),
+                ({"format": "1"}, "not an index of patches"),
+                ({"format": True}, "not an index of patches"),
+                ({"format": 2, "patches": []}, "format 2, this tool reads"),
+                ({"format": 1}, "no list of patches"),
+                ({"format": 1, "patches": [5]}, "an entry is not an object"),
+                ({"format": 1, "patches": [good, good]},
+                 "fix_demo.ko is listed twice"),
+                ({"format": 1, "patches": [dict(good, file="../x.ko")]},
+                 "bad file name"),
+                ({"format": 1, "patches": [dict(good, file=None)]},
+                 "bad file name"),
+                ({"format": 1, "patches": [dict(good, size=-1)]},
+                 "bad size"),
+                ({"format": 1, "patches": [dict(good, size=True)]},
+                 "bad size"),
+                ({"format": 1, "patches": [dict(good, sha256="00")]},
+                 "bad sha256"),
+                ({"format": 1, "patches": [dict(good, build_id="zz")]},
+                 "bad build_id"),
+                ({"format": 1, "patches": [dict(good, url="a b")]},
+                 "bad url"),
+                ({"format": 1, "patches": [dict(good, sets=None)]},
+                 "no sets"),
+                ({"format": 1, "patches": [dict(good, sets=[{"name": "a b"}])
+                                           ]}, "bad set"),
+                ({"format": 1, "patches": [dict(good, sets=[
+                    {"name": "a", "replaces": ["x y"]}])]},
+                 "bad list of replaced sets")):
+            with self.assertRaisesRegex(index.IndexFileError, what):
+                load(doc)
+        for raw in (b"", b"{", b"\xff", b"[" * 100000):
+            with self.assertRaisesRegex(index.IndexFileError,
+                                        "not an index of patches"):
+                load(None, raw)
+        with mock.patch.object(index, "MAX_INDEX", 10):
+            with self.assertRaisesRegex(index.IndexFileError, "too large"):
+                load({"format": 1, "patches": [good]})
+        with self.assertRaisesRegex(index.IndexFileError,
+                                    "not an index of patches"):
+            index.read(os.path.join(self.tmp, "none.json"))
+
+    def test_command_line(self):
+        path = os.path.join(self.tmp, "cli-index.json")
+        rc, out, err = run("index", "-o", path, "--base-url",
+                           "https://example.org/p", self.ko)
+        self.assertEqual((rc, out, err),
+                         (0, "%s: 1 patch(es) for 1 kernel(s)\n" % path, ""))
+        rc, out, err = run("index", "-o", path, "--update", self.all)
+        self.assertEqual((rc, out), (0, "%s: 2 patch(es) for 1 kernel(s)\n"
+                                     % path))
+        rc, out, err = run("index", "--select", self.bid, path)
+        self.assertEqual((rc, err), (0, ""))
+        self.assertEqual(out, "".join("%s\t%s\t%s\t%s\n" % row for row in (
+            ("fix_all.ko", snapshot.sha256(self.all), "fix_all", "-"),
+            ("fix_demo.ko", snapshot.sha256(self.ko), "fix_demo",
+             "https://example.org/p/fix_demo.ko"))))
+        rc, out, err = run("index", "--select", "00", path)
+        self.assertEqual((rc, out), (0, ""))
+        self.assertEqual(err, "kpatch-build: no patch for the kernel 00 in "
+                         "%s\n" % path)
+        with mock.patch.object(build, "running_build_id",
+                               return_value=self.bid):
+            rc, out, err = run("index", "--select", "running", "--verify",
+                               self.out, path)
+        self.assertEqual((rc, out.count("\n"), err), (0, 2, ""))
+        with mock.patch.object(build, "running_build_id", return_value=None):
+            rc, out, err = run("index", "--select", "running", path)
+        self.assertEqual((rc, out), (1, ""))
+        self.assertIn("no kern.build_id here", err)
+        rc, out, err = run("index", "--verify", self.tmp, path)
+        self.assertEqual((rc, err), (1, ""))
+        self.assertEqual(out, "problem: fix_all.ko: not there\n"
+                         "problem: fix_demo.ko: not there\n")
+        for argv, what in (
+                (["index", self.ko], "-o INDEX.json, or --select"),
+                (["index", "--select", "00", path, path],
+                 "take one index file"),
+                (["index", "--verify", self.out, "-o", path, path],
+                 "read an index; -o, --update and --base-url write one"),
+                (["index", "-o", path, self.kernel], "no 'kpatch_info'")):
+            rc, out, err = run(*argv)
+            self.assertEqual((rc, out), (1, ""), argv)
+            self.assertIn(what, err)
+            self.assertEqual(err.count("\n"), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
