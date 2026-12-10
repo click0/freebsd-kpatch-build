@@ -977,6 +977,28 @@ class ExternalModuleTest(ModuleCase):
             self.ext_build(module_make_arg=["X=1", "SYSDIR=/kpb/sys"])
         self.assertEqual(d.call_args[0][4], ["X=1", "SYSDIR=/kpb/sys"])
 
+    def test_the_module_as_it_was_built(self):
+        """With other arguments than its build had, the module's make
+        compiles other code: the tool compares before it trusts it."""
+        other = self.margs + ["KPB_EXT_FLAGS=-fomit-frame-pointer"]
+        with self.assertRaisesRegex(
+                build.BuildError, r"mod_main\.o is not what its source "
+                r"gives with the commands of this make \(.*\.text.* "
+                r"differs?\): rebuild the module, or give the arguments "
+                r"its make was given \(--module-make-arg\)"):
+            self.ext_build(module_make_arg=other)
+        # Told not to look, it builds what it is given.
+        ko, log = self.ext_build(module_make_arg=other,
+                                 skip_build_check=True)
+        self.assertTrue(os.path.isfile(ko))
+        # The same arguments, the same code.
+        self.assertEqual(build.same_code(
+            os.path.join(self.ext, "mod_main.o"),
+            os.path.join(self.ext, "mod_main.o")), [])
+        self.assertTrue(build.same_code(
+            os.path.join(self.ext, "mod_main.o"),
+            os.path.join(self.ext, "mod_util.o")))
+
     def test_two_directories(self):
         dirs = [os.path.join(self.root, n) for n in ("one", "two")]
         with self.assertRaisesRegex(build.BuildError, "several "

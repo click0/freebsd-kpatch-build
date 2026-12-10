@@ -524,6 +524,48 @@ the records of a module with `--target foo.ko`, or finds the module in
 the build directory of `--kernel`. A patch with a module in it is
 refused with `--buildpatch` and for a kernel without `kernel/`.
 
+**A module built outside the kernel build** (a port, a driver of one's
+own) is given by the directory of its `Makefile`: `build --module-dir
+DIR`. Nothing of it is under the kernel's build directory, and the
+kernel's make knows nothing about it, so three things are different:
+
+- The patches are for the module's sources. They apply in that
+  directory (`--module-src` says in which, when there are several
+  `--module-dir`), and the kernel's sources are left alone: neither
+  the kernel's make nor its meta files are asked, and a fix for the
+  module and the kernel is two patches.
+- The module's own make says where the objects are (`make -V .OBJDIR`
+  in the directory) and how they are compiled (`make -n` there after
+  the patch is applied), with the arguments the module's build had:
+  `SYSDIR=SRCDIR/sys` unless `--module-make-arg` names another, and
+  whatever else that option gives (`KERNBUILDDIR=...`). The tool
+  cannot see what the build was given, and with other arguments the
+  new code would not be the module's code with the patch in it. So it
+  compiles each affected object once more as the build did, from the
+  unpatched source with the command of this make and no flag of its
+  own, and compares the result with the module's object section by
+  section, debug information aside: a difference stops the build
+  (`... is not what its source gives with the commands of this make`;
+  `--skip-build-check` leaves the comparison out). Sources changed
+  since the module was built are caught the same way. Meta files of
+  such a module are read like those of a module built with the
+  kernel, when its directory has them.
+- Such a module is usually built without debug information, and then
+  there is no `foo.ko.full` to tell the files of the static symbols:
+  `objcopy --strip-debug` took the file symbols out of `foo.ko`. The
+  linker keeps the local symbols of each object together and in the
+  object's order, so the tool fits the objects next to the module to
+  the module's local symbols as runs (name, size and type of each
+  symbol in a row). A symbol's file is known when every fit agrees on
+  it; two objects with the same run of symbols leave theirs unknown,
+  and a patch that needs one of those by position is refused
+  (`symbol ... is ambiguous`) instead of guessed. A module built with
+  `DEBUG_FLAGS` has its `foo.ko.full`, and nothing is fitted.
+
+The identity of the module (the count and CRC of its functions) and
+everything on the kernel side are the same: the kernel does not know
+how a module was built.
+
 ### 4.9 A switch thread by thread
 
 The transition of 4.3 needs one moment at which no thread is in the
@@ -981,10 +1023,12 @@ open; the branch's form has neither.
 - **The build of a module is told by the names and sizes of its
   functions**, not by its code: a rebuild that changes neither passes
   the check.
-- **Modules built with the kernel only.** The tool needs the module's
-  build directory as the kernel's make left it (`foo.ko`,
-  `foo.ko.full`, the objects, under `modules/` of the kernel's); a
-  module built on its own (a port) is not found.
+- **A module built on its own is not found, it is named** (`build
+  --module-dir`, 4.8), with the arguments its make was given; the
+  tool needs its build directory as that make left it (`foo.ko`, the
+  objects). One patch is for the kernel and the modules built with
+  it, or for modules built outside: not for both. A binary module
+  without its objects cannot be a target.
 - **A vetoed unload.** If an unload is refused after the `kld_unload_try`
   event (a module in the file vetoes it), the sets stay unusable until the
   file is unloaded.
@@ -1093,6 +1137,16 @@ open; the branch's form has neither.
     and enabled before either: each half works when its module comes,
     stays when the other goes, and one switch takes the set out of
     both;
+  - `tests/realkernel/extmod.vm`: `kpbext.ko`, a test module of two
+    source files with the same static names
+    (`tests/realkernel/extmod`), which `run-cycle.sh` builds outside
+    the kernel build as a port would: a copy of the directory, its
+    own make with `SYSDIR`, no debug information and so no
+    `kpbext.ko.full`. The patch (`build --module-dir`) changes the
+    second file's handler: it is bound to the second symbol of that
+    name and reads and calls that file's statics, which only the
+    objects next to the module could tell; the module goes and comes
+    back patched, and the patch loaded first waits for it;
   - `tests/realkernel/busy.vm`: a write to a sysctl of `kpbmod.ko`
     keeps its thread asleep in a function of the module until the
     script lets it go.  With the thread in the old function the set
