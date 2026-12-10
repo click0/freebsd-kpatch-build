@@ -276,7 +276,7 @@ flowchart LR
     E --> S{"stub in fix.ko:<br/>is this thread marked?"}
     S -- "yes: it was inside<br/>when the switch began" --> O["the old code<br/>(its first instructions run in the stub)"]
     S -- "no" --> N["new_function"]
-    K["kernel thread, once a second:<br/>stop the CPUs, scan the stacks"]
+    K["kernel thread, once a second:<br/>scan the stacks of the threads<br/>that are off the CPUs"]
     K -.->|"a marked thread is outside<br/>the old code: clear its mark"| S
     K -.->|"nobody is marked:<br/>the entry becomes jmp new_function"| E
 ```
@@ -289,6 +289,13 @@ so no thread sees old and new functions of one patch mixed.
 `sysctl kern.patch.transition` shows who is left; writing the other
 value to `enable` turns the switch round. The functions must start with
 instructions that do the same wherever they run (three of four do).
+
+The scans stop the CPUs only for the threads that were on one, a
+handful, and only when no other thread is in the way: while the switch
+waits for a sleeper, nothing is stopped at all. On a kernel built with
+`-fpatchable-function-entry=5` every function starts with one `nop`
+that makes room for the jump; there every function can be switched
+this way, and the switch starts without reading a stack.
 
 ## 8. The life of a set
 

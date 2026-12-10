@@ -176,6 +176,8 @@ kern.patch.<set>.per_thread   1: the set is switched thread by thread (4.9)
 kern.patch.<set>.transition   1: such a switch of the set is under way
 kern.patch.transition         that switch: direction, scans, who is left
 kern.patch.transition_period  milliseconds between its scans (default 1000)
+kern.patch.stops              times that every CPU was stopped (4.9)
+kern.patch.stop_stacks        stacks that were read meanwhile
 ```
 
 The names follow the upstream branch, so its tests and habits carry
@@ -476,11 +478,13 @@ livepatch, in the form that fits here:
 
 - **A bit for each thread.** `TDF_LIVEPATCH` (the unused bit
   `TDF_UNUSED12` of `td_flags`) marks a thread that still runs the code
-  the switch leaves. It is set and cleared only with every CPU stopped
-  in the rendezvous: `td_flags` is otherwise changed under spin locks,
-  with interrupts off, so no CPU is stopped half-way through an update
-  of the word. A new thread starts without the bit: it runs the code the
-  switch goes to.
+  the switch leaves. It is changed in two places only: with every CPU
+  stopped in the rendezvous (`td_flags` is otherwise changed under spin
+  locks, with interrupts off, so no CPU is stopped half-way through an
+  update of the word), and under the thread lock of a thread that is
+  off the CPUs, which is the lock the word is changed under anyway. A
+  new thread starts without the bit: it runs the code the switch goes
+  to.
 - **A stub for each function.** While the switch is under way, the
   entry of each function holds a `jmp` to a stub, 48 bytes of the room
   the patch module brings (`livepatch_stubs`, one for each function
@@ -503,7 +507,7 @@ livepatch, in the form that fits here:
   the like; no memory operand, nothing relative to `%rip`), whole
   instructions that cover the five bytes of the jump within sixteen,
   and no jump of the function may aim into them. On the test kernel
-  (`LIVEPATCH-MINI`, frame pointers) 13112 of the 17164 patchable
+  (`LIVEPATCH-MINI`, frame pointers) 13116 of the 17164 patchable
   functions start so, 76%; most of the others read `curthread` or a
   global first. `kpatch-build` checks both rules when it builds the
   patch (`kpb/x86.py`, held to the kernel's own decoder by a test that
@@ -513,18 +517,74 @@ livepatch, in the form that fits here:
 - **The start**, one rendezvous: nothing may be stopped inside the
   first instructions of a function whose own code is one of the two
   (it would resume in the middle of the jump); the text is checked as
-  in 4.3; the stubs are written, every thread is marked, the entries
-  get their jumps to the stubs. Then the first scan.
-- **A scan**, one rendezvous each: a marked thread whose stack shows
-  none of the code the switch leaves (4.3: return addresses and the
-  program counters of trap frames; the stubs count as that code too)
-  loses its mark. From its next call of a patched function on, it runs
-  the other code; a thread cannot run old and new functions of one set
-  mixed, because it moves only while it is in none of them.
-- **The end**: when no thread is marked and none is stopped in a stub,
-  the entries get their final contents in the same rendezvous: the
-  `jmp` to the new function, or the original bytes. The stubs are then
-  unused.
+  in 4.3; every thread is marked, the stubs are written, the entries
+  get their jumps to the stubs. The stacks are read for the first of
+  these only, and only when some entry has more than one instruction
+  under the jump: a thread cannot be stopped inside one instruction.
+  The first scan follows at once.
+- **A scan** stops the CPUs only for what cannot be done otherwise.
+  It first goes through the threads with nothing stopped. A thread
+  that is off the CPUs stays off them while its thread lock is held,
+  and what it saved when it left its CPU is complete: its stack can be
+  read and its bit changed there and then. At any moment that is
+  almost every thread. A marked thread whose stack shows none of the
+  code the switch leaves (4.3: return addresses and the program
+  counters of trap frames; the stubs count as that code too) loses its
+  mark. From its next call of a patched function on, it runs the other
+  code; a thread cannot run old and new functions of one set mixed,
+  because it moves only while it is in none of them. When this pass
+  finds a thread in the code, the scan is over: the switch cannot end
+  now, and nothing was stopped. Only when it finds none are the CPUs
+  stopped, for the threads that were on a CPU when the pass came by
+  (the one that scans, the idle threads, whoever was running): a
+  handful of stacks, whatever the number of threads.
+- **The end** has two parts. When no thread is marked, the entries get
+  their final contents in that rendezvous: the `jmp` to the new
+  function, or the original bytes. From then on no thread enters a
+  stub, but one may still be inside (it lost its CPU between two
+  instructions of the stub), on its way to the code the switch ended
+  on. The stubs are free when every thread has been seen outside them:
+  the scans go on in the same way, for the stubs alone, and the bit,
+  which no stub reads any more, now tells the threads that were seen
+  from the rest. The threads on the CPUs are looked at in the
+  rendezvous that writes the entries, so the pass that follows usually
+  finds all the others, and the switch is complete without another
+  stop. Because every switch ends so, the next one can write the stubs
+  without looking for threads inside them.
+
+What a switch costs the rest of the system can be read:
+`kern.patch.stops` counts the times that every CPU was stopped, and
+`kern.patch.stop_stacks` the stacks that were read meanwhile. A switch
+that waits for a sleeper stops nothing while it waits
+(`perthread.vm` checks that over two seconds of scans).
+
+**A kernel built for it.** `makeoptions
+CONF_CFLAGS="-fpatchable-function-entry=5"` makes the compiler start
+every C function with one `nop` of five bytes, and the rule for first
+instructions takes `nop` in all its forms. On such a kernel
+(`tests/realkernel/LIVEPATCH-NOP`) the jump replaces one instruction
+at every entry: the start of a switch reads no stack at all, and
+every function with such an entry can be switched thread by thread,
+whatever it goes on with: 17115 of the 17164 patchable functions of
+that kernel, where the same kernel without the option has 13116 (the
+49 that are left are routines written in assembly, which the option
+does not reach; `kernel-info --functions` counts both). There,
+enabling a patch for a function nobody is in read 4 stacks of 83
+threads with the CPUs stopped (`nop.vm`). The price is five bytes and
+one `nop` for each function, 1% more text on the test kernel, and
+eight bytes for each in a table of the entries
+(`__patchable_function_entries`), which nothing here reads. The
+upstream branch cannot use such a kernel as it is: its rule wants
+`push %rbp` as the first byte (finding A1).
+
+What is left in a rendezvous is the writing of the text. Linux writes
+it with no CPU stopped: a breakpoint over the first byte, the rest of
+the instruction, the first byte, and between the steps a round of
+interrupts to all CPUs, while the breakpoint handler does the
+instruction's work for whoever runs into it. That is not done here:
+the write is a few bytes for each function with nothing to read, three
+rounds to all CPUs would stand in for one, and the handler is a hook
+in the trap path, which this kernel side does without (section 5).
 
 If the first scan already ends it, the write to `enable` returns with
 the switch complete, exactly as before. If not, it returns 0 all the
@@ -671,8 +731,10 @@ open; the branch's form has neither.
 2. Walk the frame-pointer chain where it is intact (from each trap frame
    up), so that a stale return address in an unused slot no longer blocks
    a switch; keep the filtered scan for the parts the walk cannot see.
-3. `-fpatchable-function-entry` NOPs and the `int3`-first protocol
-   (`text_poke_bp` in Linux): patch without stopping every CPU.
+3. `-fpatchable-function-entry` NOPs (done: 4.9, `LIVEPATCH-NOP`) and
+   scans that do not stop every CPU (done for a switch thread by
+   thread); what is left: the `int3`-first protocol (`text_poke_bp` in
+   Linux) for the writes, and the switch with all threads at once.
 4. Per-task consistency model, asynchronous transitions (done: 4.9,
    `build --per-thread`); what is left of it: a way to get a sleeping
    thread out of a function, more first instructions a stub can run
@@ -779,8 +841,15 @@ open; the branch's form has neither.
     switched 120 times under four reading loops (every read is the old
     or the new name), and the patch of `nanosleep.vm` is enabled while
     a `sleep 300` sleeps in the function (a new `sleep` runs the new
-    code at once) and switched 80 times among four loops of short
-    sleeps; nothing stays allocated and no thread is left;
+    code at once, and two seconds of scans stop no CPU) and switched
+    80 times among four loops of short sleeps; nothing stays allocated
+    and no thread is left;
+  - `tests/realkernel/nop.vm`, for `LIVEPATCH-NOP` (a kernel built
+    with `-fpatchable-function-entry=5`; not part of the suite): a
+    whole switch of a function nobody is in, and the start of one over
+    a sleeper, read fewer stacks with the CPUs stopped than a quarter
+    of the threads (4 of 83 in the first run); then all of
+    `perthread.vm`;
   - `tests/realkernel/preload.vm`: the boot loader loads the patch,
     alone (the module comes later) and together with its module;
   - `--suite` (`tests/realkernel/suite.vm`): all of them in one run of the VM

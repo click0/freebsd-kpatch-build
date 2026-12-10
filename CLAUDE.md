@@ -72,7 +72,9 @@ tests/fuzz/           fuzz tests (README.md there): test_fuzz_*.py, one
                       against kernel/: fuzz.vm, fuzzmod.py (damaged
                       copies of a module), fuzz-guest.sh (loads them)
 tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
-                      LIVEPATCH-DEBUG, LIVEPATCH-GENERIC configs; patches
+                      LIVEPATCH-DEBUG, LIVEPATCH-GENERIC, LIVEPATCH-NOP
+                      (a nop at every function's entry,
+                      -fpatchable-function-entry=5) configs; patches
                       (hostname, nanosleep, shadow, cumulative, module,
                       module-kernel, module-two, module-statics,
                       module-hold, module-hold-all, module-hold-two);
@@ -96,6 +98,10 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       that comes and goes;
                       perthread.vm: sets switched thread by thread,
                       over sleeping threads and turned round;
+                      nop.vm: the same on LIVEPATCH-NOP, with the
+                      stacks read while the CPUs were stopped
+                      (-k LIVEPATCH-NOP -s tests/realkernel/nop.vm;
+                      not in the suite);
                       preload.vm: the
                       patch loaded by the boot loader;
                       stress.vm: switching and load cycles under load;
@@ -274,7 +280,11 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   writes stubs there that choose the code by `TDF_LIVEPATCH` of the
   thread, a scan in a kernel thread moves the threads one by one, and
   `kern.patch.transition` shows the switch; one at a time, and it can
-  be turned round by writing the other value to `enable`)
+  be turned round by writing the other value to `enable`; the scans
+  read the threads that are off the CPUs under their thread locks and
+  stop the CPUs only for the others, `kern.patch.stops` and
+  `kern.patch.stop_stacks` count that, and a switch ends only when
+  every thread was seen outside the stubs)
   and shadow variables (`livepatch_shadow_*()`; a patch that uses them
   includes `<sys/livepatch.h>` and loads on `kernel/` only). The hooks
   of a replaced set do not run. `tests/realkernel/shadow-hooks.c` is
@@ -286,7 +296,11 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   change the two together (`tests/test_kernel_side.py` compiles the
   kernel's function on the host and compares them on random code).
   That no jump of the function aims into those instructions only the
-  tool checks (`x86.per_thread_problem()`).
+  tool checks (`x86.per_thread_problem()`). `nop` is one of them: a
+  kernel built with `-fpatchable-function-entry=5` starts every C
+  function with one of five bytes (`livepatch_md_entry_single()`,
+  `x86.entry_single()`: no thread can be stopped inside what the jump
+  replaces, and the start of a switch reads no stack).
 - Patches must be compiled with the same compiler as the kernel (checked
   against `.comment`); run `build` inside `make buildenv` of the same tree.
 - Targets: the `kernel` object on every side; on `kernel/` also a

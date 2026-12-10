@@ -382,16 +382,24 @@ The write to <code>enable</code> returns at once.</p>
     <tr><td><span lang="en">the marked one, once a scan finds it outside the old code</span><span lang="uk">позначений, щойно перегляд застав його поза старим кодом</span><br><small><span lang="en">mark cleared</span><span lang="uk">позначку знято</span></small></td><td>→ <code>jmp</code> → <span class="tag u"><span lang="en">stub</span><span lang="uk">заглушка</span></span></td><td>→ <span class="tag n">new_function</span></td></tr>
     <tr><td><span lang="en">everyone, when nobody is marked any more</span><span lang="uk">усі, коли позначених не лишилося</span><br><small><span lang="en">the switch is complete</span><span lang="uk">перемикання завершено</span></small></td><td>→ <code>jmp new_function</code></td><td>→ <span class="tag n">new_function</span></td></tr>
   </table>
-  <figcaption><span lang="en">A kernel thread scans the stacks once a second, with the CPUs stopped as above.
-  A thread that sleeps in the old function finishes it there and moves afterwards, so no thread sees old and new
+  <figcaption><span lang="en">A kernel thread scans the stacks once a second: those of the threads that
+  are off the CPUs with nothing stopped, and the CPUs stop only for the handful that were on one, when no other
+  thread is in the way. A thread that sleeps in the old function finishes it there and moves afterwards, so no thread sees old and new
   functions of one patch mixed. <code>sysctl kern.patch.transition</code> shows who is left; writing the other
   value to <code>enable</code> turns the switch round. The functions must start with instructions that do the same
-  wherever they run (three of four do): the stub runs them for the old code.</span><span lang="uk">Потік ядра
-  переглядає стеки раз на секунду, зупинивши процесори, як описано вище. Потік, що спить у старій функції,
+  wherever they run (three of four do): the stub runs them for the old code. On a kernel built with
+  <code>-fpatchable-function-entry=5</code> every function starts with one <code>nop</code> that makes room for
+  the jump: there every function can be switched this way, and the switch starts without reading a
+  stack.</span><span lang="uk">Потік ядра
+  переглядає стеки раз на секунду: стеки потоків, що не на процесорах, нічого не зупиняючи, а процесори
+  зупиняються лише заради жменьки тих, що були на процесорі, коли жоден інший потік не заважає. Потік, що спить у старій функції,
   закінчує її там і переходить опісля, тож жоден потік не бачить старих і нових функцій одного патча впереміш.
   <code>sysctl kern.patch.transition</code> показує, хто лишився; запис протилежного значення в
   <code>enable</code> розвертає перемикання назад. Функції мають починатися з інструкцій, які роблять те саме,
-  хоч би де їх виконували (так починаються три з чотирьох): для старого коду їх виконує заглушка.</span></figcaption>
+  хоч би де їх виконували (так починаються три з чотирьох): для старого коду їх виконує заглушка. На ядрі,
+  зібраному з <code>-fpatchable-function-entry=5</code>, кожна функція починається з одного <code>nop</code>,
+  який дає місце для переходу: там так можна перемикати кожну функцію, і перемикання починається, не читаючи
+  жодного стека.</span></figcaption>
 </figure>
 
 <h2 id="s8">8. <span lang="en">The life of a set</span><span lang="uk">Життя набору</span></h2>

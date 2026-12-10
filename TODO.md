@@ -109,8 +109,18 @@ here; the work on this repository's own kernel side has a section below.
 are design changes to try out on a kernel side this project controls,
 not a plan to replace the author's subsystem.
 
-- [ ] `-fpatchable-function-entry` NOPs and the `int3`-first protocol:
-      patch without stopping every CPU.
+- [x] `-fpatchable-function-entry` NOPs; a switch that does not stop
+      every CPU to read the stacks: a switch thread by thread scans the
+      threads that are off the CPUs under their locks and stops the
+      CPUs only for the few that were on one; on a kernel with a `nop`
+      at every entry its start reads no stack, and every C function
+      can be switched so (2026-12-10; `tests/realkernel/LIVEPATCH-NOP`,
+      `nop.vm`, `kern.patch.stops`; docs/DESIGN.md 4.9).
+- [ ] What is left of it: the writes of the text without a rendezvous
+      (the `int3`-first protocol of Linux; it needs a hook in the
+      breakpoint trap path, docs/DESIGN.md 4.9); a switch with all
+      threads at once, which still reads every stack with the CPUs
+      stopped.
 - [x] Per-task consistency model with asynchronous transitions, for
       functions that are always on some stack: `build --per-thread`,
       `LIVEPATCH_SET_PERTHREAD`, stubs in the patch module that choose

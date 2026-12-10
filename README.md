@@ -231,8 +231,15 @@ is left; writing the other value to `enable` turns the switch round.
 Until it is complete no other patch can be switched. The functions
 must start with instructions the kernel can run elsewhere (three of
 four do on a kernel with frame pointers; `build` names the ones that
-do not, `kernel-info --functions` counts the ones that do). This needs
-`kernel/`
+do not, `kernel-info --functions` counts the ones that do). On a
+kernel built with `makeoptions
+CONF_CFLAGS="-fpatchable-function-entry=5"` every C function starts
+with one `nop` that makes room for the jump: all of them can be
+switched this way, and the switch starts without reading a stack.
+While it waits for a thread, no CPU is stopped: the scans read the
+threads that are off the CPUs one by one (`kern.patch.stops` and
+`kern.patch.stop_stacks` count what the switches did stop and read).
+This needs `kernel/`
 ([docs/DESIGN.md](docs/DESIGN.md#49-a-switch-thread-by-thread)).
 
 Kernel modules. When the modules were built with the kernel (their
@@ -350,7 +357,11 @@ or new, and checks that enabling, replacing and disabling fail with
 patch's hooks for a module as the module comes and goes and the patch
 is switched; `perthread.vm` switches the same patches thread by thread
 (`--per-thread`): over a sleeping thread the switch starts, stays open
-until the thread has left, and can be turned round;
+until the thread has left, and can be turned round, and nothing is
+stopped while it waits;
+`nop.vm`, for the kernel `LIVEPATCH-NOP` with a `nop` at every
+function's entry, checks that a switch there reads only a few stacks
+with the CPUs stopped, and then runs `perthread.vm`;
 `preload.vm` has the boot loader load the patch.
 `run-cycle.sh --suite` runs all of them in one run of the VM (one boot,
 and two more for `preload.vm`); they also

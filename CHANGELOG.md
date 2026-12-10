@@ -23,6 +23,28 @@
   `per-thread` and checks the room. A cumulative patch can be switched
   so too. `tests/realkernel/perthread.vm` (in `--suite`);
   docs/DESIGN.md 4.9.
+- A switch thread by thread no longer stops every CPU to read the
+  stacks (`kernel/`). A scan reads the threads that are off the CPUs
+  one by one, each under its thread lock, with nothing stopped; the
+  CPUs stop only for the threads that were on one, and only when no
+  other thread is in the way. While a switch waits for a sleeper,
+  nothing stops. The stubs are left in the same way before the switch
+  ends, so the next one writes them without looking.
+  `kern.patch.stops` and `kern.patch.stop_stacks` count the stops and
+  the stacks read in them.
+- Kernels built with `-fpatchable-function-entry=5`
+  (`tests/realkernel/LIVEPATCH-NOP`): `nop` in all its forms is an
+  instruction a stub can run, so every C function of such a kernel can
+  be switched thread by thread (99.7% of the test kernel's patchable
+  functions, 76% without the option), and since one instruction makes
+  room for the jump there, the start of a switch reads no stack at all
+  (4 stacks of 83 threads for a whole switch in the test).
+  `kernel-info --functions` counts the functions with such an entry.
+  `tests/realkernel/nop.vm`; docs/DESIGN.md 4.9.
+- `tools/vmtest/vm.py` types long command lines in pieces (the guest's
+  console kept 384 characters of a line that came at once and lost the
+  rest), and says why a command did not end: the state of the guest,
+  or, through an NMI, of the kernel in ddb.
 - A FreeBSD port of the last release, `port/sysutils/kpatch-build`
   (not in the ports tree): the command, the tool under
   `share/kpatch-build`, `kernel/` for reference, the documentation.

@@ -124,6 +124,42 @@ subsystem, so they may sleep but must not load or unload a module or
 switch a set. Like the hooks of a set they do not run for a set that a
 cumulative set replaces.
 
+### A switch thread by thread
+
+A set switched as above needs a moment at which no thread is in the
+functions it changes; with a thread that sleeps in one, the write to
+`enable` fails with `EBUSY`. A patch built with `kpatch-build build
+--per-thread` is switched thread by thread instead:
+
+```sh
+sysctl kern.patch.<set>.enable=1    # returns at once
+sysctl kern.patch.transition        # who is still in the old code
+<set>: enabling, scan 7, 1 thread(s) to go: 100097 (pid 1436, sleep) in kern_clock_nanosleep
+```
+
+Every thread outside the functions runs the new code from then on; a
+thread inside one finishes it in the old code, and a kernel thread
+(`livepatch <set>`) completes the switch when the last one has left.
+Writing the other value to `enable` turns the switch round. One such
+switch at a time; meanwhile no other set is switched and the modules
+it concerns stay. `kern.patch.transition_period` is the time between
+two scans in milliseconds.
+
+The scans read the stacks of the threads that are off the CPUs one by
+one, with nothing stopped; the CPUs are stopped to write the text and
+for the few threads that were on one (`kern.patch.stops`,
+`kern.patch.stop_stacks`). On a kernel built with
+
+```
+makeoptions	CONF_CFLAGS="-fpatchable-function-entry=5"
+```
+
+every C function starts with one `nop` that makes room for the jump:
+there every such function can be switched thread by thread (otherwise
+about three of four, those that start with instructions which can run
+elsewhere), and the start of a switch reads no stack at all. See
+`../docs/DESIGN.md`, 4.9.
+
 ### Shadow variables
 
 New state for an existing object, without a new field in its structure
@@ -160,7 +196,8 @@ BSD-2-Clause terms.
 The base of `gsoc-livepatch` (FreeBSD main, October 2026) with the
 branch's own kernel changes reverted, `LIVEPATCH-MINI` and the debug
 kernel `LIVEPATCH-DEBUG` (`WITNESS`, `INVARIANTS`; stress run with 4
-CPUs, shadow variables, cumulative sets and a patch for a module
-included, and 900 damaged modules given to `kldload`:
-`tests/fuzz/fuzz.vm`), both in `tests/realkernel/`, QEMU; see
-`../docs/UPSTREAM.md` for the log.
+CPUs, shadow variables, cumulative sets, a patch for a module and
+switches thread by thread included, and 1200 damaged modules given to
+`kldload`: `tests/fuzz/fuzz.vm`), `LIVEPATCH-GENERIC` and
+`LIVEPATCH-NOP` (a `nop` at every function's entry), all in
+`tests/realkernel/`, QEMU; see `../docs/UPSTREAM.md` for the log.
