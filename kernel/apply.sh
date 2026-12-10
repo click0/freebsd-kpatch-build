@@ -24,7 +24,10 @@
 # files is left as it is for that provider.
 #
 # And patches/cpu_machdep.c.diff is applied: the handler of an NMI asks
-# whether a switch is being made (sys/x86/x86/cpu_machdep.c).
+# whether a switch is being made (sys/x86/x86/cpu_machdep.c); and
+# patches/kern_malloc.c.diff and patches/uma_core.c.diff: free(9) and
+# uma_zfree(9) report what they are given while a patch asked for its
+# shadow variables to be freed with their objects.
 #
 # Running it again on the same tree is safe.  -n only checks that the tree
 # can take the changes.  Then add 'options LIVEPATCH' to the kernel config.
@@ -111,9 +114,22 @@ else
 	(cd "$1" && patch -p1 -N -s --dry-run < "$NMIDIFF") > /dev/null ||
 	    die "patches/cpu_machdep.c.diff does not apply to $1"
 fi
+# Memory that is freed (LIVEPATCH_OBJECT_FREED(), sys/sys/livepatch.h).
+FREES=
+for f in kern/kern_malloc.c vm/uma_core.c; do
+	[ -f "$SYS/$f" ] || die "no sys/$f in $1"
+	if grep -q LIVEPATCH_OBJECT_FREED "$SYS/$f"; then
+		continue
+	fi
+	FREES="$FREES $f"
+	(cd "$1" && patch -p1 -N -s --dry-run \
+	    < "$HERE/patches/$(basename "$f").diff") > /dev/null ||
+	    die "patches/$(basename "$f").diff does not apply to $1"
+done
 if [ "$CHECK" = 1 ]; then
 	say "$1 can take the changes (linker hooks: $HOOKS; DTrace sdt:" \
-	    "$SDTS, fbt: $FBTS, kinst: $KINSTS; NMI handler: $NMIS)"
+	    "$SDTS, fbt: $FBTS, kinst: $KINSTS; NMI handler: $NMIS;" \
+	    "allocators: $([ -n "$FREES" ] && echo todo || echo done))"
 	exit 0
 fi
 
@@ -156,6 +172,12 @@ if [ "$NMIS" = todo ]; then
 	rm -f "$NMI.orig"
 	say "patched sys/x86/x86/cpu_machdep.c"
 fi
+
+for f in $FREES; do
+	(cd "$1" && patch -p1 -N -s < "$HERE/patches/$(basename "$f").diff")
+	rm -f "$SYS/$f.orig"
+	say "patched sys/$f"
+done
 
 if ! grep -q 'kern/subr_textown\.c' "$SYS/conf/files"; then
 	printf '%s\n' 'kern/subr_textown.c		standard' >> "$SYS/conf/files"

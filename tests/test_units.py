@@ -802,6 +802,14 @@ class HooksTemplateTest(TmpCase):
                     self.assertIn("--obj-%s %s=%s" % (h, obj, fn), text)
                     self.assertIn("\nvoid\n%s(void)\n{\n}\n" % fn, text)
             self.assertEqual("livepatch_shadow_free_all(" in text, shadow)
+            # The variables go with their objects, from before the
+            # switch; a switch that failed takes the request back.
+            self.assertEqual(
+                "\tlivepatch_shadow_follow(%s_SHADOW_ID, NULL);\n"
+                "\treturn (0);\n" % name.upper() in text, shadow)
+            self.assertEqual(
+                "\t\tlivepatch_shadow_unfollow(%s_SHADOW_ID);\n\t}\n" %
+                name.upper() in text, shadow)
             self.assertEqual("<sys/livepatch.h>" in text, shadow)
             for line in text.splitlines():
                 self.assertEqual(line, line.rstrip(), "trailing space")

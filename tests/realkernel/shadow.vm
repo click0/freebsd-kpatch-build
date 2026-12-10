@@ -42,7 +42,8 @@ sysctl -n kern.hostname
 @expect (?m)^freebsd-read\d+\s*$
 sysctl -n kern.patch.shadow_count
 @expect (?m)^3\s*$
-# A prison that is gone leaves its variable: only the patch could free it.
+# A prison that is gone leaves its variable: the patch frees none, and
+# does not ask the kernel to (follow.vm does).
 jail -r kpbtwo
 @expect-rc 0
 sysctl -n kern.patch.shadow_count

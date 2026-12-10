@@ -1,0 +1,51 @@
+# kern_malloc.c.diff — free(9) tells the live-patching code (kpatch-build)
+#
+# Applied by kernel/apply.sh to sys/kern/kern_malloc.c of a FreeBSD source
+# tree (made against main, 2026).  A live patch can keep data of its own
+# for an object of the kernel (a shadow variable, sys/sys/livepatch.h) and
+# ask that it be freed with the object.  free(9) and zfree(9) now report
+# the address they are given, before anything else, while such a request
+# stands: one read of a variable otherwise.  All of it is inside
+# #ifdef LIVEPATCH.
+#
+# License: the changed file is BSD-3-Clause (the University of California
+# and others); these changes are contributed under the same terms, as the
+# FreeBSD license guide expects for changes to an existing file, without a
+# copyright line of their own.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.2.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+#
+--- a/sys/kern/kern_malloc.c
++++ b/sys/kern/kern_malloc.c
+@@ -44,6 +44,7 @@
+  */
+ 
+ #include "opt_ddb.h"
++#include "opt_livepatch.h"
+ #include "opt_vm.h"
+ 
+ #include <sys/param.h>
+@@ -52,6 +53,9 @@
+ #include <sys/ckdint.h>
+ #include <sys/kdb.h>
+ #include <sys/kernel.h>
++#ifdef LIVEPATCH
++#include <sys/livepatch.h>
++#endif
+ #include <sys/lock.h>
+ #include <sys/malloc.h>
+ #include <sys/msan.h>
+@@ -902,6 +906,10 @@
+ 	uma_slab_t slab;
+ 	u_long size;
+ 
++#ifdef LIVEPATCH
++	/* The shadow variables of a live patch that go with this memory. */
++	LIVEPATCH_OBJECT_FREED(addr);
++#endif
+ #ifdef MALLOC_DEBUG
+ 	if (free_dbg(&addr, mtp) != 0)
+ 		return;

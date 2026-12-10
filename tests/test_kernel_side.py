@@ -43,6 +43,9 @@ MD = os.path.join(KERNEL, "sys", "amd64", "amd64", "livepatch_machdep.c")
 DIFF = os.path.join(KERNEL, "patches", "link_elf_obj.c.diff")
 SDT_DIFF = os.path.join(KERNEL, "patches", "sdt_machdep.c.diff")
 NMI_DIFF = os.path.join(KERNEL, "patches", "cpu_machdep.c.diff")
+FREE_DIFFS = (("sys/kern/kern_malloc.c", os.path.join(
+    KERNEL, "patches", "kern_malloc.c.diff")), ("sys/vm/uma_core.c",
+    os.path.join(KERNEL, "patches", "uma_core.c.diff")))
 TEXTOWN_H = os.path.join(KERNEL, "sys", "sys", "textown.h")
 TEXTOWN_C = os.path.join(KERNEL, "sys", "kern", "subr_textown.c")
 APPLY = os.path.join(KERNEL, "apply.sh")
@@ -143,7 +146,8 @@ class KernelSideTest(unittest.TestCase):
         self.assertEqual(shadow, {
             "livepatch_shadow_get", "livepatch_shadow_alloc",
             "livepatch_shadow_get_or_alloc", "livepatch_shadow_free",
-            "livepatch_shadow_free_all"})
+            "livepatch_shadow_free_all", "livepatch_shadow_follow",
+            "livepatch_shadow_unfollow", "livepatch_shadow_object_freed"})
         for name in shadow:
             self.assertRegex(mi, r"(?m)^(void|void \*)\n%s\(" % name)
         self.assertRegex(header, r"#define\tLIVEPATCH_SET_REPLACE\t0x%x\b" %
@@ -599,6 +603,9 @@ int main(void)
             self.assertNotIn("@", head, path)          # no e-mail address
         self.assertIn("BSD-2-Clause", read(DIFF)[:1200])
         self.assertIn("BSD-2-Clause", read(SDT_DIFF)[:1200])
+        # Each change goes under the license of the file it changes.
+        self.assertIn("BSD-3-Clause", read(FREE_DIFFS[0][1])[:1200])
+        self.assertIn("BSD-2-Clause", read(FREE_DIFFS[1][1])[:1200])
         # The providers under the CDDL get their lines from apply.sh:
         # no text of theirs is kept here but the lines it looks for.
         for name in os.listdir(os.path.join(KERNEL, "patches")):
@@ -665,7 +672,8 @@ provide(linker_symval_t *symval)
         self.put(self.KINST, self.PROVIDER % {
             "p": "kp", "f": "kp_patchpoint", "sp": ""})
         # The files the diffs were made against, as far as they show.
-        for rel, diff in ((self.SDT, SDT_DIFF), (self.NMI, NMI_DIFF)):
+        for rel, diff in ((self.SDT, SDT_DIFF),
+                          (self.NMI, NMI_DIFF)) + FREE_DIFFS:
             before = []
             for line in read(diff).split("\n"):
                 if line[:1] in (" ", "-") and not line.startswith("--- "):
@@ -694,7 +702,7 @@ provide(linker_symval_t *symval)
         rc, out = self.apply("-n")
         self.assertEqual(rc, 0, out)
         self.assertIn("DTrace sdt: todo, fbt: todo, kinst: todo; "
-                      "NMI handler: todo", out)
+                      "NMI handler: todo; allocators: todo", out)
         self.assertNotIn("text_claimed", self.get(self.FBT))
         rc, out = self.apply()
         self.assertEqual(rc, 0, out)
@@ -730,12 +738,26 @@ provide(linker_symval_t *symval)
                       "\tlivepatch_md_nmi_exit();\n", nmi)
         self.assertFalse(os.path.exists(
             os.path.join(self.tmp, self.NMI + ".orig")))
+        # free(9) reports the address it was given, before a debugging
+        # allocator can turn it into another; uma_zfree(9) its item.
+        self.assertIn("\tLIVEPATCH_OBJECT_FREED(addr);\n#endif\n"
+                      "#ifdef MALLOC_DEBUG\n",
+                      self.get(FREE_DIFFS[0][0]))
+        self.assertEqual(self.get(FREE_DIFFS[1][0]).count(
+            "\tLIVEPATCH_OBJECT_FREED(item);\n"), 2)
+        for rel, _ in FREE_DIFFS:
+            self.assertIn('#include "opt_livepatch.h"\n', self.get(rel))
+            self.assertIn("#ifdef LIVEPATCH\n#include <sys/livepatch.h>\n"
+                          "#endif\n", self.get(rel))
+            self.assertFalse(os.path.exists(
+                os.path.join(self.tmp, rel + ".orig")))
         # Again: nothing changes.
-        files = (self.FBT, self.KINST, self.SDT, self.NMI, "sys/conf/files")
+        files = (self.FBT, self.KINST, self.SDT, self.NMI,
+                 "sys/conf/files") + tuple(rel for rel, _ in FREE_DIFFS)
         first = [self.get(rel) for rel in files]
         rc, out = self.apply("-n")
         self.assertIn("DTrace sdt: done, fbt: done, kinst: done; "
-                      "NMI handler: done", out)
+                      "NMI handler: done; allocators: done", out)
         rc, out = self.apply()
         self.assertEqual(rc, 0, out)
         self.assertEqual([self.get(rel) for rel in files], first)

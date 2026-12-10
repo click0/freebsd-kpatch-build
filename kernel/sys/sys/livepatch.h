@@ -222,12 +222,34 @@ int	link_elf_obj_livepatch_relocate(linker_file_t lf);
  * livepatch_shadow_free(): forget the variable of one object; dtor, if
  *	not NULL, sees it first.  Call it where the object dies.
  * livepatch_shadow_free_all(): the same for every object's variable with
- *	this id, e.g. in a post_unpatch hook.
+ *	this id, e.g. in a post_unpatch hook.  The id is no longer followed
+ *	afterwards.
  *
  * The lookups take a spin mutex for a short time and can be called from
  * any context but an NMI; the allocating calls follow malloc(9).  The
  * data stays where it is until it is freed: freeing it while another
  * thread may still use it is the patch's business to prevent.
+ *
+ * A patch that cannot change the code where its object dies lets the
+ * allocators tell:
+ *
+ * livepatch_shadow_follow(): from now on a variable with this id is freed
+ *	when the memory of its object is given back with free(9), zfree(9),
+ *	uma_zfree(9) or uma_zfree_smr(9); dtor, if not NULL, sees it first.
+ *	Call it before the first variable is made, e.g. in a pre_patch
+ *	hook.  A second call for an id replaces the destructor.
+ * livepatch_shadow_unfollow(): no longer; the variables stay.
+ *
+ * The object is the address that is freed: not a structure inside
+ * another, not an item of a per-CPU zone, and a realloc(9) that moves the
+ * object frees its variables.  The destructor runs in the thread that
+ * frees, before the memory goes: it can read the object, cannot sleep,
+ * and may run with that thread's locks held.  It must not call
+ * livepatch_shadow_follow(), _unfollow() or _free_all() for its own id:
+ * these three sleep until the destructors under way have returned, which
+ * is what lets the module of a destructor be unloaded after them.  While
+ * any id is followed every free in the kernel looks for variables of its
+ * address (kern.patch.shadow_followed, kern.patch.shadow_freed).
  */
 typedef void livepatch_shadow_dtor_t(void *obj, void *data);
 
@@ -239,6 +261,22 @@ void	*livepatch_shadow_get_or_alloc(const void *obj, uintptr_t id,
 void	livepatch_shadow_free(const void *obj, uintptr_t id,
 	    livepatch_shadow_dtor_t *dtor);
 void	livepatch_shadow_free_all(uintptr_t id, livepatch_shadow_dtor_t *dtor);
+void	livepatch_shadow_follow(uintptr_t id, livepatch_shadow_dtor_t *dtor);
+void	livepatch_shadow_unfollow(uintptr_t id);
+
+/*
+ * For the allocators (kernel/patches/kern_malloc.c.diff, uma_core.c.diff):
+ * the memory at an address is given back.  One read of a variable that
+ * hardly ever changes while no id is followed.
+ */
+extern u_int	livepatch_shadow_followed;
+void	livepatch_shadow_object_freed(const void *obj);
+
+#define	LIVEPATCH_OBJECT_FREED(obj) do {				\
+	if (__predict_false(livepatch_shadow_followed != 0) &&		\
+	    (obj) != NULL)						\
+		livepatch_shadow_object_freed(obj);			\
+} while (0)
 
 /*
  * A thread that still runs the code of the state that a switch thread by

@@ -1,0 +1,63 @@
+# uma_core.c.diff — uma_zfree(9) tells the live-patching code (kpatch-build)
+#
+# Applied by kernel/apply.sh to sys/vm/uma_core.c of a FreeBSD source tree
+# (made against main, 2026).  A live patch can keep data of its own for an
+# object of the kernel (a shadow variable, sys/sys/livepatch.h) and ask
+# that it be freed with the object.  uma_zfree_arg() and uma_zfree_smr()
+# now report the item they are given while such a request stands: one read
+# of a variable otherwise.  The items of the malloc(9) zones come this way
+# a second time, after free(9) reported them, and nothing is found then.
+# All of it is inside #ifdef LIVEPATCH.
+#
+# License: the changed file is BSD-2-Clause (Jeffrey Roberson and others);
+# these changes are contributed under the same terms, as the FreeBSD
+# license guide expects for changes to an existing file, without a
+# copyright line of their own.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.2.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+#
+--- a/sys/vm/uma_core.c
++++ b/sys/vm/uma_core.c
+@@ -51,6 +51,7 @@
+ 
+ #include <sys/cdefs.h>
+ #include "opt_ddb.h"
++#include "opt_livepatch.h"
+ #include "opt_param.h"
+ #include "opt_vm.h"
+ 
+@@ -63,6 +64,9 @@
+ #include <sys/kernel.h>
+ #include <sys/types.h>
+ #include <sys/limits.h>
++#ifdef LIVEPATCH
++#include <sys/livepatch.h>
++#endif
+ #include <sys/queue.h>
+ #include <sys/malloc.h>
+ #include <sys/ktr.h>
+@@ -4591,6 +4595,10 @@
+ 	if (uma_zfree_debug(zone, item, NULL) == EJUSTRETURN)
+ 		return;
+ #endif
++#ifdef LIVEPATCH
++	/* The shadow variables of a live patch that go with this item. */
++	LIVEPATCH_OBJECT_FREED(item);
++#endif
+ 
+ 	if (cache_free_defer(zone, item, NULL))
+ 		return;
+@@ -4623,6 +4631,10 @@
+         /* uma_zfree(..., NULL) does nothing, to match free(9). */
+         if (item == NULL)
+                 return;
++#ifdef LIVEPATCH
++	/* The shadow variables of a live patch that go with this item. */
++	LIVEPATCH_OBJECT_FREED(item);
++#endif
+ 
+ 	/*
+ 	 * We are accessing the per-cpu cache without a critical section to
