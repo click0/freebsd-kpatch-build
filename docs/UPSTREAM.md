@@ -849,3 +849,54 @@ Not tested: a switch thread by thread on real hardware or with KVM (the
 VM is emulated, so the timing of the scans is not that of a real
 machine), more than 4 CPUs, and a kernel with the nop entries under the
 debug options.
+
+### 2026-12-10: DTrace and a live patch on the same function
+
+Finding A3 of the review: fbt, kinst and the live-patching code write
+the same bytes and nothing coordinates them. `kernel/` now has the
+registry the finding suggests (`sys/sys/textown.h`, docs/DESIGN.md
+4.10): it refuses a function with a probe in the bytes of its jump, and
+the three providers of the base system ask before they write and leave
+patched entries alone. The upstream branch is as it was.
+
+| Run | Result |
+|---|---|
+| `dtrace.vm` on `LIVEPATCH-DEBUG` (4 CPUs), the guest's `dtrace` of 15.2 with the test kernel's modules | 38 checks |
+| `--suite` on `LIVEPATCH-DEBUG` (4 CPUs, `WITNESS`, `INVARIANTS`) | 342 checks; the only lock order reports are the stock pair of vtnet(4) and the sysctl lock |
+| `fuzz.vm` on `LIVEPATCH-DEBUG` | 1200 damaged modules (47, 46, 37 and 44 of each 300 meant to enable): none bad, nothing left allocated |
+
+What `dtrace.vm` saw, in both orders:
+
+| First | Then | Result |
+|---|---|---|
+| `kinst::sysctl_hostname:0` enabled | `kldload` of the patch | refused: `breakpoint at the entry (DTrace probe?)` |
+| patch loaded, then the kinst probe | `enable=1` | refused with the CPUs stopped: `the text of sysctl_hostname is not as expected (DTrace probe?)` |
+| patch enabled | the kinst probe | `No probe matches description`: no probe is made |
+| patch enabled | `fbt::sysctl_hostname:entry` | enabled, not written, `fired=0`; the patched function answers as before, the patch is disabled under the probe |
+| patch enabled | `kldload fbt` | no probe for the function; one again after the patch is gone and fbt is loaded again |
+| `fbt::sysctl_hostname:entry` enabled | `kldload` of the patch | refused |
+| patch for `cache_purge()` enabled | `vfs:namecache:purge:done` (a tracepoint at the entry) | its site in the patched entry is not written |
+| that probe enabled | `enable=1` | refused |
+
+**A finding about the tool.** The first patch for a function with an
+SDT probe in it (`cache_purge()`) did not build: `linker set
+'set_sdt_tracepoint_set' changed`. The probe sites of a function are
+records of that set and move with its code, so every such function was
+refused: 22 functions of `vfs_cache.c` alone. The set is now compared
+function by function, and the patch is built with a warning that the
+probes do not fire in the new code.
+
+How often a tracepoint lies where the jump goes (a nop of five bytes,
+`66 0f 1f 04 00`):
+
+| Kernel | tracepoints | within 5 bytes of an entry | within 16 |
+|---|---|---|---|
+| `LIVEPATCH-DEBUG` | 1376 | 3 | 25 |
+| `LIVEPATCH-GENERIC` | 1585 | 4 | 36 |
+| `LIVEPATCH-MINI` | 2614 | 4 | 96 |
+| `LIVEPATCH-NOP` | 2614 | 0 (they start at offset 5) | 16 |
+
+Not tested: DTrace with a set that is switched thread by thread while
+the switch is open (the stub sites are claimed, `perthread.vm` checks
+the count only), providers outside the base system, and dtrace(1) of
+the same version as the kernel (the guest's is 15.2, the kernel main).
