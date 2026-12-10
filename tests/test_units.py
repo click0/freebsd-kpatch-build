@@ -728,6 +728,25 @@ GHOST_PATCHED = GHOST_ORIG.replace(
 RK = os.path.join(HERE, "realkernel")
 
 
+# A probe site as sys/sdt.h compiles it: a nop, and a record of it in
+# the tracepoint set.
+SDT_SRC = """
+extern int sdt_demo_probe;
+int demo_sink(int);
+#define DEMO_PROBE() do {						\\
+	__asm__ goto("0: nopw 0(%%%%rax,%%%%rax,1)\\n"			\\
+	    ".pushsection set_sdt_tracepoint_set, \\"aw\\"\\n"		\\
+	    ".quad sdt_demo_probe\\n.quad 0b\\n.quad %%l0\\n.quad 0\\n"	\\
+	    ".popsection" : : : : out);					\\
+	break;								\\
+out:									\\
+	demo_sink(1);							\\
+} while (0)
+int demo_first(int x) { DEMO_PROBE(); return (x + %d); }
+int demo_second(int x) { %s return (x * 3); }
+"""
+
+
 class HooksTemplateTest(TmpCase):
     """kpatch-build hooks-template (kpb/hooks.py)."""
 
@@ -1494,6 +1513,45 @@ class BuildTest(BuildCase):
         self.assertEqual(syms["demo_unchanged"].shndx, elf.SHN_UNDEF)
         self.assertEqual(syms["ghost_public"].shndx, elf.SHN_UNDEF)
         self.assertEqual(syms["ghost_helper"].bind, elf.STB_LOCAL)
+
+    def test_sdt_probe_in_a_changed_function(self):
+        # The record of a probe site moves with the code of its function:
+        # no change of the set.  The patch leaves it out and says so.
+        o, p = self.compile_pair("sdt", SDT_SRC % (1, "DEMO_PROBE();"),
+                                 SDT_SRC % (2, "DEMO_PROBE();"))
+        oi, pi = diff.ObjInfo(o), diff.ObjInfo(p)
+        d = diff.diff_objects(oi, pi)
+        self.assertEqual(d.changed, ["demo_first"])
+        self.assertEqual(d.errors, [])
+        self.assertEqual(d.warnings, [
+            "1 DTrace SDT probe site(s) in 'demo_first': the probes do "
+            "not fire in the patched code"])
+        sets = [s for s in pi.elf.sections
+                if s.name == diff.SDT_TRACEPOINT_SET]
+        recs = diff.tracepoints(pi, sets[0])
+        self.assertEqual(sorted(recs), ["demo_first", "demo_second"])
+        out = os.path.join(self.tmp, "sdt.o")
+        ex = extract.extract(d, pi, self.kimg, 0, out)
+        new = elf.ElfFile(out)
+        self.addCleanup(new.close)
+        self.assertNotIn(diff.SDT_TRACEPOINT_SET,
+                         [s.name for s in new.sections])
+        # A function that loses its probe site has changed itself.
+        o, p = self.compile_pair("sdt2", SDT_SRC % (1, "DEMO_PROBE();"),
+                                 SDT_SRC % (2, ""))
+        d = diff.diff_objects(diff.ObjInfo(o), diff.ObjInfo(p))
+        self.assertEqual(d.changed, ["demo_first", "demo_second"])
+        self.assertEqual(d.errors, [])
+        # The set of an object without one changed function is compared
+        # as a whole, and a record that names another probe is a change.
+        o, p = self.compile_pair(
+            "sdt3", SDT_SRC % (1, "DEMO_PROBE();"),
+            (SDT_SRC % (1, "DEMO_PROBE();")).replace(
+                ".quad sdt_demo_probe", ".quad sdt_demo_probe + 8"))
+        d = diff.diff_objects(diff.ObjInfo(o), diff.ObjInfo(p))
+        self.assertEqual(d.changed, [])
+        self.assertIn("linker set 'set_sdt_tracepoint_set' changed",
+                      "\n".join(d.errors))
 
     def crafted_pair(self, name, add):
         """Two hand-made objects with demo_handler(): the patched one
