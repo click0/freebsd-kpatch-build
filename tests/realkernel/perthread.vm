@@ -54,7 +54,7 @@ sysctl kern.patch.pt_hold.enable=0
 @expect-rc 0
 sysctl -n kern.patch.pt_hold.enable kern.patch.pt_hold.transition debug.kpbmod.hold
 @expect (?s)^0\s+0\s+0\s*$
-dmesg | grep -c 'thread by thread'
+dmesg | grep -c 'pt_hold: .*thread by thread'
 @expect (?m)^0\s*$
 
 # A thread in the old function: the switch starts and goes on without it.
@@ -265,6 +265,10 @@ pgrep -x sleep | wc -l
 @expect (?m)^\s*1\s*$
 sysctl -n kern.patch.nano_pt.transition
 @expect (?m)^1\s*$
+# While it sleeps there, the scans go on and stop nothing: the threads
+# that are off the CPUs are read one by one, each under its lock.
+sh -c 'scan() { sysctl -n kern.patch.transition | sed "s/.* scan \([0-9]*\),.*/\1/"; }; a=$(sysctl -n kern.patch.stops); s=$(scan); sleep 2; b=$(sysctl -n kern.patch.stops); t=$(scan); echo "stops=$((b - a)) scans=$((t - s))"'
+@expect (?m)^stops=0 scans=\d\d+\s*$
 pkill -x sleep
 @expect-rc 0
 sh -c 'n=0; until [ "$(sysctl -n kern.patch.nano_pt.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n kern.patch.nano_pt.transition kern.patch.nano_pt.enable'

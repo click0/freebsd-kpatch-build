@@ -199,6 +199,14 @@ SYSCTL_INT(_kern_patch, OID_AUTO, transition_tries, CTLFLAG_RWTUN,
 SYSCTL_INT(_kern_patch, OID_AUTO, transition_period, CTLFLAG_RWTUN,
     &livepatch_period, 0,
     "Milliseconds between two scans of a switch thread by thread");
+/* What the switches have cost the rest of the system. */
+static u_long livepatch_stops;
+static u_long livepatch_stop_stacks;
+SYSCTL_ULONG(_kern_patch, OID_AUTO, stops, CTLFLAG_RD, &livepatch_stops, 0,
+    "Times that every CPU was stopped");
+SYSCTL_ULONG(_kern_patch, OID_AUTO, stop_stacks, CTLFLAG_RD,
+    &livepatch_stop_stacks, 0,
+    "Stacks that were read while every CPU was stopped");
 
 /*
  * Rendezvous state.  Arrays are indexed by CPU id.
@@ -214,6 +222,7 @@ struct livepatch_tr;
 
 struct livepatch_rv {
 	int			(*work)(struct livepatch_rv *);
+	bool			live;		/* nothing is stopped */
 	struct livepatch_set	*set;
 	bool			enable;
 	struct livepatch_set	**replaced;	/* enabled sets it replaces */
@@ -1454,6 +1463,8 @@ livepatch_scan(struct livepatch_rv *rv, struct thread *td, uintptr_t sp,
 	uintptr_t lo, hi, w, v;
 	const char *what;
 
+	if (!rv->live)
+		livepatch_stop_stacks++;
 	livepatch_md_stack(td, sp, &lo, &hi);
 	lo = roundup2(lo, sizeof(uintptr_t));
 	for (w = lo; w + sizeof(uintptr_t) <= hi; w += sizeof(uintptr_t)) {
@@ -1703,6 +1714,7 @@ livepatch_rendezvous(struct livepatch_rv *rv)
 	rv->done = 0;
 	rv->error = 0;
 	memset(rv->cpu_td, 0, sizeof(rv->cpu_td));
+	livepatch_stops++;
 	smp_rendezvous(NULL, livepatch_rv_action, NULL, rv);
 	sched_unpin();
 	sx_sunlock(&allproc_lock);
@@ -1884,14 +1896,30 @@ livepatch_transition(struct livepatch_set *s, bool enable, bool replace,
  * finds it outside the old code and outside the stubs; from then on it
  * runs the new code of every site, and none of the old.  New threads are
  * not marked.  Scans are repeated (kern.patch.transition_period) until no
- * thread is marked and none is inside a stub; then the entries get what
- * they have after the switch, and the stubs are out of use.  A first scan
- * that finds nobody completes the switch at once.
+ * thread is marked; then, with every CPU stopped, the entries get what
+ * they have after the switch.  A first scan that finds nobody does so at
+ * once.
  *
  * Until then the switch can be turned round: threads then get the mark
  * back when they are outside the new code, and when all have it the
  * entries get back what they had.  New threads start without it, in the
  * new code, and are moved like the others.
+ *
+ * A thread may still be inside a stub then, on its way to the code the
+ * switch ended on, so the stubs are not free yet.  None enters one any
+ * more: the scans go on, in the same way and with the same bit, until
+ * every thread has been seen outside them.  That completes the switch.
+ *
+ * The CPUs are stopped only for what cannot be done otherwise.  A scan
+ * reads the stacks of the threads that are off the CPUs one by one, each
+ * under its thread lock, with nothing stopped; the CPUs stop for the few
+ * threads that were on them, and only when the others are out of the way.
+ * While some thread stays in the old code, nothing stops at all.  The
+ * start stops the CPUs to write the stubs and the entries; it has to read
+ * the stacks only for the entries where the jump replaces more than one
+ * instruction, since only there can a thread be stopped inside what is
+ * replaced.  A kernel built with -fpatchable-function-entry=5 has no such
+ * entry: each function starts with one nop that makes room for the jump.
  *
  * Only one such switch is under way at a time, and no other set is
  * switched meanwhile.  The modules it concerns stay: the patches, and the
@@ -1908,6 +1936,7 @@ struct livepatch_site {
 	struct livepatch_func	*to;		/* NULL: its own code */
 	uintptr_t		stub;
 	size_t			len;		/* bytes replaced */
+	bool			single;		/* by one instruction */
 	size_t			nown;
 	uint8_t			own[LIVEPATCH_TEXT_MAX]; /* its first bytes */
 	uint8_t			jmp[LIVEPATCH_TEXT_MAX]; /* to the stub */
@@ -1926,6 +1955,8 @@ struct livepatch_tr {
 	bool			enable;		/* what was asked for */
 	bool			back;		/* turned round */
 	bool			started;	/* the entries lead to stubs */
+	bool			final;		/* and no longer: only the
+						   stubs are left to leave */
 	struct livepatch_set	**replaced;
 	size_t			nreplaced;
 	struct livepatch_site	*sites;
@@ -1938,7 +1969,8 @@ struct livepatch_tr {
 	size_t			ngate;
 	size_t			nstubs;
 	u_int			scans;
-	u_int			left;		/* threads still to move */
+	u_int			left;		/* threads found in the way */
+	u_int			unseen;		/* and on a CPU, not looked at */
 	struct livepatch_busy	busy[LIVEPATCH_TR_SHOWN];
 };
 
@@ -2039,6 +2071,7 @@ livepatch_site_init(struct livepatch_site *st, const char *name,
 		n = livepatch_md_entry(st->own, st->nown);
 		if (n == 0)
 			return ("its first instructions cannot run in a stub");
+		st->single = livepatch_md_entry_single(st->own, st->nown);
 	}
 	if (livepatch_md_stub(st->code, st->stub,
 	    st->from != NULL ? st->from->new_addr : 0,
@@ -2152,11 +2185,12 @@ livepatch_tr_new(struct livepatch_set *s, bool enable)
 	tr->nstubs = tr->ngate;
 	/*
 	 * And where no thread may be stopped when the switch starts: after
-	 * the first of the instructions that the jump to a stub replaces.
+	 * the first of the instructions that the jump to a stub replaces,
+	 * when they are more than one.
 	 */
 	for (i = 0; i < tr->nsites; i++) {
 		st = &tr->sites[i];
-		if (st->from == NULL)
+		if (st->from == NULL && !st->single)
 			livepatch_range_add(tr->gate, &tr->ngate, st->addr,
 			    st->addr + st->len, st->name, false);
 	}
@@ -2168,14 +2202,6 @@ livepatch_tr_mark_td(struct livepatch_rv *rv __unused, struct thread *td,
     uintptr_t sp __unused, uintptr_t own __unused)
 {
 	td->td_flags |= TDF_LIVEPATCH;
-	return (0);
-}
-
-static int
-livepatch_tr_unmark_td(struct livepatch_rv *rv __unused, struct thread *td,
-    uintptr_t sp __unused, uintptr_t own __unused)
-{
-	td->td_flags &= ~TDF_LIVEPATCH;
 	return (0);
 }
 
@@ -2194,25 +2220,50 @@ livepatch_tr_busy(struct livepatch_tr *tr, const struct livepatch_rv *rv)
 	tr->left++;
 }
 
-/* Move the thread to the side the switch ends on, if it can go. */
+/*
+ * What TDF_LIVEPATCH of a thread is when the scans are done with it.  In
+ * the switch, the side it ends on.  Then, when the entries lead to the
+ * stubs no longer, the bit goes the other way to tell the threads that
+ * were seen outside the stubs, which none enters any more, from the rest.
+ * A thread that is created meanwhile has no bit: it has seen no stub.
+ */
+static bool
+livepatch_tr_want(const struct livepatch_tr *tr)
+{
+	return (tr->final ? !tr->back : tr->back);
+}
+
+/*
+ * Move the thread to the side the switch ends on, if it can go; then,
+ * with the stubs, tell that it is outside them.  Its stack does not
+ * change meanwhile: the CPUs are stopped, or it is off them and its lock
+ * is held.
+ */
 static int
 livepatch_tr_move_td(struct livepatch_rv *rv, struct thread *td, uintptr_t sp,
     uintptr_t own)
 {
 	struct livepatch_tr *tr;
+	bool want;
 
 	tr = rv->tr;
-	if (((td->td_flags & TDF_LIVEPATCH) != 0) == tr->back)
+	want = livepatch_tr_want(tr);
+	if (((td->td_flags & TDF_LIVEPATCH) != 0) == want)
 		return (0);
 	if (sp != 0 || TD_GET_STATE(td) != TDS_INACTIVE) {
-		rv->ranges = tr->back ? tr->new : tr->old;
-		rv->nranges = tr->back ? tr->nnew : tr->nold;
+		if (tr->final) {
+			rv->ranges = tr->gate;
+			rv->nranges = tr->nstubs;
+		} else {
+			rv->ranges = tr->back ? tr->new : tr->old;
+			rv->nranges = tr->back ? tr->nnew : tr->nold;
+		}
 		if (livepatch_scan(rv, td, sp, own) != 0) {
 			livepatch_tr_busy(tr, rv);
 			return (0);
 		}
 	}
-	if (tr->back)
+	if (want)
 		td->td_flags |= TDF_LIVEPATCH;
 	else
 		td->td_flags &= ~TDF_LIVEPATCH;
@@ -2220,9 +2271,56 @@ livepatch_tr_move_td(struct livepatch_rv *rv, struct thread *td, uintptr_t sp,
 }
 
 /*
- * A scan, with every CPU stopped: move the threads that can go.  When all
- * have gone and none is inside a stub, the switch is complete (0);
- * EINPROGRESS until then.
+ * A scan with nothing stopped, of the threads that are off the CPUs: such
+ * a thread stays where it is while its lock is held, and what it saved
+ * when it left the CPU is complete.  Most threads are so at any time.
+ * The others are counted, for a scan with the CPUs stopped.
+ */
+static void
+livepatch_tr_live(struct livepatch_rv *rv)
+{
+	struct livepatch_tr *tr;
+	struct thread *td;
+	struct proc *p;
+	bool want;
+
+	tr = rv->tr;
+	want = livepatch_tr_want(tr);
+	tr->left = 0;
+	tr->unseen = 0;
+	rv->live = true;
+	sx_slock(&allproc_lock);
+	FOREACH_PROC_IN_SYSTEM(p) {
+		PROC_LOCK(p);
+		/* One that is being created has run no code. */
+		if (p->p_state != PRS_NEW) {
+			FOREACH_THREAD_IN_PROC(p, td) {
+				thread_lock(td);
+				if (((td->td_flags & TDF_LIVEPATCH) != 0) ==
+				    want)
+					;
+				else if (TD_IS_RUNNING(td))
+					tr->unseen++;
+				else
+					(void)livepatch_tr_move_td(rv, td, 0,
+					    0);
+				thread_unlock(td);
+			}
+		}
+		PROC_UNLOCK(p);
+	}
+	sx_sunlock(&allproc_lock);
+	rv->live = false;
+	tr->scans++;
+}
+
+/*
+ * A scan with every CPU stopped, of the threads the scan before it left:
+ * move those that can go.  When all have gone, the entries get what the
+ * switch ends with, so that no thread enters a stub any more; whoever is
+ * inside one leaves it for that side.  The scans go on until every thread
+ * has been seen outside the stubs: then the switch is complete (0), and
+ * the stubs can be written anew.  EINPROGRESS until then.
  */
 static int
 livepatch_tr_move(struct livepatch_rv *rv)
@@ -2230,8 +2328,9 @@ livepatch_tr_move(struct livepatch_rv *rv)
 	struct livepatch_tr *tr;
 	struct livepatch_site *st;
 	struct livepatch_func *fn;
+	struct thread *td;
 	size_t i;
-	u_int left;
+	u_int cpu, left;
 	int error;
 
 	tr = rv->tr;
@@ -2244,15 +2343,11 @@ livepatch_tr_move(struct livepatch_rv *rv)
 		return (error);
 	}
 	tr->scans++;
+	tr->unseen = 0;
 	if (tr->left != 0)
 		return (EINPROGRESS);
-	/* The stubs go out of use: nobody may be left inside one. */
-	rv->ranges = tr->gate;
-	rv->nranges = tr->nstubs;
-	if (livepatch_threads(rv, livepatch_check_td) != 0) {
-		livepatch_tr_busy(tr, rv);
-		return (EINPROGRESS);
-	}
+	if (tr->final)
+		return (0);
 	for (i = 0; i < tr->nsites; i++) {
 		st = &tr->sites[i];
 		fn = tr->back ? st->from : st->to;
@@ -2261,15 +2356,26 @@ livepatch_tr_move(struct livepatch_rv *rv)
 		livepatch_md_write(st->addr, fn != NULL ? fn->insn : st->own,
 		    st->len);
 	}
-	if (tr->back)
-		(void)livepatch_threads(rv, livepatch_tr_unmark_td);
-	return (0);
+	tr->final = true;
+	/*
+	 * The threads on the CPUs are few, and here it is known where they
+	 * are: so the scan that follows need not stop the CPUs for them.
+	 */
+	CPU_FOREACH(cpu) {
+		td = rv->cpu_td[cpu];
+		if (td != NULL)
+			(void)livepatch_tr_move_td(rv, td, rv->cpu_sp[cpu],
+			    td == rv->self_td ? rv->self_sp : 0);
+	}
+	return (EINPROGRESS);
 }
 
 /*
  * The start, with every CPU stopped: nothing changes unless every site
  * holds what it should and no thread is stopped where the text changes.
- * Then the first scan.
+ * Where one instruction makes room for the jump at every entry, as with
+ * -fpatchable-function-entry, there is no such place and no stack is
+ * read here: the stubs were left by all before the last switch ended.
  */
 static int
 livepatch_tr_start(struct livepatch_rv *rv)
@@ -2282,11 +2388,13 @@ livepatch_tr_start(struct livepatch_rv *rv)
 	bool ok;
 
 	tr = rv->tr;
-	rv->ranges = tr->gate;
-	rv->nranges = tr->ngate;
-	error = livepatch_threads(rv, livepatch_check_td);
-	if (error != 0)
-		return (error);
+	if (tr->ngate > tr->nstubs) {
+		rv->ranges = tr->gate;
+		rv->nranges = tr->ngate;
+		error = livepatch_threads(rv, livepatch_check_td);
+		if (error != 0)
+			return (error);
+	}
 	for (i = 0; i < tr->nsites; i++) {
 		st = &tr->sites[i];
 		if (st->from != NULL)
@@ -2300,26 +2408,36 @@ livepatch_tr_start(struct livepatch_rv *rv)
 			return (EIO);
 		}
 	}
+	/* Every thread on the side that is left, or none (EAGAIN). */
+	error = livepatch_threads(rv, livepatch_tr_mark_td);
+	if (error != 0)
+		return (error);
 	for (i = 0; i < tr->nsites; i++)
 		livepatch_md_write(tr->sites[i].stub, tr->sites[i].code,
 		    LIVEPATCH_STUB_SIZE);
-	(void)livepatch_threads(rv, livepatch_tr_mark_td);
 	for (i = 0; i < tr->nsites; i++)
 		livepatch_md_write(tr->sites[i].addr, tr->sites[i].jmp,
 		    tr->sites[i].len);
 	tr->started = true;
-	return (livepatch_tr_move(rv));
+	return (0);
 }
 
 /*
- * Stop the CPUs for the start of the switch or for a scan.  0: complete;
+ * Start the switch, if it has not started, and scan.  0: complete;
  * EINPROGRESS: under way; anything else from the start: nothing changed.
+ *
+ * A scan first looks at the threads that are off the CPUs, with nothing
+ * stopped.  Only when it finds none in the way are the CPUs stopped, for
+ * the threads that were on them: few stacks to read.  So it goes twice:
+ * until the threads are on the side the switch ends on, and then until
+ * they are outside the stubs.
  */
 static int
 livepatch_tr_run(struct livepatch_tr *tr, uintptr_t self_sp)
 {
 	struct livepatch_rv *rv;
 	int error;
+	bool final;
 
 	sx_assert(&livepatch_lock, SA_XLOCKED);
 	rv = malloc(sizeof(*rv), M_LIVEPATCH, M_WAITOK | M_ZERO);
@@ -2330,14 +2448,31 @@ livepatch_tr_run(struct livepatch_tr *tr, uintptr_t self_sp)
 	if (!tr->started) {
 		rv->work = livepatch_tr_start;
 		error = livepatch_rendezvous_tries(rv);
-		if (!tr->started)
+		if (error != 0) {
 			error = livepatch_report(tr->set, rv, error);
-	} else {
-		rv->work = livepatch_tr_move;
-		error = livepatch_rendezvous(rv);
+			free(rv, M_LIVEPATCH);
+			return (error);
+		}
 	}
-	if (tr->started && error != 0)
+	for (;;) {
+		final = tr->final;
+		livepatch_tr_live(rv);
 		error = EINPROGRESS;
+		if (tr->left != 0)
+			break;
+		if (final && tr->unseen == 0) {
+			error = 0;
+			break;
+		}
+		rv->work = livepatch_tr_move;
+		if (livepatch_rendezvous(rv) == 0) {
+			error = 0;
+			break;
+		}
+		/* Go on when that was the end of the first part. */
+		if (final || !tr->final)
+			break;
+	}
 	free(rv, M_LIVEPATCH);
 	return (error);
 }
@@ -2499,7 +2634,7 @@ livepatch_set_enable(struct livepatch_set *s, bool enable, uintptr_t self_sp)
 	struct livepatch_tr *tr;
 	const char *name;
 	int error;
-	bool replace;
+	bool other, replace;
 
 	sx_xlock(&livepatch_lock);
 	ms = s->md;
@@ -2518,6 +2653,19 @@ livepatch_set_enable(struct livepatch_set *s, bool enable, uintptr_t self_sp)
 		    "later\n", s->name, tr->set->name);
 		error = EBUSY;
 		goto out;
+	}
+	if (tr != NULL && tr->final) {
+		/* Its code is switched: nothing to turn round. */
+		other = livepatch_tr_heading(tr) != enable;
+		if (!livepatch_tr_step(self_sp)) {
+			if (other)
+				printf("livepatch: %s: the last threads are "
+				    "leaving its stubs; try again later\n",
+				    s->name);
+			error = other ? EBUSY : 0;
+			goto out;
+		}
+		tr = NULL;
 	}
 	if (tr != NULL) {
 		if (livepatch_tr_heading(tr) != enable) {
