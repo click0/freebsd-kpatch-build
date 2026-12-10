@@ -23,5 +23,6 @@
 @include objhooks.vm
 @include perthread.vm
 @include dtrace.vm
+@include nmi.vm
 @include stress.vm
 @include preload.vm

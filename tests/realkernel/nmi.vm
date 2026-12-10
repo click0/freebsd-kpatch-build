@@ -1,0 +1,97 @@
+# nmi.vm — NMIs while a live patch is switched (kpatch-build)
+#
+# Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh on a tree
+# with kernel/ (also part of --suite).  A switch stops every CPU, and an
+# NMI does not wait for that: its handlers could run a function whose
+# entry is being written.  The kernel side holds the NMIs of that time
+# back and sends them again after the switch (kern.patch.nmi_held,
+# kern.patch.nmi_resent).  (The few functions an NMI runs before it can
+# be held back are refused by the tool already: tests/test_units.py.)
+#
+# The NMIs come from QEMU (@nmi: inject-nmi, to every CPU), some hundreds
+# a second, while the guest switches a set in a loop.  The test module
+# takes them (debug.kpbmod.nmi, tests/realkernel/kpbmod/kpbmod_nmi.c):
+# for an NMI that nobody takes the kernel writes a line to the log from
+# the handler, and with some hundreds of those a second the guest hung
+# in the tests, with no live patch in it at all.  The handler's kpbmod_nmi_step() counts them in
+# debug.kpbmod.nmis; the patch of module-nmi.patch makes it count in the
+# bits from 20, so that one number tells the NMIs that ran the old code
+# from those that ran the new.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.2.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+
+@module hostname_tag hostname.patch
+@module nmi_step module-nmi.patch
+@include boot.vm
+kldstat -q -n kpbmod.ko
+@expect-rc 1
+
+nmi_old=$(sysctl -n machdep.panic_on_nmi); sysctl machdep.panic_on_nmi=0
+@expect-rc 0
+kldload kpbmod && sysctl debug.kpbmod.nmi=1
+@expect-rc 0
+nmi_o() { echo $(( $(sysctl -n debug.kpbmod.nmis) & 0xfffff )); }
+nmi_n() { echo $(( $(sysctl -n debug.kpbmod.nmis) >> 20 )); }
+
+# NMIs outside a switch reach the handler and are not held back.
+h0=$(sysctl -n kern.patch.nmi_held); s0=$(sysctl -n kern.patch.nmi_resent); echo "held=$h0 resent=$s0"
+@expect held=\d+ resent=\d+
+@nmi 50
+sleep 2
+@expect-rc 0
+o1=$(nmi_o); echo "held=$(( $(sysctl -n kern.patch.nmi_held) - h0 )) new=$(nmi_n) old=$o1 some=$((o1 > 0))"
+@expect held=0 new=0 old=\d+ some=1\b
+
+# A set switched 300 times under NMIs: some of them come while the CPUs
+# are stopped, are put off, and come again.
+kldload /mnt/hostname_tag.ko
+@expect-rc 0
+@nmi 400
+@timeout 900
+i=0; while [ $i -lt 300 ]; do sysctl kern.patch.hostname_tag.enable=1 > /dev/null && sysctl kern.patch.hostname_tag.enable=0 > /dev/null || break; i=$((i + 1)); done; echo "switched=$i"
+@expect switched=300\b
+h=$(( $(sysctl -n kern.patch.nmi_held) - h0 )); s=$(( $(sysctl -n kern.patch.nmi_resent) - s0 )); o2=$(nmi_o); echo "held=$h resent=$s old=$o2 some=$((h > 0 && s > 0 && s <= h && o2 > o1))"
+@expect some=1\b
+kldunload hostname_tag
+@expect-rc 0
+
+# A function that the handler of an NMI runs can be patched: the NMIs
+# run its new code while the set is enabled, and the old code again after.
+kldload /mnt/nmi_step.ko && sysctl kern.patch.nmi_step.enable=1
+@expect-rc 0
+sysctl kern.patch.trampolines
+@expect kpbmod_nmi_step:0 0x[0-9a-f]+ -> 0x[0-9a-f]+ \(nmi_step\)
+o3=$(nmi_o)
+@nmi 50
+sleep 2
+@expect-rc 0
+n1=$(nmi_n); echo "new=$n1 old=$(( $(nmi_o) - o3 )) some=$((n1 > 0))"
+@expect old=0 some=1\b
+# Switched under NMIs, 100 times each way: both codes get their share,
+# and no NMI finds the entry half written.
+h0=$(sysctl -n kern.patch.nmi_held)
+@nmi 400
+@timeout 900
+i=0; while [ $i -lt 100 ]; do sysctl kern.patch.nmi_step.enable=0 > /dev/null && sysctl kern.patch.nmi_step.enable=1 > /dev/null || break; i=$((i + 1)); done; echo "switched=$i"
+@expect switched=100\b
+n2=$(nmi_n); o4=$(nmi_o); echo "new=$((n2 - n1)) old=$((o4 - o3)) held=$(( $(sysctl -n kern.patch.nmi_held) - h0 )) both=$((n2 > n1 && o4 > o3))"
+@expect both=1\b
+sysctl kern.patch.nmi_step.enable=0
+@expect-rc 0
+n3=$(nmi_n); o5=$(nmi_o)
+@nmi 50
+sleep 2
+@expect-rc 0
+echo "new=$(( $(nmi_n) - n3 )) some=$(( $(nmi_o) > o5 ))"
+@expect new=0 some=1\b
+
+# The last NMIs of the script are in before the module gives them up.
+sleep 1; sysctl debug.kpbmod.nmi=0 && kldunload nmi_step && kldunload kpbmod
+@expect-rc 0
+sysctl machdep.panic_on_nmi=$nmi_old
+@expect-rc 0
+vmstat -m | awk '$1 == "livepatch" { print "livepatch=" $2 }'
+@expect livepatch=0\b

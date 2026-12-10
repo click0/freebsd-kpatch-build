@@ -1,0 +1,12 @@
+--- a/sys/modules/kpbmod/kpbmod_nmi.c
++++ b/sys/modules/kpbmod/kpbmod_nmi.c
+@@ -39,7 +39,8 @@
+ kpbmod_nmi_step(void)
+ {
+ 
+-	atomic_add_long(&kpbmod_nmis, 1);
++	/* kpatch-build test: the new code counts in the bits from 20. */
++	atomic_add_long(&kpbmod_nmis, 1UL << 20);
+ }
+ 
+ static int

@@ -132,14 +132,16 @@ class VmScriptsTest(unittest.TestCase):
         fuzz = []
         items, mods = vm.parse_script(script(
             "@module a_tag a.patch\n@fuzz a_tag 50\n@fuzz a_tag 20 7\n"
-            "@timeout 900\nsh run.sh\necho done\n"), fuzz=fuzz)
+            "@timeout 900\n@nmi 200\nsh run.sh\necho done\n"), fuzz=fuzz)
         self.assertEqual(fuzz, [("a_tag", 50, 1), ("a_tag", 20, 7)])
         self.assertEqual(items, [("f.vm:4", "@timeout 900"),
-                                 ("f.vm:5", "sh run.sh"),
-                                 ("f.vm:6", "echo done")])
+                                 ("f.vm:5", "@nmi 200"),
+                                 ("f.vm:6", "sh run.sh"),
+                                 ("f.vm:7", "echo done")])
         for bad in ("@fuzz a_tag\n", "@fuzz a_tag many\n",
                     "@fuzz a_tag 5 6 7\n", "@fuzz a_tag 5 -1\n",
-                    "@timeout\n", "@timeout soon\n", "@timeout 5 6\n"):
+                    "@timeout\n", "@timeout soon\n", "@timeout 5 6\n",
+                    "@nmi\n", "@nmi 0\n", "@nmi often\n", "@nmi 5 6\n"):
             with self.assertRaises(SystemExit, msg=bad):
                 vm.parse_script(script(bad))
         # --fuzz and --modules list what run-cycle.sh has to prepare.
@@ -161,7 +163,8 @@ class VmScriptsTest(unittest.TestCase):
                           "cc_both",
                           "mod_statics", "mod_two", "mod_hold",
                           "hold_all", "mod_objhook", "pt_hold", "pt_all",
-                          "pt_two", "host_pt", "nano_pt", "purge_null"])
+                          "pt_two", "host_pt", "nano_pt", "purge_null",
+                          "nmi_step"])
         items, mods = vm.parse_script(os.path.join(RK, "suite-upstream.vm"))
         self.assertEqual([m[0] for m in mods], ["hostname_tag"])
         files = {label.split(":")[0] for label, _ in items}
@@ -231,6 +234,14 @@ class VmConsoleTest(unittest.TestCase):
         self.assertGreater(longest, 384 - len("; echo __KPB_RC=$?\n"))
 
     @unittest.skipIf(vm.pexpect is None, "needs python3-pexpect")
+    def test_panic_pattern(self):
+        for line in ("panic: NMI", "Fatal trap 12: page fault", "db> "):
+            self.assertTrue(vm.PANIC.search(line), line)
+        # What savecore says at the boot after a panic is not one.
+        for line in ("savecore 1082 - - reboot after panic: NMI",
+                     "freebsd savecore[1082]: reboot after panic: x"):
+            self.assertIsNone(vm.PANIC.search(line), line)
+
     def test_hang_guest_answers(self):
         m = self.machine([re.escape(vm.PROMPT), vm.RC.pattern])
         m.hang()
@@ -246,7 +257,8 @@ class VmConsoleTest(unittest.TestCase):
         m = self.machine([r"\(qemu\) ", r"db> "])
         m.hang()
         sent = "".join(m.child.sent)
-        self.assertIn("\x01cnmi\n\x01c", sent)
+        # The monitor is asked where the CPUs are before the NMI.
+        self.assertIn("\x01cinfo registers -a\nnmi\n\x01c", sent)
         for c in vm.HANG_DDB:
             self.assertIn(c + "\n", sent)
         self.assertIn("does not answer", self.log.getvalue())
@@ -278,6 +290,29 @@ class TestModuleTest(unittest.TestCase):
         self.assertRegex(self.read("kpbmod_a.c"), r"(?m)^int\nkpbmod_scale\(")
         self.assertIn("kpbmod_scale(3)", self.read("kpbmod_b.c"))
         self.assertIn("kpbmod_a.c kpbmod_b.c", self.read("Makefile"))
+
+    def test_it_takes_nmis(self):
+        """nmi.vm: a handler of NMIs in a third file (the lines of the
+        other two stay where the patches for them expect them), which
+        counts in a function of its own that module-nmi.patch changes."""
+        self.assertIn("kpbmod_b.c kpbmod_nmi.c\n", self.read("Makefile"))
+        text = self.read("kpbmod_nmi.c")
+        self.assertIn("nmi_register_handler(kpbmod_nmi);", text)
+        self.assertRegex(text, r"(?m)^static __noinline void\n"
+                               r"kpbmod_nmi_step\(void\)")
+        # The module does not go with its handler registered.
+        self.assertRegex(text, r"(?s)kpbmod_nmi_fini\(.*?nmi_remove_handler"
+                               r"\(kpbmod_nmi\);.*SYSUNINIT\(kpbmod_nmi,")
+        # No name of the other files, whose statics are found by position.
+        for name in self.STATICS:
+            self.assertNotRegex(text, r"\b%s\b" % name)
+        with open(os.path.join(RK, "module-nmi.patch")) as f:
+            self.assertIn("+\tatomic_add_long(&kpbmod_nmis, 1UL << 20);",
+                          f.read())
+        _, mods = vm.parse_script(os.path.join(RK, "nmi.vm"))
+        self.assertEqual([(m[0], os.path.basename(m[1])) for m in mods],
+                         [("hostname_tag", "hostname.patch"),
+                          ("nmi_step", "module-nmi.patch")])
 
     def test_a_thread_can_be_kept_in_it(self):
         """busy.vm: a thread sleeps in kpbmod_hold(), which both patches
@@ -332,7 +367,8 @@ class TestModuleTest(unittest.TestCase):
         where run-cycle.sh puts them."""
         seen = set()
         for name in ("module-statics.patch", "module-two.patch",
-                     "module-hold.patch", "module-hold-all.patch"):
+                     "module-hold.patch", "module-hold-all.patch",
+                     "module-nmi.patch"):
             with open(os.path.join(RK, name)) as f:
                 parts = re.split(r"(?m)^(?=--- a/)", f.read())
             for part in parts:
@@ -353,7 +389,8 @@ class TestModuleTest(unittest.TestCase):
                 with open(os.path.join(tmp, m.group(1))) as f:
                     self.assertNotEqual(f.read(), self.read(m.group(2)))
                 seen.add(m.group(2))
-        self.assertEqual(seen, {"kpbmod_a.c", "kpbmod_b.c"})
+        self.assertEqual(seen, {"kpbmod_a.c", "kpbmod_b.c",
+                                "kpbmod_nmi.c"})
 
 
 @unittest.skipUnless(shutil.which("clang"), "needs clang")

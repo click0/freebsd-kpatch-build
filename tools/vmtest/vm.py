@@ -28,6 +28,9 @@ Script format (one item per line):
                         read by run-cycle.sh (--fuzz), skipped when running
     @timeout SECONDS    time limit of the next command (default
                         --cmd-timeout)
+    @nmi PER_SECOND     while the next command runs, QEMU sends the guest
+                        that many NMIs a second (inject-nmi over QMP, to
+                        every CPU); how many were sent goes to the log
     # comment           ignored
 
 The run stops at the first failed @expect or @expect-rc (exit status 1).
@@ -36,8 +39,9 @@ and 'show registers' in ddb, saves the output and exits with status 3.
 A command that does not end in its time stops the run too (status 2);
 the log then gets what can tell why: the command is interrupted and the
 state of the system read (HANG_COMMANDS), or, when the guest no longer
-answers, an NMI from the QEMU monitor takes it into ddb for the
-processes, the CPUs and the locks held (HANG_DDB).
+answers, the QEMU monitor shows the registers of every CPU and an NMI
+from it takes the guest into ddb for the processes, the CPUs and the
+locks held (HANG_DDB).
 
 Needs python3-pexpect (tools/cloud-setup.sh installs it).  This helper runs
 on the Linux test host only; the tool itself stays standard library only.
@@ -49,9 +53,12 @@ Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 """
 
 import argparse
+import json
 import os
 import re
+import socket
 import sys
+import threading
 import time
 
 try:
@@ -63,7 +70,8 @@ PROMPT = "KPB> "
 # The command that sets the prompt is typed as KPB''>, so its echo never
 # matches the prompt itself.
 SET_PROMPT = "PS1='KPB''> '; export PS1; stty -echoctl cols 300 2>/dev/null"
-PANIC = re.compile(r"(panic: .*|Fatal trap \d+.*|\bdb> )")
+# Not savecore's "reboot after panic: ..." at the boot after one.
+PANIC = re.compile(r"((?<!reboot after )panic: .*|Fatal trap \d+.*|\bdb> )")
 RC = re.compile(r"__KPB_RC=(\d+)")
 # After a command that did not end: what the guest is asked, if it still
 # answers, and what ddb is asked when it does not.
@@ -91,11 +99,62 @@ class Panic(Exception):
     pass
 
 
+class Nmis(threading.Thread):
+    """Sends the guest NMIs over QEMU's QMP socket until stop()."""
+
+    def __init__(self, path, rate):
+        threading.Thread.__init__(self)
+        self.daemon = True
+        self.path = path
+        self.period = 1.0 / rate
+        self.sent = 0
+        self.error = None
+        self.halt = threading.Event()
+
+    def reply(self, fh):
+        """The greeting or the answer to a command; events are skipped."""
+        while True:
+            line = fh.readline()
+            if not line:
+                raise OSError("QMP connection closed")
+            msg = json.loads(line)
+            if "error" in msg:
+                raise OSError("QMP: %s" % msg["error"].get("desc"))
+            if "return" in msg or "QMP" in msg:
+                return
+
+    def command(self, fh, name):
+        fh.write(json.dumps({"execute": name}) + "\n")
+        fh.flush()
+        self.reply(fh)
+
+    def run(self):
+        try:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(30)
+            s.connect(self.path)
+            fh = s.makefile("rw")
+            self.reply(fh)
+            self.command(fh, "qmp_capabilities")
+            while not self.halt.is_set():
+                self.command(fh, "inject-nmi")
+                self.sent += 1
+                self.halt.wait(self.period)
+            s.close()
+        except (OSError, ValueError) as e:
+            self.error = str(e)
+
+    def stop(self):
+        self.halt.set()
+        self.join(60)
+
+
 class VM:
     def __init__(self, args, logfh):
         self.args = args
         self.log = logfh
         self.child = None
+        self.qmp = None             # QMP socket, once QEMU has one
 
     def qemu_argv(self):
         a = self.args
@@ -112,6 +171,12 @@ class VM:
             argv += ["-drive", "file=%s,format=raw,if=virtio" % x]
         argv += ["-netdev", "user,id=n0",
                  "-device", "virtio-net-pci,netdev=n0"]
+        # For @nmi; nobody is waited for.  With a QMP socket QEMU no
+        # longer puts its monitor on the console by itself, and hang()
+        # needs it there (and Ctrl-C must go to the guest, not to QEMU).
+        self.qmp = os.path.abspath(a.log) + ".qmp"
+        argv += ["-qmp", "unix:%s,server=on,wait=off" % self.qmp,
+                 "-serial", "mon:stdio"]
         return argv
 
     def start(self):
@@ -205,11 +270,14 @@ class VM:
             return
         except (pexpect.TIMEOUT, pexpect.EOF):
             pass
-        self.note("the guest does not answer; NMI from the monitor")
+        self.note("the guest does not answer; where its CPUs are, then "
+                  "an NMI from the monitor")
         try:
             # -nographic: Ctrl-A c goes to the monitor and back.
             self.child.send("\x01c")
             self.child.expect([r"\(qemu\) "], timeout=20)
+            self.child.sendline("info registers -a")
+            self.child.expect([r"\(qemu\) "], timeout=60)
             self.child.sendline("nmi")
             self.child.expect([r"\(qemu\) "], timeout=20)
             self.child.send("\x01c")
@@ -223,6 +291,11 @@ class VM:
     def stop(self):
         if self.child is not None and self.child.isalive():
             self.child.terminate(force=True)
+        if self.qmp is not None:
+            try:
+                os.unlink(self.qmp)
+            except OSError:
+                pass
 
 
 def parse_script(path, seen=None, modules=None, fuzz=None):
@@ -277,6 +350,10 @@ def parse_script(path, seen=None, modules=None, fuzz=None):
             if s.startswith("@timeout") and not s[8:].strip().isdigit():
                 sys.exit("vm.py: %s:%d: expected @timeout SECONDS" %
                          (name, n))
+            if s.startswith("@nmi") and not (s[4:].strip().isdigit() and
+                                             int(s[4:]) > 0):
+                sys.exit("vm.py: %s:%d: expected @nmi PER_SECOND" %
+                         (name, n))
             items.append(("%s:%d" % (name, n), line))
     return items, modules
 
@@ -325,6 +402,7 @@ def main(argv=None):
         status = 0
         last_rc, last_out = None, ""
         timeout = a.cmd_timeout
+        nmi_rate = 0
         try:
             vm.start()
             vm.login()
@@ -358,10 +436,25 @@ def main(argv=None):
                 if s.startswith("@timeout"):
                     timeout = int(s.split()[1])
                     continue
+                if s.startswith("@nmi"):
+                    nmi_rate = int(s.split()[1])
+                    continue
                 vm.note("%s: %s" % (n, s))
-                last_rc, last_out = vm.run(s, timeout)
+                nmis = None
+                if nmi_rate:
+                    nmis = Nmis(vm.qmp, nmi_rate)
+                    nmi_rate = 0
+                    nmis.start()
+                try:
+                    last_rc, last_out = vm.run(s, timeout)
+                finally:
+                    if nmis is not None:
+                        nmis.stop()
+                        vm.note("%s: %d NMIs sent" % (n, nmis.sent))
                 timeout = a.cmd_timeout
                 vm.note("%s: exit status %d" % (n, last_rc))
+                if nmis is not None and nmis.error:
+                    raise VMError("@nmi: %s" % nmis.error)
         except Panic as e:
             vm.note("KERNEL PANIC: %s" % e)
             vm.ddb()
