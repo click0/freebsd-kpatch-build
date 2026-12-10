@@ -150,7 +150,18 @@ not a plan to replace the author's subsystem.
       patch goes (now it stays silent until it is enabled again, and
       fbt loaded meanwhile has no probes for the function); arm64 and
       the other providers' machine-dependent files.
-- [ ] Scan NMI/IST stacks, or refuse functions reachable from them.
+- [x] Scan NMI/IST stacks, or refuse functions reachable from them:
+      neither; the NMIs that come while the CPUs are stopped for a
+      switch are put off and sent again after it, so their stacks have
+      nothing to scan, and the four functions an NMI runs before that
+      question are refused by the tool and by the kernel (2026-12-10;
+      `patches/cpu_machdep.c.diff`, `kern.patch.nmi_held`;
+      `tests/realkernel/nmi.vm`; docs/DESIGN.md 4.11).
+- [ ] What is left of it: a machine check is not held back (a
+      function `mca_intr()` calls, switched at that moment); a kernel
+      without `options SMP` holds nothing back; arm64 has no
+      counterpart; the test's NMIs come from QEMU, hwpmc(4) sampling
+      under a switch has not been run (TCG has no PMU).
 - [ ] Unwind frame pointers where the chain is intact, so that a stale
       return address left in an unused slot does not block a switch.
 - [x] Atomic replace, shadow variables (see above).

@@ -900,3 +900,50 @@ Not tested: DTrace with a set that is switched thread by thread while
 the switch is open (the stub sites are claimed, `perthread.vm` checks
 the count only), providers outside the base system, and dtrace(1) of
 the same version as the kernel (the guest's is 15.2, the kernel main).
+
+### 2026-12-10: NMIs while a set is switched
+
+A switch stops every CPU, and an NMI does not wait for that: the
+handlers of hwpmc(4), of a watchdog or of a request to stop could run
+a function whose entry is being written. `kernel/` now puts the NMIs
+of that time off and has each CPU send itself one afterwards
+(docs/DESIGN.md 4.11); the four functions an NMI runs before that
+question can be asked are refused by the tool and by the kernel. The
+upstream branch stops the CPUs in the same way; NMIs against it were
+not tried.
+
+The NMIs of the test come from QEMU (`inject-nmi` over QMP, to every
+CPU, 400 a second), and a handler of the test module takes them.
+
+| Run | Result |
+|---|---|
+| `nmi.vm` on `LIVEPATCH-DEBUG` (4 CPUs) | 11 checks |
+| `--suite` on `LIVEPATCH-DEBUG` (4 CPUs, `WITNESS`, `INVARIANTS`) | 352 checks; lock order reports: the stock pair of vtnet(4) and the sysctl lock only |
+
+What `nmi.vm` counted (two runs):
+
+| Step | NMIs sent by QEMU | Result |
+|---|---|---|
+| 2 seconds at 50 a second, no switch | 101, 100 | none put off; the handler counted 404 and 400 (one for each CPU) |
+| `hostname_tag` enabled and disabled 300 times | 11938, 12038 | 187 and 122 put off, each sent again (`nmi_held` = `nmi_resent`); the handler counted 47630 and 48064 |
+| the handler's function patched (`kpbmod_nmi_step()`), 2 seconds | 101 | 404 counted by the new code, none by the old |
+| that set disabled and enabled 100 times | 4097, 4075 | 48 and 50 put off; the new code counted 8353 and 8113, the old 7930 and 7886 |
+| the set disabled, 2 seconds | 101, 100 | the old code only |
+
+**Found on the way, in the stock path.** The first version of the test
+left the NMIs to the kernel (`machdep.panic_on_nmi=0`): an NMI that no
+handler takes ends in `isa_nmi()`, which writes a line to the log from
+the NMI handler. At 400 a second the guest stopped answering within
+seconds. Where its CPUs were, in two runs with switches: three in
+`nmi_call_kdb_smp()` waiting for its lock, the fourth in a loop of
+protection faults at the `%gs`-relative load of the fault entry
+(`prot_addrf`). A control run with the patch code idle (no patch
+loaded, no switch) ended the same way: the console went silent in the
+first second of the NMIs and the machine reset later. Whether that is
+the kernel or QEMU's emulation (TCG) was not looked into; a guest with
+a handler for its NMIs does not get there, and the test has one.
+
+Not tested: NMIs of a real source (hwpmc(4) sampling needs a PMU,
+which TCG does not have), a machine check during a switch (not held
+back), FRED entry (`trap_fred_k()`; not on this CPU model), and a
+kernel without `options SMP`.

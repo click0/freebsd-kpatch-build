@@ -63,6 +63,28 @@
   compared function by function; those of a changed function are left
   out of the patch, with a warning that the probes do not fire in the
   new code (`tests/realkernel/cache-purge.patch`).
+- NMIs are held back while a switch is made (`kernel/`). An NMI does
+  not wait for the stopped CPUs, and its handlers (hwpmc(4) profiling,
+  a watchdog, a request to stop) could run a function whose entry was
+  being written, or old and new code of one change. The handler of an
+  NMI now asks first (`patches/cpu_machdep.c.diff`): one that comes
+  while the CPUs are stopped for a switch is put off, and its CPU sends
+  itself the NMI again when the switch is over; the stop waits for the
+  handlers that had begun before. `kern.patch.nmi_held` and
+  `kern.patch.nmi_resent` count that. So a function that NMI handlers
+  call can be patched like any other. `trap()`, `trap_fred_k()`,
+  `trap_fred_u()` and `nmi_handle_intr()` run before the question is
+  asked: `build` refuses a patch for one of them on this kernel side,
+  and the kernel refuses to load one. Machine checks are not held
+  back. `tests/realkernel/nmi.vm` (in `--suite`): 400 NMIs a second
+  from QEMU while sets are switched, one of them a patch for the
+  function that the test module's NMI handler counts in.
+  docs/DESIGN.md 4.11.
+- `tools/vmtest/vm.py`: `@nmi PER_SECOND` sends the guest NMIs through
+  QEMU's QMP socket while the next command runs; a guest that does not
+  answer has the registers of every CPU printed from the monitor
+  before the NMI that asks for ddb; savecore's line about the panic of
+  an earlier boot is no longer read as a panic.
 - `tools/vmtest/vm.py` types long command lines in pieces (the guest's
   console kept 384 characters of a line that came at once and lost the
   rest), and says why a command did not end: the state of the guest,

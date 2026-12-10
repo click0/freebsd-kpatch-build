@@ -45,7 +45,8 @@ Three kernel sides can load the modules this tool writes:
   stop-the-world switch that scans every kernel stack, unloading only when
   no thread can still run the module; cumulative patches that replace the
   enabled ones in one switch, shadow variables for new per-object
-  state, and DTrace kept out of the entries it has patched
+  state, DTrace kept out of the entries it has patched, and NMIs held
+  back while a switch is made
   ([docs/DESIGN.md](docs/DESIGN.md)).
 
 `kernel/` is an **experimental reference implementation**. It exists to
@@ -288,7 +289,9 @@ kpatch-build inspect --kernel kernel.full fix.ko             # records, checked
   always on some thread's stack (the scheduler, sleep queues, idle
   loops): `--per-thread` on `kernel/` gets past the ones that every
   thread leaves now and then, not past a loop that a kernel thread
-  never leaves; functions called from NMI handlers
+  never leaves; the few functions an NMI runs before `kernel/` can
+  hold it back (`trap()`, `nmi_handle_intr()`); to be safe, also the
+  functions that the handler of a machine check calls
   ([docs/DESIGN.md](docs/DESIGN.md#6-limitations)).
 
 DTrace and a live patch can want the same bytes: fbt and kinst put a
@@ -299,6 +302,13 @@ does not fire (`kern.text_claims`, `kern.text_refusals`;
 [docs/DESIGN.md](docs/DESIGN.md#410-other-writers-of-kernel-text)).
 The upstream kernel side has no such rule yet (finding A3): do not
 enable fbt or kinst probes on a function it has patched.
+
+An NMI does not wait for the stopped CPUs. `kernel/` puts off the ones
+that come while a switch is made and has each CPU send itself the NMI
+again afterwards, so a function that NMI handlers call (profiling with
+hwpmc, a watchdog) can be patched like any other
+(`kern.patch.nmi_held`, `kern.patch.nmi_resent`;
+[docs/DESIGN.md](docs/DESIGN.md#411-nmis-during-a-switch)).
 
 A change to an inline function shows up as changes to all its callers, and
 they are all patched, which is what you want. Kernels with `WITNESS` or
@@ -374,6 +384,9 @@ stopped while it waits;
 `dtrace.vm` runs the guest's `dtrace` with fbt, kinst and sdt probes at
 patched functions, the probe first and the patch first: the one that
 comes second is refused or kept out, and neither breaks the other;
+`nmi.vm` has QEMU send the guest hundreds of NMIs a second while sets
+are switched, one of them a patch for a function the NMI handler runs:
+the NMIs that fall into a switch are put off and come again;
 `nop.vm`, for the kernel `LIVEPATCH-NOP` with a `nop` at every
 function's entry, checks that a switch there reads only a few stacks
 with the CPUs stopped, and then runs `perthread.vm`;

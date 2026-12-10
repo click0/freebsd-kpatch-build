@@ -63,7 +63,9 @@ kernel/               kernel side: sys/ overlay, link_elf_obj.c.diff, apply.sh
                       patched entries, which other writers of kernel
                       text ask about; patches/sdt_machdep.c.diff puts
                       the question into sdt, and apply.sh inserts it
-                      into fbt and kinst)
+                      into fbt and kinst; patches/cpu_machdep.c.diff:
+                      the handler of an NMI asks whether a switch is
+                      being made)
 tests/                unittest suite, fixtures (filemon/: meta files
                       from a FreeBSD host), stubs, fetch_upstream.sh
                       (test_pipeline: the good path; test_units: error
@@ -88,7 +90,9 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       their calls;
                       kpbmod/: a test module of two files with the
                       same static names and a sysctl that keeps its
-                      writer asleep in the module, which run-cycle.sh
+                      writer asleep in the module, and a third with
+                      a handler of NMIs (module-nmi: a patch for
+                      it), which run-cycle.sh
                       copies to sys/modules/kpbmod of the tree
                       + .vm scripts (shadow.vm: shadow variables and a
                       callback, shadow-hooks.c; replace.vm: a cumulative
@@ -111,12 +115,16 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       dtrace.vm: probes of fbt, kinst and sdt on a
                       function before and after its patch, with the
                       DTrace modules the LIVEPATCH-* configs build;
+                      nmi.vm: sets switched under NMIs that QEMU
+                      sends, one a patch for the function the test
+                      module's NMI handler counts in;
                       preload.vm: the
                       patch loaded by the boot loader;
                       stress.vm: switching and load cycles under load;
                       stress-upstream.vm: the same for the upstream branch;
                       boot.vm, included by all; suite*.vm: all in one boot)
 tools/vmtest/vm.py    drives a FreeBSD VM in QEMU over the serial console
+                      (`@nmi N`: NMIs from QEMU while a command runs)
 tools/vmtest/run-cycle.sh  kernel + live patch + VM test in one command
 tools/vmtest/relaxko.py  copies a module for the transfer disk without
                       the GOT references of the host's clang 18
@@ -258,7 +266,7 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   code; disable checks the module's functions. Test changes there with
   `run-cycle.sh --overlay -k LIVEPATCH-DEBUG --suite` (`SMP=4`): hostname,
   nanosleep, shadow, replace, replace-set, module, twomodules, busy,
-  objhooks, perthread, dtrace and stress in one boot,
+  objhooks, perthread, dtrace, nmi and stress in one boot,
   then preload with two more. After a
   change to what it reads from a module (`livepatch_read()`, the link
   hooks), also run
@@ -329,6 +337,21 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   runs it on a made-up tree). On LIVEPATCH-NOP the jump replaces the
   nop only and the probes behind it stay usable: `dtrace.vm` expects
   that by `kern.ident`.
+- An NMI does not wait for stopped CPUs (docs/DESIGN.md 4.11).
+  `nmi_handle_intr()` calls `livepatch_md_nmi_enter()` first
+  (`kernel/patches/cpu_machdep.c.diff`): while the CPUs are stopped
+  for a switch (`livepatch_md_nmi_hold()` in `livepatch_rv_action()`,
+  which also waits for the handlers that had begun) an NMI is put off,
+  and its CPU sends itself one after the release
+  (`livepatch_md_nmi_resend()`; `kern.patch.nmi_held`,
+  `kern.patch.nmi_resent`). What runs before that question cannot be
+  patched: the names are listed twice, `livepatch_md_untouchable()` in
+  the kernel (refused at the load) and `kernel.NMI_PATH` in the tool
+  (`problems()`, side `livepatch` only); a test compares the lists.
+  Machine checks are not held back. In `nmi.vm` the test module takes
+  the NMIs (`debug.kpbmod.nmi`): unclaimed ones at that rate hung the
+  guest in QEMU with no patch loaded. `kpbmod_nmi.c` is a file of its own because
+  the patches for the other two files name their lines.
 - A changed function's SDT probe sites are records of
   `set_sdt_tracepoint_set` (32 bytes, the site's address at offset 8)
   that move with its code. `diff.diff_tracepoints()` compares that set

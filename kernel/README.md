@@ -21,10 +21,11 @@ leave any idea from it.
 |---|---|---|
 | `sys/sys/livepatch.h` | `sys/sys/` | record layout, hooks for the module linker, MD interface, shadow variables |
 | `sys/kern/kern_livepatch.c` | `sys/kern/` | records, sysctls, transitions (rendezvous + stack scan), cumulative sets, modules as targets, shadow variables |
-| `sys/amd64/amd64/livepatch_machdep.c` | `sys/amd64/amd64/` | `jmp rel32`, text write, stack bounds |
+| `sys/amd64/amd64/livepatch_machdep.c` | `sys/amd64/amd64/` | `jmp rel32`, text write, stack bounds, NMIs held back during a switch |
 | `patches/link_elf_obj.c.diff` | `sys/kern/link_elf_obj.c` | four hooks in the module linker, one function for the live-patching code |
 | `sys/sys/textown.h`, `sys/kern/subr_textown.c` | `sys/sys/`, `sys/kern/` | who writes the kernel's text where: the entries that hold a jump of a patch, and the question other writers ask before they write (in every kernel) |
 | `patches/sdt_machdep.c.diff` | `sys/x86/x86/sdt_machdep.c` | DTrace's sdt asks that question |
+| `patches/cpu_machdep.c.diff` | `sys/x86/x86/cpu_machdep.c` | the handler of an NMI asks first whether a switch is being made |
 | `apply.sh` | | puts all of the above in place |
 
 `apply.sh` also declares `options LIVEPATCH` (`sys/conf/options`,
@@ -192,6 +193,27 @@ the patch). On a kernel with a `nop` at every entry (above) the jump
 takes the place of that `nop` alone, and fbt's entry probe and a patch
 do not meet. See `../docs/DESIGN.md`, 4.10.
 
+### NMIs
+
+An NMI does not wait for the stopped CPUs, and its handlers (hwpmc(4)
+profiling, a watchdog, the debugger's request to stop) could run a
+function while its entry is written. The ones that come while a switch
+is made are put off, and each CPU sends itself the NMI again when the
+switch is over:
+
+```
+# sysctl kern.patch.nmi_held kern.patch.nmi_resent
+kern.patch.nmi_held: 187
+kern.patch.nmi_resent: 187
+```
+
+(several put off on one CPU come back as one). So a function that NMI
+handlers call can be patched like any other. Four cannot: `trap()`,
+`trap_fred_k()`, `trap_fred_u()` and `nmi_handle_intr()` run before an
+NMI can be held back, and a patch for one of them is refused when it
+is loaded (`kpatch-build` refuses to build it). A machine check is not
+held back. See `../docs/DESIGN.md`, 4.11.
+
 ### Shadow variables
 
 New state for an existing object, without a new field in its structure
@@ -221,7 +243,9 @@ Each file starts with the FreeBSD template for new files (copyright line
 and `SPDX-License-Identifier: BSD-2-Clause`), followed by the repository's
 own header, which can be dropped for a submission. The changes in
 `patches/link_elf_obj.c.diff` and `patches/sdt_machdep.c.diff` are
-contributed under those files' BSD-2-Clause terms. The lines that
+contributed under those files' BSD-2-Clause terms, the ones in
+`patches/cpu_machdep.c.diff` under that file's (the 4-clause BSD
+license of the University of California). The lines that
 `apply.sh` inserts into the two DTrace providers under the CDDL are
 this project's own; the files they go into stay under their license.
 

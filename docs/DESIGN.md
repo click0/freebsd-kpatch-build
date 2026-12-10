@@ -715,6 +715,69 @@ For sdt (`sys/x86/x86/sdt_machdep.c`, BSD-2-Clause) there is
 `kernel/patches/sdt_machdep.c.diff`. The upstream branch has no
 counterpart; a registry like this one is what finding A3 suggests.
 
+### 4.11 NMIs during a switch
+
+An NMI does not wait for the CPUs to be released. Its handlers run on a
+stack of their own (IST 2 on amd64) over whatever the CPU was doing:
+also over the loop a stopped CPU spins in, and over the CPU that writes
+the text. A function that a handler calls could be entered while its
+jump is half written, one handler could run the old code of one
+function and the new code of another, and the stack it runs on is not
+one the scan reads. Profiling with hwpmc(4) raises NMIs by the thousand
+a second, so "during the stop" is not a rare moment.
+
+`kernel/` holds the NMIs of that time back:
+
+- `nmi_handle_intr()`, which every NMI comes through (from `trap()`
+  and from the entry functions of FRED), first calls
+  `livepatch_md_nmi_enter()` (`kernel/patches/cpu_machdep.c.diff`). It
+  notes that a handler runs on this CPU, then asks whether NMIs are
+  being held back. If they are, it notes that one came and returns:
+  nothing else of the handler runs.
+- The CPU that does the work of a stop, once all others have arrived,
+  declares the hold and waits until no other CPU is in a handler that
+  began before (`livepatch_md_nmi_hold()`). Each side writes its note
+  and then reads the other's, with a full barrier in between, so one of
+  the two sees the other. The working CPU's own handlers still run
+  until that wait is over: one of them may be the request of a debugger
+  or of a panic to stop. From then until the text is written and every
+  CPU has dropped its old copy of it, no handler of an NMI runs
+  anywhere.
+- After the release each CPU that has put an NMI off sends itself one,
+  through its local APIC and by its own id
+  (`livepatch_md_nmi_resend()`). The handlers find the source as they
+  would have, because they ask the sources: a performance counter still
+  shows its overflow, a request to stop is still pending, and an NMI
+  that nobody claims is treated as it would have been. Several NMIs put
+  off on one CPU come back as one, which is what the processor does
+  with NMIs that come while one is handled.
+
+So the NMI stacks need no scan: while stacks are read and text is
+written, no CPU is in a handler on one.
+
+What an NMI runs before that question is answered cannot be held back:
+`trap()`, `trap_fred_k()`, `trap_fred_u()` and `nmi_handle_intr()`
+itself (the answer comes from `livepatch_*` functions, which are never
+patched, and the code before `trap()` is assembly, which this tool does
+not patch). The reader refuses a patch for one of them
+(`livepatch_md_untouchable()`), and the tool refuses to build one
+(`kernel.NMI_PATH`; a test holds the two lists together).
+
+The other stacks of this kind: a double fault (IST 1) ends in a panic.
+A debug exception in the kernel (IST 4) is handled with interrupts off,
+so it is over before its CPU can be stopped, and a stopped CPU does
+nothing that raises one. A machine check (IST 3) is not held back: it
+cannot be sent again, and what it reports does not wait. A function
+that `mca_intr()` calls, switched at the moment of a machine check, is
+the case that is left (6).
+
+`kern.patch.nmi_held` counts the NMIs that were put off and
+`kern.patch.nmi_resent` the times a CPU sent itself one.
+`tests/realkernel/nmi.vm` has QEMU send the guest hundreds of NMIs a
+second while it switches sets (8). The upstream branch has no
+counterpart; Linux does not need one, because its text is written with
+a breakpoint first, which any context can run into.
+
 ## 5. Why not the upstream branch's approach
 
 | Branch / D59491 | Here | Reason |
@@ -741,8 +804,11 @@ open; the branch's form has neither.
 
 ## 6. Limitations
 
-- **NMI and other IST stacks are not scanned.** Do not patch functions
-  that NMI, machine-check or double-fault handlers call.
+- **Machine checks are not held back during a switch** as NMIs are
+  (4.11): do not patch functions that `mca_intr()` calls. `trap()`,
+  `trap_fred_k()`, `trap_fred_u()` and `nmi_handle_intr()` cannot be
+  patched at all. A kernel without `options SMP` does not hold NMIs
+  back (it has no way to send one again).
 - **DTrace on a patched function** (4.10). A probe in the bytes of the
   jump does not fire while the function is patched, and one enabled
   then stays silent until it is enabled again. The sdt probes compiled
@@ -829,6 +895,8 @@ open; the branch's form has neither.
 6. Atomic replace (a cumulative patch replaces all earlier ones), shadow
    variables for new data (done: 4.6, 4.7).
 7. Functions of modules as targets (done: 4.8); arm64.
+8. NMIs held back while a switch is made (done: 4.11); what is left:
+   machine checks.
 
 ## 8. How it is tested
 
@@ -949,6 +1017,18 @@ open; the branch's form has neither.
     and `kern.text_refusals` counts each write kept out. On
     `LIVEPATCH-NOP` the jump takes the nop only, and the script
     expects the probes behind it to work;
+  - `tests/realkernel/nmi.vm` (4.11): QEMU sends every CPU of the
+    guest NMIs, 400 a second (`@nmi` of `vm.py`: `inject-nmi` over
+    QMP), and the test module takes them (`debug.kpbmod.nmi`) and
+    counts them in a function of its own. A set is switched 300 times
+    under them: some NMIs fall into a stop, are put off and come
+    again (187 of them in the first run, each sent again). Then the
+    function the handler counts in is patched and switched 100 times
+    each way under the NMIs: its new code and its old code both count
+    (8353 and 7930 in the first run), and after the patch is disabled
+    only the old. Without the module's handler the guest stopped
+    answering at this rate, with no live patch in it too
+    (`UPSTREAM.md`);
   - `tests/realkernel/preload.vm`: the boot loader loads the patch,
     alone (the module comes later) and together with its module;
   - `--suite` (`tests/realkernel/suite.vm`): all of them in one run of the VM
