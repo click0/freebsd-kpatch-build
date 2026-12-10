@@ -25,7 +25,9 @@
 # tests/fuzz/fuzz-guest.sh; KPB_FUZZ_N and KPB_FUZZ_SEED override the
 # count and the seed of the lines.  A kernel is built without modules,
 # unless its configuration names them (makeoptions MODULES_OVERRIDE);
-# those go to kmod/ of the transfer disk.  When it names kpbmod, the
+# those go to kmod/ of the transfer disk, with the modules that a script
+# has built outside the kernel build (@module ... --module-dir DIR: a
+# copy of DIR in $WORK/ext).  When it names kpbmod, the
 # test module of tests/realkernel/kpbmod is copied to sys/modules/kpbmod
 # of SRC first.  --suite runs every script
 # that applies to the tree in one boot (tests/realkernel/suite.vm, or
@@ -113,6 +115,24 @@ else
 	[ -s "$WORK/modules.txt" ] ||
 	    fail "$(basename "$SCRIPT") declares no @module; use -p PATCH"
 fi
+# A module built outside the kernel build ('--module-dir DIR' of a
+# @module line): the tests build a copy of its directory, in place, as
+# a port does in its work directory.  A file that is there already
+# keeps its timestamp.
+EXT=()
+while read -r d; do
+	c=$WORK/ext/$(basename "$d")
+	mkdir -p "$c"
+	for f in "$d"/*; do
+		cmp -s "$f" "$c/$(basename "$f")" || cp "$f" "$c/" ||
+		    fail "copying $f"
+	done
+	sed -i "s| --module-dir $d\\( \\|\$\\)| --module-dir $c\\1|" \
+	    "$WORK/modules.txt"
+	EXT+=("$c")
+done < <(awk '{ for (i = 3; i < NF; i++)
+	if ($i == "--module-dir") print $(i + 1) }' "$WORK/modules.txt" |
+    sort -u)
 
 # With full paths for all binutils, Makefile.inc1 does not build LLVM's
 # binutils and libllvm from source in the cross-tools stage.
@@ -199,6 +219,14 @@ set -eu
 PATH=\$PATH:/usr/local/bin:/usr/bin:/bin
 export PATH
 rm -rf '$WORK/kpb' '$WORK/out'
+for d in ${EXT[*]-}; do
+	echo "== module \$(basename "\$d")"
+	'$MAKEOBJDIRPREFIX/bmake-install/bin/bmake' -m '$SRC/share/mk' \\
+	    -C "\$d" SYSDIR='$SRC/sys' > "\$d.log" 2>&1 || {
+		cat "\$d.log"
+		exit 1
+	}
+done
 while read -r name patch more; do
 	echo "== \$name (\$(basename "\$patch")\${more:+ \$more})"
 	python3 '$KPB/kpatch-build' build \\
@@ -235,6 +263,14 @@ if [ -z "$MODARG" ] && [ -d "$KOBJ/modules" ]; then
 		    fail "relaxko.py $ko"
 	done
 fi
+for d in ${EXT[@]+"${EXT[@]}"}; do
+	mkdir -p "$WORK/xfer/kmod"
+	for ko in "$d"/*.ko; do
+		python3 "$KPB/tools/vmtest/relaxko.py" "$ko" \
+		    "$WORK/xfer/kmod/$(basename "$ko")" ||
+		    fail "relaxko.py $ko"
+	done
+done
 if [ -z "$PATCH" ]; then
 	python3 "$KPB/tools/vmtest/vm.py" --fuzz "$SCRIPT" |
 	    while read -r name count seed; do

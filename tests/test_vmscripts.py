@@ -75,6 +75,19 @@ class VmScriptsTest(unittest.TestCase):
                                               "vm.py"), "--modules", p],
                 stdout=subprocess.PIPE, universal_newlines=True)
             self.assertEqual(res.stdout, " ".join(mods[0]) + "\n")
+            # The directory of a module built outside the kernel
+            # build, after its option only.
+            os.mkdir(os.path.join(tmp, "sub"))
+            with open(p, "w") as f:
+                f.write("@module d_ext a.patch --module-dir sub "
+                        "--only sub\n")
+            _items, mods = vm.parse_script(p)
+            self.assertEqual(mods, [(
+                "d_ext", os.path.join(tmp, "a.patch"), "--module-dir",
+                os.path.join(tmp, "sub"), "--only", "sub")])
+            with open(p, "w") as f:
+                f.write("@module c_all a.vm --replace "
+                        "--hooks boot.vm --pre-patch boot\necho c\n")
             # One name, one way to build it.
             with open(p, "a") as f:
                 f.write("@module c_all a.vm\n")
@@ -114,6 +127,9 @@ class VmScriptsTest(unittest.TestCase):
                 for flag, arg in zip(m[2:], m[3:]):
                     if flag == "--hooks":
                         self.assertTrue(os.path.isfile(arg), (name, arg))
+                    if flag == "--module-dir":
+                        self.assertTrue(os.path.isfile(
+                            os.path.join(arg, "Makefile")), (name, arg))
             loaded = set()
             for _, line in items:
                 loaded.update(re.findall(r"/mnt/(\w+)\.ko", line))
@@ -162,7 +178,7 @@ class VmScriptsTest(unittest.TestCase):
                           "shadow_follow", "shadow_dtor",
                           "cumulative", "only_shadow", "dctcp_shift",
                           "cc_both",
-                          "mod_statics", "mod_two", "mod_hold",
+                          "mod_statics", "mod_two", "ext_fix", "mod_hold",
                           "hold_all", "mod_stale", "mod_objhook", "pt_hold",
                           "pt_all",
                           "pt_two", "host_pt", "nano_pt", "purge_null",
@@ -449,6 +465,75 @@ class TestModuleTest(unittest.TestCase):
                 seen.add(m.group(2))
         self.assertEqual(seen, {"kpbmod_a.c", "kpbmod_b.c",
                                 "kpbmod_nmi.c", "kpbmod_stale.c"})
+
+
+class ExternalTestModuleTest(unittest.TestCase):
+    """tests/realkernel/extmod, the module of extmod.vm that
+    run-cycle.sh builds outside the kernel build, and its patch."""
+
+    MOD = os.path.join(RK, "extmod")
+
+    def read(self, name):
+        with open(os.path.join(self.MOD, name)) as f:
+            return f.read()
+
+    def test_same_static_names_in_both_files(self):
+        for name in ("kpbext_a.c", "kpbext_b.c"):
+            text = self.read(name)
+            self.assertIn("static int kpbext_value = ", text)
+            for fn in ("kpbext_add", "kpbext_show"):
+                self.assertRegex(text, r"(?m)^static [^;]*\n%s\(" % fn,
+                                 (name, fn))
+        self.assertRegex(self.read("kpbext_a.c"), r"(?m)^int\nkpbext_scale\(")
+        self.assertIn("kpbext_scale(3)", self.read("kpbext_b.c"))
+
+    def test_it_is_built_like_a_port(self):
+        """No debug information (so no kpbext.ko.full), and nothing of
+        the kernel build's directories."""
+        text = self.read("Makefile")
+        self.assertIn("kpbext_a.c kpbext_b.c", text)
+        self.assertIn(".include <bsd.kmod.mk>", text)
+        self.assertNotIn("DEBUG_FLAGS", text)
+        self.assertNotIn("KERNBUILDDIR", text)
+        with open(os.path.join(ROOT, "tools", "vmtest", "run-cycle.sh")) as f:
+            sh = f.read()
+        self.assertIn('if ($i == "--module-dir")', sh)
+        self.assertRegex(sh, r"-C \S+ SYSDIR='\$SRC/sys'")
+        _items, mods = vm.parse_script(os.path.join(RK, "extmod.vm"))
+        self.assertEqual(mods, [("ext_fix", os.path.join(RK, "extmod.patch"),
+                                 "--module-dir", self.MOD)])
+        # The kernel configurations do not build it.
+        for conf in os.listdir(RK):
+            if conf.startswith(("LIVEPATCH", "KPATCH")):
+                with open(os.path.join(RK, conf)) as f:
+                    self.assertNotIn("kpbext", f.read(), conf)
+
+    def test_headers(self):
+        for name in os.listdir(self.MOD):
+            head = self.read(name)[:1600]
+            self.assertIn("(kpatch-build)", head, name)
+            for field in ("Author: Vladyslav V. Prodan",
+                          "Contact: github.com/click0", "Version: ",
+                          "Idea: Federico Angelilli"):
+                self.assertIn(field, head, name)
+
+    @unittest.skipUnless(shutil.which("patch"), "needs patch")
+    def test_patch_applies(self):
+        """The patch names its files from the module's directory."""
+        tmp = tempfile.mkdtemp(prefix="kpb-vm.")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        mod = os.path.join(tmp, "extmod")
+        shutil.copytree(self.MOD, mod)
+        with open(os.path.join(RK, "extmod.patch")) as f:
+            res = subprocess.run(["patch", "-p1", "-s", "-F0"], cwd=mod,
+                                 stdin=f, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT,
+                                 universal_newlines=True)
+        self.assertEqual(res.returncode, 0, res.stdout)
+        with open(os.path.join(mod, "kpbext_b.c")) as f:
+            self.assertIn("7000 + kpbext_value", f.read())
+        with open(os.path.join(mod, "kpbext_a.c")) as f:
+            self.assertEqual(f.read(), self.read("kpbext_a.c"))
 
 
 @unittest.skipUnless(shutil.which("clang"), "needs clang")
