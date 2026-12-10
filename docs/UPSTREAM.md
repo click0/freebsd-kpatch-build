@@ -864,6 +864,7 @@ patched entries alone. The upstream branch is as it was.
 | `dtrace.vm` on `LIVEPATCH-DEBUG` (4 CPUs), the guest's `dtrace` of 15.2 with the test kernel's modules | 38 checks |
 | `--suite` on `LIVEPATCH-DEBUG` (4 CPUs, `WITNESS`, `INVARIANTS`) | 342 checks; the only lock order reports are the stock pair of vtnet(4) and the sysctl lock |
 | `fuzz.vm` on `LIVEPATCH-DEBUG` | 1200 damaged modules (47, 46, 37 and 44 of each 300 meant to enable): none bad, nothing left allocated |
+| `--suite` on `LIVEPATCH-NOP` (2 CPUs) and on `LIVEPATCH-GENERIC` (4 CPUs), run with the next entry's code | 352 checks each, 35 of them `dtrace.vm`; on `LIVEPATCH-NOP` the probes behind the nop work under the patch, as the script expects there |
 
 What `dtrace.vm` saw, in both orders:
 
@@ -919,8 +920,12 @@ CPU, 400 a second), and a handler of the test module takes them.
 |---|---|
 | `nmi.vm` on `LIVEPATCH-DEBUG` (4 CPUs) | 11 checks |
 | `--suite` on `LIVEPATCH-DEBUG` (4 CPUs, `WITNESS`, `INVARIANTS`) | 352 checks; lock order reports: the stock pair of vtnet(4) and the sysctl lock only |
+| `fuzz.vm` on `LIVEPATCH-DEBUG` (the reader refuses four names now) | 1200 damaged modules: none bad, nothing left allocated |
+| `--suite` on `LIVEPATCH-NOP` (2 CPUs) | 352 checks; 81 NMIs put off in the 300 switches, 26 in the 100 |
+| `nop.vm` on `LIVEPATCH-NOP` (2 CPUs) | 84 checks |
+| `--suite` on `LIVEPATCH-GENERIC` (4 CPUs) | 352 checks; 231 NMIs put off in the 300 switches, 80 in the 100 |
 
-What `nmi.vm` counted (two runs):
+What `nmi.vm` counted on `LIVEPATCH-DEBUG` (two runs):
 
 | Step | NMIs sent by QEMU | Result |
 |---|---|---|
