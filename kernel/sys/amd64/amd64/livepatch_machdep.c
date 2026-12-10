@@ -47,6 +47,10 @@
 #include <sys/sysctl.h>
 #include <sys/livepatch.h>
 
+#include <vm/vm.h>
+#include <vm/pmap.h>
+#include <vm/vm_param.h>
+
 #include <machine/atomic.h>
 #include <machine/cpu.h>
 #include <machine/cpufunc.h>
@@ -258,44 +262,38 @@ livepatch_md_stack(struct thread *td, uintptr_t running_sp, uintptr_t *lo,
 }
 
 /*
- * Whether v is a return address: the bytes before it are a call, 'call
- * rel32' (e8) or 'call *r/m' (ff /2, 2 to 7 bytes, with or without a
- * prefix), and the call lies in [lo, v).  Only bytes of that range are
- * read.
+ * Frame pointers (sys/livepatch.h).  The kernel is compiled to keep
+ * them: a function pushes %rbp and points it at that word before
+ * anything else, so the word at a frame pointer is the frame pointer of
+ * the caller and the word above it the address the function returns to.
+ * %rbp of a thread that is switched out is what cpu_switch() saved.
  */
-bool
-livepatch_md_retaddr(uintptr_t v, uintptr_t lo)
+uintptr_t
+livepatch_md_frame(struct thread *td)
 {
-	const uint8_t *p;
-	u_int k, len, mod, rm;
+	return (td->td_pcb->pcb_rbp);
+}
 
-	if (v >= lo + LIVEPATCH_CALL_LEN &&
-	    *(const uint8_t *)(v - LIVEPATCH_CALL_LEN) == LIVEPATCH_CALL)
-		return (true);
-	for (k = 2; k <= 7 && v >= lo + k; k++) {
-		p = (const uint8_t *)(v - k);
-		if (p[0] != LIVEPATCH_GRP5 || ((p[1] >> 3) & 7) != 2)
-			continue;
-		mod = p[1] >> 6;
-		rm = p[1] & 7;
-		len = 2;
-		if (mod != 3 && rm == 4) {		/* SIB byte */
-			if (k < 3)
-				continue;
-			len++;
-			if (mod == 0 && (p[2] & 7) == 5)
-				len += 4;		/* no base: disp32 */
-		}
-		if (mod == 0 && rm == 5)		/* %rip-relative */
-			len += 4;
-		else if (mod == 1)
-			len += 1;
-		else if (mod == 2)
-			len += 4;
-		if (len == k)
-			return (true);
-	}
-	return (false);
+uintptr_t
+livepatch_md_frame_up(uintptr_t fp, uintptr_t top)
+{
+	uintptr_t up;
+
+	up = *(const uintptr_t *)fp;
+	if (up <= fp || (up & (sizeof(uintptr_t) - 1)) != 0 ||
+	    up + 2 * sizeof(uintptr_t) > top)
+		return (0);
+	/* What a frame returns to is code of the kernel or of a module. */
+	if (((const uintptr_t *)up)[1] < KERNBASE)
+		return (0);
+	return (up);
+}
+
+bool
+livepatch_md_text(uintptr_t addr, size_t len)
+{
+	return (addr >= (uintptr_t)btext && addr < (uintptr_t)etext &&
+	    len <= (uintptr_t)etext - addr);
 }
 
 /*
@@ -321,20 +319,16 @@ livepatch_md_trappc(const uintptr_t *w, uintptr_t top)
 }
 
 /*
- * Length of the instruction at p (n bytes are readable) if it is one a
- * stub may run in a function's place, else 0.  Only what compilers start
- * a function with, in forms that neither use nor change the program
- * counter and have no memory operand: endbr64; push and pop of a register;
- * mov, add, sub, and, or, xor, cmp and test between registers; the same
- * arithmetic with an immediate (sub $n, %rsp); mov $imm32 to a register;
- * and nop in its forms of one to ten bytes (90 and 0f 1f /0, after up to
- * two 66), which is what -fpatchable-function-entry puts first.
+ * Length of what a compiler may put before the first instruction of a
+ * function, at p (n bytes are readable), else 0: endbr64, and nop in its
+ * forms of one to ten bytes (90 and 0f 1f /0, after up to two 66), which
+ * is what -fpatchable-function-entry puts first.
  */
 static size_t
-livepatch_md_movable(const uint8_t *p, size_t n)
+livepatch_md_pad(const uint8_t *p, size_t n)
 {
 	size_t i;
-	uint8_t m, op, rex;
+	uint8_t m;
 
 	if (n >= 4 && p[0] == 0xf3 && p[1] == 0x0f && p[2] == 0x1e &&
 	    p[3] == 0xfa)
@@ -361,7 +355,29 @@ livepatch_md_movable(const uint8_t *p, size_t n)
 			i += 4;
 		return (i <= n ? i : 0);
 	}
+	return (0);
+}
+
+/*
+ * Length of the instruction at p (n bytes are readable) if it is one a
+ * stub may run in a function's place, else 0.  Only what compilers start
+ * a function with, in forms that neither use nor change the program
+ * counter and have no memory operand: endbr64; push and pop of a register;
+ * mov, add, sub, and, or, xor, cmp and test between registers; the same
+ * arithmetic with an immediate (sub $n, %rsp); mov $imm32 to a register;
+ * and nop in its forms of one to ten bytes (90 and 0f 1f /0, after up to
+ * two 66), which is what -fpatchable-function-entry puts first.
+ */
+static size_t
+livepatch_md_movable(const uint8_t *p, size_t n)
+{
+	size_t i;
+	uint8_t op, rex;
+
+	i = livepatch_md_pad(p, n);
 	if (i != 0)
+		return (i);
+	if (n > 0 && p[0] == 0x66)
 		return (0);
 	rex = 0;
 	if (n > 0 && (p[0] & 0xf0) == 0x40)
@@ -513,6 +529,86 @@ livepatch_md_stub(uint8_t *code, uintptr_t at, uintptr_t on, uintptr_t off,
 	if (!livepatch_md_rel32(code + n - 4, at + n, own ? resume : off))
 		return (ERANGE);
 	return (0);
+}
+
+/*
+ * Whether a 'call *r/m' (ff /2, 2 to 7 bytes, with or without a prefix)
+ * ends at v and lies in [lo, v).  Only bytes of that range are read.
+ */
+static bool
+livepatch_md_call_indirect(uintptr_t v, uintptr_t lo)
+{
+	const uint8_t *p;
+	u_int k, len, mod, rm;
+
+	for (k = 2; k <= 7 && v >= lo + k; k++) {
+		p = (const uint8_t *)(v - k);
+		if (p[0] != LIVEPATCH_GRP5 || ((p[1] >> 3) & 7) != 2)
+			continue;
+		mod = p[1] >> 6;
+		rm = p[1] & 7;
+		len = 2;
+		if (mod != 3 && rm == 4) {		/* SIB byte */
+			if (k < 3)
+				continue;
+			len++;
+			if (mod == 0 && (p[2] & 7) == 5)
+				len += 4;		/* no base: disp32 */
+		}
+		if (mod == 0 && rm == 5)		/* %rip-relative */
+			len += 4;
+		else if (mod == 1)
+			len += 1;
+		else if (mod == 2)
+			len += 4;
+		if (len == k)
+			return (true);
+	}
+	return (false);
+}
+
+/*
+ * Whether v is a return address: the bytes before it are a call, 'call
+ * rel32' (e8) or 'call *r/m', and the call lies in [lo, v).
+ */
+bool
+livepatch_md_retaddr(uintptr_t v, uintptr_t lo)
+{
+	return ((v >= lo + LIVEPATCH_CALL_LEN &&
+	    *(const uint8_t *)(v - LIVEPATCH_CALL_LEN) == LIVEPATCH_CALL) ||
+	    livepatch_md_call_indirect(v, lo));
+}
+
+/*
+ * The function that the call before v calls, when those bytes are a
+ * 'call rel32' and cannot be read as a call through a pointer too.
+ */
+uintptr_t
+livepatch_md_call_target(uintptr_t v, uintptr_t lo)
+{
+	int32_t rel;
+
+	if (v < lo + LIVEPATCH_CALL_LEN ||
+	    *(const uint8_t *)(v - LIVEPATCH_CALL_LEN) != LIVEPATCH_CALL ||
+	    livepatch_md_call_indirect(v, lo))
+		return (0);
+	memcpy(&rel, (const void *)(v - sizeof(rel)), sizeof(rel));
+	return (v + (intptr_t)rel);
+}
+
+/*
+ * Whether a function that starts with the n bytes at p makes its frame
+ * before anything else: push %rbp; mov %rsp,%rbp.
+ */
+bool
+livepatch_md_framed(const uint8_t *p, size_t n)
+{
+	size_t i, k;
+
+	for (i = 0; (k = livepatch_md_pad(p + i, n - i)) != 0; i += k)
+		;
+	return (n - i >= 4 && p[i] == 0x55 && p[i + 1] == 0x48 &&
+	    p[i + 2] == 0x89 && p[i + 3] == 0xe5);
 }
 
 /*

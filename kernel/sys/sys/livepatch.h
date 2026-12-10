@@ -307,6 +307,24 @@ void	livepatch_md_stack(struct thread *td, uintptr_t running_sp,
 bool	livepatch_md_retaddr(uintptr_t v, uintptr_t lo);
 bool	livepatch_md_trappc(const uintptr_t *w, uintptr_t top);
 /*
+ * Frame pointers, for telling a return address that a call has left on a
+ * stack from an older one that nothing was written over since.
+ * livepatch_md_frame(): the frame pointer of a thread that is switched
+ * out.  livepatch_md_frame_up(): the frame of the caller of the function
+ * with the frame fp, on a stack that ends at top; 0 where the chain ends
+ * or does not look like one.  livepatch_md_call_target(): the function
+ * called by the call that v returns from (it lies in [lo, v)); 0 when it
+ * calls through a pointer or the bytes can be read both ways.
+ * livepatch_md_framed(): whether a function with these first bytes makes
+ * its frame before it does anything else.  livepatch_md_text(): whether
+ * len bytes at addr are text of the kernel itself.
+ */
+uintptr_t livepatch_md_frame(struct thread *td);
+uintptr_t livepatch_md_frame_up(uintptr_t fp, uintptr_t top);
+uintptr_t livepatch_md_call_target(uintptr_t v, uintptr_t lo);
+bool	livepatch_md_framed(const uint8_t *p, size_t n);
+bool	livepatch_md_text(uintptr_t addr, size_t len);
+/*
  * For a switch thread by thread.  How many of the n bytes at text, the
  * first of a function, a stub has to run in the function's place: whole
  * instructions that cover the redirecting one and do the same wherever

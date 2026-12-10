@@ -164,6 +164,10 @@ class KernelSideTest(unittest.TestCase):
         'E HEX' with the length and whether one instruction makes it,
         'C SIZE LEN HEX' with the error of livepatch_md_check(),
         'U NAME' with livepatch_md_untouchable(),
+        'R HEX' with livepatch_md_retaddr() of the address behind those
+        bytes and where the call they end with goes, from there ('-':
+        livepatch_md_call_target() gives none),
+        'F HEX' with livepatch_md_framed(),
         'S AT ON OFF HEX RESUME' with the error and the code."""
         md = read(MD)
         defines = re.findall(r"(?m)^#define\tLIVEPATCH_\w+\t.*$", md)
@@ -171,7 +175,7 @@ class KernelSideTest(unittest.TestCase):
         defines += re.findall(
             r"(?m)^#define\tLIVEPATCH_(?:TEXT_MAX|STUB_SIZE)\t.*$", header)
         self.assertEqual(len(defines), 14, defines)
-        body = md[md.index("static size_t\nlivepatch_md_movable("):]
+        body = md[md.index("static size_t\nlivepatch_md_pad("):]
         src = os.path.join(tmp, "md.c")
         with open(src, "w") as f:
             f.write("""\
@@ -188,6 +192,7 @@ struct pcpu { struct thread *pc_curthread; };
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
 #define nitems(x) (sizeof(x) / sizeof((x)[0]))
+typedef unsigned int u_int;
 static void le32enc(void *p, uint32_t v) { memcpy(p, &v, 4); }
 %s
 %s
@@ -222,6 +227,19 @@ int main(void)
 			    len, &why));
 		} else if (sscanf(line, "U %%255s", hex) == 1) {
 			printf("%%d\\n", (int)livepatch_md_untouchable(hex));
+		} else if (sscanf(line, "R %%255s", hex) == 1) {
+			n = unhex(hex, in, sizeof(in));
+			at = (unsigned long)in + n;
+			on = livepatch_md_call_target(at, (uintptr_t)in);
+			printf("%%d ", (int)livepatch_md_retaddr(at,
+			    (uintptr_t)in));
+			if (on == 0)
+				printf("-\\n");
+			else
+				printf("%%ld\\n", (long)(on - at));
+		} else if (sscanf(line, "F %%255s", hex) == 1) {
+			n = unhex(hex, in, sizeof(in));
+			printf("%%d\\n", (int)livepatch_md_framed(in, n));
 		} else if (sscanf(line, "S %%lx %%lx %%lx %%255s %%lx", &at, &on,
 		    &off, hex, &resume) == 5) {
 			n = unhex(hex, in, sizeof(in));
@@ -285,6 +303,57 @@ int main(void)
             out = ask(["C %d %d %s" % c[:3] for c in cases])
             for c, got in zip(cases, out):
                 self.assertEqual(int(got), c[3], c)
+        finally:
+            shutil.rmtree(tmp)
+
+    @unittest.skipUnless(shutil.which(CC), "needs clang")
+    def test_calls_and_frames(self):
+        # What tells a return address left over on a stack from a live
+        # one: the call before it must name a function (and not be
+        # readable as a call through a pointer too), and that function
+        # must make its frame before anything else.
+        calls = (
+            ("e800010000", 1, "256"),                   # call rel32
+            ("90e8fbffffff", 1, "-5"),                  # backwards
+            ("e8000100", 0, "-"),                       # too short
+            ("ffd0", 1, "-"),                           # call *%rax
+            ("41ffd3", 1, "-"),                         # call *%r11
+            ("ff5510", 1, "-"),                         # call *0x10(%rbp)
+            ("ff1500010000", 1, "-"),                   # call *(%rip)
+            ("ff9424000100", 0, "-"),                   # one byte short
+            ("ff942400010000", 1, "-"),                 # call *0x100(%rsp)
+            ("b800010000", 0, "-"),                     # mov: no call
+            # Both: a call of an address whose last bytes read as a
+            # call through a pointer.  A return address, but not one
+            # whose function is known.
+            ("e80000ffd0", 1, "-"),
+            ("e8ff5510", 1, "-"),
+            ("e800ff5510", 1, "-"),
+            ("e8ff942400010000", 1, "-"),
+        )
+        frames = (
+            ("554889e5", 1), ("554889e54157", 1),
+            ("f30f1efa554889e5", 1),                    # endbr64
+            ("0f1f440000554889e5", 1),                  # the nop of five
+            ("f30f1efa0f1f440000554889e5", 1),
+            ("9090554889e5", 1),
+            ("554889", 0), ("", 0),
+            ("55488bec", 0),                    # the other encoding: no
+            ("4883ec18", 0),                            # sub $24, %rsp
+            ("e900010000554889e5", 0),                  # a patch's jump
+            ("cc4889e5", 0),                            # a probe
+            ("31c0554889e5", 0),                        # something first
+            ("53554889e5", 0),
+        )
+        tmp = tempfile.mkdtemp(prefix="kpb-ks.")
+        try:
+            ask = self.md_harness(tmp)
+            out = ask(["R " + c[0] for c in calls])
+            for c, got in zip(calls, out):
+                self.assertEqual(got, "%d %s" % c[1:], c)
+            out = ask(["F " + (c[0] or "-") for c in frames])
+            for c, got in zip(frames, out):
+                self.assertEqual(int(got), c[1], c)
         finally:
             shutil.rmtree(tmp)
 

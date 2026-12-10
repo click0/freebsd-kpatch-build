@@ -213,6 +213,14 @@ SYSCTL_ULONG(_kern_patch, OID_AUTO, stops, CTLFLAG_RD, &livepatch_stops, 0,
 SYSCTL_ULONG(_kern_patch, OID_AUTO, stop_stacks, CTLFLAG_RD,
     &livepatch_stop_stacks, 0,
     "Stacks that were read while every CPU was stopped");
+/* Return addresses that calls long over have left (livepatch_stale()). */
+static int livepatch_unwind = 1;
+static u_long livepatch_stale_seen;
+SYSCTL_INT(_kern_patch, OID_AUTO, unwind, CTLFLAG_RWTUN, &livepatch_unwind, 0,
+    "Tell a return address left over on a stack from a live one by the "
+    "frame pointers");
+SYSCTL_ULONG(_kern_patch, OID_AUTO, stale, CTLFLAG_RD, &livepatch_stale_seen,
+    0, "Return addresses on stacks that were found to be left over");
 
 /*
  * Rendezvous state.  Arrays are indexed by CPU id.
@@ -254,6 +262,7 @@ struct livepatch_rv {
 	uintptr_t		busy_addr;
 	struct thread		*cpu_td[MAXCPU];
 	uintptr_t		cpu_sp[MAXCPU];
+	uintptr_t		cpu_fp[MAXCPU];	/* frame of the action */
 	/* Room for the claims on the text after the stop, and the old. */
 	struct text_claim	*claims;
 	size_t			claims_max;
@@ -1568,12 +1577,14 @@ livepatch_link_finish(linker_file_t lf)
  * program counter of a context interrupted in it, does: stale data and
  * function pointers on a stack are not a thread inside the code, and an
  * idle kernel thread keeps them for good.  A stale return address still
- * counts.  own: the word lies in the frames of the transition itself, which
- * are not in a module that is left but may hold what its hooks left there.
+ * counts here (livepatch_stale() tells some of them).  own: the word lies
+ * in the frames of the transition itself, which are not in a module that
+ * is left but may hold what its hooks left there.  *ret: as a return
+ * address, not as the program counter of an interrupted context.
  */
-static bool
+static const struct livepatch_range *
 livepatch_hit(const struct livepatch_rv *rv, const uintptr_t *w, uintptr_t top,
-    bool own, const char **what)
+    bool own, bool *ret)
 {
 	const struct livepatch_range *r;
 	uintptr_t v;
@@ -1584,46 +1595,171 @@ livepatch_hit(const struct livepatch_rv *rv, const uintptr_t *w, uintptr_t top,
 		r = &rv->ranges[i];
 		if (v < r->lo || v > r->hi || (own && r->module))
 			continue;
-		/* A call at the end of the range returns to hi. */
-		if (v > r->lo && livepatch_md_retaddr(v, r->lo))
-			goto hit;
 		/*
 		 * Interrupted in the range.  A thread stopped at the entry of
 		 * an old function runs the jump on return.
 		 */
 		if (v < r->hi && (v > r->lo || r->module) &&
-		    livepatch_md_trappc(w, top))
-			goto hit;
+		    livepatch_md_trappc(w, top)) {
+			*ret = false;
+			return (r);
+		}
+		/* A call at the end of the range returns to hi. */
+		if (v > r->lo && livepatch_md_retaddr(v, r->lo)) {
+			*ret = true;
+			return (r);
+		}
+	}
+	return (NULL);
+}
+
+static bool	livepatch_on_cpu(const struct livepatch_rv *rv,
+		    const struct thread *td);
+
+/* Whether len bytes at addr are code that this file knows to be there. */
+static bool
+livepatch_code_ok(uintptr_t addr, size_t len)
+{
+	struct livepatch_file *f;
+	size_t i;
+
+	if (livepatch_md_text(addr, len))
+		return (true);
+	TAILQ_FOREACH(f, &livepatch_files, link) {
+		if (livepatch_in_file(f->lf, (const void *)addr, len))
+			return (true);
+		for (i = 0; i < f->ntargets; i++) {
+			if (f->targets[i].lf != NULL && livepatch_in_file(
+			    f->targets[i].lf, (const void *)addr, len))
+				return (true);
+		}
 	}
 	return (false);
-hit:
-	*what = r->name;
-	return (true);
+}
+
+/*
+ * Whether the function at t makes its frame before anything else.  Where
+ * an enabled patch has put its jump, what the jump replaced and the code
+ * it leads to must both do so.
+ */
+static bool
+livepatch_entry_framed(uintptr_t t)
+{
+	struct livepatch_file *f;
+	struct livepatch_func *fn;
+	uint8_t entry[LIVEPATCH_TEXT_MAX];
+	size_t i, j;
+
+	if (!livepatch_code_ok(t, sizeof(entry)))
+		return (false);
+	memcpy(entry, (const void *)t, sizeof(entry));
+	if (livepatch_md_framed(entry, sizeof(entry)))
+		return (true);
+	TAILQ_FOREACH(f, &livepatch_files, link) {
+		for (i = 0; i < f->nsets; i++) {
+			for (j = 0; j < f->sets[i].nfuncs; j++) {
+				fn = &f->sets[i].funcs[j];
+				if (fn->old_addr != t || fn->len == 0 ||
+				    memcmp(entry, fn->insn, fn->len) != 0)
+					continue;
+				memcpy(entry, fn->saved, fn->len);
+				return (livepatch_md_framed(entry,
+				    sizeof(entry)) &&
+				    livepatch_code_ok(fn->new_addr,
+				    sizeof(entry)) && livepatch_md_framed(
+				    (const uint8_t *)fn->new_addr,
+				    sizeof(entry)));
+			}
+		}
+	}
+	return (false);
+}
+
+/*
+ * A return address into the code that is left is on a stack for one of
+ * two reasons: a function there has called and has not got the answer
+ * yet, or it had it long ago and nothing was written over the word since
+ * (the buffer of a later function, never filled, lies over it).  The
+ * second kind keeps a switch waiting for as long as its thread sleeps.
+ * The frame pointers tell many of them.  v, at w on a stack [lo, hi)
+ * whose innermost frame is at fp, was left over when all of this holds:
+ *
+ * - The chain of frames from fp reaches past w, and w is not the place of
+ *   a return address in it.  So the function that was called from v has
+ *   no frame in the chain.
+ * - No context that an interrupt or a trap has saved lies between the two
+ *   frames around w: what was interrupted may be the first or the last
+ *   instructions of a function, which has no frame there.
+ * - The call before v names its function, and that function makes its
+ *   frame before anything else.  Were the call not over, the frame would
+ *   be in the chain.
+ *
+ * Everything else counts as before: a call through a pointer, a call of a
+ * function without a frame (assembly: it may call on, and what it calls
+ * is all the chain shows), the innermost function, a stack without a
+ * chain.  The one thing taken on trust is that a function with a frame
+ * does not end in a jump to one without that calls on.
+ */
+static bool
+livepatch_stale(const struct livepatch_range *r, uintptr_t w, uintptr_t v,
+    uintptr_t fp, uintptr_t lo, uintptr_t hi)
+{
+	uintptr_t a, below, t, up;
+
+	if (livepatch_unwind == 0 || fp < lo || fp >= hi ||
+	    (fp & (sizeof(uintptr_t) - 1)) != 0 ||
+	    w <= fp + sizeof(uintptr_t))
+		return (false);
+	for (below = fp;; below = up) {
+		up = livepatch_md_frame_up(below, hi);
+		if (up == 0 || w == up + sizeof(uintptr_t))
+			return (false);
+		if (w < up)
+			break;
+	}
+	for (a = below + sizeof(uintptr_t); a < up; a += sizeof(uintptr_t)) {
+		if (livepatch_md_trappc((const uintptr_t *)a, hi))
+			return (false);
+	}
+	t = livepatch_md_call_target(v, r->lo);
+	return (t != 0 && livepatch_entry_framed(t));
 }
 
 static int
 livepatch_scan(struct livepatch_rv *rv, struct thread *td, uintptr_t sp,
     uintptr_t own_below)
 {
-	uintptr_t lo, hi, w, v;
-	const char *what;
+	const struct livepatch_range *r;
+	uintptr_t fp, lo, hi, w, v;
+	bool ret;
 
 	if (!rv->live)
 		livepatch_stop_stacks++;
 	livepatch_md_stack(td, sp, &lo, &hi);
+	/* A thread on a CPU: the frame its CPU noted when it was stopped. */
+	if (sp == 0)
+		fp = livepatch_md_frame(td);
+	else if (livepatch_on_cpu(rv, td))
+		fp = rv->cpu_fp[td->td_oncpu];
+	else
+		fp = 0;
 	lo = roundup2(lo, sizeof(uintptr_t));
 	for (w = lo; w + sizeof(uintptr_t) <= hi; w += sizeof(uintptr_t)) {
 		v = *(const uintptr_t *)w;
-		if (livepatch_hit(rv, (const uintptr_t *)w, hi, w < own_below,
-		    &what)) {
-			rv->busy_tid = td->td_tid;
-			rv->busy_pid = td->td_proc->p_pid;
-			strlcpy(rv->busy_comm, td->td_name,
-			    sizeof(rv->busy_comm));
-			rv->busy_what = what;
-			rv->busy_addr = v;
-			return (EBUSY);
+		r = livepatch_hit(rv, (const uintptr_t *)w, hi, w < own_below,
+		    &ret);
+		if (r == NULL)
+			continue;
+		if (ret && livepatch_stale(r, w, v, fp, lo, hi)) {
+			livepatch_stale_seen++;
+			continue;
 		}
+		rv->busy_tid = td->td_tid;
+		rv->busy_pid = td->td_proc->p_pid;
+		strlcpy(rv->busy_comm, td->td_name, sizeof(rv->busy_comm));
+		rv->busy_what = r->name;
+		rv->busy_addr = v;
+		return (EBUSY);
 	}
 	return (0);
 }
@@ -1875,6 +2011,7 @@ livepatch_rv_action(void *arg)
 	cpu = curcpu;
 	rv->cpu_td[cpu] = curthread;
 	rv->cpu_sp[cpu] = livepatch_md_sp();
+	rv->cpu_fp[cpu] = (uintptr_t)__builtin_frame_address(0);
 	if (cpu != rv->master) {
 		atomic_add_rel_int(&rv->arrived, 1);
 		while (atomic_load_acq_int(&rv->done) == 0)
