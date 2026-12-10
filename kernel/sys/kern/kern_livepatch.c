@@ -51,9 +51,11 @@
  * the switch is complete (kern.patch.transition tells how far it is), and
  * writing the opposite value turns it round.
  *
- * Not covered: NMI and other IST stacks are not scanned (do not patch
- * functions called from NMI or machine-check handlers); a DTrace FBT
- * probe enabled on a patched function breaks the jump.  See docs/DESIGN.md
+ * Other writers of kernel text and a patch keep out of each other's
+ * bytes (sys/textown.h).  The stacks of NMIs are not scanned: an NMI that
+ * comes while the CPUs are stopped is put off until the switch is over
+ * (livepatch_md_nmi_hold()).  Not covered: a machine check during a
+ * switch (do not patch functions its handler calls).  See docs/DESIGN.md
  * in the kpatch-build repository.
  */
 
@@ -1147,6 +1149,14 @@ livepatch_read(struct livepatch_file *f)
 				    fn->name);
 				return (EINVAL);
 			}
+			if (fn->target == NULL &&
+			    livepatch_md_untouchable(fn->name)) {
+				printf("livepatch: %s: set %s: %s cannot be "
+				    "patched: an NMI runs it during a "
+				    "switch\n", lf->filename, ms->name,
+				    fn->name);
+				return (EINVAL);
+			}
 			/* Bound, the addresses tell; this is for the rest. */
 			for (k = 0; k < j; k++) {
 				if (fn->target != NULL &&
@@ -1870,14 +1880,19 @@ livepatch_rv_action(void *arg)
 		while (atomic_load_acq_int(&rv->done) == 0)
 			cpu_spinwait();
 		livepatch_md_sync();
+		livepatch_md_nmi_resend();
 		return;
 	}
 	while (atomic_load_acq_int(&rv->arrived) < rv->ncpus - 1)
 		cpu_spinwait();
+	/* No NMI handler runs while stacks are read and text is written. */
+	livepatch_md_nmi_hold();
 	rv->error = rv->work(rv);
 	livepatch_claims(rv);
 	livepatch_md_sync();
+	livepatch_md_nmi_release();
 	atomic_store_rel_int(&rv->done, 1);
+	livepatch_md_nmi_resend();
 }
 
 /* Stop every CPU and run rv->work on this one. */

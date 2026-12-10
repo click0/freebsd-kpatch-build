@@ -23,6 +23,9 @@
 # sed, next to lines that must be there.  A tree without one of the three
 # files is left as it is for that provider.
 #
+# And patches/cpu_machdep.c.diff is applied: the handler of an NMI asks
+# whether a switch is being made (sys/x86/x86/cpu_machdep.c).
+#
 # Running it again on the same tree is safe.  -n only checks that the tree
 # can take the changes.  Then add 'options LIVEPATCH' to the kernel config.
 #
@@ -97,9 +100,20 @@ provider() {	# FILE STORE RANGE: none, done or todo
 }
 FBTS=$(provider "$FBT" "$FBT_STORE" "$FBT_RANGE")
 KINSTS=$(provider "$KINST" "$KINST_STORE" "$KINST_RANGE")
+# NMIs that come while a switch is made (livepatch_md_nmi_enter()).
+NMI=$SYS/x86/x86/cpu_machdep.c
+NMIDIFF=$HERE/patches/cpu_machdep.c.diff
+[ -f "$NMI" ] || die "no sys/x86/x86/cpu_machdep.c in $1"
+if grep -q livepatch_md_nmi_enter "$NMI"; then
+	NMIS=done
+else
+	NMIS=todo
+	(cd "$1" && patch -p1 -N -s --dry-run < "$NMIDIFF") > /dev/null ||
+	    die "patches/cpu_machdep.c.diff does not apply to $1"
+fi
 if [ "$CHECK" = 1 ]; then
 	say "$1 can take the changes (linker hooks: $HOOKS; DTrace sdt:" \
-	    "$SDTS, fbt: $FBTS, kinst: $KINSTS)"
+	    "$SDTS, fbt: $FBTS, kinst: $KINSTS; NMI handler: $NMIS)"
 	exit 0
 fi
 
@@ -135,6 +149,12 @@ if [ "$HOOKS" = todo ]; then
 	(cd "$1" && patch -p1 -N -s < "$DIFF")
 	rm -f "$SYS/kern/link_elf_obj.c.orig"
 	say "patched sys/kern/link_elf_obj.c"
+fi
+
+if [ "$NMIS" = todo ]; then
+	(cd "$1" && patch -p1 -N -s < "$NMIDIFF")
+	rm -f "$NMI.orig"
+	say "patched sys/x86/x86/cpu_machdep.c"
 fi
 
 if ! grep -q 'kern/subr_textown\.c' "$SYS/conf/files"; then

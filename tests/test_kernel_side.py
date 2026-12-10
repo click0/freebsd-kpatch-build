@@ -42,6 +42,7 @@ MI = os.path.join(KERNEL, "sys", "kern", "kern_livepatch.c")
 MD = os.path.join(KERNEL, "sys", "amd64", "amd64", "livepatch_machdep.c")
 DIFF = os.path.join(KERNEL, "patches", "link_elf_obj.c.diff")
 SDT_DIFF = os.path.join(KERNEL, "patches", "sdt_machdep.c.diff")
+NMI_DIFF = os.path.join(KERNEL, "patches", "cpu_machdep.c.diff")
 TEXTOWN_H = os.path.join(KERNEL, "sys", "sys", "textown.h")
 TEXTOWN_C = os.path.join(KERNEL, "sys", "kern", "subr_textown.c")
 APPLY = os.path.join(KERNEL, "apply.sh")
@@ -162,13 +163,14 @@ class KernelSideTest(unittest.TestCase):
         are in the kernel file into a program that answers on stdin:
         'E HEX' with the length and whether one instruction makes it,
         'C SIZE LEN HEX' with the error of livepatch_md_check(),
+        'U NAME' with livepatch_md_untouchable(),
         'S AT ON OFF HEX RESUME' with the error and the code."""
         md = read(MD)
         defines = re.findall(r"(?m)^#define\tLIVEPATCH_\w+\t.*$", md)
         header = read(HEADER)
         defines += re.findall(
             r"(?m)^#define\tLIVEPATCH_(?:TEXT_MAX|STUB_SIZE)\t.*$", header)
-        self.assertEqual(len(defines), 11, defines)
+        self.assertEqual(len(defines), 14, defines)
         body = md[md.index("static size_t\nlivepatch_md_movable("):]
         src = os.path.join(tmp, "md.c")
         with open(src, "w") as f:
@@ -185,6 +187,7 @@ struct pcpu { struct thread *pc_curthread; };
 #define TDF_LIVEPATCH %#x
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
+#define nitems(x) (sizeof(x) / sizeof((x)[0]))
 static void le32enc(void *p, uint32_t v) { memcpy(p, &v, 4); }
 %s
 %s
@@ -217,6 +220,8 @@ int main(void)
 			unhex(hex, in, sizeof(in));
 			printf("%%d\\n", livepatch_md_check((uintptr_t)in, size,
 			    len, &why));
+		} else if (sscanf(line, "U %%255s", hex) == 1) {
+			printf("%%d\\n", (int)livepatch_md_untouchable(hex));
 		} else if (sscanf(line, "S %%lx %%lx %%lx %%255s %%lx", &at, &on,
 		    &off, hex, &resume) == 5) {
 			n = unhex(hex, in, sizeof(in));
@@ -282,6 +287,34 @@ int main(void)
                 self.assertEqual(int(got), c[3], c)
         finally:
             shutil.rmtree(tmp)
+
+    @unittest.skipUnless(shutil.which(CC), "needs clang")
+    def test_nmi_path_is_the_tool_s(self):
+        # The functions an NMI runs before it can be held back: the
+        # kernel refuses a patch for one, and the tool one before that.
+        from kpb import kernel
+        other = ["trap_pfault", "nmi_call_kdb", "trapx", "tra", "nmi",
+                 "livepatch_md_nmi_enter", "sysctl_hostname"]
+        tmp = tempfile.mkdtemp(prefix="kpb-ks.")
+        try:
+            ask = self.md_harness(tmp)
+            out = ask(["U " + n for n in list(kernel.NMI_PATH) + other])
+        finally:
+            shutil.rmtree(tmp)
+        self.assertEqual(out, ["1"] * len(kernel.NMI_PATH) +
+                         ["0"] * len(other))
+        md = read(MD)
+        names = md[md.index("\nlivepatch_md_untouchable("):]
+        names = names[names.index("{"):names.index("};")]
+        self.assertEqual(tuple(re.findall(r'"(\w+)"', names)),
+                         kernel.NMI_PATH)
+        # The hook is where the kernel side says it is, and what it
+        # calls is never patched.
+        diff = read(NMI_DIFF)
+        self.assertEqual(set(re.findall(r"^\+.*\b(livepatch_\w+)\(", diff,
+                                        re.M)),
+                         {"livepatch_md_nmi_enter", "livepatch_md_nmi_exit"})
+        self.assertIn("\n nmi_handle_intr(struct trapframe *frame)\n", diff)
 
     @unittest.skipUnless(shutil.which(CC), "needs clang")
     def test_entry_rule_is_the_tool_s(self):
@@ -450,8 +483,10 @@ int main(void)
 
     def test_file_headers(self):
         rk = os.path.join(ROOT, "tests", "realkernel")
-        for path in (HEADER, MI, MD, DIFF, APPLY, SDT_DIFF, TEXTOWN_H,
-                     TEXTOWN_C,
+        for path in (HEADER, MI, MD, DIFF, APPLY, SDT_DIFF, NMI_DIFF,
+                     TEXTOWN_H, TEXTOWN_C,
+                     os.path.join(rk, "dtrace.vm"),
+                     os.path.join(rk, "nmi.vm"),
                      os.path.join(rk, "LIVEPATCH-MINI"),
                      os.path.join(rk, "LIVEPATCH-DEBUG"),
                      os.path.join(rk, "LIVEPATCH-GENERIC"),
@@ -522,6 +557,7 @@ class ApplyTest(unittest.TestCase):
     FBT = "sys/cddl/dev/fbt/x86/fbt_isa.c"
     KINST = "sys/cddl/dev/kinst/amd64/kinst_isa.c"
     SDT = "sys/x86/x86/sdt_machdep.c"
+    NMI = "sys/x86/x86/cpu_machdep.c"
     # The lines apply.sh looks for, in something like their places.
     PROVIDER = """\
 #include <sys/param.h>
@@ -559,14 +595,15 @@ provide(linker_symval_t *symval)
             "p": "fbt", "f": "fbtp_patchpoint", "sp": " "})
         self.put(self.KINST, self.PROVIDER % {
             "p": "kp", "f": "kp_patchpoint", "sp": ""})
-        # The file the diff was made against, as far as the diff shows it.
-        before = []
-        for line in read(SDT_DIFF).split("\n"):
-            if line[:1] in (" ", "-") and not line.startswith("--- "):
-                before.append(line[1:])
-            elif line.startswith("@@") and before:
-                before.append("/* ... */")
-        self.put(self.SDT, "\n".join(before) + "\n")
+        # The files the diffs were made against, as far as they show.
+        for rel, diff in ((self.SDT, SDT_DIFF), (self.NMI, NMI_DIFF)):
+            before = []
+            for line in read(diff).split("\n"):
+                if line[:1] in (" ", "-") and not line.startswith("--- "):
+                    before.append(line[1:])
+                elif line.startswith("@@") and before:
+                    before.append("/* ... */")
+            self.put(rel, "\n".join(before) + "\n")
 
     def put(self, rel, text):
         path = os.path.join(self.tmp, rel)
@@ -587,7 +624,8 @@ provide(linker_symval_t *symval)
     def test_other_writers_of_text(self):
         rc, out = self.apply("-n")
         self.assertEqual(rc, 0, out)
-        self.assertIn("DTrace sdt: todo, fbt: todo, kinst: todo", out)
+        self.assertIn("DTrace sdt: todo, fbt: todo, kinst: todo; "
+                      "NMI handler: todo", out)
         self.assertNotIn("text_claimed", self.get(self.FBT))
         rc, out = self.apply()
         self.assertEqual(rc, 0, out)
@@ -617,11 +655,18 @@ provide(linker_symval_t *symval)
         for rel in ("sys/sys/textown.h", "sys/kern/subr_textown.c"):
             self.assertEqual(self.get(rel),
                              read(os.path.join(KERNEL, rel)))
+        nmi = self.get(self.NMI)
+        self.assertIn("\tif (livepatch_md_nmi_enter())\n\t\treturn;\n"
+                      "\tnmi_handle_intr1(frame);\n"
+                      "\tlivepatch_md_nmi_exit();\n", nmi)
+        self.assertFalse(os.path.exists(
+            os.path.join(self.tmp, self.NMI + ".orig")))
         # Again: nothing changes.
-        files = (self.FBT, self.KINST, self.SDT, "sys/conf/files")
+        files = (self.FBT, self.KINST, self.SDT, self.NMI, "sys/conf/files")
         first = [self.get(rel) for rel in files]
         rc, out = self.apply("-n")
-        self.assertIn("DTrace sdt: done, fbt: done, kinst: done", out)
+        self.assertIn("DTrace sdt: done, fbt: done, kinst: done; "
+                      "NMI handler: done", out)
         rc, out = self.apply()
         self.assertEqual(rc, 0, out)
         self.assertEqual([self.get(rel) for rel in files], first)

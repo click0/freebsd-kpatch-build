@@ -1,0 +1,72 @@
+# cpu_machdep.c.diff — NMIs wait for a live patch to be switched (kpatch-build)
+#
+# Applied by kernel/apply.sh to sys/x86/x86/cpu_machdep.c of a FreeBSD
+# source tree (made against main, 2026).  A live patch is switched with
+# every CPU stopped, and an NMI does not respect that: its handlers could
+# run a function while its entry is written.  nmi_handle_intr(), which
+# every NMI comes through, now asks the live-patching code first; during
+# a switch the NMI is put off, and the CPU sends it to itself again when
+# the switch is over (livepatch_md_nmi_enter(), sys/sys/livepatch.h).
+# All of it is inside #ifdef LIVEPATCH.
+#
+# License: the changed file is under the 4-clause BSD license of the
+# University of California; these changes are contributed under the same
+# terms, as the FreeBSD license guide expects for changes to an existing
+# file, without a copyright line of their own.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.2.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+#
+--- a/sys/x86/x86/cpu_machdep.c
++++ b/sys/x86/x86/cpu_machdep.c
+@@ -45,6 +45,7 @@
+ #include "opt_isa.h"
+ #include "opt_kdb.h"
+ #include "opt_kstack_pages.h"
++#include "opt_livepatch.h"
+ #include "opt_maxmem.h"
+ #include "opt_platform.h"
+ #ifdef __i386__
+@@ -60,6 +61,9 @@
+ #include <sys/kdb.h>
+ #include <sys/kernel.h>
+ #include <sys/ktr.h>
++#ifdef LIVEPATCH
++#include <sys/livepatch.h>
++#endif
+ #include <sys/lock.h>
+ #include <sys/malloc.h>
+ #include <sys/mutex.h>
+@@ -1073,9 +1077,30 @@
+ 	    __func__, handler);
+ }
+ 
++#ifdef LIVEPATCH
++static void	nmi_handle_intr1(struct trapframe *frame);
++
++/*
++ * A live patch is switched with the CPUs stopped, which an NMI does not
++ * respect.  One that comes meanwhile is put off and sent again after the
++ * switch, so that its handlers do not run code that is being replaced.
++ */
+ void
+ nmi_handle_intr(struct trapframe *frame)
+ {
++	if (livepatch_md_nmi_enter())
++		return;
++	nmi_handle_intr1(frame);
++	livepatch_md_nmi_exit();
++}
++
++static void
++nmi_handle_intr1(struct trapframe *frame)
++#else
++void
++nmi_handle_intr(struct trapframe *frame)
++#endif
++{
+ 	int (*func)(struct trapframe *);
+ 	struct nmi_handler *hp;
+ 	int rv;

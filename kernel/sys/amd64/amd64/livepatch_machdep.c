@@ -37,17 +37,26 @@
 
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/bus.h>
 #include <sys/endian.h>
 #include <sys/errno.h>
+#include <sys/kernel.h>
 #include <sys/pcpu.h>
 #include <sys/proc.h>
+#include <sys/smp.h>
+#include <sys/sysctl.h>
 #include <sys/livepatch.h>
 
+#include <machine/atomic.h>
+#include <machine/cpu.h>
 #include <machine/cpufunc.h>
+#include <machine/intr_machdep.h>
 #include <machine/pcb.h>
 #include <machine/psl.h>
 #include <machine/segments.h>
 #include <machine/specialreg.h>
+
+#include <x86/apicvar.h>
 
 #define	LIVEPATCH_JMP		0xe9
 #define	LIVEPATCH_JMP_LEN	5
@@ -118,6 +127,105 @@ livepatch_md_sync(void)
 	u_int regs[4];
 
 	do_cpuid(0, regs);
+}
+
+/*
+ * NMIs while the CPUs are stopped (sys/livepatch.h).  The state is NONE,
+ * or OTHERS while the working CPU waits for the handlers that had begun
+ * on the other CPUs (its own still run: one of them may be the request of
+ * a debugger or a panic to stop), or ALL.  A handler tells that it runs
+ * before it asks for the state, and the working CPU sets the state
+ * before it looks for handlers, each with a full barrier in between: one
+ * of the two sees the other.
+ */
+#define	LIVEPATCH_NMI_NONE	0
+#define	LIVEPATCH_NMI_OTHERS	1
+#define	LIVEPATCH_NMI_ALL	2
+
+static volatile u_int livepatch_nmi_state;
+static u_int livepatch_nmi_cpu;			/* the working CPU */
+static volatile u_int livepatch_nmi_in[MAXCPU];	/* handlers running */
+static volatile u_int livepatch_nmi_late[MAXCPU];	/* one was put off */
+static u_long livepatch_nmi_held;
+static u_long livepatch_nmi_resent;
+
+SYSCTL_DECL(_kern_patch);
+SYSCTL_ULONG(_kern_patch, OID_AUTO, nmi_held, CTLFLAG_RD,
+    &livepatch_nmi_held, 0,
+    "NMIs that came while every CPU was stopped and were put off");
+SYSCTL_ULONG(_kern_patch, OID_AUTO, nmi_resent, CTLFLAG_RD,
+    &livepatch_nmi_resent, 0,
+    "Times a CPU sent itself an NMI that was put off");
+
+void
+livepatch_md_nmi_hold(void)
+{
+#ifdef SMP
+	u_int cpu;
+
+	livepatch_nmi_cpu = PCPU_GET(cpuid);
+	atomic_store_int(&livepatch_nmi_state, LIVEPATCH_NMI_OTHERS);
+	atomic_thread_fence_seq_cst();
+	CPU_FOREACH(cpu) {
+		if (cpu == livepatch_nmi_cpu)
+			continue;
+		while (atomic_load_int(&livepatch_nmi_in[cpu]) != 0)
+			cpu_spinwait();
+	}
+	atomic_store_int(&livepatch_nmi_state, LIVEPATCH_NMI_ALL);
+	atomic_thread_fence_seq_cst();
+#endif
+}
+
+void
+livepatch_md_nmi_release(void)
+{
+	atomic_store_rel_int(&livepatch_nmi_state, LIVEPATCH_NMI_NONE);
+}
+
+/*
+ * Runs on each CPU after the release, in the code the NMIs interrupted:
+ * what its handler noted cannot change under this.  The NMI goes to this
+ * CPU by its APIC id (the shorthand for "self" is defined for interrupts
+ * with a vector only).
+ */
+void
+livepatch_md_nmi_resend(void)
+{
+#ifdef SMP
+	u_int cpu;
+
+	cpu = PCPU_GET(cpuid);
+	if (atomic_readandclear_int(&livepatch_nmi_late[cpu]) == 0)
+		return;
+	atomic_add_long(&livepatch_nmi_resent, 1);
+	lapic_ipi_vectored(IPI_NMI_FIRST, PCPU_GET(apic_id));
+#endif
+}
+
+/* Called by nmi_handle_intr(): true when the NMI is put off. */
+bool
+livepatch_md_nmi_enter(void)
+{
+	u_int cpu, state;
+
+	cpu = PCPU_GET(cpuid);
+	atomic_add_int(&livepatch_nmi_in[cpu], 1);	/* a full barrier */
+	state = atomic_load_int(&livepatch_nmi_state);
+	if (state == LIVEPATCH_NMI_ALL || (state == LIVEPATCH_NMI_OTHERS &&
+	    cpu != livepatch_nmi_cpu)) {
+		atomic_store_int(&livepatch_nmi_late[cpu], 1);
+		atomic_add_long(&livepatch_nmi_held, 1);
+		atomic_subtract_int(&livepatch_nmi_in[cpu], 1);
+		return (true);
+	}
+	return (false);
+}
+
+void
+livepatch_md_nmi_exit(void)
+{
+	atomic_subtract_int(&livepatch_nmi_in[PCPU_GET(cpuid)], 1);
 }
 
 uintptr_t
@@ -405,4 +513,25 @@ livepatch_md_stub(uint8_t *code, uintptr_t at, uintptr_t on, uintptr_t off,
 	if (!livepatch_md_rel32(code + n - 4, at + n, own ? resume : off))
 		return (ERANGE);
 	return (0);
+}
+
+/*
+ * The C code an NMI runs before livepatch_md_nmi_enter() has answered:
+ * the trap handlers that the entry code calls and the function that asks
+ * (what answers is livepatch_*, which is never patched).  Names of the
+ * kernel's own functions; the tool has the same list (kernel.NMI_PATH).
+ */
+bool
+livepatch_md_untouchable(const char *name)
+{
+	static const char *const names[] = {
+		"trap", "trap_fred_k", "trap_fred_u", "nmi_handle_intr",
+	};
+	size_t i;
+
+	for (i = 0; i < nitems(names); i++) {
+		if (strcmp(name, names[i]) == 0)
+			return (true);
+	}
+	return (false);
 }

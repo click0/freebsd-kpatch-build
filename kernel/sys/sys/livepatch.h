@@ -272,6 +272,26 @@ void	livepatch_md_sync(void);
 /* Current stack pointer of this CPU. */
 uintptr_t livepatch_md_sp(void);
 /*
+ * NMIs and a stop.  An NMI does not wait for the CPUs to be released: its
+ * handlers could run a function while its entry is written, or the old
+ * code of one function and the new code of another.  So the CPU that does
+ * the work has the NMIs held back first: livepatch_md_nmi_hold() returns
+ * when no other CPU is in an NMI handler, and from then on the handler of
+ * an NMI does nothing but note it (livepatch_md_nmi_enter() returns true
+ * to nmi_handle_intr(), which is all the machine-dependent trap code
+ * needs to know).  After livepatch_md_nmi_release() each CPU sends itself
+ * the NMI it has put off (livepatch_md_nmi_resend()), and the handlers
+ * find its source as they would have: they ask the sources.  The code an
+ * NMI runs before it gets to this question cannot be held back and is
+ * not to be patched: livepatch_md_untouchable() names it.
+ */
+void	livepatch_md_nmi_hold(void);
+void	livepatch_md_nmi_release(void);
+void	livepatch_md_nmi_resend(void);
+bool	livepatch_md_nmi_enter(void);
+void	livepatch_md_nmi_exit(void);
+bool	livepatch_md_untouchable(const char *name);
+/*
  * Live part of a thread's kernel stack, [*lo, *hi).  running_sp is the
  * stack pointer recorded for a thread on a CPU, or 0 for one that is
  * switched out.
