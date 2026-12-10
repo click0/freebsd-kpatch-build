@@ -974,8 +974,12 @@ address, under a buffer it never writes (`stale.vm`,
 |---|---|
 | `stale.vm` on `LIVEPATCH-DEBUG` (4 CPUs) | 17 checks |
 | `--suite` on `LIVEPATCH-DEBUG` (4 CPUs, `WITNESS`, `INVARIANTS`) | 368 checks, 16 of them `stale.vm`; 177 NMIs put off in the 300 switches of `nmi.vm`, 82 in the 100 |
+| `fuzz.vm` on `LIVEPATCH-DEBUG` | 1200 damaged modules: none bad, nothing left allocated |
+| `--suite` on `LIVEPATCH-NOP` (2 CPUs) | 368 checks; 122 NMIs put off in the 300 switches, 35 in the 100 |
+| `nop.vm` on `LIVEPATCH-NOP` (2 CPUs) | 84 checks |
+| `--suite` on `LIVEPATCH-GENERIC` (4 CPUs) | 368 checks; 274 NMIs put off in the 300 switches, 78 in the 100 |
 
-What `stale.vm` saw on `LIVEPATCH-DEBUG` (both runs the same):
+What `stale.vm` saw (the same in every run, on the three kernels):
 
 | Step | `kern.patch.unwind=0` | `kern.patch.unwind=1` |
 |---|---|---|
