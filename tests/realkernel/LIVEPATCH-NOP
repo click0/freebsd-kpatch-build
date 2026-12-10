@@ -22,7 +22,7 @@ include		MINIMAL-NODEBUG
 ident		LIVEPATCH-NOP
 
 nomakeoptions	WITH_CTF		# no ctfconvert pass: faster builds
-makeoptions	MODULES_OVERRIDE="cc/cc_dctcp cc/cc_htcp kpbmod"	# module.vm, twomodules.vm
+makeoptions	MODULES_OVERRIDE="cc/cc_dctcp cc/cc_htcp kpbmod opensolaris dtrace/dtrace dtrace/fbt dtrace/kinst dtrace/sdt"	# module.vm, twomodules.vm, dtrace.vm
 makeoptions	CONF_CFLAGS="-fpatchable-function-entry=5"
 
 options 	LIVEPATCH		# kernel live patching (kernel/)

@@ -4,8 +4,8 @@
 # MINIMAL includes std.debug: INVARIANTS, WITNESS (lock order and sleeping
 # with locks held), QUEUE_MACRO_DEBUG_TRASH (removed list entries are
 # trashed), DDB.  Used to check the kernel side of kernel/ under load
-# (tests/realkernel/stress.vm).  Two modules are built with it, like
-# LIVEPATCH-MINI.
+# (tests/realkernel/stress.vm).  The same modules are built with it as
+# with LIVEPATCH-MINI.
 # Debug kernels embed __LINE__ in lock calls, so a patch that shifts lines
 # changes more functions than it seems.
 #
@@ -19,7 +19,7 @@ include		MINIMAL
 ident		LIVEPATCH-DEBUG
 
 nomakeoptions	WITH_CTF		# no ctfconvert pass: faster builds
-makeoptions	MODULES_OVERRIDE="cc/cc_dctcp cc/cc_htcp kpbmod"	# module.vm, twomodules.vm
+makeoptions	MODULES_OVERRIDE="cc/cc_dctcp cc/cc_htcp kpbmod opensolaris dtrace/dtrace dtrace/fbt dtrace/kinst dtrace/sdt"	# module.vm, twomodules.vm, dtrace.vm
 
 options 	LIVEPATCH		# kernel live patching (kernel/)
 options 	FFS			# root of the BASIC-CI image (ufs.ko in MINIMAL)

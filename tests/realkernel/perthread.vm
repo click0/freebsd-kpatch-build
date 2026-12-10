@@ -73,6 +73,9 @@ sysctl -n kern.patch.transition
 # Every other thread runs the new code already.
 sysctl -n debug.kpbmod.hold
 @expect (?m)^1001\s*$
+# The entry leads to a stub: DTrace is kept out of it meanwhile.
+sysctl -n kern.text_claims
+@expect (?m)^1\s*$
 procstat -kk $(cat /tmp/hold.pid)
 sysctl -n kern.patch.trampolines | grep -c kpbmod
 @expect (?m)^0\s*$

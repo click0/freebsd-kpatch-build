@@ -8,7 +8,8 @@
 # (MODULES_OVERRIDE) are for tests/realkernel/module.vm: cc_dctcp.ko is
 # what it patches, cc_htcp.ko stands in for another build of it; and for
 # twomodules.vm: kpbmod.ko, the test module of tests/realkernel/kpbmod,
-# which run-cycle.sh copies to sys/modules/kpbmod.  NODEBUG
+# which run-cycle.sh copies to sys/modules/kpbmod; and for dtrace.vm:
+# DTrace with its fbt, kinst and sdt providers.  NODEBUG
 # keeps lock macros from embedding __LINE__.  No compiler flags are needed: the
 # kernel side redirects any function of at least 5 bytes.
 #
@@ -22,7 +23,7 @@ include		MINIMAL-NODEBUG
 ident		LIVEPATCH-MINI
 
 nomakeoptions	WITH_CTF		# no ctfconvert pass: faster builds
-makeoptions	MODULES_OVERRIDE="cc/cc_dctcp cc/cc_htcp kpbmod"	# module.vm, twomodules.vm
+makeoptions	MODULES_OVERRIDE="cc/cc_dctcp cc/cc_htcp kpbmod opensolaris dtrace/dtrace dtrace/fbt dtrace/kinst dtrace/sdt"	# module.vm, twomodules.vm, dtrace.vm
 
 options 	LIVEPATCH		# kernel live patching (kernel/)
 options 	FFS			# root of the BASIC-CI image (ufs.ko in MINIMAL)

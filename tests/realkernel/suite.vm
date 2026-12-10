@@ -22,5 +22,6 @@
 @include busy.vm
 @include objhooks.vm
 @include perthread.vm
+@include dtrace.vm
 @include stress.vm
 @include preload.vm

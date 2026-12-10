@@ -161,7 +161,7 @@ class VmScriptsTest(unittest.TestCase):
                           "cc_both",
                           "mod_statics", "mod_two", "mod_hold",
                           "hold_all", "mod_objhook", "pt_hold", "pt_all",
-                          "pt_two", "host_pt", "nano_pt"])
+                          "pt_two", "host_pt", "nano_pt", "purge_null"])
         items, mods = vm.parse_script(os.path.join(RK, "suite-upstream.vm"))
         self.assertEqual([m[0] for m in mods], ["hostname_tag"])
         files = {label.split(":")[0] for label, _ in items}
@@ -316,6 +316,10 @@ class TestModuleTest(unittest.TestCase):
             m = re.search(r'(?m)^makeoptions\s+MODULES_OVERRIDE="([^"]*)"',
                           text)
             self.assertIn("kpbmod", m.group(1).split(), conf)
+            # dtrace.vm: DTrace and the providers that write kernel text.
+            for mod in ("opensolaris", "dtrace/dtrace", "dtrace/fbt",
+                        "dtrace/kinst", "dtrace/sdt"):
+                self.assertIn(mod, m.group(1).split(), conf)
             # One of them has a nop at every function's entry.
             self.assertEqual("-fpatchable-function-entry=5" in text,
                              conf == "LIVEPATCH-NOP", conf)

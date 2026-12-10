@@ -1,0 +1,180 @@
+# dtrace.vm — DTrace and a live patch at the same place (kpatch-build)
+#
+# Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh on a tree
+# with kernel/ (also part of --suite).  DTrace's fbt and kinst put a
+# breakpoint over an instruction and its sdt a jump over the nops of a
+# tracepoint; a live patch puts a jump at the entry of a function.  The
+# kernel side refuses a function that holds a probe where its jump would
+# go, and keeps the providers out of the entries it has patched
+# (kern.text_claims, kern.text_refusals; sys/sys/textown.h).  Here the
+# guest's dtrace(1) is run against both orders, with the patch of
+# hostname.vm and one for cache_purge(), a function that starts with an
+# SDT tracepoint (cache-purge.patch).
+#
+# On a kernel built with a nop at every entry (LIVEPATCH-NOP) the jump
+# replaces that nop alone: the entry probe of fbt and the tracepoint come
+# after it and are in nobody's way.  The checks that differ there print
+# what they found and what the kernel's name says to expect.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.2.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+
+@module hostname_tag hostname.patch
+@module purge_null cache-purge.patch
+@include boot.vm
+
+kldload fbt && kldload kinst && kldload sdt
+@expect-rc 0
+printf '%s\n' 'BEGIN { n = 0; printf("ready\n"); }' 'END { printf("fired=%d\n", n); }' > /tmp/dt.d
+@expect-rc 0
+# dt_on PROBE: count its firings in the background; prints 1 when it is on.
+dt_on() { rm -f /tmp/dt.out; dtrace -q -s /tmp/dt.d -n "$1 { n++; }" -o /tmp/dt.out 2> /tmp/dt.err & dtp=$!; dt_wait; }
+dt_wait() { i=0; until grep -q ready /tmp/dt.out 2> /dev/null || ! kill -0 $dtp 2> /dev/null || [ $i -ge 90 ]; do sleep 1; i=$((i + 1)); done; grep -c ready /tmp/dt.out 2> /dev/null || cat /tmp/dt.err; }
+dt_off() { pkill -INT dtrace; wait; grep fired= /tmp/dt.out; }
+nop=$(sysctl -n kern.ident | grep -c NOP); echo "nop=$nop"
+@expect nop=[01]
+sysctl -n kern.text_claims
+@expect (?m)^0\s*$
+
+# A probe first.  kinst has the first instruction of the function: the
+# patch for it does not load.
+@timeout 120
+dt_on 'kinst::sysctl_hostname:0'
+@expect (?m)^1\s*$
+kldload /mnt/hostname_tag.ko
+@expect-rc 1
+dmesg | grep 'livepatch:' | tail -1
+@expect livepatch: hostname_tag\.ko: set hostname_tag: sysctl_hostname: breakpoint at the entry \(DTrace probe\?\)
+sysctl -n kern.hostname
+@expect (?m)^freebsd\s*$
+dt_off
+@expect fired=[1-9]
+
+# A probe that comes after the patch was loaded is found when the set is
+# enabled, with the CPUs stopped.
+kldload /mnt/hostname_tag.ko
+@expect-rc 0
+@timeout 120
+dt_on 'kinst::sysctl_hostname:0'
+@expect (?m)^1\s*$
+sysctl kern.patch.hostname_tag.enable=1
+@expect-rc 1
+dmesg | grep 'livepatch:' | tail -1
+@expect livepatch: hostname_tag: the text of sysctl_hostname is not as expected \(DTrace probe\?\)
+dt_off
+@expect fired=
+
+# The patch first.  Its entry is claimed; kinst makes no probe for the
+# function, and fbt's entry probe is not written: it does not fire, and
+# the patch stays whole.
+sysctl kern.patch.hostname_tag.enable=1
+@expect-rc 0
+sysctl -n kern.text_claims
+@expect (?m)^1\s*$
+r0=$(sysctl -n kern.text_refusals); echo "refusals=$r0"
+@expect refusals=\d+
+@timeout 120
+dtrace -l -n 'kinst::sysctl_hostname:0' 2>&1
+@expect No probe matches description
+@timeout 120
+dt_on 'fbt::sysctl_hostname:entry'
+@expect (?m)^1\s*$
+sysctl -n kern.hostname
+@expect (?m)^kpatched-freebsd\s*$
+dt_off
+@expect fired=0
+# kinst was kept out once; fbt twice, on and off, where its probe is in
+# the bytes of the jump.
+r=$(sysctl -n kern.text_refusals); echo "kept_out=$((r - r0 >= 3)) want=$((1 - nop))"
+@expect kept_out=(\d) want=\1\b
+
+# fbt loaded while the function is patched makes no probes for it: its
+# entry is not its own code.  They come with the next load of fbt.
+kldunload fbt && kldload fbt
+@expect-rc 0
+@timeout 120
+dtrace -l -n 'fbt::sysctl_hostname:entry' 2>&1
+@expect No probe matches description
+sysctl kern.patch.hostname_tag.enable=0
+@expect-rc 0
+sysctl -n kern.hostname
+@expect (?m)^freebsd\s*$
+sysctl -n kern.text_claims
+@expect (?m)^0\s*$
+kldunload fbt && kldload fbt
+@expect-rc 0
+@timeout 120
+dt_on 'fbt::sysctl_hostname:entry'
+@expect (?m)^1\s*$
+sysctl -n kern.hostname
+@expect (?m)^freebsd\s*$
+dt_off
+@expect fired=[1-9]
+kldunload hostname_tag
+@expect-rc 0
+
+# fbt's entry probe first: on push %rbp, the first byte of the function
+# unless a nop comes before it.
+@timeout 120
+dt_on 'fbt::sysctl_hostname:entry'
+@expect (?m)^1\s*$
+r=0; kldload /mnt/hostname_tag.ko || r=1; echo "refused=$r want=$((1 - nop))"
+@expect refused=(\d) want=\1\b
+dt_off
+@expect fired=
+kldstat -q -n hostname_tag.ko && kldunload hostname_tag; kldstat -q -n hostname_tag.ko
+@expect-rc 1
+
+# sdt.  cache_purge() starts with the tracepoint of
+# vfs:namecache:purge:done.  With the patch enabled, sdt leaves the
+# bytes of the jump alone when the probe goes on and off, and the set
+# can be disabled: the jump is whole.
+kldload /mnt/purge_null.ko
+@expect-rc 0
+sysctl kern.patch.purge_null.enable=1
+@expect-rc 0
+r0=$(sysctl -n kern.text_refusals); echo "refusals=$r0"
+@expect refusals=\d+
+@timeout 120
+dt_on 'vfs:namecache:purge:done'
+@expect (?m)^1\s*$
+mkdir /tmp/kpb-dt && rmdir /tmp/kpb-dt
+@expect-rc 0
+dt_off
+@expect fired=\d
+r=$(sysctl -n kern.text_refusals); echo "kept_out=$((r - r0 >= 2)) want=$((1 - nop))"
+@expect kept_out=(\d) want=\1\b
+sysctl kern.patch.purge_null.enable=0
+@expect-rc 0
+
+# The probe first: its jump is in the bytes the patch would save, and
+# the set is not enabled until the probe is off.
+@timeout 120
+dt_on 'vfs:namecache:purge:done'
+@expect (?m)^1\s*$
+r=0; sysctl kern.patch.purge_null.enable=1 || r=1; echo "refused=$r want=$((1 - nop))"
+@expect refused=(\d) want=\1\b
+dt_off
+@expect fired=\d
+sysctl kern.patch.purge_null.enable=1
+sysctl -n kern.patch.purge_null.enable
+@expect (?m)^1\s*$
+mkdir /tmp/kpb-dt && rmdir /tmp/kpb-dt
+@expect-rc 0
+sysctl kern.patch.purge_null.enable=0
+@expect-rc 0
+kldunload purge_null
+@expect-rc 0
+sysctl -n kern.text_claims
+@expect (?m)^0\s*$
+
+# dtrace.ko and opensolaris.ko came with fbt and go with the last of the
+# three.
+kldunload sdt && kldunload kinst && kldunload fbt
+@expect-rc 0
+echo "left=$(kldstat | grep -c 'dtrace\|opensolaris\|fbt\|kinst\|sdt')"
+@expect left=0\b
+rm -f /tmp/dt.d /tmp/dt.out /tmp/dt.err
+@expect-rc 0

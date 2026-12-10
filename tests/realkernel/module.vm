@@ -47,6 +47,10 @@ sysctl -n kern.patch.dctcp_shift.pending
 @expect (?m)^0\s*$
 sysctl kern.patch.trampolines
 @expect dctcp_shift_g_handler:\d+ 0x[0-9a-f]+ -> 0x[0-9a-f]+ \(dctcp_shift\)
+# The entry is claimed from the moment the module is linked
+# (dtrace.vm), and no longer when the module is gone.
+sysctl -n kern.text_claims
+@expect (?m)^1\s*$
 # The new code writes the module's own variable.
 sysctl net.inet.tcp.cc.dctcp.shift_g=5
 @expect-rc 0
@@ -59,6 +63,8 @@ kldunload cc_dctcp
 @expect-rc 0
 dmesg | grep 'livepatch:' | tail -1
 @expect livepatch: dctcp_shift\.ko: cc_dctcp\.ko is unloaded
+sysctl -n kern.text_claims
+@expect (?m)^0\s*$
 sysctl -n kern.patch.dctcp_shift.pending
 @expect (?m)^1\s*$
 sysctl -n kern.patch.dctcp_shift.enable
