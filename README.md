@@ -310,6 +310,15 @@ hwpmc, a watchdog) can be patched like any other
 (`kern.patch.nmi_held`, `kern.patch.nmi_resent`;
 [docs/DESIGN.md](docs/DESIGN.md#411-nmis-during-a-switch)).
 
+A switch is refused with `EBUSY` while a thread is in the code it
+changes, which `kernel/` reads from the kernel stacks. A return address
+that a call long over has left on the stack of a sleeping thread used
+to count as well, and kept a set out for as long as the thread slept;
+`kernel/` now follows the frame pointers and tells such an address from
+a live one where it can (`kern.patch.stale` counts them,
+`kern.patch.unwind=0` turns that off;
+[docs/DESIGN.md](docs/DESIGN.md#412-return-addresses-left-over-on-a-stack)).
+
 A change to an inline function shows up as changes to all its callers, and
 they are all patched, which is what you want. Kernels with `WITNESS` or
 `INVARIANTS` pass `__LINE__` to lock and assertion functions, so a patch
@@ -375,7 +384,10 @@ the patch is loaded, alone and together with a function of the kernel;
 two files with statics of the same name (`tests/realkernel/kpbmod`);
 `busy.vm` keeps a thread asleep in the code a switch would change, old
 or new, and checks that enabling, replacing and disabling fail with
-`EBUSY` and change nothing; `objhooks.vm` counts the calls of a
+`EBUSY` and change nothing; `stale.vm` is the other half: a sleeper
+that has left the function, with the return address of its call still
+on its stack, no longer keeps a set from being switched;
+`objhooks.vm` counts the calls of a
 patch's hooks for a module as the module comes and goes and the patch
 is switched; `perthread.vm` switches the same patches thread by thread
 (`--per-thread`): over a sleeping thread the switch starts, stays open

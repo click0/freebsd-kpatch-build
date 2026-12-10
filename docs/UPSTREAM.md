@@ -952,3 +952,42 @@ Not tested: NMIs of a real source (hwpmc(4) sampling needs a PMU,
 which TCG does not have), a machine check during a switch (not held
 back), FRED entry (`trap_fred_k()`; not on this CPU model), and a
 kernel without `options SMP`.
+
+### 2026-12-10: return addresses left over on a stack
+
+A switch reads every kernel stack word by word and takes a
+call-preceded address into the code it changes for a thread inside that
+code. A stack also keeps what calls long over wrote, wherever a later
+function reserved room and did not fill it; such a word kept a set out
+for as long as its thread slept, and the report named a thread that was
+not there. `kernel/` now follows the frame pointers of the stack and
+passes a word by when it can show that no frame belongs to it
+(docs/DESIGN.md 4.12); what it cannot show still counts. The upstream
+branch reads no stacks.
+
+The test module makes the case: `kpbmod_stale_work()` calls a leaf and
+returns, and `kpbmod_stale_wait()` then sleeps above that return
+address, under a buffer it never writes (`stale.vm`,
+`module-stale.patch`).
+
+| Run | Result |
+|---|---|
+| `stale.vm` on `LIVEPATCH-DEBUG` (4 CPUs) | 17 checks |
+| `--suite` on `LIVEPATCH-DEBUG` (4 CPUs, `WITNESS`, `INVARIANTS`) | 368 checks, 16 of them `stale.vm`; 177 NMIs put off in the 300 switches of `nmi.vm`, 82 in the 100 |
+
+What `stale.vm` saw on `LIVEPATCH-DEBUG` (both runs the same):
+
+| Step | `kern.patch.unwind=0` | `kern.patch.unwind=1` |
+|---|---|---|
+| enable a patch for `kpbmod_stale_work()`, one sleeper above its left-over address | refused, `EBUSY`: "thread … (pid …, sysctl) is in kpbmod_stale_work" | enabled; `kern.patch.stale` +1 |
+| disable it, a second sleeper above an address of the patch module | refused: "… is in mod_stale.ko" | disabled; `kern.patch.stale` +1, and the module unloads |
+
+The sleepers woke afterwards and returned over their frames;
+`procstat -kk` had shown them in `kpbmod_stale_wait()` only. `busy.vm`,
+where the thread is in the code, refuses as before with the rule on.
+
+Not tested: a left-over address in the stack of a thread that is on a
+CPU when the CPUs are stopped (the rule is the same, the frame pointer
+comes from the stop's own handler), one under a trap frame, and code
+built without frame pointers (the rule finds no chain there and counts
+every word, as before).

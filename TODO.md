@@ -162,8 +162,15 @@ not a plan to replace the author's subsystem.
       without `options SMP` holds nothing back; arm64 has no
       counterpart; the test's NMIs come from QEMU, hwpmc(4) sampling
       under a switch has not been run (TCG has no PMU).
-- [ ] Unwind frame pointers where the chain is intact, so that a stale
-      return address left in an unused slot does not block a switch.
+- [x] Unwind frame pointers where the chain is intact, so that a stale
+      return address left in an unused slot does not block a switch
+      (2026-12-10; `livepatch_stale()`, `kern.patch.stale`,
+      `kern.patch.unwind`; `tests/realkernel/stale.vm`;
+      docs/DESIGN.md 4.12).
+- [ ] What is left of it: a word after a call through a pointer still
+      counts (the function that was called could be found from the
+      frame below, with the symbols of the kernel); so does a whole
+      trap frame left over; arm64.
 - [x] Atomic replace, shadow variables (see above).
 - [x] Replace a chosen set instead of every enabled one: `build
       --replace-set NAME`, `livepatch_replaces` in the module

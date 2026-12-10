@@ -21,7 +21,7 @@ leave any idea from it.
 |---|---|---|
 | `sys/sys/livepatch.h` | `sys/sys/` | record layout, hooks for the module linker, MD interface, shadow variables |
 | `sys/kern/kern_livepatch.c` | `sys/kern/` | records, sysctls, transitions (rendezvous + stack scan), cumulative sets, modules as targets, shadow variables |
-| `sys/amd64/amd64/livepatch_machdep.c` | `sys/amd64/amd64/` | `jmp rel32`, text write, stack bounds, NMIs held back during a switch |
+| `sys/amd64/amd64/livepatch_machdep.c` | `sys/amd64/amd64/` | `jmp rel32`, text write, stack bounds and frame pointers, NMIs held back during a switch |
 | `patches/link_elf_obj.c.diff` | `sys/kern/link_elf_obj.c` | four hooks in the module linker, one function for the live-patching code |
 | `sys/sys/textown.h`, `sys/kern/subr_textown.c` | `sys/sys/`, `sys/kern/` | who writes the kernel's text where: the entries that hold a jump of a patch, and the question other writers ask before they write (in every kernel) |
 | `patches/sdt_machdep.c.diff` | `sys/x86/x86/sdt_machdep.c` | DTrace's sdt asks that question |
@@ -213,6 +213,26 @@ handlers call can be patched like any other. Four cannot: `trap()`,
 NMI can be held back, and a patch for one of them is refused when it
 is loaded (`kpatch-build` refuses to build it). A machine check is not
 held back. See `../docs/DESIGN.md`, 4.11.
+
+### A set that stays busy
+
+A switch fails with `EBUSY` and names a thread when it finds a return
+address into the code it changes on that thread's stack. Such a word
+can also be what a call long over has left, under a buffer that a
+later function never filled; the thread is not in the code then, and
+used to keep the set out for as long as it slept. The frame pointers
+of the stack tell most of these words from live ones, and a switch
+passes them by:
+
+```
+# sysctl kern.patch.stale
+kern.patch.stale: 2
+```
+
+What they cannot tell still counts (a word after a call through a
+pointer or of an assembly function, one next to a trap frame, the
+innermost frame). `kern.patch.unwind=0` reads the stacks as before,
+word by word, if this is ever in doubt. See `../docs/DESIGN.md`, 4.12.
 
 ### Shadow variables
 

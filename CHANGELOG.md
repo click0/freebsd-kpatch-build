@@ -63,6 +63,19 @@
   compared function by function; those of a changed function are left
   out of the patch, with a warning that the probes do not fire in the
   new code (`tests/realkernel/cache-purge.patch`).
+- A return address left over on a stack no longer keeps a set from
+  being switched (`kernel/`). The scan of the kernel stacks took every
+  return address into the code that a switch changes for a thread
+  inside it, also one that a call long over had left under a buffer
+  nobody filled: such a sleeper made every attempt fail with `EBUSY`.
+  The scan now follows the frame pointers of the stack. A word that is
+  not the return address of a frame in the chain, with no trap frame
+  beside it, after a call of a function that makes its frame before
+  anything else, was left over and is passed by; everything else
+  counts as before. `kern.patch.stale` counts those words,
+  `kern.patch.unwind=0` turns the test off. `tests/realkernel/stale.vm`
+  (in `--suite`) makes such a sleeper with the test module and
+  switches a set past it both ways. docs/DESIGN.md 4.12.
 - NMIs are held back while a switch is made (`kernel/`). An NMI does
   not wait for the stopped CPUs, and its handlers (hwpmc(4) profiling,
   a watchdog, a request to stop) could run a function whose entry was

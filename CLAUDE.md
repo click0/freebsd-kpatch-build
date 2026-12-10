@@ -90,9 +90,11 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       their calls;
                       kpbmod/: a test module of two files with the
                       same static names and a sysctl that keeps its
-                      writer asleep in the module, and a third with
+                      writer asleep in the module, a third with
                       a handler of NMIs (module-nmi: a patch for
-                      it), which run-cycle.sh
+                      it) and a fourth whose sleeper keeps the
+                      return address of a call that is over
+                      (module-stale), which run-cycle.sh
                       copies to sys/modules/kpbmod of the tree
                       + .vm scripts (shadow.vm: shadow variables and a
                       callback, shadow-hooks.c; replace.vm: a cumulative
@@ -104,6 +106,8 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       patch for cc_dctcp.ko and kpbmod.ko, one for the
                       second of two statics of a name; busy.vm: switches
                       that find a thread in the code they change;
+                      stale.vm: switches past a sleeper that has only
+                      a left-over return address into that code;
                       objhooks.vm: the hooks of a set for a module
                       that comes and goes;
                       perthread.vm: sets switched thread by thread,
@@ -266,7 +270,7 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   code; disable checks the module's functions. Test changes there with
   `run-cycle.sh --overlay -k LIVEPATCH-DEBUG --suite` (`SMP=4`): hostname,
   nanosleep, shadow, replace, replace-set, module, twomodules, busy,
-  objhooks, perthread, dtrace, nmi and stress in one boot,
+  stale, objhooks, perthread, dtrace, nmi and stress in one boot,
   then preload with two more. After a
   change to what it reads from a module (`livepatch_read()`, the link
   hooks), also run
@@ -352,6 +356,18 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   the NMIs (`debug.kpbmod.nmi`): unclaimed ones at that rate hung the
   guest in QEMU with no patch loaded. `kpbmod_nmi.c` is a file of its own because
   the patches for the other two files name their lines.
+- The scan of a stack takes a return address into the code that is
+  left for a thread inside it, unless `livepatch_stale()` shows that a
+  call long over left it (docs/DESIGN.md 4.12): the frame pointers
+  reach past the word, it is not the return address of a frame, no
+  trap frame lies between the two frames around it, and the call
+  before it names a function that starts with `push %rbp; mov
+  %rsp,%rbp` (`livepatch_md_call_target()`, `livepatch_md_framed()`;
+  the host harness of `tests/test_kernel_side.py` tests both). Every
+  doubt counts as a thread inside: change the rule only towards that
+  side. `kern.patch.unwind=0` turns it off, `kern.patch.stale` counts.
+  `busy.vm` (a live address must still refuse) and `stale.vm` (a
+  left-over one must not) belong together.
 - A changed function's SDT probe sites are records of
   `set_sdt_tracepoint_set` (32 bytes, the site's address at offset 8)
   that move with its code. `diff.diff_tracepoints()` compares that set

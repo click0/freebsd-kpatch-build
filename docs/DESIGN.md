@@ -220,7 +220,9 @@ writes the sysctl:
    a thread stopped between the first and the fifth byte of a function is
    found too (finding A1); but stale data and function pointers, which an
    idle kernel thread can keep on its stack for good, do not block a
-   switch. When enabling, a thread interrupted exactly at an old entry
+   switch. A return address that a call long over has left is told from
+   a live one by the frame pointers, where they can tell (4.12). When
+   enabling, a thread interrupted exactly at an old entry
    does not count: it runs the jump when it resumes.
 4. If nothing is found, it checks the text (enabling: no `int3` at the
    entry, see 4.5; disabling: the entry still holds our `jmp`), saves the
@@ -778,6 +780,66 @@ second while it switches sets (8). The upstream branch has no
 counterpart; Linux does not need one, because its text is written with
 a breakpoint first, which any context can run into.
 
+### 4.12 Return addresses left over on a stack
+
+The scan of 4.3 takes a word for a thread inside the code when it is a
+return address into it. A function that has called and returned leaves
+such a word behind, and it stays until something is written over it. A
+later function whose frame covers the place and that has a buffer it
+never fills keeps it for as long as it sleeps there: the thread is not
+in the code, the scan says it is, and every attempt fails with `EBUSY`.
+(The first stress run met this with a pointer into data, the reason
+for the filter of 4.3; with a return address the filter does not help.)
+
+The kernel is compiled with frame pointers: a function pushes `%rbp`
+and points it at that word before anything else, so the frames of a
+stack form a chain, and the word above each link is the return address
+of a call that is under way. `livepatch_stale()` uses the chain to
+find words that cannot be that. A return address `v` into the code
+that is left, found at `w`, is taken for left over when all of this
+holds:
+
+1. The chain reaches past `w`, starting from the frame pointer of the
+   thread (`pcb_rbp` of one that is switched out; the frame of the
+   rendezvous action of one on a CPU), and `w` is not the place of a
+   return address in it. Each link must lie higher than the one before,
+   inside the stack, and return to kernel code.
+2. No context saved by an interrupt or a trap lies between the two
+   links around `w` (the same test as for an interrupted program
+   counter, 4.3). What was interrupted may be the first or the last
+   instructions of a function, where it has no frame of its own.
+3. The call before `v` names its function (`call rel32`, and the bytes
+   cannot be read as a call through a pointer as well), and that
+   function makes its frame before anything else: `push %rbp; mov
+   %rsp,%rbp` after `endbr64` and nops. Where an enabled patch has put
+   its jump there, the bytes it replaced and the code it leads to must
+   both start so.
+
+The argument: had the call before `v` not returned, the function it
+called would have a frame, the frame would be a link of the chain, and
+`w` the word above it. Everything else counts as before: a call
+through a pointer, a call of a function without a frame (assembly: it
+may call on, and the chain shows only what it called), the innermost
+function of a stack, a stack without a chain (a thread that never ran),
+a program counter in a trap frame. So does a function with a probe of
+fbt or kinst at its entry, whose first byte is a breakpoint then.
+
+What is taken on trust: a function with a frame does not end in a jump
+to a function without one that calls further (a tail call to assembly
+that calls C; in the amd64 kernel the assembly that calls C is entered
+from interrupts and traps or, like `cpu_switch()`, called by name:
+read in the sources, not proved by a tool),
+and code without a frame does not leave in `%rbp` a value that reads
+as a higher frame of the same stack with a kernel address above it.
+
+`kern.patch.stale` counts the words that were found to be left over;
+`kern.patch.unwind=0` turns the test off, which is how
+`tests/realkernel/stale.vm` shows the difference (8). The upstream
+branch walks the frame pointers only (`stack_save_td()`), which has no
+such words but misses what an interrupt cut short (A1); Linux asks the
+same question of its unwinder ("reliable" stack traces), with the
+assembly checked by objtool at build time, which FreeBSD has not.
+
 ## 5. Why not the upstream branch's approach
 
 | Branch / D59491 | Here | Reason |
@@ -829,10 +891,13 @@ open; the branch's form has neither.
   no other set is switched and the modules it concerns neither come
   nor go (4.9). The check that no jump of a function aims into its
   first instructions is the tool's, not the kernel's.
-- **Conservative scan.** A stale return address (left by a call that has
-  returned, in a slot the current frames do not overwrite) still counts
-  and makes an attempt fail; the retries get past it unless an idle
-  thread keeps it. Before the filter of 4.3, a stale pointer into the
+- **Conservative scan.** A return address left by a call that has
+  returned, in a slot the current frames do not overwrite, still counts
+  where 4.12 cannot tell it: after a call through a pointer or of a
+  function without a frame, in the innermost frame of a stack or next
+  to a trap frame, and as a program counter in a trap frame left over
+  as a whole. It makes an attempt fail; the retries get past it unless
+  a sleeping thread keeps it. Before the filter of 4.3, a stale pointer into the
   module's data on the stack of the idle `acpi_task_2` thread blocked
   every disable (stress run, `UPSTREAM.md`).
 - **Interrupts are off on every CPU during the scan.** The time grows
@@ -877,9 +942,11 @@ open; the branch's form has neither.
 1. VM tests of the consistency check and of static data (done for the
    first cases: `tests/realkernel/nanosleep.vm`; under load on a debug
    kernel: `stress.vm`).
-2. Walk the frame-pointer chain where it is intact (from each trap frame
-   up), so that a stale return address in an unused slot no longer blocks
-   a switch; keep the filtered scan for the parts the walk cannot see.
+2. Walk the frame-pointer chain where it is intact, so that a stale
+   return address in an unused slot no longer blocks a switch, and keep
+   the filtered scan for the parts the walk cannot see (done: 4.12);
+   what is left: the function behind a call through a pointer, found
+   from the frame below it.
 3. `-fpatchable-function-entry` NOPs (done: 4.9, `LIVEPATCH-NOP`) and
    scans that do not stop every CPU (done for a switch thread by
    thread); what is left: the `int3`-first protocol (`text_poke_bp` in
@@ -973,6 +1040,17 @@ open; the branch's form has neither.
     cumulative patch has included.  With more attempts
     (`kern.patch.transition_tries`) the same replace waits and goes
     through once the thread has left;
+  - `tests/realkernel/stale.vm` (4.12): the other half. A write to a
+    sysctl of `kpbmod.ko` calls a function of the module and then
+    sleeps in another one whose buffer, never written, lies over the
+    return address that the first one's call left. `procstat -kk` does
+    not show the first function; with `kern.patch.unwind=0` the set
+    that changes it is refused as busy all the same, and with the
+    frame pointers followed it is enabled and `kern.patch.stale`
+    counts the word. The same for the way back, with a second sleeper
+    that has run the new code: an address of the patch module on its
+    stack no longer keeps the set from being disabled or the module
+    from being unloaded;
   - `tests/realkernel/objhooks.vm`: a patch for `kpbmod.ko` and
     `cc_dctcp.ko` with hooks for the first, which count their calls:
     none while that module is absent or the other one comes; `coming`
