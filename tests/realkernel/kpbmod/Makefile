@@ -2,8 +2,8 @@
 #
 # tools/vmtest/run-cycle.sh copies this directory to sys/modules/kpbmod
 # of a tree with kernel/; the LIVEPATCH-* configs name it in
-# MODULES_OVERRIDE.  For tests/realkernel/twomodules.vm, busy.vm and
-# nmi.vm.
+# MODULES_OVERRIDE.  For tests/realkernel/twomodules.vm, busy.vm,
+# nmi.vm and stale.vm.
 #
 # Author: Vladyslav V. Prodan
 # Contact: github.com/click0
@@ -11,6 +11,6 @@
 # Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 
 KMOD=	kpbmod
-SRCS=	kpbmod_a.c kpbmod_b.c kpbmod_nmi.c
+SRCS=	kpbmod_a.c kpbmod_b.c kpbmod_nmi.c kpbmod_stale.c
 
 .include <bsd.kmod.mk>

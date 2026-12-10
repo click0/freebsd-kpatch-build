@@ -162,7 +162,8 @@ class VmScriptsTest(unittest.TestCase):
                           "cumulative", "only_shadow", "dctcp_shift",
                           "cc_both",
                           "mod_statics", "mod_two", "mod_hold",
-                          "hold_all", "mod_objhook", "pt_hold", "pt_all",
+                          "hold_all", "mod_stale", "mod_objhook", "pt_hold",
+                          "pt_all",
                           "pt_two", "host_pt", "nano_pt", "purge_null",
                           "nmi_step"])
         items, mods = vm.parse_script(os.path.join(RK, "suite-upstream.vm"))
@@ -295,7 +296,7 @@ class TestModuleTest(unittest.TestCase):
         """nmi.vm: a handler of NMIs in a third file (the lines of the
         other two stay where the patches for them expect them), which
         counts in a function of its own that module-nmi.patch changes."""
-        self.assertIn("kpbmod_b.c kpbmod_nmi.c\n", self.read("Makefile"))
+        self.assertIn("kpbmod_b.c kpbmod_nmi.c ", self.read("Makefile"))
         text = self.read("kpbmod_nmi.c")
         self.assertIn("nmi_register_handler(kpbmod_nmi);", text)
         self.assertRegex(text, r"(?m)^static __noinline void\n"
@@ -334,6 +335,34 @@ class TestModuleTest(unittest.TestCase):
                 self.assertRegex(f.read(), r"(?m)^ \tv = atomic_load_int"
                                            r"\(&kpbmod_held\);\n\+")
 
+    def test_it_leaves_an_address_behind(self):
+        """stale.vm: a sleeper with the return address of a call that is
+        over on its stack, under a buffer that the compiler must keep
+        whole and that nobody writes."""
+        self.assertIn("kpbmod_nmi.c kpbmod_stale.c\n", self.read("Makefile"))
+        text = self.read("kpbmod_stale.c")
+        for fn in ("kpbmod_stale_leaf", "kpbmod_stale_work",
+                   "kpbmod_stale_wait"):
+            self.assertRegex(text, r"(?m)^static __noinline int\n%s\(" % fn)
+        self.assertEqual(text.count("KPBMOD_KEEP("), 3)    # and its define
+        self.assertRegex(text, r"char buf\[KPBMOD_STALE_BUF\];")
+        self.assertEqual(len(re.findall(r"\bbuf\[", text)), 3)
+        # The call whose return address stays is not the last thing the
+        # function does (a jump would leave none).
+        self.assertIn("return (kpbmod_stale_leaf(v) + v + pad[0]);", text)
+        for name in self.STATICS:
+            self.assertNotRegex(text, r"\b%s\b" % name)
+        with open(os.path.join(RK, "module-stale.patch")) as f:
+            self.assertIn("+\treturn (kpbmod_stale_leaf(v) + v + pad[0] + "
+                          "1000);", f.read())
+        items, mods = vm.parse_script(os.path.join(RK, "stale.vm"))
+        self.assertEqual([(m[0], os.path.basename(m[1])) for m in mods],
+                         [("mod_stale", "module-stale.patch")])
+        text = "\n".join(cmd for _, cmd in items if isinstance(cmd, str))
+        # Both ways, each first without the frame pointers.
+        self.assertEqual(text.count("kern.patch.unwind=0"), 2)
+        self.assertEqual(text.count("kern.patch.unwind=1"), 2)
+
     def test_headers(self):
         for name in os.listdir(self.MOD):
             head = self.read(name)[:1600]
@@ -368,7 +397,7 @@ class TestModuleTest(unittest.TestCase):
         seen = set()
         for name in ("module-statics.patch", "module-two.patch",
                      "module-hold.patch", "module-hold-all.patch",
-                     "module-nmi.patch"):
+                     "module-nmi.patch", "module-stale.patch"):
             with open(os.path.join(RK, name)) as f:
                 parts = re.split(r"(?m)^(?=--- a/)", f.read())
             for part in parts:
@@ -390,7 +419,7 @@ class TestModuleTest(unittest.TestCase):
                     self.assertNotEqual(f.read(), self.read(m.group(2)))
                 seen.add(m.group(2))
         self.assertEqual(seen, {"kpbmod_a.c", "kpbmod_b.c",
-                                "kpbmod_nmi.c"})
+                                "kpbmod_nmi.c", "kpbmod_stale.c"})
 
 
 @unittest.skipUnless(shutil.which("clang"), "needs clang")

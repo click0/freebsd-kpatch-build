@@ -1,0 +1,12 @@
+--- a/sys/modules/kpbmod/kpbmod_stale.c
++++ b/sys/modules/kpbmod/kpbmod_stale.c
+@@ -56,7 +56,8 @@
+ 
+ 	pad[0] = 1;
+ 	KPBMOD_KEEP(pad);
+-	return (kpbmod_stale_leaf(v) + v + pad[0]);
++	/* kpatch-build test: the new code adds 1000. */
++	return (kpbmod_stale_leaf(v) + v + pad[0] + 1000);
+ }
+ 
+ static __noinline int

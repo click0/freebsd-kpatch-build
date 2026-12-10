@@ -1,0 +1,100 @@
+# stale.vm — a return address left over on a stack (kpatch-build)
+#
+# Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh on a tree
+# with kernel/ (also part of --suite).  A switch reads every kernel stack
+# for return addresses into the code it changes.  One that a call long
+# over has left, under a buffer that nobody filled since, looks the same
+# as one of a call that is under way, and kept a set out for as long as
+# its thread slept.  The kernel side now follows the frame pointers of
+# the stack and tells the two apart where it can (kern.patch.unwind;
+# kern.patch.stale counts the addresses found to be left over).
+#
+# The test module makes such a sleeper (kpbmod_stale.c): a write to
+# debug.kpbmod.stale calls kpbmod_stale_work(), which module-stale.patch
+# changes, and then sleeps in another function with the return address
+# of the first one's call inside its buffer.
+#
+#	debug.kpbmod.stale=N	stale_last = 3 * N + 1	+1000 mod_stale
+#
+# busy.vm is the other half: there the sleeper is in the function, and
+# every switch must be refused, with the frame pointers followed as well.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.2.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+
+@module mod_stale module-stale.patch
+@include boot.vm
+kldstat -q -n kpbmod.ko
+@expect-rc 1
+kldload kpbmod && kldload /mnt/mod_stale.ko
+@expect-rc 0
+sysctl -n kern.patch.unwind kern.patch.transition_tries
+@expect (?s)^1\s+20\s*$
+
+# A sleeper that has called the old function and left it.
+daemon -f -p /tmp/stale.pid sysctl debug.kpbmod.stale=1
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.stale)" = 1 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n debug.kpbmod.stale debug.kpbmod.stale_last'
+@expect (?s)^1\s+4\s*$
+procstat -kk $(cat /tmp/stale.pid)
+@expect kpbmod_stale_wait
+procstat -kk $(cat /tmp/stale.pid) | grep -c kpbmod_stale_work
+@expect (?m)^0\s*$
+
+# Read word by word, as before, its stack keeps the set out.
+sysctl kern.patch.unwind=0 kern.patch.transition_tries=2
+@expect-rc 0
+sysctl kern.patch.mod_stale.enable=1
+@expect-rc 1
+@expect Device busy
+dmesg | grep 'try again later' | tail -1
+@expect livepatch: mod_stale: thread \d+ \(pid \d+, sysctl\) is in kpbmod_stale_work \(0x[0-9a-f]+\); try again later
+sysctl -n kern.patch.mod_stale.enable
+@expect (?m)^0\s*$
+
+# With the frame pointers followed the address is seen to be left over.
+st0=$(sysctl -n kern.patch.stale); sysctl kern.patch.unwind=1 kern.patch.transition_tries=20
+@expect-rc 0
+sysctl kern.patch.mod_stale.enable=1
+@expect-rc 0
+echo "stale=$(( $(sysctl -n kern.patch.stale) - st0 ))"
+@expect stale=[1-9]\d*\b
+sysctl kern.patch.trampolines
+@expect kpbmod_stale_work:0 0x[0-9a-f]+ -> 0x[0-9a-f]+ \(mod_stale\)
+
+# A second sleeper has run the new code and left it: an address of the
+# patch module on its stack.  The same for the way back.
+daemon -f -p /tmp/stale2.pid sysctl debug.kpbmod.stale=2
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.stale)" = 2 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n debug.kpbmod.stale debug.kpbmod.stale_last'
+@expect (?s)^2\s+1007\s*$
+sysctl kern.patch.unwind=0 kern.patch.transition_tries=2
+@expect-rc 0
+sysctl kern.patch.mod_stale.enable=0
+@expect-rc 1
+@expect Device busy
+dmesg | grep 'try again later' | tail -1
+@expect livepatch: mod_stale: thread \d+ \(pid \d+, sysctl\) is in mod_stale\.ko \(0x[0-9a-f]+\); try again later
+st0=$(sysctl -n kern.patch.stale); sysctl kern.patch.unwind=1 kern.patch.transition_tries=20
+@expect-rc 0
+sysctl kern.patch.mod_stale.enable=0
+@expect-rc 0
+echo "stale=$(( $(sysctl -n kern.patch.stale) - st0 ))"
+@expect stale=[1-9]\d*\b
+# The patch module can go too: nobody is in it.
+kldunload mod_stale
+@expect-rc 0
+
+# The sleepers wake and find their way back over what they had saved.
+sysctl debug.kpbmod.stale=0
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.stale)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n debug.kpbmod.stale'
+@expect (?m)^0\s*$
+sysctl -n debug.kpbmod.stale_last
+@expect (?m)^1007\s*$
+kldunload kpbmod
+@expect-rc 0
+vmstat -m | awk '$1 == "livepatch" { print "livepatch=" $2 }'
+@expect livepatch=0\b

@@ -20,6 +20,7 @@
 @include module.vm
 @include twomodules.vm
 @include busy.vm
+@include stale.vm
 @include objhooks.vm
 @include perthread.vm
 @include dtrace.vm
