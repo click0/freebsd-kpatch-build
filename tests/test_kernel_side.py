@@ -335,13 +335,17 @@ int main(void)
         bytes and where the call they end with goes, from there ('-':
         livepatch_md_call_target() gives none),
         'F HEX' with livepatch_md_framed(),
+        'I HEX' with the length of the instruction there and where it
+        jumps, from its start ('-': it is no jump),
+        'J LEN HEX' with what livepatch_md_entry_jumps() says of a
+        function whose first LEN bytes run in a stub ('-': nothing),
         'S AT ON OFF HEX RESUME' with the error and the code."""
         md = read(MD)
         defines = re.findall(r"(?m)^#define\tLIVEPATCH_\w+\t.*$", md)
         header = read(HEADER)
         defines += re.findall(
             r"(?m)^#define\tLIVEPATCH_(?:TEXT_MAX|STUB_SIZE)\t.*$", header)
-        self.assertEqual(len(defines), 14, defines)
+        self.assertEqual(len(defines), 19, defines)
         body = md[md.index("static size_t\nlivepatch_md_pad("):]
         src = os.path.join(tmp, "md.c")
         with open(src, "w") as f:
@@ -380,6 +384,7 @@ int main(void)
 	unsigned long at, on, off, resume;
 	const char *why;
 	size_t i, len, n, size;
+	long to;
 	int error;
 
 	while (fgets(line, sizeof(line), stdin) != NULL) {
@@ -405,6 +410,21 @@ int main(void)
 				printf("-\\n");
 			else
 				printf("%%ld\\n", (long)(on - at));
+		} else if (sscanf(line, "I %%255s", hex) == 1) {
+			n = unhex(hex, in, sizeof(in));
+			len = livepatch_md_insn(in, n, &size);
+			printf("%%zu ", len);
+			if (size == 0) {
+				printf("-\\n");
+				continue;
+			}
+			to = size == 1 ? (int8_t)in[len - 1] :
+			    (int32_t)le32dec(in + len - 4);
+			printf("%%ld\\n", (long)len + to);
+		} else if (sscanf(line, "J %%zu %%255s", &len, hex) == 2) {
+			n = unhex(hex, in, sizeof(in));
+			why = livepatch_md_entry_jumps(in, n, len);
+			printf("%%s\\n", why == NULL ? "-" : why);
 		} else if (sscanf(line, "F %%255s", hex) == 1) {
 			n = unhex(hex, in, sizeof(in));
 			printf("%%d\\n", (int)livepatch_md_framed(in, n));
@@ -673,6 +693,81 @@ int main(void)
                 self.assertLess(int(g), len(c))
         self.assertGreater(hits, 500)
         self.assertGreater(ones, 100)
+
+    @unittest.skipUnless(shutil.which(CC), "needs clang")
+    def test_instruction_lengths_are_the_tool_s(self):
+        # The kernel's decoder of instruction lengths and the tool's:
+        # every pair of first bytes with two tails, random bytes, and
+        # the code of the test program itself, which a compiler made.
+        rng = random.Random(2)
+        cases = []
+        tails = (bytes(14), bytes.fromhex("4424087856341200112233445566"))
+        for a in range(256):
+            for b in range(256):
+                for tail in tails:
+                    cases.append(bytes((a, b)) + tail)
+        pool = bytes.fromhex("66 67 f0 f2 f3 2e 65 40 48 4c 41 0f 38 3a c4 "
+                             "c5 62 8f e9 eb 74 0f 84 e3 f6 f7 05 25 04 44 "
+                             "24 80 c7 a1 b8 77 01 e1 7d 08")
+        for _ in range(20000):
+            n = rng.randrange(1, 18)
+            src = pool if rng.random() < 0.6 else bytes(range(256))
+            cases.append(bytes(rng.choice(src) for _ in range(n)))
+        tmp = tempfile.mkdtemp(prefix="kpb-ks.")
+        try:
+            ask = self.md_harness(tmp)
+            ef = elf.ElfFile(os.path.join(tmp, "md"))
+            own = 0
+            for sec in ef.sections:
+                if sec.name != ".text":
+                    continue
+                code = bytes(sec.data)
+                for ins in x86.decode(code):
+                    cases.append(code[ins.start:ins.start + 15])
+                    own += 1
+            self.assertGreater(own, 1000)
+            got = ask(["I " + c.hex() for c in cases])
+            # What it says of a whole function.
+            fn = "554889e5" + "31c0" + "85ff" + "7405" + "b811000000" + \
+                "5dc3"
+            asks = [(6, fn, "-"), (6, fn.replace("7405", "74fa"), "jump"),
+                    (6, fn.replace("7405", "74fc"), "-"),      # to +6
+                    (6, fn.replace("7405", "74f6"), "-"),      # to +0
+                    (6, fn.replace("7405", "74f7"), "jump"),   # to +1
+                    (6, fn.replace("7405", "0606"), "told apart"),
+                    (6, fn.replace("7405", "0f84"), "-"),      # far away
+                    (6, fn.replace("85ff7405b811000000",
+                                   "e9f9ffffff90909090"), "jump"),
+                    (6, fn.replace("85ff7405", "ebfacccc"), "jump"),
+                    (6, fn.replace("85ff7405", "ebf8cccc"), "-"),  # +0
+                    (6, fn.replace("b811000000", "e9f4ffffff"), "jump"),
+                    (6, fn.replace("b811000000", "e8f4ffffff"), "-"),
+                    (6, fn.replace("b8110000005d", "0f85f2ffffff"),
+                     "jump"),
+                    (6, fn + "06", "told apart"), (6, fn[:12], "-"),
+                    (5, "0f1f440000" + "ebf9", "-"),
+                    (5, "0f1f440000" + "ebfa", "jump")]
+            said = ask(["J %d %s" % (n, h) for n, h, _w in asks])
+        finally:
+            shutil.rmtree(tmp)
+        for (n, h, want), g in zip(asks, said):
+            if want == "-":
+                self.assertEqual(g, "-", h)
+            else:
+                self.assertIn(want, g, h)
+        jumps = bad = 0
+        for c, g in zip(cases, got):
+            try:
+                n = x86.insn_length(c, 0)
+                to = x86.jump_target(c, x86.Insn(0, n))
+            except x86.DecodeError:
+                n, to = 0, None
+                bad += 1
+            jumps += to is not None
+            self.assertEqual(g, "%d %s" % (n, "-" if to is None else to),
+                             c.hex())
+        self.assertGreater(jumps, 3000)
+        self.assertGreater(bad, 3000)
 
     @unittest.skipUnless(shutil.which(CC), "needs clang")
     def test_stub_code(self):

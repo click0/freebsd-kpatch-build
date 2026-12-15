@@ -383,8 +383,8 @@ bool	livepatch_md_text(uintptr_t addr, size_t len);
  * they are, or can be made to (livepatch_md_stub()).  0 when the function
  * does not start with such instructions.
  * That no jump inside the function aims at one of them after the first is
- * for the builder of the patch to check (kpatch-build does): this code
- * reads no more than the entry.
+ * another question (livepatch_md_entry_jumps()): this one reads no more
+ * than the entry.
  */
 size_t	livepatch_md_entry(const uint8_t *text, size_t n);
 /*
@@ -393,6 +393,16 @@ size_t	livepatch_md_entry(const uint8_t *text, size_t n);
  * can be stopped inside what the redirecting instruction replaces.
  */
 bool	livepatch_md_entry_single(const uint8_t *text, size_t n);
+/*
+ * Whether a jump of the function at text, size bytes long, aims at one of
+ * its first len bytes after the very first, where another thread may be
+ * running the copy in the stub: what is wrong with it, or NULL.  The
+ * function is read from its instruction len bytes in to its end; one that
+ * cannot be read so (a breakpoint in the middle of it, data among its
+ * code) is not switched thread by thread.
+ */
+const char *livepatch_md_entry_jumps(const uint8_t *text, size_t size,
+	    size_t len);
 /*
  * The code of the stub at address at (LIVEPATCH_STUB_SIZE bytes): a thread
  * with TDF_LIVEPATCH goes to on, any other to off.  One of the two may be

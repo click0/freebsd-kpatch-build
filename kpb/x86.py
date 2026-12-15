@@ -185,7 +185,7 @@ def insn_length(code, start, end=None):
         vop = code[pos]
         pos += 1
         if mmap == 1 and vop == 0x77:             # vzeroupper/vzeroall
-            return pos - start
+            return _checked(pos, start, end)
         if mmap not in (1, 2, 3, 5, 6):
             raise DecodeError("unknown VEX map %d at %#x" % (mmap, start))
         pos += _modrm_len(code, pos, end)

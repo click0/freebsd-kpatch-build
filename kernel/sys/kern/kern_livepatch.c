@@ -2595,6 +2595,7 @@ livepatch_site_init(struct livepatch_site *st, const char *name,
     uintptr_t addr, size_t size)
 {
 	struct livepatch_func *fn;
+	const char *why;
 	size_t n;
 
 	st->name = name;
@@ -2618,6 +2619,10 @@ livepatch_site_init(struct livepatch_site *st, const char *name,
 		n = livepatch_md_entry(st->own, st->nown);
 		if (n == 0)
 			return ("its first instructions cannot run in a stub");
+		why = livepatch_md_entry_jumps((const uint8_t *)addr, size,
+		    n);
+		if (why != NULL)
+			return (why);
 		st->single = livepatch_md_entry_single(st->own, st->nown);
 	}
 	if (livepatch_md_stub(st->code, st->stub,
