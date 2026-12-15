@@ -123,6 +123,8 @@ extern char __build_id_start[];
 extern char __build_id_end[];
 
 static MALLOC_DEFINE(M_LIVEPATCH, "livepatch", "Kernel live patches");
+static MALLOC_DEFINE(M_LIVEPATCH_MOD, "livepatch_mod",
+    "modules known to live patching");
 
 struct livepatch_file;
 
@@ -194,6 +196,21 @@ struct livepatch_file {
 
 static TAILQ_HEAD(, livepatch_file) livepatch_files =
     TAILQ_HEAD_INITIALIZER(livepatch_files);
+
+/*
+ * Every module this linker has loaded, patch or not: where the functions
+ * of one are is what tells a return address that is left over on a stack
+ * (livepatch_func_of()).  From livepatch_link_finish() to
+ * livepatch_link_unload(), under the lock.  A malloc type of its own:
+ * what "livepatch" holds is what the patches take.
+ */
+struct livepatch_mod {
+	TAILQ_ENTRY(livepatch_mod) link;
+	linker_file_t	lf;
+};
+
+static TAILQ_HEAD(, livepatch_mod) livepatch_mods =
+    TAILQ_HEAD_INITIALIZER(livepatch_mods);
 static struct sx livepatch_lock;
 SX_SYSINIT(livepatch, &livepatch_lock, "livepatch");
 
@@ -1705,12 +1722,15 @@ int
 livepatch_link_finish(linker_file_t lf)
 {
 	struct livepatch_file *f;
+	struct livepatch_mod *m, *known;
 	struct livepatch_set *s;
 	struct livepatch_func *fn;
 	size_t i, j;
 	int error;
 
 	error = 0;
+	m = malloc(sizeof(*m), M_LIVEPATCH_MOD, M_WAITOK | M_ZERO);
+	m->lf = lf;
 	sx_xlock(&livepatch_lock);
 	f = livepatch_file_find(lf);
 	if (f != NULL)
@@ -1734,7 +1754,17 @@ livepatch_link_finish(linker_file_t lf)
 	}
 	if (f == NULL)
 		error = livepatch_coming(lf);
+	/* Its code is complete from here on, and its symbols can be read. */
+	TAILQ_FOREACH(known, &livepatch_mods, link) {
+		if (known->lf == lf)
+			break;
+	}
+	if (error == 0 && known == NULL) {
+		TAILQ_INSERT_TAIL(&livepatch_mods, m, link);
+		m = NULL;
+	}
 	sx_xunlock(&livepatch_lock);
+	free(m, M_LIVEPATCH_MOD);
 	return (error);
 }
 
@@ -1785,23 +1815,25 @@ livepatch_hit(const struct livepatch_rv *rv, const uintptr_t *w, uintptr_t top,
 static bool	livepatch_on_cpu(const struct livepatch_rv *rv,
 		    const struct thread *td);
 
-/* Whether len bytes at addr are code that this file knows to be there. */
+/*
+ * Whether len bytes at addr are code that this file knows to be there: of
+ * the kernel, of a patch or of a module that is loaded.
+ */
 static bool
 livepatch_code_ok(uintptr_t addr, size_t len)
 {
 	struct livepatch_file *f;
-	size_t i;
+	struct livepatch_mod *m;
 
 	if (livepatch_md_text(addr, len))
 		return (true);
 	TAILQ_FOREACH(f, &livepatch_files, link) {
 		if (livepatch_in_file(f->lf, (const void *)addr, len))
 			return (true);
-		for (i = 0; i < f->ntargets; i++) {
-			if (f->targets[i].lf != NULL && livepatch_in_file(
-			    f->targets[i].lf, (const void *)addr, len))
-				return (true);
-		}
+	}
+	TAILQ_FOREACH(m, &livepatch_mods, link) {
+		if (livepatch_in_file(m->lf, (const void *)addr, len))
+			return (true);
 	}
 	return (false);
 }
@@ -1885,29 +1917,25 @@ livepatch_file_func(linker_file_t lf, uintptr_t a, uintptr_t *start)
 }
 
 /*
- * The same for the code this file knows: the kernel, the patches and the
- * modules they change.  0 for an address of anything else.
+ * The same for the kernel and every module that is loaded, the patches
+ * among them.  0 for an address of anything else.
  */
 static uintptr_t
 livepatch_func_of(uintptr_t a)
 {
-	struct livepatch_file *f;
+	struct livepatch_mod *m;
 	linker_file_t lf;
 	uintptr_t start;
-	size_t i;
 
 	lf = NULL;
 	if (livepatch_md_text(a, 1))
 		lf = linker_kernel_file;
-	TAILQ_FOREACH(f, &livepatch_files, link) {
-		if (lf != NULL)
-			break;
-		if (livepatch_in_file(f->lf, (const void *)a, 1))
-			lf = f->lf;
-		for (i = 0; lf == NULL && i < f->ntargets; i++) {
-			if (f->targets[i].lf != NULL && livepatch_in_file(
-			    f->targets[i].lf, (const void *)a, 1))
-				lf = f->targets[i].lf;
+	else {
+		TAILQ_FOREACH(m, &livepatch_mods, link) {
+			if (livepatch_in_file(m->lf, (const void *)a, 1)) {
+				lf = m->lf;
+				break;
+			}
 		}
 	}
 	if (lf == NULL || !livepatch_file_func(lf, a, &start))
@@ -3887,6 +3915,7 @@ void
 livepatch_link_unload(linker_file_t lf)
 {
 	struct livepatch_file *f;
+	struct livepatch_mod *m;
 	size_t i;
 
 	livepatch_shadow_unload(lf);
@@ -3894,6 +3923,12 @@ livepatch_link_unload(linker_file_t lf)
 	text_deferred_forget((uintptr_t)lf->address,
 	    (uintptr_t)lf->address + lf->size);
 	sx_xlock(&livepatch_lock);
+	TAILQ_FOREACH(m, &livepatch_mods, link) {
+		if (m->lf == lf)
+			break;
+	}
+	if (m != NULL)
+		TAILQ_REMOVE(&livepatch_mods, m, link);
 	f = livepatch_file_find(lf);
 	if (f != NULL) {
 		for (i = 0; i < f->nsets; i++) {
@@ -3909,6 +3944,7 @@ livepatch_link_unload(linker_file_t lf)
 	} else
 		livepatch_going(lf);
 	sx_xunlock(&livepatch_lock);
+	free(m, M_LIVEPATCH_MOD);
 	if (f == NULL)
 		return;
 	/* Waits for running handlers, which take the lock. */
