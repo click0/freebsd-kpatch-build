@@ -32,6 +32,11 @@ Script format (one item per line):
     @nmi PER_SECOND     while the next command runs, QEMU sends the guest
                         that many NMIs a second (inject-nmi over QMP, to
                         every CPU); how many were sent goes to the log
+    @mce PER_SECOND     the same with machine checks (the monitor's mce
+                        command, one CPU after the other): an error that
+                        is uncorrected and not enabled (MCE_STATUS),
+                        which the handler of the guest returns from
+                        (a command takes @nmi or @mce, not both)
     # comment           ignored
 
 The run stops at the first failed @expect or @expect-rc (exit status 1).
@@ -100,14 +105,28 @@ class Panic(Exception):
     pass
 
 
-class Nmis(threading.Thread):
-    """Sends the guest NMIs over QEMU's QMP socket until stop()."""
+# A machine check for QEMU's mce command: bank 1, valid and uncorrected,
+# reporting not enabled (FreeBSD's handler takes that for a spurious one
+# and returns); in MCG_STATUS a machine check in progress whose
+# interrupted code can go on (MCIP, RIPV).
+MCE_STATUS = 0xa000000000000000
+MCE_COMMAND = "mce %%d 1 %#x 0x5 0 0" % MCE_STATUS
 
-    def __init__(self, path, rate):
+
+class Nmis(threading.Thread):
+    """Sends the guest NMIs over QEMU's QMP socket until stop(); with
+    cpus, machine checks to that many CPUs in turn instead."""
+
+    what = "NMIs"
+
+    def __init__(self, path, rate, cpus=0):
         threading.Thread.__init__(self)
         self.daemon = True
         self.path = path
         self.period = 1.0 / rate
+        self.cpus = cpus
+        if cpus:
+            self.what = "machine checks"
         self.sent = 0
         self.error = None
         self.halt = threading.Event()
@@ -122,12 +141,26 @@ class Nmis(threading.Thread):
             if "error" in msg:
                 raise OSError("QMP: %s" % msg["error"].get("desc"))
             if "return" in msg or "QMP" in msg:
-                return
+                return msg.get("return")
 
-    def command(self, fh, name):
-        fh.write(json.dumps({"execute": name}) + "\n")
+    def command(self, fh, name, **arguments):
+        msg = {"execute": name}
+        if arguments:
+            msg["arguments"] = arguments
+        fh.write(json.dumps(msg) + "\n")
         fh.flush()
-        self.reply(fh)
+        return self.reply(fh)
+
+    def inject(self, fh):
+        if not self.cpus:
+            self.command(fh, "inject-nmi")
+            return
+        # The monitor says why it did not send one (reporting disabled
+        # in the guest, a machine check still in progress).
+        said = self.command(fh, "human-monitor-command", **{
+            "command-line": MCE_COMMAND % (self.sent % self.cpus)})
+        if said and said.strip():
+            raise OSError("mce: %s" % said.strip())
 
     def run(self):
         try:
@@ -138,7 +171,7 @@ class Nmis(threading.Thread):
             self.reply(fh)
             self.command(fh, "qmp_capabilities")
             while not self.halt.is_set():
-                self.command(fh, "inject-nmi")
+                self.inject(fh)
                 self.sent += 1
                 self.halt.wait(self.period)
             s.close()
@@ -312,6 +345,7 @@ def parse_script(path, seen=None, modules=None, fuzz=None):
     seen.add(path)
     base, name = os.path.dirname(path), os.path.basename(path)
     items = []
+    sends = None                # @nmi or @mce, for the next command
     with open(path) as fh:
         for n, line in enumerate(fh, 1):
             line = line.rstrip("\n")
@@ -356,10 +390,19 @@ def parse_script(path, seen=None, modules=None, fuzz=None):
             if s.startswith("@timeout") and not s[8:].strip().isdigit():
                 sys.exit("vm.py: %s:%d: expected @timeout SECONDS" %
                          (name, n))
-            if s.startswith("@nmi") and not (s[4:].strip().isdigit() and
-                                             int(s[4:]) > 0):
-                sys.exit("vm.py: %s:%d: expected @nmi PER_SECOND" %
-                         (name, n))
+            for word in ("@nmi", "@mce"):
+                if not s.startswith(word):
+                    continue
+                if not (s[4:].strip().isdigit() and int(s[4:]) > 0):
+                    sys.exit("vm.py: %s:%d: expected %s PER_SECOND" %
+                             (name, n, word))
+                # The socket of the monitor takes one sender at a time.
+                if sends not in (None, word):
+                    sys.exit("vm.py: %s:%d: %s and %s for one command" %
+                             (name, n, sends, word))
+                sends = word
+            if not s.startswith("@"):
+                sends = None
             items.append(("%s:%d" % (name, n), line))
     return items, modules
 
@@ -408,7 +451,7 @@ def main(argv=None):
         status = 0
         last_rc, last_out = None, ""
         timeout = a.cmd_timeout
-        nmi_rate = 0
+        nmi_rate = mce_rate = 0
         try:
             vm.start()
             vm.login()
@@ -445,22 +488,30 @@ def main(argv=None):
                 if s.startswith("@nmi"):
                     nmi_rate = int(s.split()[1])
                     continue
+                if s.startswith("@mce"):
+                    mce_rate = int(s.split()[1])
+                    continue
                 vm.note("%s: %s" % (n, s))
-                nmis = None
+                senders = []
                 if nmi_rate:
-                    nmis = Nmis(vm.qmp, nmi_rate)
-                    nmi_rate = 0
-                    nmis.start()
+                    senders.append(Nmis(vm.qmp, nmi_rate))
+                if mce_rate:
+                    senders.append(Nmis(vm.qmp, mce_rate, a.smp))
+                nmi_rate = mce_rate = 0
+                for sender in senders:
+                    sender.start()
                 try:
                     last_rc, last_out = vm.run(s, timeout)
                 finally:
-                    if nmis is not None:
-                        nmis.stop()
-                        vm.note("%s: %d NMIs sent" % (n, nmis.sent))
+                    for sender in senders:
+                        sender.stop()
+                        vm.note("%s: %d %s sent" % (n, sender.sent,
+                                                    sender.what))
                 timeout = a.cmd_timeout
                 vm.note("%s: exit status %d" % (n, last_rc))
-                if nmis is not None and nmis.error:
-                    raise VMError("@nmi: %s" % nmis.error)
+                for sender in senders:
+                    if sender.error:
+                        raise VMError("%s: %s" % (sender.what, sender.error))
         except Panic as e:
             vm.note("KERNEL PANIC: %s" % e)
             vm.ddb()

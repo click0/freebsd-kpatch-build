@@ -14,12 +14,16 @@ Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 """
 
 import io
+import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -150,16 +154,22 @@ class VmScriptsTest(unittest.TestCase):
         fuzz = []
         items, mods = vm.parse_script(script(
             "@module a_tag a.patch\n@fuzz a_tag 50\n@fuzz a_tag 20 7\n"
-            "@timeout 900\n@nmi 200\nsh run.sh\necho done\n"), fuzz=fuzz)
+            "@timeout 900\n@nmi 200\nsh run.sh\n@mce 30\necho done\n"),
+            fuzz=fuzz)
         self.assertEqual(fuzz, [("a_tag", 50, 1), ("a_tag", 20, 7)])
         self.assertEqual(items, [("f.vm:4", "@timeout 900"),
                                  ("f.vm:5", "@nmi 200"),
                                  ("f.vm:6", "sh run.sh"),
-                                 ("f.vm:7", "echo done")])
+                                 ("f.vm:7", "@mce 30"),
+                                 ("f.vm:8", "echo done")])
         for bad in ("@fuzz a_tag\n", "@fuzz a_tag many\n",
                     "@fuzz a_tag 5 6 7\n", "@fuzz a_tag 5 -1\n",
                     "@timeout\n", "@timeout soon\n", "@timeout 5 6\n",
-                    "@nmi\n", "@nmi 0\n", "@nmi often\n", "@nmi 5 6\n"):
+                    "@nmi\n", "@nmi 0\n", "@nmi often\n", "@nmi 5 6\n",
+                    "@mce\n", "@mce 0\n", "@mce often\n", "@mce 5 6\n",
+                    # one sender for a command
+                    "@nmi 5\n@mce 5\necho\n",
+                    "@mce 5\n@timeout 9\n@nmi 5\necho\n"):
             with self.assertRaises(SystemExit, msg=bad):
                 vm.parse_script(script(bad))
         # --fuzz and --modules list what run-cycle.sh has to prepare.
@@ -194,6 +204,97 @@ class VmScriptsTest(unittest.TestCase):
         files = {label.split(":")[0] for label, _ in items}
         self.assertEqual(files, {"boot.vm", "hostname.vm",
                                  "stress-upstream.vm"})
+
+
+class FakeMonitor(threading.Thread):
+    """QEMU's QMP socket, as far as vm.Nmis talks to it: answers every
+    command, a human-monitor-command with what says() returns for it."""
+
+    def __init__(self, path, says=lambda line: ""):
+        threading.Thread.__init__(self, daemon=True)
+        self.says = says
+        self.got = []
+        self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.server.bind(path)
+        self.server.listen(1)
+
+    def run(self):
+        conn, _ = self.server.accept()
+        fh = conn.makefile("rw")
+        fh.write(json.dumps({"QMP": {"version": {}}}) + "\n")
+        fh.flush()
+        for line in fh:
+            msg = json.loads(line)
+            self.got.append(msg)
+            ret = {}
+            if msg["execute"] == "human-monitor-command":
+                ret = self.says(msg["arguments"]["command-line"])
+            # An event comes between; the sender skips it.
+            fh.write(json.dumps({"event": "NMI"}) + "\n" +
+                     json.dumps({"return": ret}) + "\n")
+            fh.flush()
+        conn.close()
+        self.server.close()
+
+
+class SenderTest(unittest.TestCase):
+    """@nmi and @mce: what vm.Nmis asks of QEMU's monitor."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="kpb-qmp.")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.path = os.path.join(self.tmp, "qmp")
+
+    def send(self, monitor, *args):
+        monitor.start()
+        sender = vm.Nmis(self.path, *args)
+        sender.start()
+        deadline = time.time() + 30
+        while sender.sent < 6 and sender.is_alive() and \
+                time.time() < deadline:
+            time.sleep(0.01)
+        sender.stop()
+        monitor.join(30)
+        return sender
+
+    def test_nmis(self):
+        monitor = FakeMonitor(self.path)
+        sender = self.send(monitor, 500)
+        self.assertIsNone(sender.error)
+        self.assertEqual(sender.what, "NMIs")
+        self.assertGreaterEqual(sender.sent, 6)
+        self.assertEqual(monitor.got[0], {"execute": "qmp_capabilities"})
+        self.assertEqual(len(monitor.got), sender.sent + 1)
+        self.assertEqual(monitor.got[1:],
+                         [{"execute": "inject-nmi"}] * sender.sent)
+
+    def test_machine_checks(self):
+        monitor = FakeMonitor(self.path)
+        sender = self.send(monitor, 500, 4)
+        self.assertIsNone(sender.error)
+        self.assertEqual(sender.what, "machine checks")
+        self.assertGreaterEqual(sender.sent, 6)
+        lines = [m["arguments"]["command-line"] for m in monitor.got[1:]]
+        self.assertEqual({m["execute"] for m in monitor.got[1:]},
+                         {"human-monitor-command"})
+        # One CPU after the other: bank 1, valid and uncorrected but
+        # not enabled, a machine check in progress that can be returned
+        # from.
+        self.assertEqual(lines[:6], [
+            "mce %d 1 0xa000000000000000 0x5 0 0" % (i % 4)
+            for i in range(6)])
+        self.assertEqual(vm.MCE_STATUS, 1 << 63 | 1 << 61)
+
+    def test_what_the_monitor_says(self):
+        # QEMU sends no machine check that the guest has not enabled,
+        # and says so: the script fails with that.
+        monitor = FakeMonitor(self.path, lambda line: (
+            "" if line.startswith("mce 0 ") else
+            "CPU 1: Uncorrected error reporting disabled for bank 1\r\n"))
+        sender = self.send(monitor, 500, 4)
+        self.assertEqual(sender.error, "mce: CPU 1: Uncorrected error "
+                                       "reporting disabled for bank 1")
+        self.assertEqual(sender.sent, 1)
 
 
 class FakeGuest:
