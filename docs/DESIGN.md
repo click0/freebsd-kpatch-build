@@ -181,6 +181,9 @@ kern.patch.<set>.per_thread   1: the set is switched thread by thread (4.9)
 kern.patch.<set>.transition   1: such a switch of the set is under way
 kern.patch.transition         that switch: direction, scans, who is left
 kern.patch.transition_period  milliseconds between its scans (default 1000)
+kern.patch.transition_wake    write 1: wake the threads that sleep in its way
+kern.patch.woken              threads that were woken so
+kern.patch.crossed            threads that changed sides on their way to user mode
 kern.patch.stops              times that every CPU was stopped (4.9)
 kern.patch.stop_stacks        stacks that were read meanwhile
 kern.text_claims              entries DTrace is kept out of now (4.10)
@@ -740,10 +743,37 @@ that is not executable), the set is switched as in 4.3, all threads at
 once, and the console says why (`not switched thread by thread (...);
 all threads at once instead`).
 
-What it does not do: wake or signal a thread to get it out of a
-function (Linux sends a fake signal to tasks that stay); a thread
-that sleeps in a patched function for good keeps the switch open until
-somebody turns it round. And the model protects a thread from seeing
+**The edge of the kernel.** A thread that returns to user mode is
+outside every function of the kernel, whatever the switch changes. A
+scan that cannot move a thread (it is in the way, or on a CPU) asks it
+to look for itself there: an AST (`TDA_LIVEPATCH`, one of the numbers
+`<sys/proc.h>` keeps for code outside the base system), in whose
+handler the thread reads its own stack, which holds only the frames
+that brought it there, and changes sides (`kern.patch.crossed`). So a
+thread that leaves the function and comes straight back, as one in a
+loop of short system calls does, is not missed by scans that come
+once a second; when as many threads have crossed as the last scan
+found in the way, the next scan is made at once (never more than a
+hundred a second). Threads of the kernel do not get there.
+
+**Sleepers.** A thread that sleeps in a function of the set for good
+keeps the switch open. `sysctl kern.patch.transition_wake=1` has the
+next scan wake the threads it finds in the way, when their sleep is
+one a signal may end (`PCATCH`) and they are not threads of the
+kernel: the sleep ends as for a signal whose handler does nothing
+(`sleepq_abort()` with `ERESTART`), the thread comes to the edge of
+the kernel, changes sides, and its system call starts again, in the
+code the switch leads to. This is what the fake signal of Linux does,
+and it has the same price: a program sees it where a system call does
+not start again by itself (`nanosleep(2)`, `select(2)`, `poll(2)`
+return `EINTR`), which is why it happens on request only and for the
+threads in the way only (`kern.patch.woken`). A sleep that no signal
+ends, a thread of the kernel, and a call that goes back to sleep in
+the same function without leaving the kernel (`sigsuspend(2)` waits
+for a real signal) stay; for those the way out is still to turn the
+switch round.
+
+The model protects a thread from seeing
 two versions of the set's functions in one call chain, not data: a
 patch that changes what a shared structure means must still be
 written so that old and new code can run side by side, here for as
@@ -1099,8 +1129,9 @@ open; the branch's form has neither.
    thread); what is left: the `int3`-first protocol (`text_poke_bp` in
    Linux) for the writes, and the switch with all threads at once.
 4. Per-task consistency model, asynchronous transitions (done: 4.9,
-   `build --per-thread`); what is left of it: a way to get a sleeping
-   thread out of a function, more first instructions a stub can run
+   `build --per-thread`; threads change sides at the edge of the
+   kernel and sleepers are woken on request); what is left of it:
+   more first instructions a stub can run
    (a load of `curthread`), unloading by reference count instead of a
    stack check.
 5. Text ownership shared with DTrace fbt, kinst and sdt, the sdt probe
@@ -1238,7 +1269,10 @@ open; the branch's form has neither.
     a thread in the new code is turned round and ends as enabled; a
     cumulative patch replaces a set thread by thread; an enable is
     turned round and ends as not enabled; a module the patch changes
-    cannot be loaded during the switch. Then the hostname patch is
+    cannot be loaded during the switch; a `sleep 300` in the way of
+    an enable and then of the disable is woken on request, sleeps on
+    in the other code, and both switches complete with it still
+    there. Then the hostname patch is
     switched 120 times under four reading loops (every read is the old
     or the new name), and the patch of `nanosleep.vm` is enabled while
     a `sleep 300` sleeps in the function (a new `sleep` runs the new

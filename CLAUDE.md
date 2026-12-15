@@ -331,7 +331,12 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   read the threads that are off the CPUs under their thread locks and
   stop the CPUs only for the others, `kern.patch.stops` and
   `kern.patch.stop_stacks` count that, and a switch ends only when
-  every thread was seen outside the stubs)
+  every thread was seen outside the stubs; a thread a scan cannot
+  move is asked to look for itself on its way to user mode,
+  `livepatch_ast()` for `TDA_LIVEPATCH` = `TDA_MOD4`, and
+  `kern.patch.transition_wake=1` ends the interruptible sleeps of the
+  threads in the way with `sleepq_abort(td, ERESTART)`: a program can
+  see that as `EINTR`, so never make it automatic)
   and shadow variables (`livepatch_shadow_*()`; a patch that uses them
   includes `<sys/livepatch.h>` and loads on `kernel/` only). The hooks
   of a replaced set do not run. `tests/realkernel/shadow-hooks.c` is

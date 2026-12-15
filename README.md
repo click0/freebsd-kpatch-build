@@ -446,7 +446,8 @@ patch's hooks for a module as the module comes and goes and the patch
 is switched; `perthread.vm` switches the same patches thread by thread
 (`--per-thread`): over a sleeping thread the switch starts, stays open
 until the thread has left, and can be turned round, and nothing is
-stopped while it waits;
+stopped while it waits; a sleeper in the way is woken on request
+(`kern.patch.transition_wake`) and sleeps on in the other code;
 `dtrace.vm` runs the guest's `dtrace` with fbt, kinst and sdt probes at
 patched functions, the probe first and the patch first: the one that
 comes second is refused or kept out, and neither breaks the other; a

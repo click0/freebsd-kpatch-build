@@ -36,6 +36,19 @@
   `per-thread` and checks the room. A cumulative patch can be switched
   so too. `tests/realkernel/perthread.vm` (in `--suite`);
   docs/DESIGN.md 4.9.
+- A switch thread by thread no longer waits for a thread to be caught
+  outside the functions, nor for one that sleeps there for good
+  (`kernel/`). A thread that a scan cannot move changes sides by
+  itself the next time it returns to user mode (an AST,
+  `kern.patch.crossed`), so one that keeps coming back into the
+  function between two scans is not missed. `sysctl
+  kern.patch.transition_wake=1` wakes the threads that sleep in the
+  way when a signal could end their sleep: the system call starts
+  again in the other code, as after a signal whose handler does
+  nothing (`nanosleep(2)`, `select(2)` and `poll(2)` return `EINTR`
+  instead, so it is done on request only; `kern.patch.woken`). Threads
+  of the kernel and sleeps no signal ends are not helped.
+  `tests/realkernel/perthread.vm`; docs/DESIGN.md 4.9.
 - A switch thread by thread no longer stops every CPU to read the
   stacks (`kernel/`). A scan reads the threads that are off the CPUs
   one by one, each under its thread lock, with nothing stopped; the

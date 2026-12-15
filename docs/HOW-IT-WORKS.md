@@ -471,7 +471,8 @@ flowchart TD
 - Patch assembly sources, or what the build generates other files from.
 - Patch a function that some thread never leaves: the switch gives
   `EBUSY` and names the thread, or, thread by thread, stays open until
-  it is turned round.
+  it is turned round (a thread whose sleep a signal could end can be
+  woken: `kern.patch.transition_wake`).
 - Other architectures than amd64.
 
 The full list, with reasons, is in [DESIGN.md](DESIGN.md), section 6.

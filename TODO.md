@@ -153,9 +153,15 @@ not a plan to replace the author's subsystem.
       the code by a bit of the thread, a kernel thread that moves the
       threads one by one (2026-12-09; `tests/realkernel/perthread.vm`;
       docs/DESIGN.md 4.9).
-- [ ] What is left of it: get a thread that sleeps in a patched
-      function out of it (Linux sends a fake signal; here the switch
-      stays open until it is turned round); more first instructions a
+- [x] Get a thread that sleeps in a patched function out of it:
+      `kern.patch.transition_wake=1` ends the sleeps a signal could
+      end, and a thread changes sides by itself on its way to user
+      mode (`TDA_LIVEPATCH`, `kern.patch.crossed`,
+      `kern.patch.woken`; 2026-12-15; `perthread.vm`; docs/DESIGN.md
+      4.9).
+- [ ] What is left of it: a thread of the kernel, or one in a sleep
+      that no signal ends, still keeps a switch open until it is
+      turned round; more first instructions a
       stub can run (a load of `curthread` through `%gs`, with which
       most of the remaining quarter of the functions start); a check
       in the kernel that no jump of a function aims into the
