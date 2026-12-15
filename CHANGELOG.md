@@ -93,6 +93,11 @@
   `hooks-template --shadow` writes a `pre_patch` callback that follows
   the id and a `post_patch` that takes it back after a failed switch.
   `tests/realkernel/follow.vm` (in `--suite`); docs/DESIGN.md 4.7.
+- A hooks file may have code that reads through the GOT (with clang up
+  to 18 any function with a stack protector does: the guard). `build`
+  rewrites those references in the module as it does in the code of a
+  patch; the kernel refused such a module at the load ("unexpected
+  relocation type 42").
 - `build --module-dir DIR`: a patch for a module that was built outside
   the kernel build, a port or a driver of one's own (`kernel/` only).
   `DIR` is the directory of the module's `Makefile`, with the module

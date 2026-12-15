@@ -1017,6 +1017,7 @@ changed) with three sets of callbacks:
 | 40 jails made and removed, 26 of them after a read | 3 variables as before, `shadow_freed` +26 |
 | the set disabled | no variable left, nothing followed |
 | a destructor of the patch module (`follow-hooks.c`); a jail removed after 3 reads | the destructor ran once and read the prison's name and the count: "kpbfollow: prison kpbtwo is freed after 3 reads" |
+| 25 objects each that the hooks file makes and gives back with `zfree(9)`, `uma_zfree(9)` of a zone of its own, `uma_zfree_smr(9)`, and a `realloc(9)` that moves them; 25 more freed after `livepatch_shadow_unfollow()` | a second destructor saw 25 of each kind, every object still whole and the one of its variable; `shadow_freed` +100; the last 25 variables stayed behind their objects |
 | a cumulative patch replaces that set, then the first module is unloaded | "shadow variables 0x5364f9d are no longer freed with their objects"; nothing followed; the variables are the new set's, which frees them when it is disabled |
 | at the end | `vmstat -m`: nothing of `livepatch_shadow` in use; no line of the kernel's log names the patch code (`WITNESS` and `INVARIANTS` were on) |
 
@@ -1032,14 +1033,25 @@ below, since this change):
 | `--suite` on `LIVEPATCH-NOP` (2 CPUs) | 414 checks; 114 NMIs put off in the 300 switches, 35 in the 100 |
 | `nop.vm` on `LIVEPATCH-NOP` (2 CPUs) | 84 checks |
 | `--suite` on `LIVEPATCH-GENERIC` (4 CPUs) | 414 checks; 247 NMIs put off in the 300 switches, 93 in the 100 |
+| `follow.vm` with the objects of the other allocators (the row above), on `LIVEPATCH-DEBUG` | 33 checks |
+| `--suite` with that `follow.vm`, on `LIVEPATCH-DEBUG` (4 CPUs) | 417 checks, 32 of them `follow.vm`; 270 NMIs put off in the 300 switches, 120 in the 100 |
+| the same on `LIVEPATCH-NOP` (2 CPUs) | 417 checks; 127 NMIs put off in the 300 switches, 40 in the 100 |
+| the same on `LIVEPATCH-GENERIC` (4 CPUs) | 417 checks; 266 NMIs put off in the 300 switches, 99 in the 100 |
 
-Not tested: an object of a zone of its own (`uma_zfree(9)`,
-`uma_zfree_smr(9)`) and one freed with `zfree(9)`: the test's object is
-a prison, which `free(9)` gives back; what a free costs while an id is
-followed (every free then looks at a chain of the table; not measured);
-and an object freed in an interrupt or with a spin lock held (the rules
-for a destructor say what it may do there; the prisons are freed by a
-thread).
+**Found on the way, in the tool.** The function that makes those
+objects has a local the compiler protects, and clang 18 reads the
+stack protector's guard through the GOT. The code of a patch has such
+references rewritten when it is extracted; a hooks file is compiled by
+the module's make as it is, and the kernel refused the module
+("unexpected relocation type 42"). `build` now rewrites what is left
+in the module after its make ("1 GOT reference(s) of the hooks file
+rewritten as direct ones").
+
+Not tested: what a free costs while an id is followed (every free then
+looks at a chain of the table; not measured), an object freed in an
+interrupt or with a spin lock held (the rules for a destructor say what
+it may do there; the test's objects are freed by a thread), and an SMR
+zone whose readers still hold an object when its variable goes.
 
 ### 2026-12-15: a patch for a module built outside the kernel build
 
@@ -1114,6 +1126,7 @@ modules are built with it).
 | the snapshot | 2791 entries (2759 files, 32 links), 87 MB; 168 MB left out (1088 files: the kernel's objects, the split debug files); 2256 source files listed with their SHA-256 |
 | as `.tar.xz` | 19 MB, 42 seconds, 139 MB of memory |
 | the archive against the directory | every file the same, every link with the target of the build's |
+| the archive unpacked by the `tar` of FreeBSD 15.2-STABLE, in the guest | 2760 files with the SHA-256 of the archive's, 32 links with the targets of the manifest |
 | `build` where only what the snapshot holds is left, the 23 patches of the suite (kernel, modules, hooks, `--per-thread`, `--replace`) | "build directory from a snapshot of revision 16c6a7d5…+: 2256 source file(s) are as the build read them"; the 23 modules are the ones the whole directory gives, byte for byte |
 | one line added to `sys/kern/kern_mib.c` | "… is not the source tree this kernel was built from: sys/kern/kern_mib.c differs from what the build read; check out revision 16c6a7d5…" |
 
@@ -1134,9 +1147,10 @@ host's `tar` unpacked: it ran in the build directory itself, after
 everything that is not in the archive was moved away and the manifest
 put in. What that leaves out is below.
 
-Not tested: a directory unpacked by a `tar` that makes the links (the
-unit tests do that with Python's `tarfile` on the test trees; FreeBSD's
-`tar` on a real one was not tried), a kernel the size of `GENERIC`
+Not tested: a build in a directory that FreeBSD's `tar` unpacked (the
+guest unpacked the archive right, as the table says, but has no
+toolchain of this tree; the unit tests build in a directory Python's
+`tarfile` unpacked, on the test trees), a kernel the size of `GENERIC`
 (the numbers above are of the small one), a build directory made with
 filemon(4), a snapshot taken in a `make release`, and a source tree
 checked out again at the revision of the manifest (the tree here was

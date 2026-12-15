@@ -440,7 +440,9 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   and `find()` reports such a symbol as ambiguous: never guess there.
 - The cloud host's clang 18 reads `__stack_chk_guard` through the GOT;
   the kernel's module loader refuses that relocation in a stock module
-  (not in a patch module: `extract.relax_gotpcrel`). `run-cycle.sh`
+  (not in a patch module: `extract.relax_gotpcrel` for the code of
+  the patch, `extract.relax_file` after the module's make for what a
+  hooks file brought). `run-cycle.sh`
   puts copies without it on the transfer disk (`relaxko.py`).
 - STT_FILE scoping applies to local symbols only; globals ignore the file.
 - Everything the tool reads comes from outside. A damaged file must end
