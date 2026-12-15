@@ -519,8 +519,10 @@ class ReaderCornersTest(TmpCase):
         self.assertEqual(x86.entry_len(h("554889e5415741564154")), 6)
         self.assertEqual(x86.entry_len(h("f30f1efa554889e5")), 5)
         self.assertEqual(x86.entry_len(h("4883ec184889f8c3")), 7)
+        # A global variable, addressed by %rip: the stub corrects it.
+        self.assertEqual(x86.entry_len(h("488b0500000000c3")), 7)
         for code in ("", "55", "554889e5", "554889e5c3", "e800000000c3",
-                     "488b0500000000c3", "b801000000"):
+                     "f6050000000001c3", "b801000000"):
             self.assertEqual(x86.entry_len(h(code)), 0, code)
         # Inside a larger buffer, and never past 16 bytes of it.
         buf = h("9090") + h("554889e553") + h("c3")

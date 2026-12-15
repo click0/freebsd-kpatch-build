@@ -381,15 +381,17 @@ livepatch_md_pad(const uint8_t *p, size_t n)
 
 /*
  * Length of a ModRM byte at p with what belongs to it (SIB byte,
- * displacement; n bytes are readable); 0 when it is cut short or
- * addresses by the program counter, which a copy elsewhere would not.
+ * displacement; n bytes are readable); 0 when it is cut short.  *pcrel
+ * is where its displacement starts when that one is relative to the
+ * program counter, else 0.
  */
 static size_t
-livepatch_md_modrm(const uint8_t *p, size_t n)
+livepatch_md_modrm(const uint8_t *p, size_t n, size_t *pcrel)
 {
 	size_t k;
 	uint8_t m;
 
+	*pcrel = 0;
 	if (n == 0)
 		return (0);
 	m = p[0];
@@ -402,8 +404,10 @@ livepatch_md_modrm(const uint8_t *p, size_t n)
 		if ((m >> 6) == 0 && (p[1] & 7) == 5)
 			k += 4;
 		k++;
-	} else if ((m >> 6) == 0 && (m & 7) == 5)	/* (%rip) */
-		return (0);
+	} else if ((m >> 6) == 0 && (m & 7) == 5) {	/* (%rip) */
+		*pcrel = k;
+		k += 4;
+	}
 	if ((m >> 6) == 1)
 		k += 1;
 	else if ((m >> 6) == 2)
@@ -414,24 +418,28 @@ livepatch_md_modrm(const uint8_t *p, size_t n)
 /*
  * Length of the instruction at p (n bytes are readable) if it is one a
  * stub may run in a function's place, else 0.  Only what compilers start
- * a function with, in forms that neither use nor change the program
- * counter, so that they do the same wherever they stand: endbr64; push
- * and pop of a register; mov $imm32 to a register; mov, movzx, movsx,
- * movsxd, lea, add, sub, and, or, xor, cmp and test between registers or
- * a register and memory, and the same arithmetic and mov with an
- * immediate (sub $n, %rsp; movq $0, 8(%rdi)); memory addressed by
- * registers, or at a fixed offset in %gs (mov %gs:0, %rax, the running
- * thread), never by %rip; and nop in its forms of one to ten bytes (90
- * and 0f 1f /0, after up to two 66), which is what
- * -fpatchable-function-entry puts first.
+ * a function with, in forms that do not change the program counter and
+ * use it at most to address memory: endbr64; push and pop of a register;
+ * mov $imm32 to a register; mov, movzx, movsx, movsxd, lea, add, sub,
+ * and, or, xor, cmp and test between registers or a register and memory,
+ * and the same arithmetic and mov with an immediate (sub $n, %rsp; movq
+ * $0, 8(%rdi)); memory addressed by registers, at a fixed offset in %gs
+ * (mov %gs:0, %rax, the running thread) or by %rip (a global variable);
+ * and nop in its forms of one to ten bytes (90 and 0f 1f /0, after up to
+ * two 66), which is what -fpatchable-function-entry puts first.
+ *
+ * *pcrel is the offset in the instruction of a displacement relative to
+ * the program counter, which a copy elsewhere must have corrected
+ * (livepatch_md_stub()), else 0.  A nop has none: it addresses nothing.
  */
 static size_t
-livepatch_md_movable(const uint8_t *p, size_t n)
+livepatch_md_movable(const uint8_t *p, size_t n, size_t *pcrel)
 {
-	size_t i, imm, k;
+	size_t i, imm, k, rel;
 	uint8_t m, op, rex;
 	bool gs;
 
+	*pcrel = 0;
 	i = livepatch_md_pad(p, n);
 	if (i != 0)
 		return (i);
@@ -483,7 +491,7 @@ livepatch_md_movable(const uint8_t *p, size_t n)
 	default:
 		return (0);
 	}
-	k = livepatch_md_modrm(p + i, n - i);
+	k = livepatch_md_modrm(p + i, n - i, &rel);
 	if (k == 0)
 		return (0);
 	m = p[i];
@@ -495,17 +503,20 @@ livepatch_md_movable(const uint8_t *p, size_t n)
 	/* c6 and c7 are mov with /0 only. */
 	if ((op == 0xc6 || op == 0xc7) && ((m >> 3) & 7) != 0)
 		return (0);
-	i += k + imm;
-	return (i <= n ? i : 0);
+	if (i + k + imm > n)
+		return (0);
+	if (rel != 0)
+		*pcrel = i + rel;
+	return (i + k + imm);
 }
 
 size_t
 livepatch_md_entry(const uint8_t *text, size_t n)
 {
-	size_t len, pos;
+	size_t len, pcrel, pos;
 
 	for (pos = 0; pos < LIVEPATCH_JMP_LEN; pos += len) {
-		len = livepatch_md_movable(text + pos, n - pos);
+		len = livepatch_md_movable(text + pos, n - pos, &pcrel);
 		if (len == 0)
 			return (0);
 	}
@@ -516,7 +527,9 @@ livepatch_md_entry(const uint8_t *text, size_t n)
 bool
 livepatch_md_entry_single(const uint8_t *text, size_t n)
 {
-	return (livepatch_md_movable(text, n) >= LIVEPATCH_JMP_LEN);
+	size_t pcrel;
+
+	return (livepatch_md_movable(text, n, &pcrel) >= LIVEPATCH_JMP_LEN);
 }
 
 /*
@@ -533,7 +546,7 @@ int
 livepatch_md_check(uintptr_t addr, size_t size, size_t len, const char **why)
 {
 	uint8_t text[LIVEPATCH_TEXT_MAX];
-	size_t n, pos, step;
+	size_t n, pcrel, pos, step;
 
 	if (size < LIVEPATCH_JMP_LEN) {
 		*why = "function shorter than 5 bytes";
@@ -554,7 +567,8 @@ livepatch_md_check(uintptr_t addr, size_t size, size_t len, const char **why)
 			return (EBUSY);
 		}
 		if (step != 0)
-			step = livepatch_md_movable(text + pos, n - pos);
+			step = livepatch_md_movable(text + pos, n - pos,
+			    &pcrel);
 	}
 	return (0);
 }
@@ -578,7 +592,8 @@ int
 livepatch_md_stub(uint8_t *code, uintptr_t at, uintptr_t on, uintptr_t off,
     const uint8_t *entry, size_t len, uintptr_t resume)
 {
-	size_t n;
+	int64_t disp;
+	size_t k, n, pcrel, pos;
 	bool own;
 
 	own = on == 0 || off == 0;
@@ -611,7 +626,26 @@ livepatch_md_stub(uint8_t *code, uintptr_t at, uintptr_t on, uintptr_t off,
 	    off == 0 || !own ? on : off))
 		return (ERANGE);
 	if (own) {
+		/*
+		 * The function's first instructions.  One that addresses
+		 * memory by the program counter does so from here now: its
+		 * displacement takes up the way back.
+		 */
 		memcpy(code + n, entry, len);
+		for (pos = 0; pos < len; pos += k) {
+			k = livepatch_md_movable(entry + pos, len - pos,
+			    &pcrel);
+			if (k == 0)
+				return (EINVAL);
+			if (pcrel == 0)
+				continue;
+			disp = (int32_t)le32dec(entry + pos + pcrel);
+			disp += (int64_t)(resume - len - (at + n));
+			if (disp < INT32_MIN || disp > INT32_MAX)
+				return (ERANGE);
+			le32enc(code + n + pos + pcrel,
+			    (uint32_t)(int32_t)disp);
+		}
 		n += len;
 	}
 	code[n++] = LIVEPATCH_JMP;

@@ -380,7 +380,8 @@ bool	livepatch_md_text(uintptr_t addr, size_t len);
  * For a switch thread by thread.  How many of the n bytes at text, the
  * first of a function, a stub has to run in the function's place: whole
  * instructions that cover the redirecting one and do the same wherever
- * they are.  0 when the function does not start with such instructions.
+ * they are, or can be made to (livepatch_md_stub()).  0 when the function
+ * does not start with such instructions.
  * That no jump inside the function aims at one of them after the first is
  * for the builder of the patch to check (kpatch-build does): this code
  * reads no more than the entry.
@@ -396,7 +397,9 @@ bool	livepatch_md_entry_single(const uint8_t *text, size_t n);
  * The code of the stub at address at (LIVEPATCH_STUB_SIZE bytes): a thread
  * with TDF_LIVEPATCH goes to on, any other to off.  One of the two may be
  * 0, the function's own code: the len bytes at entry, then the rest of the
- * function at resume.  0, or ERANGE for a target out of reach.
+ * function at resume.  An instruction among them that addresses memory by
+ * the program counter gets the displacement that reaches the same place
+ * from the stub.  0, or ERANGE for a target out of reach.
  */
 int	livepatch_md_stub(uint8_t *code, uintptr_t at, uintptr_t on,
 	    uintptr_t off, const uint8_t *entry, size_t len, uintptr_t resume);

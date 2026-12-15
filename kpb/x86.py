@@ -350,8 +350,8 @@ _MOVABLE_0F = frozenset((0xB6, 0xB7, 0xBE, 0xBF))
 
 def _movable_modrm(code, pos, end):
     """Length of the ModRM byte at code[pos:end] with its SIB byte and
-    displacement; 0 when it is cut short or addresses by %rip
-    (livepatch_md_modrm() of kernel/)."""
+    displacement; 0 when it is cut short (livepatch_md_modrm() of
+    kernel/)."""
     if pos >= end:
         return 0
     m = code[pos]
@@ -365,7 +365,7 @@ def _movable_modrm(code, pos, end):
             k += 4
         k += 1
     elif m >> 6 == 0 and m & 7 == 5:
-        return 0
+        k += 4                                    # disp32(%rip)
     if m >> 6 == 1:
         k += 1
     elif m >> 6 == 2:
@@ -380,10 +380,10 @@ def movable(code, pos, end):
     and pop of a register; mov $imm32 to a register; mov, movzx, movsx,
     movsxd, lea, add, sub, and, or, xor, cmp and test between registers
     or a register and memory, and the same arithmetic and mov with an
-    immediate; memory addressed by registers, or at a fixed offset in
-    %gs, never by %rip; nop in its forms of one to ten bytes (90 and
-    0f 1f /0, after up to two 66), which -fpatchable-function-entry puts
-    first."""
+    immediate; memory addressed by registers, at a fixed offset in %gs
+    or by %rip (the stub corrects that displacement); nop in its forms
+    of one to ten bytes (90 and 0f 1f /0, after up to two 66), which
+    -fpatchable-function-entry puts first."""
     n = end - pos
     if n >= 4 and bytes(code[pos:pos + 4]) == b"\xf3\x0f\x1e\xfa":
         return 4

@@ -361,6 +361,7 @@ struct pcpu { struct thread *pc_curthread; };
 #define nitems(x) (sizeof(x) / sizeof((x)[0]))
 typedef unsigned int u_int;
 static void le32enc(void *p, uint32_t v) { memcpy(p, &v, 4); }
+static uint32_t le32dec(const void *p) { uint32_t v; memcpy(&v, p, 4); return (v); }
 %s
 %s
 static size_t unhex(const char *s, uint8_t *out, size_t max)
@@ -560,12 +561,12 @@ int main(void)
                  ("554889e55dc3", 5), ("554889e5c3", 0),
                  ("f30f1efa554889e5", 5), ("4883ec184889f8c3", 7),
                  ("4881ec00010000c3", 7), ("e800000000c3", 0),
-                 ("488b0500000000c3", 0), ("48b80000000000000000", 0),
+                 ("488b0500000000c3", 7), ("48b80000000000000000", 0),
                  ("b801000000c3", 5), ("b801000000", 0),
                  ("41b80100000090", 6), ("5531c031c0c3", 5),
                  ("554889e5", 0), ("55488b4508c3", 5), ("", 0),
-                 # memory addressed by registers or at a fixed place in
-                 # %gs, never by %rip
+                 # memory addressed by registers, at a fixed place in
+                 # %gs or by %rip
                  ("65488b042500000000c3", 9),
                  ("554889e565488b042500000000c3", 13),
                  ("654c8b042510000000c3", 9), ("488b47084889e5c3", 7),
@@ -573,7 +574,7 @@ int main(void)
                  ("48c7470800000000c3", 8), ("48c7cf00000000c3", 0),
                  ("48c74708000000", 0), ("0fb6470855c3", 5),
                  ("0fbe075555c3", 5), ("0fa2909090909090", 0),
-                 ("488d0500000000c3", 0), ("488d47085dc3", 5),
+                 ("488d0500000000c3", 7), ("488d47085dc3", 5),
                  ("488dc05555555555c3", 0), ("65488b0500000000c3", 0),
                  ("65488b470855c3", 0), ("6555555555555555", 0),
                  ("65b80100000090", 0), ("f6471d019090c3", 0),
@@ -581,7 +582,11 @@ int main(void)
                  ("c647080155c3", 5), ("c64f080155c3", 0),
                  ("488b042500000000c3", 8), ("488b04c500000000c3", 8),
                  ("488b842400010000c3", 8), ("488b8424000100", 0),
-                 ("0fb605000000005555", 0), ("48833d0000000000c3", 0),
+                 ("0fb605000000005555", 7), ("48833d0000000000c3", 8),
+                 ("48c7050000000001000000c3", 11), ("8b0500000000c3", 6),
+                 ("8b0500000000", 0), ("8b05000000", 0),
+                 ("833d00000000", 0), ("55833d0000000000c3", 8),
+                 ("654c8b0d00000000c3", 0), ("4c8b0d00000000c3", 7),
                  ("f0480fb10f9090c3", 0),
                  ("554889e54157", 0), ("4055405540554055405590", 6),
                  ("4855", 0), ("ebfe9090909090", 0), ("cc4889e5415741", 0),
@@ -606,7 +611,10 @@ int main(void)
                   "65488b042500000000c3", "654c8b042510000000c3",
                   "48c7c700000000c3", "48c7470800000000c3",
                   "488b042500000000c3", "488b04c500000000c3",
-                  "488b842400010000c3"}
+                  "488b842400010000c3", "488b0500000000c3",
+                  "488d0500000000c3", "0fb605000000005555",
+                  "48833d0000000000c3", "48c7050000000001000000c3",
+                  "8b0500000000c3", "8b0500000000", "4c8b0d00000000c3"}
         rng = random.Random(1)
         pool = bytes.fromhex("55 48 89 e5 41 57 56 53 83 81 ec 31 c0 85 5d "
                              "c3 f3 0f 1e fa b8 e8 e9 8b 05 4c 4d 49 00 10 "
@@ -631,7 +639,9 @@ int main(void)
             "65488b0c2500000000", "654c8b042510000000",
             "488b042500000000", "48c7cf00000000", "65488b4708",
             "488d0500000000", "0fb60500000000", "48897df8",
-            "4c8b7424f0", "488b8700010000", "8b07", "0fb707")]
+            "4c8b7424f0", "488b8700010000", "8b07", "0fb707",
+            "48833d0000000000", "8b0500000000", "48c7050000000001000000",
+            "803d0000000000", "65488b0500000000")]
         for _ in range(3000):
             cases.append(b"".join(rng.choice(parts)
                                   for _ in range(rng.randrange(1, 7))))
@@ -680,7 +690,14 @@ int main(void)
             "S %x 0 %x %s %x" % (at, 0x7fff00001000, entry, fn + 6),
             "S %x 0 %x %s %x" % (at, new, entry, 0x7fff00000000),
             "S %x 0 0 %s %x" % (at, entry, fn + 6),
-            "S %x 0 %x 5548 %x" % (at, new, fn + 2)]
+            "S %x 0 %x 5548 %x" % (at, new, fn + 2),
+            # first instructions that address memory by %rip: a global
+            # 0x1234 bytes behind the first, the second byte of the
+            # function itself
+            "S %x 0 %x 55488b0534120000 %x" % (at, new, fn + 8),
+            "S %x %x 0 803dfaffffff0055 %x" % (at, new, fn + 8),
+            # and one the stub cannot reach
+            "S %x 0 %x 488b0500010080 %x" % (at, new, fn + 7)]
         tmp = tempfile.mkdtemp(prefix="kpb-ks.")
         try:
             got = [g.split() for g in self.md_harness(tmp)(asks)]
@@ -689,7 +706,7 @@ int main(void)
         import errno
         self.assertEqual([int(g[0]) for g in got],
                          [0, 0, 0, errno.ERANGE, errno.ERANGE, errno.EINVAL,
-                          errno.EINVAL])
+                          errno.EINVAL, 0, 0, errno.ERANGE])
         head = "654c8b1c2500000000" + "41f783" + \
             self.TD_FLAGS.to_bytes(4, "little").hex() + \
             self.TDF.to_bytes(4, "little").hex()
@@ -716,6 +733,25 @@ int main(void)
                 self.assertEqual([n.length for n in insns[3:]], [1, 3, 2, 5])
             else:
                 self.assertEqual(len(insns), 4)
+        # A displacement from the program counter reaches from the stub
+        # what it reached from the function, whatever follows it in the
+        # instruction.
+        for g, where, lens in ((got[7], fn + 8 + 0x1234, [1, 7]),
+                               (got[8], fn + 7 - 6, [7, 1])):
+            code = bytes.fromhex(g[1])
+            insns = x86.decode(code, 26, 26 + 8)
+            self.assertEqual([n.length for n in insns], lens)
+            ins = [n for n in insns if n.length == 7][0]
+            field = ins.start + (3 if lens[0] == 1 else 2)
+            disp = int.from_bytes(code[field:field + 4], "little",
+                                  signed=True)
+            self.assertEqual(at + ins.end + disp, where, code.hex())
+            # The rest of the eight bytes is as it was.
+            own = bytes.fromhex("55488b0534120000" if lens[0] == 1 else
+                                "803dfaffffff0055")
+            self.assertEqual(code[26:field], own[:field - 26])
+            self.assertEqual(code[field + 4:34], own[field - 26 + 4:])
+            self.assertEqual(code[34], 0xe9)
         # In words, where a disassembler is at hand.
         objdump = shutil.which("llvm-objdump") or shutil.which("objdump")
         if objdump is None:
