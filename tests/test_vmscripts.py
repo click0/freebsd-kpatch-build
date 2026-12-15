@@ -180,7 +180,8 @@ class VmScriptsTest(unittest.TestCase):
                           "shadow_follow", "shadow_dtor",
                           "cumulative", "only_shadow", "dctcp_shift",
                           "cc_both",
-                          "mod_statics", "mod_two", "ext_fix", "mod_hold",
+                          "mod_statics", "mod_two", "ext_fix", "ext_both",
+                          "mod_hold",
                           "hold_all", "mod_stale", "mod_objhook", "pt_hold",
                           "pt_all",
                           "pt_two", "host_pt", "nano_pt", "pt_entry",
@@ -611,8 +612,12 @@ class ExternalTestModuleTest(unittest.TestCase):
         self.assertIn('if ($i == "--module-dir")', sh)
         self.assertRegex(sh, r"-C \S+ SYSDIR='\$SRC/sys'")
         _items, mods = vm.parse_script(os.path.join(RK, "extmod.vm"))
-        self.assertEqual(mods, [("ext_fix", os.path.join(RK, "extmod.patch"),
-                                 "--module-dir", self.MOD)])
+        self.assertEqual(mods, [
+            ("ext_fix", os.path.join(RK, "extmod.patch"),
+             "--module-dir", self.MOD),
+            ("ext_both", os.path.join(RK, "extmod-both.patch"),
+             "--module-dir", self.MOD, "--kernel-patch",
+             os.path.join(RK, "extmod-kernel.patch"))])
         # The kernel configurations do not build it.
         for conf in os.listdir(RK):
             if conf.startswith(("LIVEPATCH", "KPATCH")):
@@ -645,6 +650,35 @@ class ExternalTestModuleTest(unittest.TestCase):
             self.assertIn("7000 + kpbext_value", f.read())
         with open(os.path.join(mod, "kpbext_a.c")) as f:
             self.assertEqual(f.read(), self.read("kpbext_a.c"))
+
+    @unittest.skipUnless(shutil.which("patch"), "needs patch")
+    def test_the_patch_with_the_kernel(self):
+        """ext_both: the module's half names its file from the module's
+        directory and calls what the kernel's half adds to the tree."""
+        tmp = tempfile.mkdtemp(prefix="kpb-vm.")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        mod = os.path.join(tmp, "extmod")
+        shutil.copytree(self.MOD, mod)
+        with open(os.path.join(RK, "extmod-both.patch")) as f:
+            res = subprocess.run(["patch", "-p1", "-s", "-F0"], cwd=mod,
+                                 stdin=f, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT,
+                                 universal_newlines=True)
+        self.assertEqual(res.returncode, 0, res.stdout)
+        with open(os.path.join(mod, "kpbext_b.c")) as f:
+            text = f.read()
+        self.assertIn("int\tkpb_ext_base(void);", text)
+        self.assertIn("7000 + kpbext_value + kpb_ext_base()", text)
+        with open(os.path.join(RK, "extmod-kernel.patch")) as f:
+            kernel = f.read()
+        self.assertTrue(kernel.startswith("--- a/sys/kern/kern_mib.c\n"))
+        self.assertRegex(kernel, r"(?m)^\+kpb_ext_base\(void\)$")
+        self.assertIn("+\treturn (300);", kernel)
+        self.assertIn('"kpatched " MACHINE_ARCH;', kernel)
+        with open(os.path.join(RK, "extmod.vm")) as f:
+            script = f.read()
+        # 2 + 20 + 30, and 7000 + 20 + 300 more.
+        self.assertIn("@expect (?m)^7372\\s*$", script)
 
 
 @unittest.skipUnless(shutil.which("clang"), "needs clang")
