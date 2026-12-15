@@ -1,0 +1,43 @@
+--- a/sys/modules/kpbmod/kpbmod_a.c
++++ b/sys/modules/kpbmod/kpbmod_a.c
+@@ -73,6 +73,8 @@
+ 	int error, gen, v;
+ 
+ 	v = atomic_load_int(&kpbmod_held);
++	/* kpatch-build test: a thread can be kept in this new code. */
++	v += 1000;
+ 	error = sysctl_handle_int(oidp, &v, 0, req);
+ 	if (error != 0 || req->newptr == NULL)
+ 		return (error);
+--- a/sys/modules/kpbmod/kpbmod_entry.c
++++ b/sys/modules/kpbmod/kpbmod_entry.c
+@@ -64,9 +64,9 @@
+ "	testb	$1, (%rdi)\n"
+ "	.byte	0x0f, 0x85\n"		/* jne 1f, in its long form */
+ "	.long	1f - . - 4\n"
+-"	mov	$1, %eax\n"
++"	mov	$101, %eax\n"	/* kpatch-build test: 100 more */
+ "	ret\n"
+-"1:	mov	$2, %eax\n"
++"1:	mov	$102, %eax\n"
+ "	ret\n"
+ "	.size	kpbmod_entry_test,.-kpbmod_entry_test\n"
+ "	.text\n");
+@@ -79,7 +79,7 @@
+ "	test	%esi, %esi\n"
+ "	.byte	0x78, 1f - . - 1\n"	/* js 1f, in its short form */
+ "	movw	$0x1234, (%rdi)\n"
+-"	mov	$3, %eax\n"
++"	mov	$103, %eax\n"
+ "	ret\n"
+ "1:	mov	$-1, %eax\n"
+ "	ret\n"
+@@ -94,7 +94,7 @@
+ "	test	%edi, %edi\n"
+ "	.byte	0x74, 1f - . - 1\n"	/* je 1f, in its short form */
+ "	lock incl kpbmod_entry_calls(%rip)\n"
+-"	mov	$4, %eax\n"
++"	mov	$104, %eax\n"
+ "	ret\n"
+ "1:	xor	%eax, %eax\n"
+ "	ret\n"

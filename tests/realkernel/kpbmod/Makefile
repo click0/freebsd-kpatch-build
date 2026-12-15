@@ -11,6 +11,7 @@
 # Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 
 KMOD=	kpbmod
-SRCS=	kpbmod_a.c kpbmod_b.c kpbmod_nmi.c kpbmod_stale.c kpbmod_back.c
+SRCS=	kpbmod_a.c kpbmod_b.c kpbmod_nmi.c kpbmod_stale.c kpbmod_back.c \
+	kpbmod_entry.c
 
 .include <bsd.kmod.mk>

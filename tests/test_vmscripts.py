@@ -195,7 +195,7 @@ class VmScriptsTest(unittest.TestCase):
                           "hold_all", "mod_stale", "mod_objhook", "pt_hold",
                           "pt_all",
                           "pt_two", "host_pt", "nano_pt", "pt_entry",
-                          "pt_back",
+                          "pt_back", "pt_forms",
                           "purge_null",
                           "priv_note",
                           "nmi_step", "mca_quiet"])
@@ -664,7 +664,7 @@ class TestModuleTest(unittest.TestCase):
         """perthread.vm: a function written by hand, whose bytes the
         module's sysctl and its comment count on, and what the tool says
         of it with the jump either way."""
-        self.assertIn("kpbmod_stale.c kpbmod_back.c\n", self.read("Makefile"))
+        self.assertIn("kpbmod_stale.c kpbmod_back.c ", self.read("Makefile"))
         text = self.read("kpbmod_back.c")
         asm = re.search(r"(?s)\n(__asm__\(.*?\);)\n", text).group(1)
         where = {k: int(v) for k, v in re.findall(
@@ -702,6 +702,62 @@ class TestModuleTest(unittest.TestCase):
         self.assertIn(("pt_back", "module-back.patch", "--per-thread"),
                       [(m[0], os.path.basename(m[1]), m[2]) for m in mods])
 
+    @unittest.skipUnless(shutil.which("clang"), "needs clang")
+    def test_entries_written_by_hand(self):
+        """perthread.vm: three functions that start with a test of a
+        byte, jumps on a condition of both lengths, 16 bits and a locked
+        count of a global, as the module's comment says they do."""
+        self.assertIn("kpbmod_back.c \\\n\tkpbmod_entry.c\n",
+                      self.read("Makefile"))
+        text = self.read("kpbmod_entry.c")
+        asm = re.findall(r"(?s)\n(__asm__\(.*?\);)\n", text)
+        self.assertEqual(len(asm), 3)
+        tmp = tempfile.mkdtemp(prefix="kpb-vm.")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        with open(os.path.join(tmp, "entry.c"), "w") as f:
+            f.write("unsigned kpbmod_entry_calls;\n" + "\n".join(asm) + "\n")
+        subprocess.check_call(["clang", "-c", "entry.c"], cwd=tmp)
+        ef = elf.ElfFile(os.path.join(tmp, "entry.o"))
+        want = {
+            # name: the ends of its instructions, what a stub runs of
+            # them, and where its jump aims
+            "test": ([3, 9, 14, 15, 20, 21], 9, (0x0f, 15)),
+            "word": ([2, 4, 9, 14, 15, 20, 21], 9, (0x78, 15)),
+            "count": ([2, 4, 11, 16, 17, 19, 20], 11, (0x74, 17)),
+        }
+        for name, (ends, entry, (op, to)) in sorted(want.items()):
+            sec = [s for s in ef.sections
+                   if s.name == ".text.kpbmod_entry_" + name][0]
+            sym = [s for s in ef.symbols
+                   if s.name == "kpbmod_entry_" + name][0]
+            self.assertEqual((sym.type, sym.value, sym.size),
+                             (elf.STT_FUNC, 0, sec.size))
+            code = bytes(sec.data)
+            insns = x86.decode(code)
+            self.assertEqual([i.end for i in insns], ends, name)
+            self.assertEqual(code[insns[1].start], op, name)
+            self.assertEqual(x86.jump_target(code, insns[1]), to, name)
+            self.assertEqual(x86.entry_len(code), entry, name)
+            self.assertFalse(x86.entry_single(code), name)
+            self.assertIsNone(x86.per_thread_problem(code), name)
+            # The offsets of the file's comment.
+            self.assertRegex(text, r"\tkpbmod_entry_%s\(.*\n \*\t\+0\t"
+                             % name)
+            self.assertIn(" *\t+%d\tj" % insns[1].start, text)
+        with open(os.path.join(RK, "module-entry.patch")) as f:
+            patch = f.read()
+        for n in (101, 102, 103, 104):
+            self.assertEqual(patch.count("mov\t$%d, %%eax" % n), 1, n)
+        self.assertIn("+\tv += 1000;\n", patch)
+        items, mods = vm.parse_script(os.path.join(RK, "perthread.vm"))
+        self.assertIn(("pt_forms", "module-entry.patch", "--per-thread"),
+                      [(m[0], os.path.basename(m[1]), m[2]) for m in mods])
+        text = "\n".join(str(i) for _l, i in items)
+        self.assertEqual(text.count(
+            "test 1 2 word 3 -1 1234 0 count 4 0 1"), 4)
+        self.assertEqual(text.count(
+            "test 101 102 word 103 -1 1234 0 count 104 0 1"), 2)
+
     def test_machine_checks(self):
         """mce.vm: a patch for the function that the handler of a machine
         check scans the banks with, which is not one of those that
@@ -732,7 +788,7 @@ class TestModuleTest(unittest.TestCase):
         for name in ("module-statics.patch", "module-two.patch",
                      "module-hold.patch", "module-hold-all.patch",
                      "module-nmi.patch", "module-stale.patch",
-                     "module-back.patch"):
+                     "module-back.patch", "module-entry.patch"):
             with open(os.path.join(RK, name)) as f:
                 parts = re.split(r"(?m)^(?=--- a/)", f.read())
             for part in parts:
@@ -755,7 +811,7 @@ class TestModuleTest(unittest.TestCase):
                 seen.add(m.group(2))
         self.assertEqual(seen, {"kpbmod_a.c", "kpbmod_b.c",
                                 "kpbmod_nmi.c", "kpbmod_stale.c",
-                                "kpbmod_back.c"})
+                                "kpbmod_back.c", "kpbmod_entry.c"})
 
 
 class ExternalTestModuleTest(unittest.TestCase):
