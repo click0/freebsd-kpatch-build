@@ -182,6 +182,7 @@ class VmScriptsTest(unittest.TestCase):
                           "hold_all", "mod_stale", "mod_objhook", "pt_hold",
                           "pt_all",
                           "pt_two", "host_pt", "nano_pt", "purge_null",
+                          "priv_note",
                           "nmi_step"])
         items, mods = vm.parse_script(os.path.join(RK, "suite-upstream.vm"))
         self.assertEqual([m[0] for m in mods], ["hostname_tag"])

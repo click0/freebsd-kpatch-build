@@ -11,6 +11,10 @@
 # hostname.vm and one for cache_purge(), a function that starts with an
 # SDT tracepoint (cache-purge.patch).
 #
+# What a provider was kept from writing is written when the patch goes
+# (kern.text_deferred), and the probe sites of the new code come with
+# the patch (kern.patch.probe_sites; priv-check.patch).
+#
 # On a kernel built with a nop at every entry (LIVEPATCH-NOP) the jump
 # replaces that nop alone: the entry probe of fbt and the tracepoint come
 # after it and are in nobody's way.  The checks that differ there print
@@ -23,6 +27,7 @@
 
 @module hostname_tag hostname.patch
 @module purge_null cache-purge.patch
+@module priv_note priv-check.patch
 @include boot.vm
 
 kldload fbt && kldload kinst && kldload sdt
@@ -33,6 +38,11 @@ printf '%s\n' 'BEGIN { n = 0; printf("ready\n"); }' 'END { printf("fired=%d\n", 
 dt_on() { rm -f /tmp/dt.out; dtrace -q -s /tmp/dt.d -n "$1 { n++; }" -o /tmp/dt.out 2> /tmp/dt.err & dtp=$!; dt_wait; }
 dt_wait() { i=0; until grep -q ready /tmp/dt.out 2> /dev/null || ! kill -0 $dtp 2> /dev/null || [ $i -ge 90 ]; do sleep 1; i=$((i + 1)); done; grep -c ready /tmp/dt.out 2> /dev/null || cat /tmp/dt.err; }
 dt_off() { pkill -INT dtrace; wait; grep fired= /tmp/dt.out; }
+# dt_second PROBE: a second dtrace on a probe that is enabled already, for
+# which the provider writes nothing; counts while /tmp/dt-op.sh runs.
+dt_second() { dtrace -q -n "$1 { n++; } END { printf(\"second=%d\\n\", n); }" -c 'sh /tmp/dt-op.sh' 2>&1 | grep second=; }
+printf '%s\n' 'mkdir /tmp/kpb-dt && rmdir /tmp/kpb-dt' 'sysctl kern.hostname=freebsd > /dev/null' > /tmp/dt-op.sh
+@expect-rc 0
 nop=$(sysctl -n kern.ident | grep -c NOP); echo "nop=$nop"
 @expect nop=[01]
 sysctl -n kern.text_claims
@@ -90,6 +100,25 @@ dt_off
 r=$(sysctl -n kern.text_refusals); echo "kept_out=$((r - r0 >= 3)) want=$((1 - nop))"
 @expect kept_out=(\d) want=\1\b
 
+# What fbt was kept from writing is noted, and written when the patch
+# goes: the probe that was enabled over the patched entry fires in the
+# function's own code.
+@timeout 120
+dt_on 'fbt::sysctl_hostname:entry'
+@expect (?m)^1\s*$
+echo "deferred=$(sysctl -n kern.text_deferred) want=$((1 - nop))"
+@expect deferred=(\d) want=\1\b
+sysctl kern.patch.hostname_tag.enable=0
+@expect-rc 0
+sysctl -n kern.text_deferred
+@expect (?m)^0\s*$
+sysctl -n kern.hostname
+@expect (?m)^freebsd\s*$
+dt_off
+@expect fired=[1-9]
+sysctl kern.patch.hostname_tag.enable=1
+@expect-rc 0
+
 # fbt loaded while the function is patched makes no probes for it: its
 # entry is not its own code.  They come with the next load of fbt.
 kldunload fbt && kldload fbt
@@ -129,8 +158,8 @@ kldstat -q -n hostname_tag.ko && kldunload hostname_tag; kldstat -q -n hostname_
 
 # sdt.  cache_purge() starts with the tracepoint of
 # vfs:namecache:purge:done.  With the patch enabled, sdt leaves the
-# bytes of the jump alone when the probe goes on and off, and the set
-# can be disabled: the jump is whole.
+# bytes of the jump alone when the probe goes on and off.  The new code
+# has a site of its own, which came with the patch: the probe fires.
 kldload /mnt/purge_null.ko
 @expect-rc 0
 sysctl kern.patch.purge_null.enable=1
@@ -140,28 +169,38 @@ r0=$(sysctl -n kern.text_refusals); echo "refusals=$r0"
 @timeout 120
 dt_on 'vfs:namecache:purge:done'
 @expect (?m)^1\s*$
-mkdir /tmp/kpb-dt && rmdir /tmp/kpb-dt
+sh /tmp/dt-op.sh
 @expect-rc 0
 dt_off
-@expect fired=\d
+@expect fired=[1-9]
 r=$(sysctl -n kern.text_refusals); echo "kept_out=$((r - r0 >= 2)) want=$((1 - nop))"
 @expect kept_out=(\d) want=\1\b
-sysctl kern.patch.purge_null.enable=0
-@expect-rc 0
 
-# The probe first: its jump is in the bytes the patch would save, and
-# the set is not enabled until the probe is off.
+# The set is disabled under the probe: the jump sdt was kept from writing
+# at the entry is written then, and the probe fires in the old code (a
+# second dtrace counts, for which sdt writes nothing).  With that jump in
+# the bytes the patch would save, the set is not enabled again until the
+# probe is off.
 @timeout 120
 dt_on 'vfs:namecache:purge:done'
 @expect (?m)^1\s*$
+echo "deferred=$(sysctl -n kern.text_deferred) want=$((1 - nop))"
+@expect deferred=(\d) want=\1\b
+sysctl kern.patch.purge_null.enable=0
+@expect-rc 0
+sysctl -n kern.text_deferred
+@expect (?m)^0\s*$
+@timeout 120
+dt_second 'vfs:namecache:purge:done'
+@expect second=[1-9]
 r=0; sysctl kern.patch.purge_null.enable=1 || r=1; echo "refused=$r want=$((1 - nop))"
 @expect refused=(\d) want=\1\b
 dt_off
-@expect fired=\d
+@expect fired=[1-9]
 sysctl kern.patch.purge_null.enable=1
 sysctl -n kern.patch.purge_null.enable
 @expect (?m)^1\s*$
-mkdir /tmp/kpb-dt && rmdir /tmp/kpb-dt
+sh /tmp/dt-op.sh
 @expect-rc 0
 sysctl kern.patch.purge_null.enable=0
 @expect-rc 0
@@ -170,11 +209,53 @@ kldunload purge_null
 sysctl -n kern.text_claims
 @expect (?m)^0\s*$
 
+# A probe that is on before the patch.  priv_check_cred() has its sites
+# in the middle, so nothing refuses the set; sdt read the records of the
+# patch with the probe already on and wrote nothing, and the stop that
+# enables the set writes the site of the new code.
+@timeout 120
+dt_on 'priv:kernel:priv_check:priv-ok'
+@expect (?m)^1\s*$
+s0=$(sysctl -n kern.patch.probe_sites); echo "sites=$s0"
+@expect sites=\d+
+kldload /mnt/priv_note.ko
+@expect-rc 0
+sysctl kern.patch.priv_note.enable=1
+@expect-rc 0
+s1=$(sysctl -n kern.patch.probe_sites); echo "written=$((s1 - s0))"
+@expect written=[1-9]
+@timeout 120
+dt_second 'priv:kernel:priv_check:priv-ok'
+@expect second=[1-9]
+dt_off
+@expect fired=[1-9]
+# The patch first: sdt writes the site of the new code itself.
+@timeout 120
+dt_on 'priv:kernel:priv_check:priv-err'
+@expect (?m)^1\s*$
+su -m nobody -c 'sysctl kern.hostname=nobody' > /dev/null 2>&1; sysctl -n kern.hostname
+@expect (?m)^freebsd\s*$
+dt_off
+@expect fired=[1-9]
+echo "more=$(($(sysctl -n kern.patch.probe_sites) - s1))"
+@expect more=0\b
+# The patch goes while the probe is on: sdt forgets the sites of the
+# module, and the probe stays in the kernel's own.
+@timeout 120
+dt_on 'priv:kernel:priv_check:priv-err'
+@expect (?m)^1\s*$
+sysctl kern.patch.priv_note.enable=0 && kldunload priv_note
+@expect-rc 0
+su -m nobody -c 'sysctl kern.hostname=nobody' > /dev/null 2>&1; sysctl -n kern.hostname
+@expect (?m)^freebsd\s*$
+dt_off
+@expect fired=[1-9]
+
 # dtrace.ko and opensolaris.ko came with fbt and go with the last of the
 # three.
 kldunload sdt && kldunload kinst && kldunload fbt
 @expect-rc 0
 echo "left=$(kldstat | grep -c 'dtrace\|opensolaris\|fbt\|kinst\|sdt')"
 @expect left=0\b
-rm -f /tmp/dt.d /tmp/dt.out /tmp/dt.err
+rm -f /tmp/dt.d /tmp/dt.out /tmp/dt.err /tmp/dt-op.sh
 @expect-rc 0
