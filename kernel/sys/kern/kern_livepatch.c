@@ -3403,12 +3403,15 @@ livepatch_kld_unload_try(void *arg __unused, linker_file_t lf, int *error)
 	sx_xunlock(&livepatch_lock);
 }
 
+static void	livepatch_shadow_unload(linker_file_t lf);
+
 void
 livepatch_link_unload(linker_file_t lf)
 {
 	struct livepatch_file *f;
 	size_t i;
 
+	livepatch_shadow_unload(lf);
 	sx_xlock(&livepatch_lock);
 	f = livepatch_file_find(lf);
 	if (f != NULL) {
@@ -3457,28 +3460,52 @@ SYSINIT(livepatch, SI_SUB_KLD, SI_ORDER_ANY, livepatch_init, NULL);
  * finds the chain; a spin mutex guards the chains, so that patched code
  * can look a variable up wherever it runs.  Memory is allocated and freed
  * outside the mutex.
+ *
+ * The variables of an id that is followed go with their objects.  While
+ * any id is followed the allocators report every address they are given
+ * back (LIVEPATCH_OBJECT_FREED()); livepatch_shadow_object_freed() reads
+ * the head of the address's chain without the mutex first, so that a free
+ * costs one read as long as no variable hashes there.
  */
 static MALLOC_DEFINE(M_LIVEPATCH_SHADOW, "livepatch_shadow",
     "Shadow variables of kernel live patches");
 
-#define	LIVEPATCH_SHADOW_HASH	256	/* chains; a power of 2 */
+#define	LIVEPATCH_SHADOW_HASH	1024	/* chains; a power of 2 */
+
+/* An id whose variables are freed with their objects. */
+struct livepatch_shadow_follow {
+	LIST_ENTRY(livepatch_shadow_follow) link;
+	uintptr_t	id;
+	livepatch_shadow_dtor_t *dtor;
+	u_int		running;	/* variables on their way out */
+};
 
 struct livepatch_shadow {
 	LIST_ENTRY(livepatch_shadow) link;
 	const void	*obj;
 	uintptr_t	id;
+	struct livepatch_shadow_follow *fl;	/* once its object is freed */
 	char		data[] __aligned(sizeof(uintmax_t) * 2);
 };
 LIST_HEAD(livepatch_shadow_head, livepatch_shadow);
 
 static struct livepatch_shadow_head livepatch_shadows[LIVEPATCH_SHADOW_HASH];
+static LIST_HEAD(, livepatch_shadow_follow) livepatch_shadow_follows =
+    LIST_HEAD_INITIALIZER(livepatch_shadow_follows);
 static struct mtx livepatch_shadow_mtx;
 MTX_SYSINIT(livepatch_shadow, &livepatch_shadow_mtx, "livepatch shadow",
     MTX_SPIN);
 static u_int livepatch_shadow_count;
+u_int __read_mostly livepatch_shadow_followed;
+static u_long livepatch_shadow_freed;
 
 SYSCTL_UINT(_kern_patch, OID_AUTO, shadow_count, CTLFLAG_RD,
     &livepatch_shadow_count, 0, "Shadow variables in use");
+SYSCTL_UINT(_kern_patch, OID_AUTO, shadow_followed, CTLFLAG_RD,
+    &livepatch_shadow_followed, 0,
+    "Ids of shadow variables that are freed with their objects");
+SYSCTL_ULONG(_kern_patch, OID_AUTO, shadow_freed, CTLFLAG_RD,
+    &livepatch_shadow_freed, 0, "Shadow variables freed with their objects");
 
 static struct livepatch_shadow_head *
 livepatch_shadow_chain(const void *obj)
@@ -3487,8 +3514,8 @@ livepatch_shadow_chain(const void *obj)
 
 	/* Objects are aligned: the low bits say little. */
 	h = (uintptr_t)obj >> 4;
-	h ^= h >> 8;
-	h ^= h >> 16;
+	h ^= h >> 10;
+	h ^= h >> 20;
 	return (&livepatch_shadows[h & (LIVEPATCH_SHADOW_HASH - 1)]);
 }
 
@@ -3503,6 +3530,149 @@ livepatch_shadow_find(const void *obj, uintptr_t id)
 			return (sh);
 	}
 	return (NULL);
+}
+
+static struct livepatch_shadow_follow *
+livepatch_shadow_follow_find(uintptr_t id)
+{
+	struct livepatch_shadow_follow *fl;
+
+	mtx_assert(&livepatch_shadow_mtx, MA_OWNED);
+	LIST_FOREACH(fl, &livepatch_shadow_follows, link) {
+		if (fl->id == id)
+			return (fl);
+	}
+	return (NULL);
+}
+
+/*
+ * The end of a record that is out of the list: no free can find it any
+ * more, but one that did may still be in its destructor.
+ */
+static void
+livepatch_shadow_follow_end(struct livepatch_shadow_follow *fl)
+{
+	mtx_lock_spin(&livepatch_shadow_mtx);
+	while (fl->running != 0) {
+		mtx_unlock_spin(&livepatch_shadow_mtx);
+		pause("lpshdw", 1);
+		mtx_lock_spin(&livepatch_shadow_mtx);
+	}
+	mtx_unlock_spin(&livepatch_shadow_mtx);
+	free(fl, M_LIVEPATCH_SHADOW);
+}
+
+void
+livepatch_shadow_follow(uintptr_t id, livepatch_shadow_dtor_t *dtor)
+{
+	struct livepatch_shadow_follow *fl, *old;
+
+	fl = malloc(sizeof(*fl), M_LIVEPATCH_SHADOW, M_WAITOK | M_ZERO);
+	fl->id = id;
+	fl->dtor = dtor;
+	/* A second call replaces the destructor, with no gap between. */
+	mtx_lock_spin(&livepatch_shadow_mtx);
+	old = livepatch_shadow_follow_find(id);
+	if (old != NULL)
+		LIST_REMOVE(old, link);
+	else
+		livepatch_shadow_followed++;
+	LIST_INSERT_HEAD(&livepatch_shadow_follows, fl, link);
+	mtx_unlock_spin(&livepatch_shadow_mtx);
+	if (old != NULL)
+		livepatch_shadow_follow_end(old);
+}
+
+void
+livepatch_shadow_unfollow(uintptr_t id)
+{
+	struct livepatch_shadow_follow *fl;
+
+	mtx_lock_spin(&livepatch_shadow_mtx);
+	fl = livepatch_shadow_follow_find(id);
+	if (fl != NULL) {
+		LIST_REMOVE(fl, link);
+		livepatch_shadow_followed--;
+	}
+	mtx_unlock_spin(&livepatch_shadow_mtx);
+	if (fl != NULL)
+		livepatch_shadow_follow_end(fl);
+}
+
+/*
+ * A file is unloaded: the destructors in it must not be called again.
+ * Their ids are followed no longer (a set that was replaced leaves this
+ * way, without its hooks); the variables stay for whoever took them over.
+ */
+static void
+livepatch_shadow_unload(linker_file_t lf)
+{
+	LIST_HEAD(, livepatch_shadow_follow) gone;
+	struct livepatch_shadow_follow *fl, *next;
+
+	LIST_INIT(&gone);
+	mtx_lock_spin(&livepatch_shadow_mtx);
+	LIST_FOREACH_SAFE(fl, &livepatch_shadow_follows, link, next) {
+		if (fl->dtor == NULL || !livepatch_in_file(lf,
+		    (const void *)(uintptr_t)fl->dtor, 1))
+			continue;
+		LIST_REMOVE(fl, link);
+		LIST_INSERT_HEAD(&gone, fl, link);
+		livepatch_shadow_followed--;
+	}
+	mtx_unlock_spin(&livepatch_shadow_mtx);
+	LIST_FOREACH_SAFE(fl, &gone, link, next) {
+		printf("livepatch: %s: shadow variables %#jx are no longer "
+		    "freed with their objects\n", lf->filename,
+		    (uintmax_t)fl->id);
+		livepatch_shadow_follow_end(fl);
+	}
+}
+
+/*
+ * The memory at obj is being given back.  Called by the allocators for
+ * every free while an id is followed, so the common case, no variable at
+ * this hash, takes no lock.  A variable that an id's following covers is
+ * freed here, after its destructor; one made for the object while it is
+ * freed is the patch's mistake, with or without the unlocked read.
+ */
+void
+livepatch_shadow_object_freed(const void *obj)
+{
+	struct livepatch_shadow_head *head, gone;
+	struct livepatch_shadow *sh, *next;
+	struct livepatch_shadow_follow *fl;
+
+	head = livepatch_shadow_chain(obj);
+	if (atomic_load_ptr(&LIST_FIRST(head)) == NULL)
+		return;
+	LIST_INIT(&gone);
+	mtx_lock_spin(&livepatch_shadow_mtx);
+	LIST_FOREACH_SAFE(sh, head, link, next) {
+		if (sh->obj != obj)
+			continue;
+		fl = livepatch_shadow_follow_find(sh->id);
+		if (fl == NULL)
+			continue;
+		LIST_REMOVE(sh, link);
+		LIST_INSERT_HEAD(&gone, sh, link);
+		livepatch_shadow_count--;
+		livepatch_shadow_freed++;
+		/* Keeps the destructor's module until it has returned. */
+		fl->running++;
+		sh->fl = fl;
+	}
+	mtx_unlock_spin(&livepatch_shadow_mtx);
+	LIST_FOREACH_SAFE(sh, &gone, link, next) {
+		fl = sh->fl;
+		if (fl->dtor != NULL)
+			fl->dtor(__DECONST(void *, obj), sh->data);
+		mtx_lock_spin(&livepatch_shadow_mtx);
+		fl->running--;
+		mtx_unlock_spin(&livepatch_shadow_mtx);
+		/* Comes back here, and finds nothing at this address. */
+		free(sh, M_LIVEPATCH_SHADOW);
+	}
 }
 
 void *
@@ -3586,10 +3756,17 @@ livepatch_shadow_free_all(uintptr_t id, livepatch_shadow_dtor_t *dtor)
 {
 	struct livepatch_shadow_head gone;
 	struct livepatch_shadow *sh, *next;
+	struct livepatch_shadow_follow *fl;
 	size_t i;
 
 	LIST_INIT(&gone);
 	mtx_lock_spin(&livepatch_shadow_mtx);
+	/* The id is done with: nothing of it is left to follow. */
+	fl = livepatch_shadow_follow_find(id);
+	if (fl != NULL) {
+		LIST_REMOVE(fl, link);
+		livepatch_shadow_followed--;
+	}
 	for (i = 0; i < LIVEPATCH_SHADOW_HASH; i++) {
 		LIST_FOREACH_SAFE(sh, &livepatch_shadows[i], link, next) {
 			if (sh->id != id)
@@ -3605,4 +3782,6 @@ livepatch_shadow_free_all(uintptr_t id, livepatch_shadow_dtor_t *dtor)
 			dtor(__DECONST(void *, sh->obj), sh->data);
 		free(sh, M_LIVEPATCH_SHADOW);
 	}
+	if (fl != NULL)
+		livepatch_shadow_follow_end(fl);
 }
