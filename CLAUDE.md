@@ -293,7 +293,7 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   then preload with two more. After a
   change to what it reads from a module (`livepatch_read()`, the link
   hooks), also run
-  `-s tests/fuzz/fuzz.vm`: 1200 damaged modules (those of the module
+  `-s tests/fuzz/fuzz.vm`: 1500 damaged modules (those of the module
   patch twice, the module loaded before and after them; those of a
   patch built with `--per-thread`, enabled through stubs), none may panic,
   stay loaded or leak, and one whose replacement or hook is not the

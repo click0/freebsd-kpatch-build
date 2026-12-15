@@ -37,7 +37,9 @@ lacks it, and makes DTrace's fbt and kinst ask the same question
 Those two files are under the CDDL, so there is no diff of them here:
 it inserts four lines of its own into each, next to lines it looks for,
 and stops without changing anything if a file is not as it expects. A
-tree without kinst or without sdt tracepoints is left as it is there.
+tree without kinst or without sdt tracepoints is left as it is there,
+and one that has the question of an earlier version of this directory
+(which did not say what would be written) gets its lines changed.
 
 ## Install
 
@@ -185,12 +187,20 @@ livepatch: fix_host.ko: set fix_host: sysctl_hostname: breakpoint at the entry (
 and with the patch enabled first, a probe in the bytes of its jump can
 be enabled but is not written, and does not fire: the code there no
 longer runs. `sysctl kern.text_claims` shows how many entries are kept
-that way, `kern.text_refusals` how often a provider was kept out. Such
-a probe stays silent after the patch is disabled, until it is enabled
-again; fbt loaded while a function is patched has no probes for it
-until fbt is loaded again; and the sdt probes compiled into a function
-do not fire in its replacement (`kpatch-build` says so when it builds
-the patch). On a kernel with a `nop` at every entry (above) the jump
+that way, `kern.text_refusals` how often a provider was kept out. What
+the provider wanted to write is noted (`kern.text_deferred`) and
+written when the patch is disabled: the probe fires in the function's
+own code again. fbt loaded while a function is patched has no probes
+for it until fbt is loaded again.
+
+The sdt probes compiled into a function fire in its replacement too:
+`kpatch-build` puts the records of their sites into the patch, and sdt
+reads them like those of any module. For a probe that was enabled
+before the patch was loaded, which sdt does not write then, the stop
+that enables the set writes the site (`kern.patch.probe_sites`), when a
+site of the same probe in the kernel shows that it is on. The sites of
+a probe that a module defines are not carried (the build says so).
+On a kernel with a `nop` at every entry (above) the jump
 takes the place of that `nop` alone, and fbt's entry probe and a patch
 do not meet. See `../docs/DESIGN.md`, 4.10.
 
@@ -289,7 +299,7 @@ branch's own kernel changes reverted, `LIVEPATCH-MINI` and the debug
 kernel `LIVEPATCH-DEBUG` (`WITNESS`, `INVARIANTS`; stress run with 4
 CPUs, shadow variables, cumulative sets, a patch for a module,
 switches thread by thread and DTrace's fbt, kinst and sdt at patched
-functions included, and 1200 damaged modules given to
+functions included, and 1500 damaged modules given to
 `kldload`: `tests/fuzz/fuzz.vm`), `LIVEPATCH-GENERIC` and
 `LIVEPATCH-NOP` (a `nop` at every function's entry), all in
 `tests/realkernel/`, QEMU; see `../docs/UPSTREAM.md` for the log.

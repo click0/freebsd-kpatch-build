@@ -775,6 +775,19 @@ Both orders are closed.
   are not instructions of its own, and the walk over them would end
   anywhere.
 
+  They ask with `text_claimed_write()`, which says what they would have
+  written. The last such write for a place is noted (64 places of at
+  most 8 bytes, under a spin mutex; `kern.text_deferred`,
+  `kern.text_deferred_lost` for one that found no room), and made by
+  the owner of the claim at the end of the stop after which the place
+  is no longer claimed: the entry is the function's own code again, and
+  a probe that was enabled meanwhile belongs in it. One that was
+  enabled and disabled again left its own bytes as the last write,
+  which are there already. Then the order is the first one: with the
+  probe in the entry, the set is not enabled again until the probe is
+  off. What is noted for the text of a module is forgotten when the
+  module is unloaded.
+
 The claims are every entry that holds a jump of ours: of a function
 record whose set is enabled, and of a switch thread by thread while its
 entries lead to stubs. They are worked out from the text itself, at the
@@ -793,13 +806,37 @@ function can be enabled and does not fire (`kern.text_refusals` counts
 the writes that were left out, `kern.text_claims` the entries claimed).
 That is what the probe would do anyway: the code there no longer runs.
 Probes further into the old function are written as before and are not
-reached either. The replacement in the patch module has fbt and kinst
-probes of its own, under the module's name; the sdt probe sites of a
-changed function are not carried into the patch (the tool says so when
-it builds one), so those probes are silent in the new code. A probe
-that was enabled while the function was patched stays silent after the
-patch is disabled, until it is enabled again; and fbt loaded while a
-function was patched has no probes for it until fbt is loaded again.
+reached either. When the patch is disabled, the probe is in the entry
+and fires. fbt loaded while a function was patched has no probes for it
+until fbt is loaded again. The replacement in the patch module has fbt
+and kinst probes of its own, under the module's name.
+
+**The sdt probes of the new code.** A probe site of `sys/sdt.h` is a
+nop in its function and a record of the linker set
+`sdt_tracepoint_set`: the probe, the nop, and the code that calls the
+probe. sdt reads that set of every file that is loaded, and from then
+on writes each site as its probe is enabled and disabled. The tool
+copies the records of the functions a patch replaces or adds into the
+patch object, bound to the new code (`extract.carry_sites()`), so the
+patch module has the set like any module with probes, on any kernel
+side. It carries a record whose probe is a global symbol of the
+kernel, which the linker binds by name at the load. A probe that a
+module defines would have to be found by position when that module
+comes, after sdt has read the record, and its list would hold the site
+of a patch that outlives the module: those sites stay out, and the
+build says so.
+
+sdt does not write the sites of a file that is loaded while their probe
+is enabled already. `kernel/` does it for the patch: at the end of
+every stop, a site in the code of a patch that still holds the nop it
+was compiled with (one instruction, so a thread in the new code is
+before it or after it) is made the jump sdt would have written when a
+site of the same probe in the kernel is a jump (`livepatch_sites()`,
+`kern.patch.probe_sites`), or when the last write noted for such a
+site in a claimed entry is one. sdt puts nops back itself when the
+probe is disabled: the record is in its list by then. A probe with no site in the kernel that could
+tell (all of them in modules) is written by sdt the next time it is
+enabled.
 
 On a kernel with a nop at every entry (4.9) the jump replaces that nop
 and nothing else. fbt's entry probe and a tracepoint at the start of a
@@ -968,9 +1005,10 @@ open; the branch's form has neither.
   patched at all. A kernel without `options SMP` does not hold NMIs
   back (it has no way to send one again).
 - **DTrace on a patched function** (4.10). A probe in the bytes of the
-  jump does not fire while the function is patched, and one enabled
-  then stays silent until it is enabled again. The sdt probes compiled
-  into a changed function do not fire in its new code. Only the three
+  jump does not fire while the function is patched. fbt and kinst
+  loaded while a function is patched have no probes for it. The sdt
+  sites of a probe that a module defines are not carried into a patch.
+  Only the three
   providers of the base system ask before they write; anything else
   that writes kernel text (a debugger's breakpoints, another module's
   hot patching) is not kept out.
@@ -1054,9 +1092,11 @@ open; the branch's form has neither.
    thread out of a function, more first instructions a stub can run
    (a load of `curthread`), unloading by reference count instead of a
    stack check.
-5. Text ownership shared with DTrace fbt, kinst and sdt (done: 4.10);
-   what is left: the sdt probe sites of a changed function in the patch
-   module, and probes that come back by themselves when a patch goes.
+5. Text ownership shared with DTrace fbt, kinst and sdt, the sdt probe
+   sites of a changed function in the patch module, and probes that
+   come back by themselves when a patch goes (done: 4.10); what is
+   left: probes of fbt and kinst for a function whose patch went after
+   the provider was loaded, the sites of a module's own probes.
 6. Atomic replace (a cumulative patch replaces all earlier ones), shadow
    variables for new data, freed with their objects when the patch
    asks (done: 4.6, 4.7); what is left: a table that grows with the
@@ -1211,7 +1251,14 @@ open; the branch's form has neither.
     for the function, and has one again once the patch is gone; the
     same two orders for an sdt tracepoint at the entry of
     `cache_purge()`; `kern.text_claims` follows the enabled entries
-    and `kern.text_refusals` counts each write kept out. On
+    and `kern.text_refusals` counts each write kept out; an fbt and an
+    sdt probe enabled over a patched entry fire in the function's own
+    code once the set is disabled under them (`kern.text_deferred`);
+    the sdt probe of `cache_purge()` fires in its new code; a probe of
+    `priv_check_cred()`, whose sites are in its middle, that is enabled
+    before the patch fires in the new code after the stop that enables
+    the set (`kern.patch.probe_sites`), one enabled after it does too,
+    and the patch is unloaded under an enabled probe. On
     `LIVEPATCH-NOP` the jump takes the nop only, and the script
     expects the probes behind it to work;
   - `tests/realkernel/nmi.vm` (4.11): QEMU sends every CPU of the

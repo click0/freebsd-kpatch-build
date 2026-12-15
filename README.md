@@ -117,9 +117,10 @@ Checks before anything is built:
   [docs/ANALYSIS.md](docs/ANALYSIS.md));
 * changes that a live patch cannot express are refused: modified static data
   or initializers, linker sets (SYSINIT, SYSCTL, MODULE, DPCPU, VNET),
-  assembly sources. A changed SYSINIT callback gets a warning, and so
-  does a changed function with DTrace SDT probes in it: it is patched,
-  and those probes do not fire in its new code.
+  assembly sources. A changed SYSINIT callback gets a warning. The
+  DTrace SDT probe sites of a changed function go into the patch with
+  it, so its probes fire in the new code as well; those of a probe that
+  a module defines stay out, and the build says so.
 
 ## Requirements
 
@@ -349,7 +350,8 @@ DTrace and a live patch can want the same bytes: fbt and kinst put a
 breakpoint over an instruction, sdt a jump over a tracepoint. `kernel/`
 keeps them apart: it does not patch over a probe, and a probe in the
 bytes of its jump is not written while the function is patched, so it
-does not fire (`kern.text_claims`, `kern.text_refusals`;
+does not fire (`kern.text_claims`, `kern.text_refusals`), and is
+written when the patch is disabled (`kern.text_deferred`;
 [docs/DESIGN.md](docs/DESIGN.md#410-other-writers-of-kernel-text)).
 The upstream kernel side has no such rule yet (finding A3): do not
 enable fbt or kinst probes on a function it has patched.
@@ -447,7 +449,9 @@ until the thread has left, and can be turned round, and nothing is
 stopped while it waits;
 `dtrace.vm` runs the guest's `dtrace` with fbt, kinst and sdt probes at
 patched functions, the probe first and the patch first: the one that
-comes second is refused or kept out, and neither breaks the other;
+comes second is refused or kept out, and neither breaks the other; a
+probe that was kept out is back when the patch goes, and sdt probes
+fire in the new code of a function, also one enabled before the patch;
 `nmi.vm` has QEMU send the guest hundreds of NMIs a second while sets
 are switched, one of them a patch for a function the NMI handler runs:
 the NMIs that fall into a switch are put off and come again;
@@ -458,7 +462,7 @@ with the CPUs stopped, and then runs `perthread.vm`;
 `run-cycle.sh --suite` runs all of them in one run of the VM (one boot,
 and two more for `preload.vm`); they also
 pass on `LIVEPATCH-GENERIC` (`GENERIC` with `options LIVEPATCH`).
-`tests/fuzz/fuzz.vm` gives 1200 damaged copies of the test modules
+`tests/fuzz/fuzz.vm` gives 1500 damaged copies of the test modules
 to `kldload` on the debug kernel: none may panic it, stay loaded or leak,
 and those that must be refused are.
 
