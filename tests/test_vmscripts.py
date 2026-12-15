@@ -181,7 +181,8 @@ class VmScriptsTest(unittest.TestCase):
                           "mod_statics", "mod_two", "ext_fix", "mod_hold",
                           "hold_all", "mod_stale", "mod_objhook", "pt_hold",
                           "pt_all",
-                          "pt_two", "host_pt", "nano_pt", "purge_null",
+                          "pt_two", "host_pt", "nano_pt", "pt_entry",
+                          "purge_null",
                           "priv_note",
                           "nmi_step"])
         items, mods = vm.parse_script(os.path.join(RK, "suite-upstream.vm"))
