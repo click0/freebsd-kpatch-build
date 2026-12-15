@@ -1155,3 +1155,91 @@ toolchain of this tree; the unit tests build in a directory Python's
 filemon(4), a snapshot taken in a `make release`, and a source tree
 checked out again at the revision of the manifest (the tree here was
 the one the kernel was built from).
+
+### 2026-12-15: SDT probes in the new code; probes that come back
+
+Two things the entry of 2026-12-10 left open. A patch built for a
+function with SDT probes carried none of their sites, so the probes
+were silent in the new code; and a probe that a provider was kept from
+writing while its function was patched stayed unwritten after the
+patch had gone. Now the patch carries the records of the probe sites
+of the functions it defines (`set_sdt_tracepoint_set`), sdt reads them
+at its load, `kernel/` writes the sites of a probe that was enabled
+before the patch came (`kern.patch.probe_sites`), and the providers
+leave a note of the write that was kept out, which the stop that ends
+the claim makes (`kern.text_deferred`; docs/DESIGN.md 4.10). The
+upstream branch is as it was.
+
+| Run | Result |
+|---|---|
+| `dtrace.vm` on `LIVEPATCH-DEBUG` (4 CPUs) | 56 checks |
+| `--suite` on `LIVEPATCH-DEBUG` (4 CPUs), `LIVEPATCH-NOP` (2 CPUs) and `LIVEPATCH-GENERIC` (4 CPUs) | 437 checks each, 55 of them `dtrace.vm` |
+| `fuzz.vm` on `LIVEPATCH-DEBUG`, with a fifth group of 300 for the records of probe sites | stopped at one copy of the third group: see below |
+| after the two changes below: `fuzz.vm` on `LIVEPATCH-DEBUG` | 1500 damaged modules (47, 48, 30, 36 and 84 of each 300 meant to enable; 19, 5, 17, 18 and 2 to be refused; 2 of the new kind): none bad, nothing left allocated |
+| after them: `--suite` on `LIVEPATCH-DEBUG` | 437 checks, at the second attempt: see "Seen once" |
+
+What `dtrace.vm` saw that it could not before:
+
+| First | Then | Result |
+|---|---|---|
+| patch for `sysctl_hostname()` enabled, `fbt::sysctl_hostname:entry` enabled over it (not written, `kern.text_deferred` 1) | the set disabled | the probe is written then and fires in the function's own code; `kern.text_deferred` 0 |
+| patch for `cache_purge()` enabled | `vfs:namecache:purge:done` | fires: the site of the new code came with the patch ("1 DTrace SDT probe site(s) of the new code go into the patch") |
+| that probe on, the set disabled under it | | the jump sdt was kept from writing at the entry is written, and the probe fires in the old code |
+| `priv:kernel:priv_check:priv-ok` enabled | the patch for `priv_check_cred()` (4 sites) loaded and enabled | sdt wrote nothing at the load; the stop that enables the set writes the sites of the new code (`kern.patch.probe_sites` +2), and the probe fires there |
+| the patch first | the probe | sdt writes the sites itself (`probe_sites` +0) |
+| the patch unloaded while the probe is on | | the probe stays in the kernel's own code and fires |
+
+**Found by the fuzz run: the test was wrong.** One copy of the module
+patch loaded though the test expected a refusal: the relocation of its
+hook for the module's unload named another symbol. The symbol was the
+one of a section the kernel's linker does not load (`.llvm_addrsig`),
+which keeps the value 0 of the file: the hook was NULL, no hook, and
+the kernel was right to load the copy. `fuzzmod.py` now knows which
+sections are loaded and expects a refusal only for a value that is not
+0.
+
+**Found by reading the code for it: a pointer that changes later.**
+When a module that a loaded patch changes comes, the relocations of
+the patch are applied a second time. A damaged record could take a
+hook from a symbol of that module: NULL when the patch was loaded, so
+it passed the check, and an address inside the module afterwards,
+which nothing looked at again; an enable would have called it. No tool
+writes such a record, and no copy of the earlier fuzz runs held one.
+The checks of the new functions and the hooks now run again after the
+second relocation, and a patch that fails keeps the module out. The
+fuzz run makes such copies on purpose (kind `k`, two of the 300 of the
+module patch):
+
+```
+livepatch: k0056.ko: set dctcp_shift: hook for cc_dctcp.ko is not a function of the module
+linker_load_file: /mnt/fuzz/dctcp_shift/k0056.ko - unsupported file type
+```
+
+with the module loaded first, and with the copy loaded first:
+
+```
+livepatch: k0056.ko: cc_dctcp.ko is not loaded; its functions are patched when it is
+livepatch: k0056.ko: set dctcp_shift: hook for cc_dctcp.ko is not a function of the module
+livepatch: cc_dctcp.ko does not fit the loaded patch k0056.ko and is not loaded; unload the patch first
+```
+
+**Seen once: `stale.vm` refused.** The first run of the suite after
+these changes stopped at `stale.vm`: with the frame pointers followed
+the set was still refused for the sleeper (`thread … is in
+kpbmod_stale_work`). The script alone passed right after (17 checks),
+and so did the whole suite at the second attempt; the suite had passed
+on three kernels before with the same code but for the check above,
+which that path does not reach. The cause was not established.
+One that fits: the sleeper's buffer, never written, held the words of
+a context that an interrupt had saved there earlier, and next to such
+words the rule of 2026-12-10 does not call an address left over (a
+limit it names). The next entry is about that rule.
+
+Not tested: `LIVEPATCH-NOP` and `LIVEPATCH-GENERIC` with the second
+check (their suites ran before it); the carried records on the two
+upstream kernel sides with DTrace (the tool writes them for every
+side, and sdt reads the set of any module); `livepatch_sites()` on a
+damaged record with sdt loaded (the fuzz run has no sdt in the kernel,
+which would trust the records); a probe of a module, or a static one,
+in new code (the tool leaves those sites out and says so); and what
+the entry of 2026-12-10 lists.
