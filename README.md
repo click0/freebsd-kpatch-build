@@ -368,7 +368,8 @@ changes, which `kernel/` reads from the kernel stacks. A return address
 that a call long over has left on the stack of a sleeping thread used
 to count as well, and kept a set out for as long as the thread slept;
 `kernel/` now follows the frame pointers and tells such an address from
-a live one where it can (`kern.patch.stale` counts them,
+a live one where it can, also after a call through a pointer and next
+to what an interrupt left on the stack (`kern.patch.stale` counts them,
 `kern.patch.unwind=0` turns that off;
 [docs/DESIGN.md](docs/DESIGN.md#412-return-addresses-left-over-on-a-stack)).
 

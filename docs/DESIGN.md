@@ -1019,6 +1019,29 @@ function of a stack, a stack without a chain (a thread that never ran),
 a program counter in a trap frame. So does a function with a probe of
 fbt or kinst at its entry, whose first byte is a breakpoint then.
 
+**The code that called** (`kern.patch.unwind=2`, the default). Items 2
+and 3 give up more often than they must. The words of a context that
+an interrupt saved stay on a stack like any others once it is over,
+and a buffer that nobody fills keeps them as it keeps a return address
+(`stale.vm` met that in a run of the suite, `UPSTREAM.md`); and a call
+through a pointer names no function. A second test needs neither. The
+lower of the two links around `w` is the frame of a function that is
+running or waiting, and the word above that link is the return address
+of the call that entered it. When that address lies inside a function
+that makes its frame before anything else, the upper link is the frame
+of that function: it had its frame when it called, and what was called
+saved that very pointer. Every word between the two links is then that
+function's own storage, and no call from the code that is left is
+under way there. A context that is saved between two links and still
+live had its handler called by the entry code of interrupts and traps,
+which is assembly and inside no such function; so what reads as a
+saved context there was left over as well. The function is looked up
+in the symbol tables of the kernel, of the patches and of the modules
+they change (a function symbol with a size around the address before
+the return address; the entry code has symbols without a size: looked
+at for the four test kernels). Where the calling code is not known,
+another module or assembly, items 2 and 3 decide as before.
+
 What is taken on trust: a function with a frame does not end in a jump
 to a function without one that calls further (a tail call to assembly
 that calls C; in the amd64 kernel the assembly that calls C is entered
@@ -1028,8 +1051,9 @@ and code without a frame does not leave in `%rbp` a value that reads
 as a higher frame of the same stack with a kernel address above it.
 
 `kern.patch.stale` counts the words that were found to be left over;
-`kern.patch.unwind=0` turns the test off, which is how
-`tests/realkernel/stale.vm` shows the difference (8). The upstream
+`kern.patch.unwind=0` turns the test off and `1` leaves it to the
+three items, which is how
+`tests/realkernel/stale.vm` shows the differences (8). The upstream
 branch walks the frame pointers only (`stack_save_td()`), which has no
 such words but misses what an interrupt cut short (A1); Linux asks the
 same question of its unwinder ("reliable" stack traces), with the
@@ -1092,9 +1116,11 @@ open; the branch's form has neither.
   `EBUSY` until the first is through).
 - **Conservative scan.** A return address left by a call that has
   returned, in a slot the current frames do not overwrite, still counts
-  where 4.12 cannot tell it: after a call through a pointer or of a
-  function without a frame, in the innermost frame of a stack or next
-  to a trap frame, and as a program counter in a trap frame left over
+  where 4.12 cannot tell it: in the innermost frame of a stack; in the
+  frame of code that 4.12 does not know for a function with a frame
+  (assembly, a module that no loaded patch changes) after a call
+  through a pointer or of a function without a frame, or next to a
+  trap frame there; and as a program counter in a trap frame left over
   as a whole. It makes an attempt fail; the retries get past it unless
   a sleeping thread keeps it. Before the filter of 4.3, a stale pointer into the
   module's data on the stack of the idle `acpi_task_2` thread blocked
@@ -1277,7 +1303,11 @@ open; the branch's form has neither.
     counts the word. The same for the way back, with a second sleeper
     that has run the new code: an address of the patch module on its
     stack no longer keeps the set from being disabled or the module
-    from being unloaded;
+    from being unloaded. Then two sleepers that the frames alone
+    (`kern.patch.unwind=1`) do not get past: one whose call was made
+    through a pointer, one with the words of a saved context in its
+    buffer (the module writes them); with the code that called looked
+    up as well (`2`) the set is switched past both;
   - `tests/realkernel/objhooks.vm`: a patch for `kpbmod.ko` and
     `cc_dctcp.ko` with hooks for the first, which count their calls:
     none while that module is absent or the other one comes; `coming`

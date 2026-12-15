@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- More return addresses left over on a stack are told from live ones
+  (`kernel/`). The frames alone gave up after a call through a pointer
+  and next to the words of a context that an interrupt had saved; a
+  buffer nobody fills keeps those as it keeps a return address, and
+  `stale.vm` was refused by one in a run of the suite. Now the code
+  that called the function of the frame below the word decides as
+  well: inside a function that makes its frame first, the frame above
+  the word is that function's and the word lies in its own storage.
+  `kern.patch.unwind=2` (the default; `1` is the rule as it was).
+  `stale.vm` has a sleeper for each case, and the test module clears
+  the stack before it makes one.
 - `kernel/` checks the new functions and the hooks of a patch again
   when a module that the patch changes is loaded after it. The
   relocations of the patch are applied a second time then, and a

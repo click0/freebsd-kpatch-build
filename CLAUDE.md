@@ -411,9 +411,18 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   trap frame lies between the two frames around it, and the call
   before it names a function that starts with `push %rbp; mov
   %rsp,%rbp` (`livepatch_md_call_target()`, `livepatch_md_framed()`;
-  the host harness of `tests/test_kernel_side.py` tests both). Every
-  doubt counts as a thread inside: change the rule only towards that
-  side. `kern.patch.unwind=0` turns it off, `kern.patch.stale` counts.
+  the host harness of `tests/test_kernel_side.py` tests both); or,
+  whatever lies between the two frames and whatever the call before
+  the word is, the function of the lower frame was called from inside
+  a function that makes its frame first (`livepatch_func_of()`: the
+  symbols of the kernel, the patches and their modules;
+  `kern.patch.unwind=2`, the default). Every
+  doubt counts as a thread inside: a new way to call a word left over
+  needs an argument like the two of 4.12.
+  `kern.patch.unwind=0` turns it off, `kern.patch.stale` counts.
+  The test module clears the stack below its handler before it makes
+  the sleeper (`kpbmod_stale_clear()`): an unfilled buffer otherwise
+  keeps what an interrupt left there, and `unwind=1` then refuses.
   `busy.vm` (a live address must still refuse) and `stale.vm` (a
   left-over one must not) belong together.
 - A shadow variable goes with its object when its id is followed
