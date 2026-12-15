@@ -450,10 +450,10 @@ of the sets it names only.</p>
     <div class="box tool"><b><span lang="en">the new data</span><span lang="uk">нові дані</span></b><small><span lang="en">allocated by the patch</span><span lang="uk">виділив патч</span></small></div>
   </div>
   <figcaption><span lang="en">A fix cannot add a field to a structure of a running kernel; it keeps the data beside the
-  object. A set can also have four optional hooks: <code>pre_patch</code> and <code>pre_unpatch</code> may refuse a
+  object, and can ask the kernel to free them when the object's memory is freed. A set can also have four optional hooks: <code>pre_patch</code> and <code>pre_unpatch</code> may refuse a
   switch, <code>post_patch</code> and <code>post_unpatch</code> get its result. <code>kpatch-build hooks-template
   [--shadow]</code> writes the file to start from.</span><span lang="uk">Виправлення не може додати поле в структуру
-  працюючого ядра; воно тримає дані поруч з об'єктом. Набір також може мати чотири необов'язкові хуки:
+  працюючого ядра; воно тримає дані поруч з об'єктом і може доручити ядру звільняти їх, коли звільняється пам'ять об'єкта. Набір також може мати чотири необов'язкові хуки:
   <code>pre_patch</code> і <code>pre_unpatch</code> можуть заборонити перемикання, <code>post_patch</code> і
   <code>post_unpatch</code> отримують його результат. Початковий файл пише <code>kpatch-build hooks-template
   [--shadow]</code>.</span></figcaption>

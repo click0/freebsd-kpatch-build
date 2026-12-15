@@ -355,8 +355,9 @@ flowchart LR
     OBJ --> KEY --> TAB --> DATA
 ```
 
-`livepatch_shadow_get()`, `_alloc()`, `_get_or_alloc()`, `_free()`.
-`kpatch-build hooks-template --shadow` writes an example.
+`livepatch_shadow_get()`, `_alloc()`, `_get_or_alloc()`, `_free()`;
+after `_follow()` the kernel frees the data when the object's memory
+is freed. `kpatch-build hooks-template --shadow` writes an example.
 
 ### Hooks
 

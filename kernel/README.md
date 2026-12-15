@@ -26,6 +26,7 @@ leave any idea from it.
 | `sys/sys/textown.h`, `sys/kern/subr_textown.c` | `sys/sys/`, `sys/kern/` | who writes the kernel's text where: the entries that hold a jump of a patch, and the question other writers ask before they write (in every kernel) |
 | `patches/sdt_machdep.c.diff` | `sys/x86/x86/sdt_machdep.c` | DTrace's sdt asks that question |
 | `patches/cpu_machdep.c.diff` | `sys/x86/x86/cpu_machdep.c` | the handler of an NMI asks first whether a switch is being made |
+| `patches/kern_malloc.c.diff`, `patches/uma_core.c.diff` | `sys/kern/kern_malloc.c`, `sys/vm/uma_core.c` | `free(9)` and `uma_zfree(9)` report what they are given while a patch has asked for its shadow variables to go with their objects |
 | `apply.sh` | | puts all of the above in place |
 
 `apply.sh` also declares `options LIVEPATCH` (`sys/conf/options`,
@@ -246,14 +247,25 @@ st = livepatch_shadow_get_or_alloc(pr, FIX_ID, sizeof(*st), M_NOWAIT);
 if (st != NULL)
 	st->count++;
 ...
-livepatch_shadow_free(pr, FIX_ID, NULL);        /* where pr is freed */
+livepatch_shadow_follow(FIX_ID, NULL);          /* pre_patch hook */
 livepatch_shadow_free_all(FIX_ID, NULL);        /* post_unpatch hook */
 ```
 
+After `livepatch_shadow_follow()` the variable of an object goes when
+the object's memory is freed with `free(9)` or `uma_zfree(9)`, so the
+fix does not have to change the place where that happens; a function
+given in place of `NULL` sees the variable and the object first (in
+the thread that frees: it cannot sleep). A patch that does change that
+place can free the variable there itself, with
+`livepatch_shadow_free(pr, FIX_ID, NULL)`, and leave the first call
+out.
+
 `kpatch-build hooks-template --shadow -n fix_foo` writes the hooks file
-with the id and the `post_unpatch` hook; `sysctl kern.patch.shadow_count`
-and `vmstat -m | grep livepatch_shadow` show what is in use. Details:
-../docs/DESIGN.md, 4.6 and 4.7.
+with the id and these hooks; `sysctl kern.patch.shadow_count` and
+`vmstat -m | grep livepatch_shadow` show what is in use,
+`kern.patch.shadow_followed` and `kern.patch.shadow_freed` what is
+followed and what went that way. Details: ../docs/DESIGN.md, 4.6 and
+4.7.
 
 ## License
 
@@ -262,10 +274,11 @@ contributions; the rest of the kpatch-build repository is BSD 3-Clause.
 Each file starts with the FreeBSD template for new files (copyright line
 and `SPDX-License-Identifier: BSD-2-Clause`), followed by the repository's
 own header, which can be dropped for a submission. The changes in
-`patches/link_elf_obj.c.diff` and `patches/sdt_machdep.c.diff` are
-contributed under those files' BSD-2-Clause terms, the ones in
-`patches/cpu_machdep.c.diff` under that file's (the 4-clause BSD
-license of the University of California). The lines that
+`patches/link_elf_obj.c.diff`, `patches/sdt_machdep.c.diff` and
+`patches/uma_core.c.diff` are contributed under those files'
+BSD-2-Clause terms, the ones in `patches/cpu_machdep.c.diff` and
+`patches/kern_malloc.c.diff` under those files' (the 4-clause and the
+3-clause BSD license of the University of California). The lines that
 `apply.sh` inserts into the two DTrace providers under the CDDL are
 this project's own; the files they go into stay under their license.
 

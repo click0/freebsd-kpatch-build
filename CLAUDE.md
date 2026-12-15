@@ -65,7 +65,10 @@ kernel/               kernel side: sys/ overlay, link_elf_obj.c.diff, apply.sh
                       the question into sdt, and apply.sh inserts it
                       into fbt and kinst; patches/cpu_machdep.c.diff:
                       the handler of an NMI asks whether a switch is
-                      being made)
+                      being made; patches/kern_malloc.c.diff and
+                      uma_core.c.diff: free(9) and uma_zfree(9) report
+                      what they free while a shadow variable is
+                      followed)
 tests/                unittest suite, fixtures (filemon/: meta files
                       from a FreeBSD host), stubs, fetch_upstream.sh
                       (test_pipeline: the good path; test_units: error
@@ -97,7 +100,9 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       (module-stale), which run-cycle.sh
                       copies to sys/modules/kpbmod of the tree
                       + .vm scripts (shadow.vm: shadow variables and a
-                      callback, shadow-hooks.c; replace.vm: a cumulative
+                      callback, shadow-hooks.c; follow.vm: variables
+                      that go with their objects, follow-hooks.c: a
+                      destructor for them; replace.vm: a cumulative
                       patch; replace-set.vm: one that names the set
                       it replaces; module.vm: patches for cc_dctcp.ko, a
                       module the LIVEPATCH-* configs are built with,
@@ -269,7 +274,7 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   return addresses (call-preceded) and trap-frame PCs in the affected
   code; disable checks the module's functions. Test changes there with
   `run-cycle.sh --overlay -k LIVEPATCH-DEBUG --suite` (`SMP=4`): hostname,
-  nanosleep, shadow, replace, replace-set, module, twomodules, busy,
+  nanosleep, shadow, follow, replace, replace-set, module, twomodules, busy,
   stale, objhooks, perthread, dtrace, nmi and stress in one boot,
   then preload with two more. After a
   change to what it reads from a module (`livepatch_read()`, the link
@@ -368,6 +373,18 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   side. `kern.patch.unwind=0` turns it off, `kern.patch.stale` counts.
   `busy.vm` (a live address must still refuse) and `stale.vm` (a
   left-over one must not) belong together.
+- A shadow variable goes with its object when its id is followed
+  (docs/DESIGN.md 4.7): `livepatch_shadow_follow(id, dtor)`, and
+  `free(9)`, `zfree(9)`, `uma_zfree(9)`, `uma_zfree_smr(9)` report the
+  address they free (`LIVEPATCH_OBJECT_FREED()`; the two allocator
+  diffs) while `livepatch_shadow_followed` is not 0.
+  `livepatch_shadow_object_freed()` reads the head of the hash chain
+  without the mutex first: keep the path of a free that finds nothing
+  that short. A destructor is code of a module: `unfollow`, a second
+  `follow`, `free_all` and the unload of that module
+  (`livepatch_shadow_unload()`, for a replaced set, whose hooks do not
+  run) wait for the calls under way (`running`). The template's
+  `pre_patch` follows its id; `follow.vm` runs it.
 - A changed function's SDT probe sites are records of
   `set_sdt_tracepoint_set` (32 bytes, the site's address at offset 8)
   that move with its code. `diff.diff_tracepoints()` compares that set
