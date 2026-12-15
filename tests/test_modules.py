@@ -753,6 +753,43 @@ class ModuleMetaBuildTest(ModuleBuildTest):
                 "not built in meta mode" % ext):
             self.build(make=FAKEMAKE, **kw)
 
+    def test_with_a_module_built_outside_in_meta_mode(self):
+        """Both builds answer from their meta files, and a file that
+        neither reads is reported once."""
+        ext = os.path.join(self.tmp, "port", "metamod-1.0")
+        external_module(ext, "metamod")
+        external_metas(ext, "metamod")
+        notes = os.path.join(self.srcdir, "sys", "kern", "NOTES")
+        readme = os.path.join(ext, "README")
+        patches = {}
+        for path, name in ((notes, "sys/kern/NOTES"), (readme, "README")):
+            with open(path, "w") as fh:
+                fh.write("one\n")
+            self.addCleanup(os.unlink, path)
+            patches[path] = os.path.join(
+                self.tmp, os.path.basename(path) + ".patch")
+            with open(patches[path], "w") as fh:
+                fh.write("--- a/%s\n+++ b/%s\n@@ -1 +1 @@\n-one\n+two\n" %
+                         (name, name))
+        ko, log = self.build(
+            patches=[external_patch(os.path.join(self.tmp, "ext.patch")),
+                     patches[readme]],
+            module_dir=[ext], module_make_arg=["SYSDIR=/kpb/sys"],
+            module_src=None, name="fix_both", make=FAKEMAKE,
+            kernel_patch=[os.path.join(self.tree, "fix-demo.patch"),
+                          patches[notes]])
+        for where in (self.objdir, ext):
+            self.assertIn("compile commands from the meta files of %s\n" %
+                          where, log)
+        self.assertIn("note: no object of the modules reads %s\n" % readme,
+                      log)
+        self.assertIn("note: no object of the kernel build or the modules "
+                      "reads %s\n" % notes, log)
+        self.assertEqual(log.count("note: no object of"), 2)
+        self.assertEqual({f["object"] for f in
+                          self.report(ko)["patched_functions"]},
+                         {"kernel", "metamod.ko"})
+
     def test_module_without_meta_files(self):
         metas = [os.path.join(self.moddir, n)
                  for n in os.listdir(self.moddir) if n.endswith(".meta")]
@@ -828,6 +865,25 @@ def external_module(d, name, sub="", sysdir="/kpb/sys", header=None):
         fh.write("\n".join(mk) + "\n")
     tp.sh(["make", "SYSDIR=" + sysdir], cwd=d)
     return os.path.join(d, name + ".ko")
+
+
+def external_metas(d, name):
+    """Meta files for the module of external_module(d, name), as bmake
+    writes them with filemon(4) for a module built in meta mode."""
+    link = []
+    for line in tp.sh(["make", "-n", "-B", "SYSDIR=/kpb/sys"],
+                      cwd=d).splitlines():
+        if " -c " not in line:
+            link.append(line)
+            continue
+        src = line.split()[-1]
+        target = src[:-2] + ".o"
+        tb.write(os.path.join(d, target + ".meta"), tb.meta_text(
+            d, target, [line, ""], oodate=src,
+            filemon=["E 300 /usr/bin/" + tp.CC,
+                     "R 300 " + os.path.join(d, src)]))
+    tb.write(os.path.join(d, name + ".ko.meta"), tb.meta_text(
+        d, name + ".ko", link, filemon=[]))
 
 
 def external_patch(path, prefix=""):
@@ -1235,20 +1291,7 @@ class ExternalModuleTest(ModuleCase):
         # and its make is asked only where the objects are.
         d = os.path.join(self.tmp, "port", "work", "metamod-1.0")
         ko = external_module(d, "metamod")
-        link = []
-        for line in tp.sh(["make", "-n", "-B", "SYSDIR=/kpb/sys"],
-                          cwd=d).splitlines():
-            if " -c " not in line:
-                link.append(line)
-                continue
-            src = line.split()[-1]
-            target = src[:-2] + ".o"
-            tb.write(os.path.join(d, target + ".meta"), tb.meta_text(
-                d, target, [line, ""], oodate=src,
-                filemon=["E 300 /usr/bin/" + tp.CC,
-                         "R 300 " + os.path.join(d, src)]))
-        tb.write(os.path.join(d, "metamod.ko.meta"), tb.meta_text(
-            d, "metamod.ko", link, filemon=[]))
+        external_metas(d, "metamod")
         no_asking = os.path.join(self.tmp, "make-no-n")
         with open(no_asking, "w") as fh:
             fh.write(tb.NO_ASKING % FAKEMAKE)

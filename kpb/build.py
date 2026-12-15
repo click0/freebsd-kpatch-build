@@ -556,6 +556,21 @@ def running_build_id():
 
 # -- the pipeline -------------------------------------------------------------
 
+class Asked:
+    """One build that is asked for its compile commands: that of the
+    kernel (with the modules built with it), or the make of the modules
+    built outside it."""
+
+    def __init__(self, name, where, how, from_meta, from_make):
+        self.name = name            # for messages
+        self.where = where          # its build directories
+        self.how = how              # "auto", "meta" or "make"
+        self.from_meta = from_meta  # before the patches are applied
+        self.from_make = from_make  # with the patches applied
+        self.unread = None          # files no object reads (meta files)
+        self.cmds = None            # {object: CompileCmd}, once known
+
+
 def output_names(cmds):
     """{object: file name} for the copies compiled here: the object's
     own name, with a number in front when the kernel and a module, or
@@ -1005,51 +1020,49 @@ def build(args):
         return kept(discover_external(emods, objdir, env, make_argv(args),
                                       margs))
 
-    # Each build is asked for itself: [name, where, how, its meta
-    # files, its make, the files no object reads, the commands].  The
-    # kernel's build does not read the sources of a module built
-    # outside it; that module may read what a patch for the kernel's
-    # tree changes.
-    parts = []
+    # Each build is asked for itself.  The kernel's build does not
+    # read the sources of a module built outside it; that module may
+    # read what a patch for the kernel's tree changes.  With one build
+    # discover_meta() reports the files nothing reads itself.
+    kpart = mpart = None
     if ksp is not None:
-        parts.append(["the kernel build", objdir, khow, lambda u: (
+        kpart = Asked("the kernel build", objdir, khow, lambda unread: (
             discover_meta(objdir, ksp.files, intree,
-                          unread=None if msp is None else u)),
-                      kernel_make, None, None])
+                          unread=None if msp is None else unread)),
+                      kernel_make)
     if msp is not None:
         mdirs = [m for _d, m in emods]
-        parts.append(["the modules", ", ".join(mdirs), how, lambda u: (
+        mpart = Asked("the modules", ", ".join(mdirs), how, lambda unread: (
             discover_meta(objdir, [f for sp in sps for f in sp.files],
-                          True, mdirs, None if ksp is None else u)),
-                      external_make, None, None])
+                          True, mdirs, None if ksp is None else unread)),
+                      external_make)
+    parts = [part for part in (kpart, mpart) if part is not None]
     # The meta files answer for the tree as it is; make is asked about
     # the patched one.
     for part in parts:
-        _name, where, phow, from_meta, _make, _unread, _cmds = part
-        if phow == "make":
+        if part.how == "make":
             continue
         try:
             unread = []
-            part[6] = kept(from_meta(unread))
-            part[5] = unread
-            log("compile commands from the meta files of %s" % where)
+            part.cmds = kept(part.from_meta(unread))
+            part.unread = unread
+            log("compile commands from the meta files of %s" % part.where)
         except bmeta.MetaError as e:
-            if phow == "meta":
+            if part.how == "meta":
                 raise BuildError("--commands meta: %s" % e)
             if not isinstance(e, bmeta.NoMeta):
                 log("meta files not used (%s); asking make" % e)
-    if len(parts) > 1:
-        # A file is reported when no build that answered from its meta
-        # files reads it, and no build was left to ask make about it.
-        kunread, munread = parts[0][5], parts[1][5]
-        if munread is not None:
-            for f in munread:
-                if f not in ksp.files or (kunread is not None and
-                                          f in kunread):
-                    log("note: no object of %s reads %s" % (
-                        "the modules" if f not in ksp.files else
-                        "the kernel build or the modules", f))
-    asked = [part for part in parts if part[6] is None]
+    if len(parts) > 1 and mpart.unread is not None:
+        # A file of the module's sources that the module does not read;
+        # a file of the tree that neither build reads, when the
+        # kernel's build could tell.
+        for f in mpart.unread:
+            if f not in ksp.files:
+                log("note: no object of the modules reads %s" % f)
+            elif kpart.unread is not None and f in kpart.unread:
+                log("note: no object of the kernel build or the modules "
+                    "reads %s" % f)
+    asked = [part for part in parts if part.cmds is None]
     # Whatever happens, the tree gets its sources and their timestamps
     # back, so the next make(1) there rebuilds nothing because of us.
     try:
@@ -1058,14 +1071,14 @@ def build(args):
                 sp.apply()
             cmds = {}
             for part in parts:
-                if part[6] is None:
-                    part[6] = part[4]()
-                if not part[6] and len(parts) > 1:
+                if part.cmds is None:
+                    part.cmds = part.from_make()
+                if not part.cmds and len(parts) > 1:
                     log("note: the patches change no object of %s (%s)" %
-                        (part[0], part[1]))
-                cmds.update(part[6])
-            if msp is not None:
-                for c in parts[-1][6].values():
+                        (part.name, part.where))
+                cmds.update(part.cmds)
+            if mpart is not None:
+                for c in mpart.cmds.values():
                     c.external = True
             if only:
                 for c in sorted(cmds.values(), key=lambda c: c.obj):
@@ -1090,11 +1103,11 @@ def build(args):
                     q = ("are %s and %s the build directories of this "
                          "tree and of the module's sources, and are the "
                          "arguments of the module's make the same "
-                         "(--module-make-arg)" % (parts[0][1], parts[1][1]))
-                elif msp is not None:
+                         "(--module-make-arg)" % (kpart.where, mpart.where))
+                elif mpart is not None:
                     q = ("is %s the build directory of these sources, and "
                          "are the arguments of its make the same "
-                         "(--module-make-arg)" % parts[0][1])
+                         "(--module-make-arg)" % mpart.where)
                 else:
                     q = "is %s the build directory of this tree" % objdir
                 raise BuildError("%s; %s?" % (" and ".join(said), q))
