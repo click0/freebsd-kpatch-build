@@ -36,7 +36,9 @@ Script format (one item per line):
                         command, one CPU after the other): an error that
                         is uncorrected and not enabled (MCE_STATUS),
                         which the handler of the guest returns from
-                        (a command takes @nmi or @mce, not both)
+                        (a command takes @nmi or @mce, not both).  The
+                        command should start few programs: see
+                        VM.settle()
     # comment           ignored
 
 The run stops at the first failed @expect or @expect-rc (exit status 1).
@@ -108,9 +110,80 @@ class Panic(Exception):
 # A machine check for QEMU's mce command: bank 1, valid and uncorrected,
 # reporting not enabled (FreeBSD's handler takes that for a spurious one
 # and returns); in MCG_STATUS a machine check in progress whose
-# interrupted code can go on (MCIP, RIPV).
+# interrupted code can go on (MCIP, RIPV).  A processor shuts down at a
+# machine check that finds MCIP still set, and QEMU resets the guest when
+# it is asked to send such a one ("Previous MCE still in progress", which
+# the sender reports).  Without MCIP the second one would overwrite the
+# frame of the first on the handler's stack.
 MCE_STATUS = 0xa000000000000000
 MCE_COMMAND = "mce %%d 1 %#x 0x5 0 0" % MCE_STATUS
+
+# How full QEMU's buffer of translated code is, in what the monitor's
+# "info jit" says, and how full it may be when machine checks begin.
+CODE_BUFFER = re.compile(r"gen code size\s+(\d+)/(\d+)")
+SETTLE_BELOW = 0.5
+# A command for the guest that makes QEMU translate code: each program
+# that starts has addresses of its own, and its code is translated anew.
+SETTLE_COMMAND = ("i=0; while [ $i -lt 25 ]; do /bin/ls / > /dev/null; "
+                  "i=$((i + 1)); done")
+SETTLE_ROUNDS = 60
+
+
+class Qmp:
+    """A conversation with QEMU's QMP socket, which takes one at a time."""
+
+    def __init__(self, path, timeout=30):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.fh = None
+        try:
+            self.sock.settimeout(timeout)
+            self.sock.connect(path)
+            self.fh = self.sock.makefile("rw")
+            self.reply()
+            self.command("qmp_capabilities")
+        except (OSError, ValueError):
+            self.close()
+            raise
+
+    def reply(self):
+        """The greeting or the answer to a command; events are skipped."""
+        while True:
+            line = self.fh.readline()
+            if not line:
+                raise OSError("QMP connection closed")
+            msg = json.loads(line)
+            if "error" in msg:
+                raise OSError("QMP: %s" % msg["error"].get("desc"))
+            if "return" in msg or "QMP" in msg:
+                return msg.get("return")
+
+    def command(self, name, **arguments):
+        msg = {"execute": name}
+        if arguments:
+            msg["arguments"] = arguments
+        self.fh.write(json.dumps(msg) + "\n")
+        self.fh.flush()
+        return self.reply()
+
+    def human(self, line):
+        """A command of the human monitor; what the monitor says to it."""
+        said = self.command("human-monitor-command",
+                            **{"command-line": line})
+        return said if isinstance(said, str) else ""
+
+    def close(self):
+        if self.fh is not None:
+            self.fh.close()
+        self.sock.close()
+
+
+def code_buffer(qmp):
+    """How full QEMU's buffer of translated code is, 0 to 1; None when
+    the monitor does not say (QEMU does not translate: KVM)."""
+    m = CODE_BUFFER.search(qmp.human("info jit"))
+    if m is None or int(m.group(2)) == 0:
+        return None
+    return int(m.group(1)) / int(m.group(2))
 
 
 class Nmis(threading.Thread):
@@ -131,52 +204,30 @@ class Nmis(threading.Thread):
         self.error = None
         self.halt = threading.Event()
 
-    def reply(self, fh):
-        """The greeting or the answer to a command; events are skipped."""
-        while True:
-            line = fh.readline()
-            if not line:
-                raise OSError("QMP connection closed")
-            msg = json.loads(line)
-            if "error" in msg:
-                raise OSError("QMP: %s" % msg["error"].get("desc"))
-            if "return" in msg or "QMP" in msg:
-                return msg.get("return")
-
-    def command(self, fh, name, **arguments):
-        msg = {"execute": name}
-        if arguments:
-            msg["arguments"] = arguments
-        fh.write(json.dumps(msg) + "\n")
-        fh.flush()
-        return self.reply(fh)
-
-    def inject(self, fh):
+    def inject(self, qmp):
         if not self.cpus:
-            self.command(fh, "inject-nmi")
+            qmp.command("inject-nmi")
             return
         # The monitor says why it did not send one (reporting disabled
-        # in the guest, a machine check still in progress).
-        said = self.command(fh, "human-monitor-command", **{
-            "command-line": MCE_COMMAND % (self.sent % self.cpus)})
-        if said and said.strip():
+        # in the guest), or that it reset the guest instead (the CPU had
+        # not finished with the one before).
+        said = qmp.human(MCE_COMMAND % (self.sent % self.cpus))
+        if said.strip():
             raise OSError("mce: %s" % said.strip())
 
     def run(self):
+        qmp = None
         try:
-            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            s.settimeout(30)
-            s.connect(self.path)
-            fh = s.makefile("rw")
-            self.reply(fh)
-            self.command(fh, "qmp_capabilities")
+            qmp = Qmp(self.path)
             while not self.halt.is_set():
-                self.inject(fh)
+                self.inject(qmp)
                 self.sent += 1
                 self.halt.wait(self.period)
-            s.close()
         except (OSError, ValueError) as e:
             self.error = str(e)
+        finally:
+            if qmp is not None:
+                qmp.close()
 
     def stop(self):
         self.halt.set()
@@ -272,6 +323,38 @@ class VM:
         # Drop the echoed command line.
         lines = out.replace("\r", "").split("\n")
         return rc, "\n".join(lines[1:])
+
+    def settle(self):
+        """Before machine checks are sent: QEMU's buffer of translated
+        code must not fill up while they come.  When it is full QEMU
+        throws all translations away, and every CPU of the guest then
+        takes milliseconds over the first run of its handler; a machine
+        check sent at such a time finds the one before in progress on
+        its CPU, and QEMU resets the guest.  A guest that starts
+        programs one after the other fills the buffer in half a minute
+        (1 GB; seen with FreeBSD), so the guest is made to do that until
+        QEMU has emptied the buffer, and the command that the machine
+        checks are for should start few programs itself."""
+        try:
+            qmp = Qmp(self.qmp, 120)
+        except (OSError, ValueError):
+            return                  # the sender will say what is wrong
+        try:
+            for attempt in range(SETTLE_ROUNDS):
+                full = code_buffer(qmp)
+                if full is None or full < SETTLE_BELOW:
+                    return
+                if attempt == 0:
+                    self.note("QEMU's buffer of translated code is %d%% "
+                              "full: the guest starts programs until QEMU "
+                              "has emptied it" % (100 * full))
+                self.run(SETTLE_COMMAND, 300)
+            self.note("QEMU's buffer of translated code is still %d%% full"
+                      % (100 * full))
+        except (OSError, ValueError) as e:
+            self.note("QEMU's monitor about its translated code: %s" % e)
+        finally:
+            qmp.close()
 
     def ddb(self):
         """At a panic: collect a backtrace from ddb, if there is one."""
@@ -496,6 +579,7 @@ def main(argv=None):
                 if nmi_rate:
                     senders.append(Nmis(vm.qmp, nmi_rate))
                 if mce_rate:
+                    vm.settle()
                     senders.append(Nmis(vm.qmp, mce_rate, a.smp))
                 nmi_rate = mce_rate = 0
                 for sender in senders:

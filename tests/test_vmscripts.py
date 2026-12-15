@@ -285,6 +285,62 @@ class SenderTest(unittest.TestCase):
             for i in range(6)])
         self.assertEqual(vm.MCE_STATUS, 1 << 63 | 1 << 61)
 
+    JIT = ("Accelerator settings:\r\none-insn-per-tb: off\r\n\r\n"
+           "Translation buffer state:\r\n"
+           "gen code size       %d/1073577984\r\n"
+           "TB count            1542254\r\nTB flush count      9\r\n")
+
+    def test_translated_code(self):
+        # Before machine checks: while QEMU's buffer of translated code
+        # is more than half full the guest starts programs, which fills
+        # it, and QEMU empties it.
+        sizes = iter([925397507, 1070000000, 83180739])
+        monitor = FakeMonitor(self.path, lambda line: self.JIT % next(sizes))
+        monitor.start()
+        guest = vm.VM(None, None)
+        guest.qmp = self.path
+        ran, notes = [], []
+        guest.run = lambda cmd, timeout: ran.append(cmd) or (0, "")
+        guest.note = notes.append
+        guest.settle()
+        monitor.join(30)
+        self.assertEqual(ran, [vm.SETTLE_COMMAND] * 2)
+        self.assertEqual([m["arguments"]["command-line"]
+                          for m in monitor.got[1:]], ["info jit"] * 3)
+        self.assertEqual(len(notes), 1)
+        self.assertIn("86% full", notes[0])
+
+    def test_translated_code_unknown(self):
+        # With KVM nothing is translated and the monitor says so: the
+        # guest is left alone.  A buffer with room is, too.
+        for said in ("TCG disabled\r\n", self.JIT % 83180739, ""):
+            path = self.path + str(len(said))
+            monitor = FakeMonitor(path, lambda line: said)
+            monitor.start()
+            guest = vm.VM(None, None)
+            guest.qmp = path
+            ran = []
+            guest.run = lambda cmd, timeout: ran.append(cmd) or (0, "")
+            guest.note = ran.append
+            guest.settle()
+            monitor.join(30)
+            self.assertEqual(ran, [], said)
+
+    def test_translated_code_stays(self):
+        # A guest whose programs do not fill the buffer: the run goes on
+        # after some tries, and the log says so.
+        monitor = FakeMonitor(self.path, lambda line: self.JIT % 925397507)
+        monitor.start()
+        guest = vm.VM(None, None)
+        guest.qmp = self.path
+        ran, notes = [], []
+        guest.run = lambda cmd, timeout: ran.append(cmd) or (0, "")
+        guest.note = notes.append
+        guest.settle()
+        monitor.join(30)
+        self.assertEqual(len(ran), vm.SETTLE_ROUNDS)
+        self.assertIn("still 86% full", notes[-1])
+
     def test_what_the_monitor_says(self):
         # QEMU sends no machine check that the guest has not enabled,
         # and says so: the script fails with that.
