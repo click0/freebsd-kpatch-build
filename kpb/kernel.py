@@ -36,10 +36,12 @@ AMD64_PUSH_RBP = 0x55
 #               CPU waits, so more than 5 bytes;
 #   livepatch   kernel/ of this repository: at least 5 bytes.
 SIDES = ("kpatch", "kpatch-jmp", "livepatch")
-# Functions of the kernel that kernel/ refuses by name: an NMI runs them
-# before it can be held back for a switch (livepatch_md_untouchable() in
-# kernel/sys/amd64/amd64/livepatch_machdep.c has the same list).
-NMI_PATH = ("trap", "trap_fred_k", "trap_fred_u", "nmi_handle_intr")
+# Functions of the kernel that kernel/ refuses by name: an NMI or a
+# machine check runs them before it can be held back for a switch
+# (livepatch_md_untouchable() in kernel/sys/amd64/amd64/livepatch_machdep.c
+# has the same list).
+NMI_PATH = ("trap", "trap_fred_k", "trap_fred_u", "nmi_handle_intr",
+            "mca_intr")
 
 
 class KernelError(Exception):
@@ -195,8 +197,9 @@ class KernelImage:
                 problems.append(("protected", "livepatch_* functions are "
                                  "protected by the kernel"))
             if sym.name in NMI_PATH:
-                problems.append(("protected", "an NMI runs it before the "
-                                 "kernel can hold NMIs back for a switch"))
+                problems.append(("protected", "an NMI or a machine check "
+                                 "runs it before the kernel can hold them "
+                                 "back for a switch"))
             return problems
         if sym.size <= AMD64_JMP_LEN:
             problems.append(("small", "too small (%d bytes, need > %d)" %

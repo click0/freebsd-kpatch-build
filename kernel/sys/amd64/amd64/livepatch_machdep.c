@@ -55,12 +55,14 @@
 #include <machine/cpu.h>
 #include <machine/cpufunc.h>
 #include <machine/intr_machdep.h>
+#include <machine/md_var.h>
 #include <machine/pcb.h>
 #include <machine/psl.h>
 #include <machine/segments.h>
 #include <machine/specialreg.h>
 
 #include <x86/apicvar.h>
+#include <x86/mca.h>
 
 #define	LIVEPATCH_JMP		0xe9
 #define	LIVEPATCH_JMP_LEN	5
@@ -162,6 +164,11 @@ livepatch_md_sync(void)
  * before it asks for the state, and the working CPU sets the state
  * before it looks for handlers, each with a full barrier in between: one
  * of the two sees the other.
+ *
+ * A machine check does not wait either, and is no interrupt that could be
+ * sent again: its handler asks the same question (livepatch_md_mc_enter()),
+ * counts among the handlers that run, and one that is put off is handled
+ * by a call of mca_intr() after the release (livepatch_md_mc_again()).
  */
 #define	LIVEPATCH_NMI_NONE	0
 #define	LIVEPATCH_NMI_OTHERS	1
@@ -171,8 +178,12 @@ static volatile u_int livepatch_nmi_state;
 static u_int livepatch_nmi_cpu;			/* the working CPU */
 static volatile u_int livepatch_nmi_in[MAXCPU];	/* handlers running */
 static volatile u_int livepatch_nmi_late[MAXCPU];	/* one was put off */
+static volatile u_int livepatch_mc_late[MAXCPU];	/* one was put off */
 static u_long livepatch_nmi_held;
 static u_long livepatch_nmi_resent;
+static u_long livepatch_mc_seen;
+static u_long livepatch_mc_held;
+static u_long livepatch_mc_handled;
 
 SYSCTL_DECL(_kern_patch);
 SYSCTL_ULONG(_kern_patch, OID_AUTO, nmi_held, CTLFLAG_RD,
@@ -181,6 +192,15 @@ SYSCTL_ULONG(_kern_patch, OID_AUTO, nmi_held, CTLFLAG_RD,
 SYSCTL_ULONG(_kern_patch, OID_AUTO, nmi_resent, CTLFLAG_RD,
     &livepatch_nmi_resent, 0,
     "Times a CPU sent itself an NMI that was put off");
+SYSCTL_ULONG(_kern_patch, OID_AUTO, mc_seen, CTLFLAG_RD,
+    &livepatch_mc_seen, 0,
+    "Times the handler of machine checks asked whether CPUs are stopped");
+SYSCTL_ULONG(_kern_patch, OID_AUTO, mc_held, CTLFLAG_RD,
+    &livepatch_mc_held, 0,
+    "Machine checks that came while every CPU was stopped and were put off");
+SYSCTL_ULONG(_kern_patch, OID_AUTO, mc_again, CTLFLAG_RD,
+    &livepatch_mc_handled, 0,
+    "Times a CPU ran the handler for machine checks that were put off");
 
 void
 livepatch_md_nmi_hold(void)
@@ -251,6 +271,59 @@ void
 livepatch_md_nmi_exit(void)
 {
 	atomic_subtract_int(&livepatch_nmi_in[PCPU_GET(cpuid)], 1);
+}
+
+/*
+ * Called by mca_intr(): true when the machine check is put off.  Only
+ * one that the interrupted code can be returned to after (RIPV): for any
+ * other the handler stops the kernel, and that does not wait.  The
+ * processor shuts down at a machine check that comes while the last is
+ * marked as in progress, so the mark is taken away as the handler would
+ * have at its end; what the banks hold stays for the call after the
+ * release, which reads the state again.
+ */
+bool
+livepatch_md_mc_enter(void)
+{
+	uint64_t mcg;
+	u_int cpu, state;
+
+	cpu = PCPU_GET(cpuid);
+	atomic_add_long(&livepatch_mc_seen, 1);
+	atomic_add_int(&livepatch_nmi_in[cpu], 1);	/* a full barrier */
+	state = atomic_load_int(&livepatch_nmi_state);
+	if ((state == LIVEPATCH_NMI_ALL || (state == LIVEPATCH_NMI_OTHERS &&
+	    cpu != livepatch_nmi_cpu)) && (cpu_feature & CPUID_MCA) != 0) {
+		mcg = rdmsr(MSR_MCG_STATUS);
+		if ((mcg & MCG_STATUS_RIPV) != 0) {
+			atomic_store_int(&livepatch_mc_late[cpu], 1);
+			atomic_add_long(&livepatch_mc_held, 1);
+			wrmsr(MSR_MCG_STATUS, mcg & ~MCG_STATUS_MCIP);
+			atomic_subtract_int(&livepatch_nmi_in[cpu], 1);
+			return (true);
+		}
+	}
+	return (false);
+}
+
+void
+livepatch_md_mc_exit(void)
+{
+	atomic_subtract_int(&livepatch_nmi_in[PCPU_GET(cpuid)], 1);
+}
+
+/*
+ * Runs on each CPU after the release, like livepatch_md_nmi_resend(): the
+ * handler of machine checks, for those this CPU has put off.  It finds
+ * in the banks what they left, however many they were.
+ */
+void
+livepatch_md_mc_again(void)
+{
+	if (atomic_readandclear_int(&livepatch_mc_late[PCPU_GET(cpuid)]) == 0)
+		return;
+	atomic_add_long(&livepatch_mc_handled, 1);
+	mca_intr();
 }
 
 uintptr_t
@@ -999,8 +1072,9 @@ livepatch_md_framed(const uint8_t *p, size_t n)
 }
 
 /*
- * The C code an NMI runs before livepatch_md_nmi_enter() has answered:
- * the trap handlers that the entry code calls and the function that asks
+ * The C code an NMI or a machine check runs before
+ * livepatch_md_nmi_enter() or livepatch_md_mc_enter() has answered: the
+ * trap handlers that the entry code calls and the functions that ask
  * (what answers is livepatch_*, which is never patched).  Names of the
  * kernel's own functions; the tool has the same list (kernel.NMI_PATH).
  */
@@ -1009,6 +1083,7 @@ livepatch_md_untouchable(const char *name)
 {
 	static const char *const names[] = {
 		"trap", "trap_fred_k", "trap_fred_u", "nmi_handle_intr",
+		"mca_intr",
 	};
 	size_t i;
 

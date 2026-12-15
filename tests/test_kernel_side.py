@@ -43,6 +43,7 @@ MD = os.path.join(KERNEL, "sys", "amd64", "amd64", "livepatch_machdep.c")
 DIFF = os.path.join(KERNEL, "patches", "link_elf_obj.c.diff")
 SDT_DIFF = os.path.join(KERNEL, "patches", "sdt_machdep.c.diff")
 NMI_DIFF = os.path.join(KERNEL, "patches", "cpu_machdep.c.diff")
+MC_DIFF = os.path.join(KERNEL, "patches", "mca.c.diff")
 FREE_DIFFS = (("sys/kern/kern_malloc.c", os.path.join(
     KERNEL, "patches", "kern_malloc.c.diff")), ("sys/vm/uma_core.c",
     os.path.join(KERNEL, "patches", "uma_core.c.diff")))
@@ -547,11 +548,13 @@ int main(void)
 
     @unittest.skipUnless(shutil.which(CC), "needs clang")
     def test_nmi_path_is_the_tool_s(self):
-        # The functions an NMI runs before it can be held back: the
-        # kernel refuses a patch for one, and the tool one before that.
+        # The functions an NMI or a machine check runs before it can be
+        # held back: the kernel refuses a patch for one, and the tool
+        # one before that.
         from kpb import kernel
         other = ["trap_pfault", "nmi_call_kdb", "trapx", "tra", "nmi",
-                 "livepatch_md_nmi_enter", "sysctl_hostname"]
+                 "livepatch_md_nmi_enter", "sysctl_hostname", "mca_scan",
+                 "mca_intr1", "mca_int"]
         tmp = tempfile.mkdtemp(prefix="kpb-ks.")
         try:
             ask = self.md_harness(tmp)
@@ -572,6 +575,12 @@ int main(void)
                                         re.M)),
                          {"livepatch_md_nmi_enter", "livepatch_md_nmi_exit"})
         self.assertIn("\n nmi_handle_intr(struct trapframe *frame)\n", diff)
+        diff = read(MC_DIFF)
+        self.assertEqual(set(re.findall(r"^\+.*\b(livepatch_\w+)\(", diff,
+                                        re.M)),
+                         {"livepatch_md_mc_enter", "livepatch_md_mc_exit"})
+        self.assertIn("\n mca_intr(void)\n", diff)
+        self.assertIn("mca_intr", kernel.NMI_PATH)
 
     @unittest.skipUnless(shutil.which(CC), "needs clang")
     def test_entry_rule_is_the_tool_s(self):
@@ -881,6 +890,7 @@ int main(void)
     def test_file_headers(self):
         rk = os.path.join(ROOT, "tests", "realkernel")
         for path in (HEADER, MI, MD, DIFF, APPLY, SDT_DIFF, NMI_DIFF,
+                     MC_DIFF,
                      TEXTOWN_H, TEXTOWN_C,
                      os.path.join(rk, "dtrace.vm"),
                      os.path.join(rk, "nmi.vm"),
@@ -958,6 +968,7 @@ class ApplyTest(unittest.TestCase):
     KINST = "sys/cddl/dev/kinst/amd64/kinst_isa.c"
     SDT = "sys/x86/x86/sdt_machdep.c"
     NMI = "sys/x86/x86/cpu_machdep.c"
+    MC = "sys/x86/x86/mca.c"
     # The lines apply.sh looks for, in something like their places.
     PROVIDER = """\
 #include <sys/param.h>
@@ -997,7 +1008,8 @@ provide(linker_symval_t *symval)
             "p": "kp", "f": "kp_patchpoint", "sp": ""})
         # The files the diffs were made against, as far as they show.
         for rel, diff in ((self.SDT, SDT_DIFF),
-                          (self.NMI, NMI_DIFF)) + FREE_DIFFS:
+                          (self.NMI, NMI_DIFF),
+                          (self.MC, MC_DIFF)) + FREE_DIFFS:
             before = []
             for line in read(diff).split("\n"):
                 if line[:1] in (" ", "-") and not line.startswith("--- "):
@@ -1026,7 +1038,8 @@ provide(linker_symval_t *symval)
         rc, out = self.apply("-n")
         self.assertEqual(rc, 0, out)
         self.assertIn("DTrace sdt: todo, fbt: todo, kinst: todo; "
-                      "NMI handler: todo; allocators: todo", out)
+                      "NMI handler: todo; machine check handler: todo; "
+                      "allocators: todo", out)
         self.assertNotIn("text_claimed", self.get(self.FBT))
         rc, out = self.apply()
         self.assertEqual(rc, 0, out)
@@ -1066,6 +1079,12 @@ provide(linker_symval_t *symval)
                       "\tlivepatch_md_nmi_exit();\n", nmi)
         self.assertFalse(os.path.exists(
             os.path.join(self.tmp, self.NMI + ".orig")))
+        mc = self.get(self.MC)
+        self.assertIn("\tif (livepatch_md_mc_enter())\n\t\treturn;\n"
+                      "\tmca_intr1();\n\tlivepatch_md_mc_exit();\n", mc)
+        self.assertIn('#endif\n#include "opt_livepatch.h"\n', mc)
+        self.assertFalse(os.path.exists(
+            os.path.join(self.tmp, self.MC + ".orig")))
         # free(9) reports the address it was given, before a debugging
         # allocator can turn it into another; uma_zfree(9) its item.
         self.assertIn("\tLIVEPATCH_OBJECT_FREED(addr);\n#endif\n"
@@ -1080,12 +1099,13 @@ provide(linker_symval_t *symval)
             self.assertFalse(os.path.exists(
                 os.path.join(self.tmp, rel + ".orig")))
         # Again: nothing changes.
-        files = (self.FBT, self.KINST, self.SDT, self.NMI,
+        files = (self.FBT, self.KINST, self.SDT, self.NMI, self.MC,
                  "sys/conf/files") + tuple(rel for rel, _ in FREE_DIFFS)
         first = [self.get(rel) for rel in files]
         rc, out = self.apply("-n")
         self.assertIn("DTrace sdt: done, fbt: done, kinst: done; "
-                      "NMI handler: done; allocators: done", out)
+                      "NMI handler: done; machine check handler: done; "
+                      "allocators: done", out)
         rc, out = self.apply()
         self.assertEqual(rc, 0, out)
         self.assertEqual([self.get(rel) for rel in files], first)

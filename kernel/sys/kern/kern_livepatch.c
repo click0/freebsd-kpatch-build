@@ -54,9 +54,9 @@
  * Other writers of kernel text and a patch keep out of each other's
  * bytes (sys/textown.h).  The stacks of NMIs are not scanned: an NMI that
  * comes while the CPUs are stopped is put off until the switch is over
- * (livepatch_md_nmi_hold()).  Not covered: a machine check during a
- * switch (do not patch functions its handler calls).  See docs/DESIGN.md
- * in the kpatch-build repository.
+ * (livepatch_md_nmi_hold()), and so is a machine check that the kernel
+ * can go on after (livepatch_md_mc_enter()).  See docs/DESIGN.md in the
+ * kpatch-build repository.
  */
 
 #include <sys/param.h>
@@ -1176,9 +1176,9 @@ livepatch_read(struct livepatch_file *f)
 			if (fn->target == NULL &&
 			    livepatch_md_untouchable(fn->name)) {
 				printf("livepatch: %s: set %s: %s cannot be "
-				    "patched: an NMI runs it during a "
-				    "switch\n", lf->filename, ms->name,
-				    fn->name);
+				    "patched: an NMI or a machine check "
+				    "runs it during a switch\n",
+				    lf->filename, ms->name, fn->name);
 				return (EINVAL);
 			}
 			/* Bound, the addresses tell; this is for the rest. */
@@ -2293,11 +2293,15 @@ livepatch_rv_action(void *arg)
 			cpu_spinwait();
 		livepatch_md_sync();
 		livepatch_md_nmi_resend();
+		livepatch_md_mc_again();
 		return;
 	}
 	while (atomic_load_acq_int(&rv->arrived) < rv->ncpus - 1)
 		cpu_spinwait();
-	/* No NMI handler runs while stacks are read and text is written. */
+	/*
+	 * No handler of an NMI or of a machine check runs while stacks are
+	 * read and text is written.
+	 */
 	livepatch_md_nmi_hold();
 	rv->error = rv->work(rv);
 	livepatch_claims(rv);
@@ -2305,6 +2309,7 @@ livepatch_rv_action(void *arg)
 	livepatch_md_nmi_release();
 	atomic_store_rel_int(&rv->done, 1);
 	livepatch_md_nmi_resend();
+	livepatch_md_mc_again();
 }
 
 /* Stop every CPU and run rv->work on this one. */

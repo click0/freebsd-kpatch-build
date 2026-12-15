@@ -1,0 +1,73 @@
+# mca.c.diff — machine checks wait for a live patch to be switched (kpatch-build)
+#
+# Applied by kernel/apply.sh to sys/x86/x86/mca.c of a FreeBSD source tree
+# (made against main, 2026).  A live patch is switched with every CPU
+# stopped, and a machine check does not respect that: its handler could
+# run a function while its entry is written.  mca_intr(), which every
+# machine check exception comes through, now asks the live-patching code
+# first; during a switch a machine check that the kernel can go on after
+# is put off, and the CPU calls mca_intr() again when the switch is over
+# (livepatch_md_mc_enter(), sys/sys/livepatch.h).  All of it is inside
+# #ifdef LIVEPATCH.
+#
+# License: the changed file is BSD-2-Clause (Hudson River Trading LLC);
+# these changes are contributed under the same terms, as the FreeBSD
+# license guide expects for changes to an existing file, without a
+# copyright line of their own.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.2.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+#
+--- a/sys/x86/x86/mca.c
++++ b/sys/x86/x86/mca.c
+@@ -37,11 +37,15 @@
+ #else
+ #include "opt_apic.h"
+ #endif
++#include "opt_livepatch.h"
+ 
+ #include <sys/param.h>
+ #include <sys/bus.h>
+ #include <sys/interrupt.h>
+ #include <sys/kernel.h>
++#ifdef LIVEPATCH
++#include <sys/livepatch.h>
++#endif
+ #include <sys/lock.h>
+ #include <sys/malloc.h>
+ #include <sys/mutex.h>
+@@ -1708,9 +1712,32 @@
+ }
+ SYSINIT(mca_init_bsp, SI_SUB_CPU, SI_ORDER_ANY, mca_init_bsp, NULL);
+ 
++#ifdef LIVEPATCH
++static void	mca_intr1(void);
++
++/*
++ * A live patch is switched with the CPUs stopped, which a machine check
++ * does not respect.  One that comes meanwhile and can wait is put off:
++ * the live-patching code calls this function again after the switch, so
++ * that the handler does not run code that is being replaced.
++ */
++void
++mca_intr(void)
++{
++	if (livepatch_md_mc_enter())
++		return;
++	mca_intr1();
++	livepatch_md_mc_exit();
++}
++
++/* Called when a machine check exception fires. */
++static void
++mca_intr1(void)
++#else
+ /* Called when a machine check exception fires. */
+ void
+ mca_intr(void)
++#endif
+ {
+ 	uint64_t mcg_status;
+ 	int count;

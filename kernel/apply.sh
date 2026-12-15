@@ -24,7 +24,9 @@
 # files is left as it is for that provider.
 #
 # And patches/cpu_machdep.c.diff is applied: the handler of an NMI asks
-# whether a switch is being made (sys/x86/x86/cpu_machdep.c); and
+# whether a switch is being made (sys/x86/x86/cpu_machdep.c);
+# patches/mca.c.diff: the handler of a machine check asks the same
+# (sys/x86/x86/mca.c); and
 # patches/kern_malloc.c.diff and patches/uma_core.c.diff: free(9) and
 # uma_zfree(9) report what they are given while a patch asked for its
 # shadow variables to be freed with their objects.
@@ -120,6 +122,17 @@ else
 	(cd "$1" && patch -p1 -N -s --dry-run < "$NMIDIFF") > /dev/null ||
 	    die "patches/cpu_machdep.c.diff does not apply to $1"
 fi
+# Machine checks that come while a switch is made (livepatch_md_mc_enter()).
+MC=$SYS/x86/x86/mca.c
+MCDIFF=$HERE/patches/mca.c.diff
+[ -f "$MC" ] || die "no sys/x86/x86/mca.c in $1"
+if grep -q livepatch_md_mc_enter "$MC"; then
+	MCS=done
+else
+	MCS=todo
+	(cd "$1" && patch -p1 -N -s --dry-run < "$MCDIFF") > /dev/null ||
+	    die "patches/mca.c.diff does not apply to $1"
+fi
 # Memory that is freed (LIVEPATCH_OBJECT_FREED(), sys/sys/livepatch.h).
 FREES=
 for f in kern/kern_malloc.c vm/uma_core.c; do
@@ -135,6 +148,7 @@ done
 if [ "$CHECK" = 1 ]; then
 	say "$1 can take the changes (linker hooks: $HOOKS; DTrace sdt:" \
 	    "$SDTS, fbt: $FBTS, kinst: $KINSTS; NMI handler: $NMIS;" \
+	    "machine check handler: $MCS;" \
 	    "allocators: $([ -n "$FREES" ] && echo todo || echo done))"
 	exit 0
 fi
@@ -177,6 +191,11 @@ if [ "$NMIS" = todo ]; then
 	(cd "$1" && patch -p1 -N -s < "$NMIDIFF")
 	rm -f "$NMI.orig"
 	say "patched sys/x86/x86/cpu_machdep.c"
+fi
+if [ "$MCS" = todo ]; then
+	(cd "$1" && patch -p1 -N -s < "$MCDIFF")
+	rm -f "$MC.orig"
+	say "patched sys/x86/x86/mca.c"
 fi
 
 for f in $FREES; do
