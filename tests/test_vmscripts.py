@@ -403,8 +403,25 @@ class TestModuleTest(unittest.TestCase):
         self.assertIn("livepatch_shadow_get_or_alloc(pr, %s," % sid, patch)
         self.assertIn("livepatch_shadow_follow(KPBFOLLOW_ID, kpbfollow_dtor)",
                       text)
-        self.assertNotIn("unfollow", text)
+        self.assertNotIn("unfollow(KPBFOLLOW_ID", text)
         self.assertNotIn("free_all", text)
+        # The objects the file makes itself have an id of their own,
+        # one object for every way memory is given back, and the
+        # script asks for the five counts.
+        oid = re.search(r"#define\tKPBFOLLOW_OBJ_ID (0x[0-9a-f]+)\b",
+                        text).group(1)
+        self.assertNotEqual(int(oid, 16), int(sid, 16))
+        for call in ("zfree(obj, M_TEMP)", "uma_zfree(zone, obj)",
+                     "uma_zfree_smr(zone, obj)",
+                     "realloc(obj, 8192, M_TEMP, M_WAITOK)",
+                     "livepatch_shadow_unfollow(KPBFOLLOW_OBJ_ID)"):
+            self.assertIn(call, text)
+        with open(os.path.join(RK, "follow.vm")) as f:
+            script = f.read()
+        self.assertIn("sysctl debug.kpbfollow.objects=25 ", script)
+        self.assertIn("sysctl -n debug.kpbfollow.zfree debug.kpbfollow.zone "
+                      "debug.kpbfollow.smr debug.kpbfollow.moved "
+                      "debug.kpbfollow.left debug.kpbfollow.wrong\n", script)
         # shadow.patch frees nothing itself.
         self.assertNotIn("livepatch_shadow_free", patch)
 

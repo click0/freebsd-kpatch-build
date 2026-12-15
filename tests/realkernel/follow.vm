@@ -90,6 +90,17 @@ sysctl -n debug.kpbfollow.gone debug.kpbfollow.reads
 dmesg | grep 'kpbfollow:' | tail -1
 @expect kpbfollow: prison kpbtwo is freed after 3 reads
 
+# The other ways memory goes back, with objects the hooks file makes: 25
+# each for zfree(9), a zone of its own, a zone with SMR and a realloc(9)
+# that moves, every one with a variable; and 25 that are freed when
+# their id is followed no longer, whose variables stay behind.
+c0=$(sysctl -n kern.patch.shadow_count); f1=$(sysctl -n kern.patch.shadow_freed); sysctl debug.kpbfollow.objects=25 > /dev/null; echo "rc=$? freed=$(( $(sysctl -n kern.patch.shadow_freed) - f1 )) count=$(( $(sysctl -n kern.patch.shadow_count) - c0 ))"
+@expect rc=0 freed=100 count=0\b
+sysctl -n debug.kpbfollow.zfree debug.kpbfollow.zone debug.kpbfollow.smr debug.kpbfollow.moved debug.kpbfollow.left debug.kpbfollow.wrong
+@expect (?m)^25\s+25\s+25\s+25\s+25\s+0\s*$
+sysctl -n kern.patch.shadow_followed
+@expect (?m)^1\s*$
+
 # A cumulative patch takes the set's place; the set's callbacks do not
 # run, so its destructor is still the one of the id when its module goes.
 # The id is followed no longer then, and the variables are left to the
