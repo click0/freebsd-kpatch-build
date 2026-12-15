@@ -299,7 +299,12 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   patch twice, the module loaded before and after them; those of a
   patch built with `--per-thread`, enabled through stubs), none may panic,
   stay loaded or leak, and one whose replacement or hook is not the
-  start of a function must be refused. Its checks guard against
+  start of a function must be refused (kind `r` of `fuzzmod.py`; kind
+  `k`, a hook that takes its address from the module the patch
+  changes, is refused when that module is loaded and keeps it out
+  when it comes later: `livepatch_pointers_ok()` runs at the load of
+  the patch and again whenever its relocations are applied again).
+  Its checks guard against
   malformed records, not against a hostile module (a module is kernel
   code anyway). Keep its sysctl names compatible with the upstream
   branch (`kern.patch.<set>.enable`, `kern.patch.trampolines`).

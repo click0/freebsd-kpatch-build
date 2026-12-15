@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- `kernel/` checks the new functions and the hooks of a patch again
+  when a module that the patch changes is loaded after it. The
+  relocations of the patch are applied a second time then, and a
+  damaged record could get its hook from a symbol of that module: NULL
+  (no hook) while the module was not there, so the patch loaded, and an
+  address in the module afterwards, which nothing looked at. Such a
+  patch now keeps the module out (`hook for cc_dctcp.ko is not a
+  function of the module`). No tool writes such a record. Found by
+  reading the code after a fuzz run; `tests/fuzz/fuzzmod.py` now makes
+  these copies on purpose (kind `k`: refused when the module is loaded
+  first, the module kept out when the patch is), and no longer expects
+  a refusal for a hook at a symbol that keeps the value 0 of the file
+  (a section the kernel does not load), which is no hook.
 - `build --per-thread`: a patch that is switched thread by thread
   (`kernel/` only). Enabling and disabling such a set do not wait for a
   moment at which no thread is in its functions, and do not fail with

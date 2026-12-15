@@ -141,7 +141,7 @@ linker, and one function that the live-patching code calls, all under
 |---|---|---|
 | `livepatch_link_prepare()` | after the module's local relocations, before its dependencies and external relocations (load and preload paths) | finds `kpatch_info`; checks version, build-id, every pointer and string (must lie in the module; names are printable ASCII without spaces), set names (unique, `[A-Za-z0-9_]`), limits; finds the modules the patch names and checks that those that are loaded are the builds it was made for (4.8); resolves every reloc and old function; checks the old functions |
 | `livepatch_link_lookup()` | from `elf_obj_lookup()` for `SHN_FREEBSD_KPATCH` symbols | returns the address resolved in prepare |
-| `livepatch_link_finish()` | after all relocations, before constructors and SYSINITs | checks that every new function and hook is the start of a function of the module (a function symbol with that address), builds the `jmp` for each function (range check); for any other module: binds the records of the loaded patches that name it, and redirects what an enabled set patches, before the module's code runs (4.8) |
+| `livepatch_link_finish()` | after all relocations, before constructors and SYSINITs | checks that every new function and hook is the start of a function of the module (a function symbol with that address), builds the `jmp` for each function (range check); for any other module: binds the records of the loaded patches that name it, checks their new functions and hooks again (the relocations are applied again then, 4.8), and redirects what an enabled set patches, before the module's code runs (4.8) |
 | `livepatch_link_unload()` | start of `link_elf_unload_file()` | removes the sysctls and frees the state; for any other module: unbinds the records that name it |
 | `link_elf_obj_livepatch_relocate()` (called by this code) | when a module comes that a loaded patch names | applies once more the relocations of the patch against `SHN_FREEBSD_KPATCH` symbols, with the text made writable for it |
 
@@ -472,7 +472,18 @@ only `kernel`. What is different about a module:
   time they were computed with the address 0; only relocations with an
   addend, the kind amd64 has, can be applied twice, and a module is
   kept out by a patch with others), and the functions of
-  every enabled set are redirected at once. Nobody is in them yet, so
+  every enabled set are redirected at once. What the relocations
+  write a second time may also be a pointer of the records: a hook
+  that takes its address from a symbol of the module is NULL, no
+  hook, when the patch is loaded, and an address in the module once
+  the module is there. No tool makes such a record, a damaged file
+  can hold one. So the new functions and the hooks are checked again
+  after the relocations (`livepatch_pointers_ok()`: each still the
+  start of a function of the patch, the new functions the ones the
+  patch was loaded with); a patch that fails keeps the module out
+  (`hook for cc_dctcp.ko is not a function of the module`, then the
+  message above), and the relocations are applied once more without
+  the module, which makes the pointer NULL again. Nobody is in them yet, so
   no CPU is stopped and nothing can be busy; the module never runs
   them unpatched. When the module is unloaded, the hook at the start
   of `link_elf_unload_file()`, after its last code has run, unbinds
@@ -1279,9 +1290,10 @@ open; the branch's form has neither.
     (one boot, then two more for `preload.vm`); also
     on `LIVEPATCH-GENERIC` (`GENERIC`: every driver, DTrace hooks);
   - `tests/fuzz/fuzz.vm` on `LIVEPATCH-DEBUG`: 300 damaged copies
-    of each of four modules, one of them the patch for `cc_dctcp.ko`
+    of each of five modules, one of them the patch for `cc_dctcp.ko`
     with its list of modules, tried with the module loaded before it
-    and after it, one a patch that is switched thread by thread (4.9)
+    and after it, one a patch that is switched thread by thread (4.9),
+    one with SDT probe sites in its code
     (`tests/fuzz/fuzzmod.py`: record fields,
     counters, build-id, the relocations and symbols of the records,
     the symbol of the room for stubs, strings; the file stays a well-formed object, so the checks of
@@ -1289,7 +1301,10 @@ open; the branch's form has neither.
     headers). Each is given to `kldload`. One that differs only in
     ignored fields must work when enabled (a set whose flag for 4.9
     is among them, either way); one whose replacement or hook
-    no longer points to the start of a function must be refused; any
+    no longer points to the start of a function must be refused; one
+    whose hook takes its address from the module must be refused when
+    the module is loaded, and must keep the module out when it is
+    loaded first; any
     other may load, has its sysctls read and is unloaded. No panic, no
     report naming `kern_livepatch.c`, nothing left loaded, malloc type
     `livepatch` back to 0, and the undamaged modules still work.
