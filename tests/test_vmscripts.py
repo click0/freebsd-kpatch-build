@@ -25,10 +25,12 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 RK = os.path.join(HERE, "realkernel")
+sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "tools", "vmtest"))
 
 import relaxko  # noqa: E402
 import vm  # noqa: E402
+from kpb import elf, x86  # noqa: E402
 
 
 def scripts():
@@ -182,6 +184,7 @@ class VmScriptsTest(unittest.TestCase):
                           "hold_all", "mod_stale", "mod_objhook", "pt_hold",
                           "pt_all",
                           "pt_two", "host_pt", "nano_pt", "pt_entry",
+                          "pt_back",
                           "purge_null",
                           "priv_note",
                           "nmi_step"])
@@ -358,7 +361,7 @@ class TestModuleTest(unittest.TestCase):
         """stale.vm: a sleeper with the return address of a call that is
         over on its stack, under a buffer that the compiler must keep
         whole and that nobody writes."""
-        self.assertIn("kpbmod_nmi.c kpbmod_stale.c\n", self.read("Makefile"))
+        self.assertIn("kpbmod_nmi.c kpbmod_stale.c ", self.read("Makefile"))
         text = self.read("kpbmod_stale.c")
         for fn in ("kpbmod_stale_leaf", "kpbmod_stale_work",
                    "kpbmod_stale_wait"):
@@ -454,6 +457,49 @@ class TestModuleTest(unittest.TestCase):
         with open(os.path.join(ROOT, "tools", "vmtest", "run-cycle.sh")) as f:
             self.assertIn("tests/realkernel/kpbmod", f.read())
 
+    @unittest.skipUnless(shutil.which("clang"), "needs clang")
+    def test_a_jump_into_its_first_instructions(self):
+        """perthread.vm: a function written by hand, whose bytes the
+        module's sysctl and its comment count on, and what the tool says
+        of it with the jump either way."""
+        self.assertIn("kpbmod_stale.c kpbmod_back.c\n", self.read("Makefile"))
+        text = self.read("kpbmod_back.c")
+        asm = re.search(r"(?s)\n(__asm__\(.*?\);)\n", text).group(1)
+        where = {k: int(v) for k, v in re.findall(
+            r"(?m)^#define\tKPBMOD_BACK_(\w+)\t+(\d+)", text)}
+        self.assertEqual(sorted(where), ["IN", "JS", "OUT"])
+        tmp = tempfile.mkdtemp(prefix="kpb-vm.")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        with open(os.path.join(tmp, "back.c"), "w") as f:
+            f.write(asm + "\n")
+        subprocess.check_call(["clang", "-c", "back.c"], cwd=tmp)
+        ef = elf.ElfFile(os.path.join(tmp, "back.o"))
+        sec = [s for s in ef.sections if s.name == ".text.kpbmod_back"][0]
+        sym = [s for s in ef.symbols if s.name == "kpbmod_back"][0]
+        self.assertEqual((sym.type, sym.value, sym.size),
+                         (elf.STT_FUNC, 0, sec.size))
+        code = bytes(sec.data)
+        ends = [i.end for i in x86.decode(code)]
+        self.assertEqual(ends, [1, 4, 6, 8, 10, 15, 16, 17])
+        js = where["JS"]
+        self.assertEqual(code[js], 0x78)
+        self.assertEqual(js + 2 + code[js + 1], where["OUT"])
+        self.assertEqual(code[where["OUT"]:].hex(), "5dc3")
+        # What a stub would run, and the jump away from it and into it.
+        self.assertEqual(x86.entry_len(code), 6)
+        self.assertIsNone(x86.per_thread_problem(code))
+        self.assertLess(0, where["IN"])
+        self.assertLess(where["IN"], 6)
+        back = bytearray(code)
+        back[js + 1] = (where["IN"] - (js + 2)) & 0xff
+        self.assertRegex(x86.per_thread_problem(bytes(back)),
+                         r"^a jump at \+0x8 aims at \+0x4, ")
+        with open(os.path.join(RK, "module-back.patch")) as f:
+            self.assertIn('+"\tmov\t$71, %eax\\n"', f.read())
+        items, mods = vm.parse_script(os.path.join(RK, "perthread.vm"))
+        self.assertIn(("pt_back", "module-back.patch", "--per-thread"),
+                      [(m[0], os.path.basename(m[1]), m[2]) for m in mods])
+
     @unittest.skipUnless(shutil.which("patch"), "needs patch")
     def test_patches_apply(self):
         """The parts of the patches for the module apply to its files,
@@ -461,7 +507,8 @@ class TestModuleTest(unittest.TestCase):
         seen = set()
         for name in ("module-statics.patch", "module-two.patch",
                      "module-hold.patch", "module-hold-all.patch",
-                     "module-nmi.patch", "module-stale.patch"):
+                     "module-nmi.patch", "module-stale.patch",
+                     "module-back.patch"):
             with open(os.path.join(RK, name)) as f:
                 parts = re.split(r"(?m)^(?=--- a/)", f.read())
             for part in parts:
@@ -483,7 +530,8 @@ class TestModuleTest(unittest.TestCase):
                     self.assertNotEqual(f.read(), self.read(m.group(2)))
                 seen.add(m.group(2))
         self.assertEqual(seen, {"kpbmod_a.c", "kpbmod_b.c",
-                                "kpbmod_nmi.c", "kpbmod_stale.c"})
+                                "kpbmod_nmi.c", "kpbmod_stale.c",
+                                "kpbmod_back.c"})
 
 
 class ExternalTestModuleTest(unittest.TestCase):

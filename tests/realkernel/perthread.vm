@@ -20,7 +20,7 @@
 # kern_clock_nanosleep(), which every sleep(1) sleeps in: switched while
 # one sleeps (the next sleep(1) runs the new code, the sleeper finishes
 # in the old, or is woken on request and sleeps on in the new), and in a
-# loop with four loops of short sleeps around it.  Last, a patch for two
+# loop with four loops of short sleeps around it.  Last, a patch for
 # functions whose first instructions read memory.
 #
 # Author: Vladyslav V. Prodan
@@ -34,6 +34,7 @@
 @module host_pt hostname.patch --per-thread
 @module nano_pt nanosleep.patch --per-thread
 @module pt_entry entry-forms.patch --per-thread
+@module pt_back module-back.patch --per-thread
 @include boot.vm
 kldstat -q -n kpbmod.ko
 @expect-rc 1
@@ -59,6 +60,41 @@ sysctl -n kern.patch.pt_hold.enable kern.patch.pt_hold.transition debug.kpbmod.h
 @expect (?s)^0\s+0\s+0\s*$
 dmesg | grep -c 'pt_hold: .*thread by thread'
 @expect (?m)^0\s*$
+
+# The kernel reads a function for jumps into the instructions that a stub
+# would run in its place, and switches the set with all threads at once
+# when it finds one.  kpbmod_back() of the test module has a jump that is
+# never taken; debug.kpbmod.back_jump points it at the function's second
+# instruction and back.  The patch was built for a switch thread by
+# thread, of the function as the builder saw it.
+kldload /mnt/pt_back.ko
+@expect-rc 0
+sysctl -n kern.patch.pt_back.per_thread debug.kpbmod.back debug.kpbmod.back_jump
+@expect (?s)^1\s+17\s+0\s*$
+sysctl debug.kpbmod.back_jump=1
+@expect-rc 0
+sysctl kern.patch.pt_back.enable=1
+@expect-rc 0
+sysctl -n kern.patch.pt_back.enable kern.patch.pt_back.transition debug.kpbmod.back debug.kpbmod.back_jump
+@expect (?s)^1\s+0\s+71\s+1\s*$
+dmesg | grep 'pt_back: ' | tail -2
+@expect livepatch: pt_back: not switched thread by thread \(kpbmod_back: a jump in it aims into its first instructions, which run in a stub\); all threads at once instead
+@expect livepatch: pt_back: enabled
+# The way back is a switch of the same kind.
+sysctl kern.patch.pt_back.enable=0
+@expect-rc 0
+sh -c 'echo "$(sysctl -n kern.patch.pt_back.enable) $(sysctl -n debug.kpbmod.back) $(dmesg | grep -c "pt_back: not switched thread by thread (kpbmod_back: a jump")"'
+@expect (?m)^0 17 2\s*$
+# With the jump where the compiler would put it: thread by thread, and
+# with nobody in the function that is over at once.
+sysctl debug.kpbmod.back_jump=0
+@expect-rc 0
+sh -c 'sysctl kern.patch.pt_back.enable=1 > /dev/null && echo "$(sysctl -n kern.patch.pt_back.enable) $(sysctl -n kern.patch.pt_back.transition) $(sysctl -n debug.kpbmod.back)" && sysctl kern.patch.pt_back.enable=0 > /dev/null && echo "$(sysctl -n kern.patch.pt_back.enable) $(sysctl -n kern.patch.pt_back.transition) $(sysctl -n debug.kpbmod.back) $(dmesg | grep -c "pt_back: not switched")"'
+@expect-rc 0
+@expect (?m)^1 0 71\s*$
+@expect (?m)^0 0 17 2\s*$
+kldunload pt_back
+@expect-rc 0
 
 # A thread in the old function: the switch starts and goes on without it.
 daemon -f -p /tmp/hold.pid sysctl debug.kpbmod.hold=1

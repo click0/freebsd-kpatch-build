@@ -1,0 +1,11 @@
+--- a/sys/modules/kpbmod/kpbmod_back.c
++++ b/sys/modules/kpbmod/kpbmod_back.c
+@@ -60,7 +60,7 @@
+ "	xor	%eax, %eax\n"
+ "	test	%edi, %edi\n"
+ "	.byte	0x78, 1f - . - 1\n"	/* js 1f, in its short form */
+-"	mov	$17, %eax\n"
++"	mov	$71, %eax\n"	/* kpatch-build test: 71 */
+ "1:	pop	%rbp\n"
+ "	ret\n"
+ "	.size	kpbmod_back,.-kpbmod_back\n"
