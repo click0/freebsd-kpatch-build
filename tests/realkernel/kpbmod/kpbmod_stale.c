@@ -17,7 +17,10 @@
  * that one address and nothing an interrupt left there.  The next
  * sleeper can be made harder to tell (debug.kpbmod.stale_mode): with 1
  * its buffer holds what reads as a context saved by an interrupt, with 2
- * the call was made through a pointer.
+ * the call was made through a pointer.  With 4 it calls
+ * kpbmod_stale_kern() instead, and that priv_check_cred() of the kernel:
+ * the address left over is one of the kernel then, and this module is
+ * one that the patch for it does not change.
  *
  * A file of its own, like kpbmod_nmi.c.
  *
@@ -30,6 +33,8 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/kernel.h>
+#include <sys/priv.h>
+#include <sys/proc.h>
 #include <sys/sysctl.h>
 
 #include <machine/atomic.h>
@@ -43,6 +48,7 @@
 #define	KPBMOD_STALE_DEEP	1024	/* cleared below the handler */
 #define	KPBMOD_STALE_SAVED	1	/* stale_mode: a saved context */
 #define	KPBMOD_STALE_PTR	2	/* stale_mode: a call by pointer */
+#define	KPBMOD_STALE_KERN	4	/* stale_mode: of the kernel's code */
 /* The compiler keeps a buffer as large as it is declared, and unwritten. */
 #define	KPBMOD_KEEP(buf)	__asm __volatile("" : : "r" (buf) : "memory")
 
@@ -53,7 +59,7 @@ static int kpbmod_stale_mode;
 SYSCTL_INT(_debug_kpbmod, OID_AUTO, stale_mode, CTLFLAG_RW,
     &kpbmod_stale_mode, 0,
     "the next sleeper: 1 with a saved context in its buffer, 2 after a "
-    "call through a pointer");
+    "call through a pointer, 4 of a function of the kernel");
 SYSCTL_INT(_debug_kpbmod, OID_AUTO, stale_last, CTLFLAG_RD,
     &kpbmod_stale_last, 0, "what kpbmod_stale_work() returned last");
 
@@ -121,6 +127,20 @@ kpbmod_stale_wait(void)
 	return (error);
 }
 
+/*
+ * In the place of kpbmod_stale_work(), with the same answer: a function
+ * of the kernel, which calls others from under this one's small buffer.
+ */
+static __noinline int
+kpbmod_stale_kern(int v)
+{
+	char pad[KPBMOD_STALE_PAD];
+
+	pad[0] = 1;
+	KPBMOD_KEEP(pad);
+	return (priv_check(curthread, PRIV_MSGBUF) + 3 * v + pad[0]);
+}
+
 static int
 kpbmod_stale(SYSCTL_HANDLER_ARGS)
 {
@@ -136,7 +156,11 @@ kpbmod_stale(SYSCTL_HANDLER_ARGS)
 		return (0);
 	}
 	kpbmod_stale_clear();
-	atomic_store_int(&kpbmod_stale_last, kpbmod_stale_work(v));
+	if ((atomic_load_int(&kpbmod_stale_mode) & KPBMOD_STALE_KERN) != 0)
+		v = kpbmod_stale_kern(v);
+	else
+		v = kpbmod_stale_work(v);
+	atomic_store_int(&kpbmod_stale_last, v);
 	return (kpbmod_stale_wait());
 }
 SYSCTL_PROC(_debug_kpbmod, OID_AUTO, stale,

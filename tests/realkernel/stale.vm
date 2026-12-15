@@ -17,7 +17,8 @@
 #
 #	debug.kpbmod.stale=N	stale_last = 3 * N + 1	+1000 mod_stale
 #	debug.kpbmod.stale_mode	1: a saved context in the buffer;
-#				2: the call through a pointer
+#				2: the call through a pointer;
+#				4: a function of the kernel instead
 #
 # busy.vm is the other half: there the sleeper is in the function, and
 # every switch must be refused, with the frame pointers followed as well.
@@ -28,6 +29,7 @@
 # Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 
 @module mod_stale module-stale.patch
+@module priv_note priv-check.patch
 @include boot.vm
 kldstat -q -n kpbmod.ko
 @expect-rc 1
@@ -154,6 +156,38 @@ sysctl debug.kpbmod.stale=0
 sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.stale)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n debug.kpbmod.stale'
 @expect (?m)^0\s*$
 sysctl kern.patch.mod_stale.enable=0 && kldunload mod_stale && sysctl debug.kpbmod.stale_mode=0
+@expect-rc 0
+
+# The calling code in a module that no loaded patch changes.  The sleeper
+# has called priv_check_cred() of the kernel, which priv_note changes,
+# from the test module, and has the words of a saved context in its
+# buffer again.  The function it sleeps in was called from one of the
+# test module, which the kernel side knows like every module that is
+# loaded.
+kldload /mnt/priv_note.ko && sysctl debug.kpbmod.stale_mode=5
+@expect-rc 0
+daemon -f -p /tmp/stale5.pid sysctl debug.kpbmod.stale=5
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.stale)" = 1 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n debug.kpbmod.stale debug.kpbmod.stale_last'
+@expect (?s)^1\s+16\s*$
+sysctl kern.patch.unwind=1 kern.patch.transition_tries=2
+@expect-rc 0
+sysctl kern.patch.priv_note.enable=1
+@expect-rc 1
+@expect Device busy
+dmesg | grep 'try again later' | tail -1
+@expect livepatch: priv_note: thread \d+ \(pid \d+, \S+\) is in priv_check_cred \(0x[0-9a-f]+\); try again later
+st0=$(sysctl -n kern.patch.stale); sysctl kern.patch.unwind=2 kern.patch.transition_tries=20
+@expect-rc 0
+sysctl kern.patch.priv_note.enable=1
+@expect-rc 0
+echo "stale=$(( $(sysctl -n kern.patch.stale) - st0 ))"
+@expect stale=[1-9]\d*\b
+sysctl kern.patch.priv_note.enable=0 && sysctl debug.kpbmod.stale=0
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.stale)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n debug.kpbmod.stale'
+@expect (?m)^0\s*$
+kldunload priv_note && sysctl debug.kpbmod.stale_mode=0
 @expect-rc 0
 kldunload kpbmod
 @expect-rc 0

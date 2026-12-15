@@ -192,12 +192,12 @@ class VmScriptsTest(unittest.TestCase):
                           "cc_both",
                           "mod_statics", "mod_two", "ext_fix", "ext_both",
                           "mod_hold",
-                          "hold_all", "mod_stale", "mod_objhook", "pt_hold",
+                          "hold_all", "mod_stale", "priv_note",
+                          "mod_objhook", "pt_hold",
                           "pt_all",
                           "pt_two", "host_pt", "nano_pt", "pt_entry",
                           "pt_back", "pt_forms",
                           "purge_null",
-                          "priv_note",
                           "nmi_step", "mca_quiet"])
         items, mods = vm.parse_script(os.path.join(RK, "suite-upstream.vm"))
         self.assertEqual([m[0] for m in mods], ["hostname_tag"])
@@ -524,7 +524,7 @@ class TestModuleTest(unittest.TestCase):
         for fn in ("kpbmod_stale_leaf", "kpbmod_stale_work",
                    "kpbmod_stale_wait"):
             self.assertRegex(text, r"(?m)^static __noinline int\n%s\(" % fn)
-        self.assertEqual(text.count("KPBMOD_KEEP("), 4)    # and its define
+        self.assertEqual(text.count("KPBMOD_KEEP("), 5)    # and its define
         self.assertRegex(text, r"char buf\[KPBMOD_STALE_BUF\];")
         self.assertEqual(len(re.findall(r"\bbuf\[", text)), 3)
         # What was on the stack before is cleared, deeper than the
@@ -533,8 +533,9 @@ class TestModuleTest(unittest.TestCase):
                                 text))
         self.assertGreater(int(sizes["DEEP"]),
                            int(sizes["BUF"]) + int(sizes["PAD"]) + 256)
-        self.assertRegex(text, r"\tkpbmod_stale_clear\(\);\n\tatomic_store_int"
-                         r"\(&kpbmod_stale_last, kpbmod_stale_work\(v\)\);")
+        self.assertRegex(text, r"\tkpbmod_stale_clear\(\);\n\tif \(.*\n"
+                         r"\t\tv = kpbmod_stale_kern\(v\);\n\telse\n"
+                         r"\t\tv = kpbmod_stale_work\(v\);\n")
         # The two harder sleepers: the words of a saved context in the
         # buffer, away from the address, and a call through a pointer.
         self.assertEqual((sizes["SAVED"], sizes["PTR"]), ("1", "2"))
@@ -555,27 +556,41 @@ class TestModuleTest(unittest.TestCase):
             self.assertIn("+%s(v) + v + pad[0] + 1000);" % call, patch)
         items, mods = vm.parse_script(os.path.join(RK, "stale.vm"))
         self.assertEqual([(m[0], os.path.basename(m[1])) for m in mods],
-                         [("mod_stale", "module-stale.patch")])
+                         [("mod_stale", "module-stale.patch"),
+                          ("priv_note", "priv-check.patch")])
         text = "\n".join(cmd for _, cmd in items if isinstance(cmd, str))
         # Both ways, each first without the frame pointers.
         self.assertEqual(text.count("kern.patch.unwind=0"), 2)
-        # Then the two the frames alone cannot tell: refused with them,
-        # switched with the symbols of the calling code as well.
-        self.assertEqual(text.count("kern.patch.unwind=1"), 4)
-        self.assertEqual(text.count("kern.patch.unwind=2"), 2)
+        # Then the three the frames alone cannot tell: refused with
+        # them, switched with the symbols of the calling code as well.
+        self.assertEqual(text.count("kern.patch.unwind=1"), 5)
+        self.assertEqual(text.count("kern.patch.unwind=2"), 3)
         lines = text.split("\n")
         modes = [i for i, line in enumerate(lines)
                  if "debug.kpbmod.stale_mode=" in line]
         self.assertEqual([lines[i].split("stale_mode=")[1][0] for i in modes],
-                         ["2", "1", "0"])
+                         ["2", "1", "0", "5", "0"])
+        # The last of them is about a function of the kernel, with no
+        # patch for the test module loaded.
+        self.assertEqual(sizes["KERN"], "4")
+        self.assertIn("\treturn (priv_check(curthread, PRIV_MSGBUF) + 3 * v "
+                      "+ pad[0]);\n", self.read("kpbmod_stale.c"))
+        self.assertIn("kldunload mod_stale && sysctl "
+                      "debug.kpbmod.stale_mode=0", lines[modes[2]])
+        self.assertIn("kldload /mnt/priv_note.ko && ", lines[modes[3]])
+        with open(os.path.join(RK, "priv-check.patch")) as f:
+            self.assertIn("--- a/sys/kern/kern_priv.c\n", f.read())
         for a, b in zip(modes, modes[1:]):
             part = lines[a:b]
+            if "stale_mode=0" in lines[a]:
+                continue
+            name = "priv_note" if "stale_mode=5" in lines[a] else "mod_stale"
             alone = part.index("sysctl kern.patch.unwind=1 "
                                "kern.patch.transition_tries=2")
             both = [i for i, line in enumerate(part)
                     if "kern.patch.unwind=2 " in line][0]
             on = [i for i, line in enumerate(part)
-                  if line == "sysctl kern.patch.mod_stale.enable=1"]
+                  if line == "sysctl kern.patch.%s.enable=1" % name]
             self.assertEqual(len(on), 2)
             self.assertLess(alone, on[0])
             self.assertLess(on[0], both)
