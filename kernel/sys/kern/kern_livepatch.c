@@ -224,7 +224,7 @@ SYSCTL_ULONG(_kern_patch, OID_AUTO, crossed, CTLFLAG_RD, &livepatch_crossed,
 SYSCTL_ULONG(_kern_patch, OID_AUTO, woken, CTLFLAG_RD, &livepatch_woken, 0,
     "Sleeping threads that kern.patch.transition_wake sent there");
 /* Return addresses that calls long over have left (livepatch_stale()). */
-static int livepatch_unwind = 1;
+static int livepatch_unwind = 2;
 static u_long livepatch_sites_written;
 SYSCTL_ULONG(_kern_patch, OID_AUTO, probe_sites, CTLFLAG_RD,
     &livepatch_sites_written, 0,
@@ -232,8 +232,8 @@ SYSCTL_ULONG(_kern_patch, OID_AUTO, probe_sites, CTLFLAG_RD,
     "a probe enabled before them");
 static u_long livepatch_stale_seen;
 SYSCTL_INT(_kern_patch, OID_AUTO, unwind, CTLFLAG_RWTUN, &livepatch_unwind, 0,
-    "Tell a return address left over on a stack from a live one by the "
-    "frame pointers");
+    "Tell a return address left over on a stack from a live one: 1 by "
+    "the frame pointers, 2 also by the symbols of the code that called");
 SYSCTL_ULONG(_kern_patch, OID_AUTO, stale, CTLFLAG_RD, &livepatch_stale_seen,
     0, "Return addresses on stacks that were found to be left over");
 
@@ -1845,35 +1845,114 @@ livepatch_entry_framed(uintptr_t t)
 }
 
 /*
+ * The function of lf that holds the address a: where it starts.  From the
+ * symbol table of the file, which has the static functions too when the
+ * boot loader or the linker kept it; a symbol without a size, as the
+ * entry code of interrupts has them, holds nothing.
+ */
+static bool
+livepatch_file_func(linker_file_t lf, uintptr_t a, uintptr_t *start)
+{
+	const Elf_Sym *symtab, *es;
+	linker_symval_t val;
+	uintptr_t base, at;
+	long nsyms, i;
+	bool based;
+
+	nsyms = LINKER_SYMTAB_GET(lf, &symtab);
+	base = 0;
+	based = false;
+	for (i = 0; i < nsyms; i++) {
+		es = &symtab[i];
+		if (ELF_ST_TYPE(es->st_info) != STT_FUNC || es->st_size == 0 ||
+		    !livepatch_sym_defined(es))
+			continue;
+		/* Where the file's values are from: asked once. */
+		if (!based) {
+			if (LINKER_DEBUG_SYMBOL_VALUES(lf, (c_linker_sym_t)es,
+			    &val) != 0)
+				continue;
+			base = (uintptr_t)val.value - es->st_value;
+			based = true;
+		}
+		at = base + es->st_value;
+		if (a >= at && a - at < es->st_size) {
+			*start = at;
+			return (true);
+		}
+	}
+	return (false);
+}
+
+/*
+ * The same for the code this file knows: the kernel, the patches and the
+ * modules they change.  0 for an address of anything else.
+ */
+static uintptr_t
+livepatch_func_of(uintptr_t a)
+{
+	struct livepatch_file *f;
+	linker_file_t lf;
+	uintptr_t start;
+	size_t i;
+
+	lf = NULL;
+	if (livepatch_md_text(a, 1))
+		lf = linker_kernel_file;
+	TAILQ_FOREACH(f, &livepatch_files, link) {
+		if (lf != NULL)
+			break;
+		if (livepatch_in_file(f->lf, (const void *)a, 1))
+			lf = f->lf;
+		for (i = 0; lf == NULL && i < f->ntargets; i++) {
+			if (f->targets[i].lf != NULL && livepatch_in_file(
+			    f->targets[i].lf, (const void *)a, 1))
+				lf = f->targets[i].lf;
+		}
+	}
+	if (lf == NULL || !livepatch_file_func(lf, a, &start))
+		return (0);
+	return (start);
+}
+
+/*
  * A return address into the code that is left is on a stack for one of
  * two reasons: a function there has called and has not got the answer
  * yet, or it had it long ago and nothing was written over the word since
  * (the buffer of a later function, never filled, lies over it).  The
  * second kind keeps a switch waiting for as long as its thread sleeps.
  * The frame pointers tell many of them.  v, at w on a stack [lo, hi)
- * whose innermost frame is at fp, was left over when all of this holds:
+ * whose innermost frame is at fp, was left over when the chain of frames
+ * from fp reaches past w and w is not the place of a return address in
+ * it (so the function that was called from v has no frame in the chain),
+ * and one of two things shows that it would have one:
  *
- * - The chain of frames from fp reaches past w, and w is not the place of
- *   a return address in it.  So the function that was called from v has
- *   no frame in the chain.
- * - No context that an interrupt or a trap has saved lies between the two
- *   frames around w: what was interrupted may be the first or the last
- *   instructions of a function, which has no frame there.
  * - The call before v names its function, and that function makes its
- *   frame before anything else.  Were the call not over, the frame would
+ *   frame before anything else; and no context that an interrupt or a
+ *   trap has saved lies between the two frames around w (what was
+ *   interrupted may be the first or the last instructions of a function,
+ *   which has no frame there).  Were the call not over, the frame would
  *   be in the chain.
+ * - The function of the frame below w was called from inside a function
+ *   that makes its frame before anything else (kern.patch.unwind=2).
+ *   Then the frame above w is that function's, and w is in its own
+ *   storage: no call of it is under way there.  A context saved between
+ *   the two frames would have had its handler called by entry code, which
+ *   is no such function; so what looks like one was left over as well.
  *
- * Everything else counts as before: a call through a pointer, a call of a
+ * Everything else counts as before: a call through a pointer or of a
  * function without a frame (assembly: it may call on, and what it calls
- * is all the chain shows), the innermost function, a stack without a
- * chain.  The one thing taken on trust is that a function with a frame
- * does not end in a jump to one without that calls on.
+ * is all the chain shows) when the code that called the frame below is
+ * not known to be such a function, the innermost function, a stack
+ * without a chain.  The one thing taken on trust is that a function with
+ * a frame does not end in a jump to one without that calls on.
  */
 static bool
 livepatch_stale(const struct livepatch_range *r, uintptr_t w, uintptr_t v,
     uintptr_t fp, uintptr_t lo, uintptr_t hi)
 {
 	uintptr_t a, below, t, up;
+	bool trap;
 
 	if (livepatch_unwind == 0 || fp < lo || fp >= hi ||
 	    (fp & (sizeof(uintptr_t) - 1)) != 0 ||
@@ -1886,11 +1965,31 @@ livepatch_stale(const struct livepatch_range *r, uintptr_t w, uintptr_t v,
 		if (w < up)
 			break;
 	}
+	trap = false;
 	for (a = below + sizeof(uintptr_t); a < up; a += sizeof(uintptr_t)) {
-		if (livepatch_md_trappc((const uintptr_t *)a, hi))
-			return (false);
+		if (livepatch_md_trappc((const uintptr_t *)a, hi)) {
+			trap = true;
+			break;
+		}
 	}
-	t = livepatch_md_call_target(v, r->lo);
+	if (!trap) {
+		t = livepatch_md_call_target(v, r->lo);
+		if (t != 0 && livepatch_entry_framed(t))
+			return (true);
+	}
+	/*
+	 * What looks like a saved context may be left over itself, and a
+	 * call through a pointer does not name its function.  The code that
+	 * called the function of the lower link decides then: inside a
+	 * function that made its frame first, that frame is the upper link,
+	 * and the words between the two are the function's own.  The entry
+	 * code of an interrupt or a trap, and assembly that calls on without
+	 * a frame, are not such a function.
+	 */
+	if (livepatch_unwind < 2)
+		return (false);
+	t = livepatch_func_of(*(const uintptr_t *)(below +
+	    sizeof(uintptr_t)) - 1);
 	return (t != 0 && livepatch_entry_framed(t));
 }
 

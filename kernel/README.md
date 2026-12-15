@@ -255,10 +255,14 @@ passes them by:
 kern.patch.stale: 2
 ```
 
-What they cannot tell still counts (a word after a call through a
-pointer or of an assembly function, one next to a trap frame, the
-innermost frame). `kern.patch.unwind=0` reads the stacks as before,
-word by word, if this is ever in doubt. See `../docs/DESIGN.md`, 4.12.
+After a call through a pointer, or next to what an interrupt long over
+left on the stack, the frames alone tell nothing; there the code that
+called the function the thread is in decides, when it is a function of
+the kernel, of a patch or of a module a patch changes. What neither
+can tell still counts (the innermost frame, a word in the frame of
+assembly code or of another module). `kern.patch.unwind=1` leaves the
+symbols out, `kern.patch.unwind=0` reads the stacks as before, word by
+word, if this is ever in doubt. See `../docs/DESIGN.md`, 4.12.
 
 ### Shadow variables
 
