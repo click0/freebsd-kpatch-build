@@ -15,6 +15,19 @@
  }
  
  /*
+--- a/sys/kern/kern_intr.c
++++ b/sys/kern/kern_intr.c
+@@ -1617,7 +1617,9 @@
+ static int
+ sysctl_intrnames(SYSCTL_HANDLER_ARGS)
+ {
+-	return (sysctl_handle_opaque(oidp, intrnames, sintrnames, req));
++	/* kpatch-build test: the first eight bytes only. */
++	return (sysctl_handle_opaque(oidp, intrnames, MIN(sintrnames, 8),
++	    req));
+ }
+ 
+ SYSCTL_PROC(_hw, OID_AUTO, intrnames,
 --- a/sys/kern/kern_mib.c
 +++ b/sys/kern/kern_mib.c
 @@ -567,9 +567,12 @@

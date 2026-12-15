@@ -335,37 +335,39 @@ sysctl -n kern.patch.nano_pt.enable kern.patch.nano_pt.transition
 kldunload nano_pt
 @expect-rc 0
 # Functions whose first instructions read memory: the running thread
-# through %gs (sysctl_kern_stackprot()) and a field of an argument
-# (sysctl_osreldate()).  A stub runs them in the function's place for a
-# thread that is to run the function's own code: every thread but the
-# sleeper, while a disable waits for it.  The third function of the patch
-# is the one sleep(1) sleeps in.
+# through %gs (sysctl_kern_stackprot()), a field of an argument
+# (sysctl_osreldate()) and a global variable through %rip
+# (sysctl_intrnames(): the length of what it gives out, which the stub
+# must find from where it is).  A stub runs them in the function's place
+# for a thread that is to run the function's own code: every thread but
+# the sleeper, while a disable waits for it.  The fourth function of the
+# patch is the one sleep(1) sleeps in.
 kldload /mnt/pt_entry.ko
 @expect-rc 0
 sysctl -n kern.patch.pt_entry.per_thread
 @expect (?m)^1\s*$
-sh -c 'echo "$(sysctl -n kern.stackprot) $(sysctl -n kern.osreldate)" > /tmp/pt.entry; cat /tmp/pt.entry'
-@expect (?m)^\d+ \d+\s*$
+sh -c 'echo "$(sysctl -n kern.stackprot) $(sysctl -n kern.osreldate) $(($(sysctl -b hw.intrnames | wc -c)))" > /tmp/pt.entry; cat /tmp/pt.entry'
+@expect (?m)^\d+ \d+ \d{2,}\s*$
 daemon -f sleep 300
 @expect-rc 0
 sleep 1
 sysctl kern.patch.pt_entry.enable=1
 @expect-rc 0
-sh -c 'read p o < /tmp/pt.entry; echo "prot=$(($(sysctl -n kern.stackprot) - p)) osrel=$(($(sysctl -n kern.osreldate) - o)) open=$(sysctl -n kern.patch.pt_entry.transition)"'
-@expect prot=64 osrel=4000000 open=1\s
-sh -c 'sysctl kern.patch.transition_wake=1 > /dev/null || exit 1; n=0; until [ "$(sysctl -n kern.patch.pt_entry.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; read p o < /tmp/pt.entry; echo "open=$(sysctl -n kern.patch.pt_entry.transition) enabled=$(sysctl -n kern.patch.pt_entry.enable) prot=$(($(sysctl -n kern.stackprot) - p)) osrel=$(($(sysctl -n kern.osreldate) - o))"'
+sh -c 'read p o l < /tmp/pt.entry; echo "prot=$(($(sysctl -n kern.stackprot) - p)) osrel=$(($(sysctl -n kern.osreldate) - o)) names=$(($(sysctl -b hw.intrnames | wc -c))) open=$(sysctl -n kern.patch.pt_entry.transition)"'
+@expect prot=64 osrel=4000000 names=8 open=1\s
+sh -c 'sysctl kern.patch.transition_wake=1 > /dev/null || exit 1; n=0; until [ "$(sysctl -n kern.patch.pt_entry.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; read p o l < /tmp/pt.entry; echo "open=$(sysctl -n kern.patch.pt_entry.transition) enabled=$(sysctl -n kern.patch.pt_entry.enable) prot=$(($(sysctl -n kern.stackprot) - p)) osrel=$(($(sysctl -n kern.osreldate) - o)) names=$(($(($(sysctl -b hw.intrnames | wc -c))) - l))"'
 @expect-rc 0
-@expect open=0 enabled=1 prot=64 osrel=4000000\s
+@expect open=0 enabled=1 prot=64 osrel=4000000 names=-\d+\s
 sysctl kern.patch.pt_entry.enable=0
 @expect-rc 0
 sysctl -n kern.patch.transition
 @expect ^pt_entry: disabling, scan \d+, \d+ thread\(s\) to go: .*\(pid \d+, sleep\) in
-sh -c 'read p o < /tmp/pt.entry; i=0; while [ $i -lt 20 ]; do [ "$(sysctl -n kern.stackprot) $(sysctl -n kern.osreldate)" = "$p $o" ] || exit 1; i=$((i+1)); done; echo "own=$i open=$(sysctl -n kern.patch.pt_entry.transition)"'
+sh -c 'read p o l < /tmp/pt.entry; i=0; while [ $i -lt 20 ]; do [ "$(sysctl -n kern.stackprot) $(sysctl -n kern.osreldate) $(($(sysctl -b hw.intrnames | wc -c)))" = "$p $o $l" ] || exit 1; i=$((i+1)); done; echo "own=$i open=$(sysctl -n kern.patch.pt_entry.transition)"'
 @expect-rc 0
 @expect own=20 open=1\s
-sh -c 'sysctl kern.patch.transition_wake=1 > /dev/null || exit 1; n=0; until [ "$(sysctl -n kern.patch.pt_entry.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; read p o < /tmp/pt.entry; echo "open=$(sysctl -n kern.patch.pt_entry.transition) enabled=$(sysctl -n kern.patch.pt_entry.enable) prot=$(($(sysctl -n kern.stackprot) - p)) osrel=$(($(sysctl -n kern.osreldate) - o))"'
+sh -c 'sysctl kern.patch.transition_wake=1 > /dev/null || exit 1; n=0; until [ "$(sysctl -n kern.patch.pt_entry.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; read p o l < /tmp/pt.entry; echo "open=$(sysctl -n kern.patch.pt_entry.transition) enabled=$(sysctl -n kern.patch.pt_entry.enable) prot=$(($(sysctl -n kern.stackprot) - p)) osrel=$(($(sysctl -n kern.osreldate) - o)) names=$(($(($(sysctl -b hw.intrnames | wc -c))) - l))"'
 @expect-rc 0
-@expect open=0 enabled=0 prot=0 osrel=0\s
+@expect open=0 enabled=0 prot=0 osrel=0 names=0\s
 pkill -x sleep
 @expect-rc 0
 kldunload pt_entry
