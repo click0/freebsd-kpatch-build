@@ -641,20 +641,37 @@ livepatch, in the form that fits here:
   that do the same anywhere, or can be made to (`endbr64`, `push`/`pop`
   of a register, `mov`, `movzx`, `lea`, arithmetic and tests between
   registers or a register and memory, the same with an immediate,
-  `sub $imm,%rsp` and the like; memory addressed by registers, at a
-  fixed offset in `%gs`, as the load of `curthread` is, or by `%rip`,
-  as a global variable is: the stub is elsewhere, so
+  `sub $imm,%rsp`, `testb $1,4(%rdi)` and the like, on 16 bits too,
+  `inc`, `dec`, `not`, `neg`, shifts, `imul`, `xchg`, and with a
+  `lock` prefix where memory is written; memory addressed by
+  registers, at a fixed offset in `%gs`, as the load of `curthread`
+  is, or by `%rip`, as a global variable is: the stub is elsewhere, so
   `livepatch_md_stub()` gives such an instruction the displacement
   that reaches the same place from there, and refuses the function
-  when 32 bits cannot hold it),
+  when 32 bits cannot hold it; and a jump on a condition, of which
+  the stub gets a copy with 32 bits of distance that aims at the same
+  place in the function, never at one of the instructions that the
+  stub runs),
   whole instructions that cover the five bytes of the jump within
-  sixteen, and no jump of the function may aim into them. On the test
-  kernel (`LIVEPATCH-MINI`, frame pointers) 16301 of the 17160
-  patchable functions start so, 95% (13116, 76%, before memory
-  operands were taken, and 15755, 92%, without those relative to
-  `%rip`; 2026-12-15); `LIVEPATCH-DEBUG` 95%, `LIVEPATCH-GENERIC`
-  96%. The others start with a test of a byte, a 16-bit operation or
-  a jump, a few of each. `kpatch-build` checks both rules when
+  sixteen, also as the stub has them (a short jump is four bytes
+  longer there), and no jump of the function may aim into them. On
+  the test kernel (`LIVEPATCH-MINI`, frame pointers) 16972 of the
+  17159 patchable functions start so, 98.9% (13116, 76%, before
+  memory operands were taken, 15755, 92%, without those relative to
+  `%rip`, and 16301, 95%, before the tests of a byte, the 16-bit
+  operations and the jumps; 2026-12-15); `LIVEPATCH-DEBUG` and
+  `LIVEPATCH-GENERIC` 98.9% as well. Of the others most start with a
+  `call` within the first five bytes (110 of the 189 in
+  `LIVEPATCH-DEBUG`). A stub cannot run a call: made from there it
+  leaves a return address into the stub on the stack of a thread that
+  may sleep for as long as it likes, and made of a `push` of the
+  address behind the call in the function and a `jmp`, it leaves one
+  that no `call` stands before any more, because the jump to the stub
+  has overwritten it, so the reading of a stack (4.3) would not take
+  it for a return address. The rest need more than sixteen bytes (a
+  long `nop` before a loop that the function starts with) or are
+  written by hand (`rdtsc`, `mfence`, moves of control registers).
+  `kpatch-build` checks both rules when
   it builds the
   patch (`kpb/x86.py`, held to the kernel's own decoder by a test that
   compiles `livepatch_machdep.c` on the host) and refuses
@@ -1237,7 +1254,8 @@ open; the branch's form has neither.
 4. Per-task consistency model, asynchronous transitions (done: 4.9,
    `build --per-thread`; threads change sides at the edge of the
    kernel and sleepers are woken on request; the first instructions
-   may read memory, also by `%rip`); what is left of it: unloading by
+   may read memory, also by `%rip`, and jump on a condition); what is
+   left of it: unloading by
    reference count instead of a stack check.
 5. Text ownership shared with DTrace fbt, kinst and sdt, the sdt probe
    sites of a changed function in the patch module, and probes that
@@ -1401,7 +1419,11 @@ open; the branch's form has neither.
     thread through `%gs`, a field of an argument, a global variable
     by `%rip`) is switched over a sleeper both ways, and the threads
     that run those instructions in the stubs meanwhile get the
-    functions' own answers; nothing stays allocated
+    functions' own answers; the same for three functions of the test
+    module that are written by hand and start with a test of a byte,
+    jumps on a condition of both lengths, a store of 16 bits and a
+    locked count of a global behind a jump (`kpbmod_entry.c`), each
+    called both ways through its stub; nothing stays allocated
     and no thread is left;
   - `tests/realkernel/nop.vm`, for `LIVEPATCH-NOP` (a kernel built
     with `-fpatchable-function-entry=5`; not part of the suite): a

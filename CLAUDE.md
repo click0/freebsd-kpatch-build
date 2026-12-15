@@ -100,7 +100,9 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       cache-purge: a function with SDT probes;
                       priv-check: one with four probe sites;
                       entry-forms: functions whose first
-                      instructions read memory; module-back);
+                      instructions read memory; module-back;
+                      module-entry: functions written by hand that
+                      start with a test, a jump, 16 bits, a lock);
                       obj-hooks.c: hooks for a module that count
                       their calls;
                       kpbmod/: a test module of two files with the
@@ -112,7 +114,8 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       (module-stale) and a fifth with a function
                       written by hand whose jump a sysctl points
                       into its first instructions (module-back),
-                      which run-cycle.sh
+                      and a sixth with three such functions
+                      (kpbmod_entry.c, module-entry), which run-cycle.sh
                       copies to sys/modules/kpbmod of the tree
                       + .vm scripts (shadow.vm: shadow variables and a
                       callback, shadow-hooks.c; follow.vm: variables
@@ -369,7 +372,17 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   threads at once). An instruction may have
   a memory operand; for one relative to `%rip` `livepatch_md_stub()`
   corrects the displacement, because the stub is elsewhere (the
-  tool only has to know the length). `nop` is one of them: a
+  tool only has to know the length). A jump on a condition is one of
+  them too: the stub's copy has 32 bits of distance and aims at the
+  same place, which must not be one of the instructions the stub
+  runs, and a short jump is four bytes longer there, which both
+  sides count against the sixteen bytes (`room` in
+  `livepatch_md_entry()` and `x86.entry_len()`). Never a `call` (a
+  return address into a stub, or one that no call stands before:
+  docs/DESIGN.md 4.9), nothing that can trap but by its memory
+  operand (no `div`), a `lock` only where memory is written.
+  `kpbmod_entry.c` of the test module has such functions, written by
+  hand; `perthread.vm` runs them through their stubs. `nop` is one of them: a
   kernel built with `-fpatchable-function-entry=5` starts every C
   function with one of five bytes (`livepatch_md_entry_single()`,
   `x86.entry_single()`: no thread can be stopped inside what the jump

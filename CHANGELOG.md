@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Still more functions can be switched thread by thread: 98.9% of the
+  patchable functions of the test kernels instead of 95%. The first
+  instructions of a function, which a stub runs in its place, may now
+  be a test with an immediate (`testb $1, 4(%rdi)`), an operation on
+  16 bits, `inc`, `dec`, `not`, `neg`, a shift, `imul`, `xchg`, a mov
+  of an immediate to a register of 8 or 64 bits, any of those that
+  write memory with a `lock` prefix, and a jump on a condition: the
+  stub gets a copy of the jump with 32 bits of distance that aims at
+  the same place in the function. A function whose jump aims at one of
+  those first instructions, or whose first instructions do not fit
+  into a stub with the longer jumps, is switched with all threads at
+  once as before. What is left starts with a `call`, which a stub
+  cannot run (docs/DESIGN.md 4.9). The rule is still the kernel's and
+  the tool's, compared on random code; `tests/realkernel/perthread.vm`
+  runs three functions written by hand through their stubs
+  (`kpbmod_entry.c`, `module-entry.patch`).
 - Machine checks wait for a switch too (`kernel/`). They were the case
   left over from the NMIs: a function that `mca_intr()` calls, switched
   at the moment of a machine check. The handler now asks first
