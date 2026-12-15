@@ -155,7 +155,22 @@ thread inside one finishes it in the old code, and a kernel thread
 Writing the other value to `enable` turns the switch round. One such
 switch at a time; meanwhile no other set is switched and the modules
 it concerns stay. `kern.patch.transition_period` is the time between
-two scans in milliseconds.
+two scans in milliseconds. A thread that a scan cannot move changes
+sides by itself the next time it returns to user mode
+(`kern.patch.crossed`). One that sleeps in a function of the set for
+good keeps the switch open:
+
+```sh
+sysctl kern.patch.transition_wake=1
+```
+
+wakes the threads that sleep in the way, when a signal could end
+their sleep: the system call starts again, in the other code, as
+after a signal whose handler does nothing (a few calls return `EINTR`
+instead: `nanosleep(2)`, `select(2)`, `poll(2)`), so a program may
+notice, and it is done on request only (`kern.patch.woken`). A sleep
+no signal ends and a thread of the kernel stay; then the switch can
+only be turned round.
 
 The scans read the stacks of the threads that are off the CPUs one by
 one, with nothing stopped; the CPUs are stopped to write the text and

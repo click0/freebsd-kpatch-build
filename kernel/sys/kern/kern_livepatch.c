@@ -76,6 +76,7 @@
 #include <sys/sbuf.h>
 #include <sys/sched.h>
 #include <sys/sdt.h>
+#include <sys/sleepqueue.h>
 #include <sys/smp.h>
 #include <sys/sx.h>
 #include <sys/sysctl.h>
@@ -215,6 +216,13 @@ SYSCTL_ULONG(_kern_patch, OID_AUTO, stops, CTLFLAG_RD, &livepatch_stops, 0,
 SYSCTL_ULONG(_kern_patch, OID_AUTO, stop_stacks, CTLFLAG_RD,
     &livepatch_stop_stacks, 0,
     "Stacks that were read while every CPU was stopped");
+/* Threads that a switch thread by thread did not have to wait for. */
+static u_long livepatch_crossed;
+static u_long livepatch_woken;
+SYSCTL_ULONG(_kern_patch, OID_AUTO, crossed, CTLFLAG_RD, &livepatch_crossed,
+    0, "Threads that changed sides on their way to user mode");
+SYSCTL_ULONG(_kern_patch, OID_AUTO, woken, CTLFLAG_RD, &livepatch_woken, 0,
+    "Sleeping threads that kern.patch.transition_wake sent there");
 /* Return addresses that calls long over have left (livepatch_stale()). */
 static int livepatch_unwind = 1;
 static u_long livepatch_sites_written;
@@ -2485,6 +2493,9 @@ struct livepatch_tr {
 	u_int			scans;
 	u_int			left;		/* threads found in the way */
 	u_int			unseen;		/* and on a CPU, not looked at */
+	u_int			crossed;	/* gone by themselves since */
+	bool			wake;		/* the next scan wakes sleepers */
+	bool			hurry;		/* and does not wait for its time */
 	struct livepatch_busy	busy[LIVEPATCH_TR_SHOWN];
 };
 
@@ -2773,10 +2784,11 @@ livepatch_tr_want(const struct livepatch_tr *tr)
  * Move the thread to the side the switch ends on, if it can go; then,
  * with the stubs, tell that it is outside them.  Its stack does not
  * change meanwhile: the CPUs are stopped, or it is off them and its lock
- * is held.
+ * is held, or it is the thread that asks.  False: it is in the way, and
+ * rv tells where.
  */
-static int
-livepatch_tr_move_td(struct livepatch_rv *rv, struct thread *td, uintptr_t sp,
+static bool
+livepatch_tr_try_td(struct livepatch_rv *rv, struct thread *td, uintptr_t sp,
     uintptr_t own)
 {
 	struct livepatch_tr *tr;
@@ -2785,7 +2797,7 @@ livepatch_tr_move_td(struct livepatch_rv *rv, struct thread *td, uintptr_t sp,
 	tr = rv->tr;
 	want = livepatch_tr_want(tr);
 	if (((td->td_flags & TDF_LIVEPATCH) != 0) == want)
-		return (0);
+		return (true);
 	if (sp != 0 || TD_GET_STATE(td) != TDS_INACTIVE) {
 		if (tr->final) {
 			rv->ranges = tr->gate;
@@ -2794,16 +2806,58 @@ livepatch_tr_move_td(struct livepatch_rv *rv, struct thread *td, uintptr_t sp,
 			rv->ranges = tr->back ? tr->new : tr->old;
 			rv->nranges = tr->back ? tr->nnew : tr->nold;
 		}
-		if (livepatch_scan(rv, td, sp, own) != 0) {
-			livepatch_tr_busy(tr, rv);
-			return (0);
-		}
+		if (livepatch_scan(rv, td, sp, own) != 0)
+			return (false);
 	}
 	if (want)
 		td->td_flags |= TDF_LIVEPATCH;
 	else
 		td->td_flags &= ~TDF_LIVEPATCH;
+	return (true);
+}
+
+static int
+livepatch_tr_move_td(struct livepatch_rv *rv, struct thread *td, uintptr_t sp,
+    uintptr_t own)
+{
+	if (!livepatch_tr_try_td(rv, td, sp, own))
+		livepatch_tr_busy(rv->tr, rv);
 	return (0);
+}
+
+/*
+ * A thread that returns to user mode is outside every function of the
+ * kernel.  One that a scan could not move is asked to look for itself
+ * there (livepatch_ast()), so that it does not come back into the code
+ * that is left before the next scan has seen it outside.  The thread's
+ * lock is held.  Threads of the kernel never get there.
+ */
+static void
+livepatch_tr_ask(struct thread *td)
+{
+	if ((td->td_pflags & TDP_KTHREAD) == 0)
+		ast_sched_locked(td, TDA_LIVEPATCH);
+}
+
+/*
+ * Send a thread that sleeps in the way to that place, if its sleep is one
+ * a signal may end: it ends as for a signal whose handler does nothing
+ * and has the system call started again (some calls return EINTR
+ * instead, as they do then).  The call starts again in the code the
+ * switch leads to.  Only on request (kern.patch.transition_wake): a
+ * program sees it.  True when the thread was woken; its lock is released
+ * then.
+ */
+static bool
+livepatch_tr_wake(struct thread *td)
+{
+	THREAD_LOCK_ASSERT(td, MA_OWNED);
+	if ((td->td_pflags & TDP_KTHREAD) != 0 || !TD_ON_SLEEPQ(td) ||
+	    !TD_IS_SLEEPING(td) || (td->td_flags & TDF_SINTR) == 0)
+		return (false);
+	livepatch_woken++;
+	sleepq_abort(td, ERESTART);
+	return (true);
 }
 
 /*
@@ -2824,6 +2878,7 @@ livepatch_tr_live(struct livepatch_rv *rv)
 	want = livepatch_tr_want(tr);
 	tr->left = 0;
 	tr->unseen = 0;
+	tr->crossed = 0;
 	rv->live = true;
 	sx_slock(&allproc_lock);
 	FOREACH_PROC_IN_SYSTEM(p) {
@@ -2833,13 +2888,19 @@ livepatch_tr_live(struct livepatch_rv *rv)
 			FOREACH_THREAD_IN_PROC(p, td) {
 				thread_lock(td);
 				if (((td->td_flags & TDF_LIVEPATCH) != 0) ==
-				    want)
-					;
-				else if (TD_IS_RUNNING(td))
+				    want) {
+					thread_unlock(td);
+					continue;
+				}
+				livepatch_tr_ask(td);
+				if (TD_IS_RUNNING(td)) {
 					tr->unseen++;
-				else
-					(void)livepatch_tr_move_td(rv, td, 0,
-					    0);
+				} else if (!livepatch_tr_try_td(rv, td, 0,
+				    0)) {
+					livepatch_tr_busy(tr, rv);
+					if (tr->wake && livepatch_tr_wake(td))
+						continue;
+				}
 				thread_unlock(td);
 			}
 		}
@@ -2847,6 +2908,7 @@ livepatch_tr_live(struct livepatch_rv *rv)
 	}
 	sx_sunlock(&allproc_lock);
 	rv->live = false;
+	tr->wake = false;
 	tr->scans++;
 }
 
@@ -3090,20 +3152,85 @@ static void
 livepatch_tr_thread(void *arg)
 {
 	u_int gen;
+	int gap;
 
 	gen = (u_int)(uintptr_t)arg;
 	sx_xlock(&livepatch_lock);
 	while (livepatch_tr != NULL && livepatch_tr_gen == gen) {
-		(void)sx_sleep(&livepatch_tr_gen, &livepatch_lock, 0, "lptrans",
-		    livepatch_tr_ticks());
+		/*
+		 * A scan may be asked for before its time (hurry), by the
+		 * threads that have gone by themselves or by a request to
+		 * wake sleepers: not a hundred times a second all the same.
+		 */
+		gap = MAX(hz / 100, 1);
+		(void)sx_sleep(&gen, &livepatch_lock, 0, "lpgap", gap);
 		if (livepatch_tr == NULL || livepatch_tr_gen != gen)
 			break;
+		if (!livepatch_tr->hurry)
+			(void)sx_sleep(&livepatch_tr_gen, &livepatch_lock, 0,
+			    "lptrans", MAX(livepatch_tr_ticks() - gap, 1));
+		if (livepatch_tr == NULL || livepatch_tr_gen != gen)
+			break;
+		livepatch_tr->hurry = false;
 		if (livepatch_tr_step((uintptr_t)__builtin_frame_address(0)))
 			break;
 	}
 	sx_xunlock(&livepatch_lock);
 	kthread_exit();
 }
+
+/*
+ * A thread on its way to user mode that a scan of the switch under way
+ * could not move (livepatch_tr_ask()).  It is outside the code of every
+ * system call here, and stays where it is while it looks at its own
+ * stack: what is left on it are the frames that brought it here.  When
+ * as many threads have gone this way as the last scan found in the way,
+ * the next scan need not wait for its time.
+ */
+static void
+livepatch_ast(struct thread *td, int asts __unused)
+{
+	struct livepatch_tr *tr;
+	struct livepatch_rv *rv;
+	uintptr_t fp;
+	bool moved;
+
+	if (livepatch_tr == NULL)
+		return;
+	fp = (uintptr_t)__builtin_frame_address(0);
+	rv = malloc(sizeof(*rv), M_LIVEPATCH, M_WAITOK | M_ZERO);
+	sx_xlock(&livepatch_lock);
+	tr = livepatch_tr;
+	if (tr != NULL && tr->started) {
+		rv->tr = tr;
+		rv->set = tr->set;
+		rv->live = true;
+		thread_lock(td);
+		/* The chain of frames, for livepatch_stale(). */
+		rv->cpu_td[td->td_oncpu] = td;
+		rv->cpu_fp[td->td_oncpu] = fp;
+		moved = ((td->td_flags & TDF_LIVEPATCH) != 0) !=
+		    livepatch_tr_want(tr) &&
+		    livepatch_tr_try_td(rv, td, fp, 0);
+		thread_unlock(td);
+		if (moved) {
+			livepatch_crossed++;
+			if (++tr->crossed == tr->left) {
+				tr->hurry = true;
+				wakeup(&livepatch_tr_gen);
+			}
+		}
+	}
+	sx_xunlock(&livepatch_lock);
+	free(rv, M_LIVEPATCH);
+}
+
+static void
+livepatch_ast_init(void *arg __unused)
+{
+	ast_register(TDA_LIVEPATCH, ASTR_ASTF_REQUIRED, 0, livepatch_ast);
+}
+SYSINIT(livepatch_ast, SI_SUB_KLD, SI_ORDER_ANY, livepatch_ast_init, NULL);
 
 /* The switch has started and is not complete: leave it to a thread. */
 static void
@@ -3355,6 +3482,39 @@ SYSCTL_PROC(_kern_patch, OID_AUTO, transition,
     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, NULL, 0,
     livepatch_sysctl_transition, "A",
     "The switch thread by thread that is under way");
+
+/*
+ * Writing 1 has the next scan of the switch under way wake the threads
+ * that sleep in its way (livepatch_tr_wake()), and asks for that scan now.
+ * ESRCH: no switch is under way.
+ */
+static int
+livepatch_sysctl_wake(SYSCTL_HANDLER_ARGS)
+{
+	int error, val;
+
+	val = 0;
+	error = sysctl_handle_int(oidp, &val, 0, req);
+	if (error != 0 || req->newptr == NULL)
+		return (error);
+	if (val != 1)
+		return (EINVAL);
+	sx_xlock(&livepatch_lock);
+	if (livepatch_tr == NULL) {
+		error = ESRCH;
+	} else {
+		livepatch_tr->wake = true;
+		livepatch_tr->hurry = true;
+		wakeup(&livepatch_tr_gen);
+	}
+	sx_xunlock(&livepatch_lock);
+	return (error);
+}
+SYSCTL_PROC(_kern_patch, OID_AUTO, transition_wake,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, NULL, 0,
+    livepatch_sysctl_wake, "I",
+    "Write 1 to wake the threads that sleep in the way of the switch "
+    "under way (their system calls start again, or return EINTR)");
 
 static int
 livepatch_sysctl_syms(SYSCTL_HANDLER_ARGS)

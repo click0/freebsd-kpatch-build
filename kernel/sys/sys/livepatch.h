@@ -280,11 +280,21 @@ void	livepatch_shadow_object_freed(const void *obj);
 
 /*
  * A thread that still runs the code of the state that a switch thread by
- * thread leaves.  Set and cleared only with every CPU stopped; the stubs
- * test it.  It is one of the bits of td_flags that <sys/proc.h> keeps
+ * thread leaves; the stubs test it.  It changes when the thread cannot
+ * be in a stub or in the code that is left: with every CPU stopped, off
+ * the CPUs under the thread's lock, or by the thread itself on its way to
+ * user mode.  It is one of the bits of td_flags that <sys/proc.h> keeps
  * free: should that bit be given a use, this no longer compiles.
  */
 #define	TDF_LIVEPATCH		TDF_UNUSED12
+
+/*
+ * The thread looks at the switch under way before it returns to user
+ * mode, where it is outside all code of the kernel, and changes sides
+ * there.  One of the numbers <sys/proc.h> keeps for code outside the
+ * base system (the one handled after signals and suspension).
+ */
+#define	TDA_LIVEPATCH		TDA_MOD4
 
 /*
  * Machine-dependent part (e.g. sys/amd64/amd64/livepatch_machdep.c).
