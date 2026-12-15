@@ -3,7 +3,7 @@
 # Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh (-s this
 # file) on a tree with kernel/ of this repository, best with a debug
 # kernel (--overlay -k LIVEPATCH-DEBUG, SMP=4).  The @fuzz lines make
-# run-cycle.sh write mutants of the four modules (fuzzmod.py in this
+# run-cycle.sh write mutants of the five modules (fuzzmod.py in this
 # directory: what is changed and why) to /mnt/fuzz/NAME on the transfer
 # disk, with fuzz-guest.sh, which loads each of them.  The second is a
 # cumulative patch that names the sets it replaces (one of them a set
@@ -14,7 +14,10 @@
 # module there before them and with the module coming after each.  The
 # fourth is the first again, built to be switched thread by thread: its
 # mutants also damage the symbol of its room for stubs, and those that are
-# enabled are switched through stubs.  KPB_FUZZ_N and
+# enabled are switched through stubs.  The fifth has DTrace SDT probe
+# sites in its code: the kernel side reads their records, which are
+# damaged like the rest (sdt, which reads them too, is not loaded).
+# KPB_FUZZ_N and
 # KPB_FUZZ_SEED in the environment of run-cycle.sh override the count and
 # the seed.  No mutant may panic the kernel, stay loaded or leave memory
 # behind; the modules themselves must still work afterwards.
@@ -32,6 +35,8 @@
 @module host_pt ../realkernel/hostname.patch --per-thread
 @fuzz dctcp_shift 300
 @fuzz host_pt 300
+@module priv_note ../realkernel/priv-check.patch
+@fuzz priv_note 300
 @include ../realkernel/boot.vm
 # cron sleeps in nanosleep(2) between its minutes.
 service cron onestop
@@ -77,6 +82,10 @@ sysctl -n kern.hostname kern.patch.transition
 @expect (?s)^freebsd\s*$
 procstat -t 0 | grep -c 'livepatch '
 @expect (?m)^0\s*$
+@timeout 3600
+sh /mnt/fuzz-guest.sh /mnt/fuzz/priv_note priv_note 'id > /dev/null'
+@expect-rc 0
+@expect FUZZ: priv_note: \d+ mutants, .* [1-9]\d* enabled, \d+ busy, 0 bad
 
 # Nothing stays behind: no module, no set, no memory.
 kldstat

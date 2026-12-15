@@ -36,9 +36,9 @@ new reader of the tool gets a target here.
 
 ## In a VM: the kernel side
 
-`fuzz.vm` gives damaged copies of four test modules to `kldload` on a
+`fuzz.vm` gives damaged copies of five test modules to `kldload` on a
 kernel with `kernel/` of this repository (best a debug kernel); one of
-the four is a cumulative patch that names the sets it replaces, so
+them is a cumulative patch that names the sets it replaces, so
 that list is damaged too; another patches a kernel module
 (`cc_dctcp.ko`) and has hooks for it, so the list of
 target objects, the records that name a module and the list of those
@@ -48,7 +48,12 @@ them, and with the module loaded after each of them (`fuzz-guest.sh
 DIR SET CHECK MODULE`), which is when the kernel binds the records and
 applies the relocations of an already loaded patch. The fourth is built
 with `--per-thread`: the symbol of its room for stubs is damaged too,
-and its copies that are enabled are switched through stubs:
+and its copies that are enabled are switched through stubs. The fifth
+changes a function with DTrace SDT probes, so it carries the records of
+the probe sites of its new code, which the kernel side reads at the end
+of every stop: they are damaged too, and such a copy is enabled, which
+makes that stop (without sdt in the kernel: it reads the same records
+and trusts them, as the stock linker trusts a module):
 
 ```sh
 SRC=$WORK/src-lp SMP=4 tools/vmtest/run-cycle.sh --overlay \
@@ -63,12 +68,14 @@ transfer disk with `fuzz-guest.sh`, which loads them in the guest.
 only what the kernel side itself reads (record fields, counters,
 build-id, the list of target objects, the list of replaced sets, the
 list of hooks for modules, the relocations and symbols of the record
-sections, strings):
+sections, strings, the records of probe sites but for the probe they
+name):
 the stock module linker trusts section headers and relocation offsets of
 any module. Each copy is of one of three kinds, the first letter of its
 file name:
 
-- `e`: differs only in fields the kernel side ignores (among them the
+- `e`: differs only in the records of probe sites or in fields the
+  kernel side ignores (among them the
   flags of the set: of their two bits with a meaning, a cumulative set
   changes nothing while no other set is enabled, and a set switched
   thread by thread ends up enabled like any other; a patch that names

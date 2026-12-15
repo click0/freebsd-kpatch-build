@@ -27,7 +27,7 @@ import fuzzlib  # noqa: E402
 import fuzzmod  # noqa: E402
 import test_pipeline as tp  # noqa: E402
 import vm  # noqa: E402
-from kpb import elf, module  # noqa: E402
+from kpb import diff, elf, extract, module  # noqa: E402
 
 RK = os.path.join(fuzzlib.TESTS, "realkernel")
 
@@ -58,6 +58,30 @@ class ModuleMutantTest(unittest.TestCase):
                                                         per_thread=True)
         module.finalize(cls.stubs_ko, [r.local_name
                                        for r in module.reloc_order([ex3])])
+        # A fourth, which carries the record of a DTrace SDT probe site
+        # of its new code.
+        text = tp.SDT_SRC.replace("demo_first", "demo_handler").replace(
+            "demo_sink", "demo_switch").replace("sdt_demo_probe",
+                                                "demo_unchanged")
+        objs = []
+        for tag, n in (("orig", 1), ("patched", 2)):
+            d = os.path.join(cls.tmp, "mutants-sdt-" + tag)
+            os.makedirs(d)
+            src = os.path.join(d, "sdt.c")
+            with open(src, "w") as fh:
+                fh.write(text % (n, "DEMO_PROBE();"))
+            tp.sh([tp.CC, "-c"] + tp.KFLAGS + tp.SPLIT +
+                  [src, "-o", src[:-2] + ".o"])
+            objs.append(diff.ObjInfo(src[:-2] + ".o"))
+        helper4 = tp.PipelineTest("test_native_module")
+        ex4 = extract.extract(diff.diff_objects(*objs), objs[1],
+                              helper4.kimg, 0,
+                              os.path.join(cls.tmp, "mutants-sdt.o"))
+        assert (ex4.errors, ex4.probe_sites) == ([], 1), ex4.errors
+        helper4.run_extract = lambda: ex4
+        _ex, cls.sites_ko = helper4.build_native_module("mutants_sites")
+        module.finalize(cls.sites_ko, [r.local_name
+                                       for r in module.reloc_order([ex4])])
         cls.out = os.path.join(cls.tmp, "mutants-out")
         cls.lines = fuzzmod.write_mutants(cls.ko, cls.out, max(fuzzlib.N, 300), fuzzlib.SEED)
         with open(cls.ko, "rb") as fh:
@@ -161,9 +185,7 @@ class ModuleMutantTest(unittest.TestCase):
         ref = module.PatchModule(self.ko)
         self.addCleanup(ref.elf.close)
         seed = fuzzmod.Seed(self.ko)
-        ignored = set()
-        for off, size in seed.ignored:
-            ignored.update(range(off, off + size))
+        ignored = seed.unread()
         decoded = 0
         for name, kind, what, data in self.entries():
             diff_at = {i for i in range(len(data))
@@ -333,6 +355,69 @@ class ModuleMutantTest(unittest.TestCase):
         self.assertGreater(stubs, 5)
         self.assertGreater(flags, 0)
 
+    def test_probe_sites(self):
+        # The records of probe sites are damaged in a module that carries
+        # them.  The kernel side reads them in every stop, so such a
+        # mutant is one to enable; the probe of a record stays what it
+        # was, for whatever else reads the set.
+        self.assertEqual(fuzzmod.Seed(self.ko).sites, [])
+        self.assertNotIn("probe site", "\n".join(self.lines))
+        seed = fuzzmod.Seed(self.sites_ko)
+        ref = elf.ElfFile(self.sites_ko)
+        self.addCleanup(ref.close)
+        sec = [s for s in ref.sections if s.name == fuzzmod.SITE_SECTION][0]
+        self.assertEqual(seed.sites, [(sec.offset, fuzzmod.SITE_SIZE)])
+        probe = [(r.offset, r.type, r.sym, r.addend)
+                 for r in ref.relas_for(sec.index) if r.offset == 0]
+        self.assertEqual(len(probe), 1)
+        self.assertEqual(ref.symbols[probe[0][2]].name, "demo_unchanged")
+        self.assertEqual(sorted(
+            struct.unpack_from("<Q", seed.data, off)[0]
+            for off, _target in seed.site_relas), [8, 16])
+        own = set(range(sec.offset, sec.offset + sec.size))
+        for off, _target in seed.site_relas:
+            own.update(range(off, off + fuzzmod.RELA_SIZE))
+        self.assertLessEqual(own, seed.unread())
+        view = module.PatchModule(self.sites_ko)
+        self.addCleanup(view.elf.close)
+        out = os.path.join(self.tmp, "mutants-sites-out")
+        lines = fuzzmod.write_mutants(self.sites_ko, out,
+                                      max(fuzzlib.N, 300), fuzzlib.SEED)
+        text = "\n".join(lines)
+        for mark in ("list entry at", ": addend ", ": symbol ", ": offset ",
+                     ": type "):
+            self.assertRegex(text, "probe site: [^;\n]*" + mark)
+        alone = 0
+        for line in lines:
+            name, kind, what = line.split(" ", 2)
+            parts = what.split("; ")
+            if not any(p.startswith("probe site: ") for p in parts):
+                continue
+            with open(os.path.join(out, name), "rb") as fh:
+                data = fh.read()
+            ef = elf.ElfFile(os.path.join(out, name))
+            try:
+                relas = [(r.offset, r.type, r.sym, r.addend)
+                         for r in ef.relas_for(sec.index)]
+            finally:
+                ef.close()
+            self.assertEqual([r for r in relas
+                              if r[0] % fuzzmod.SITE_SIZE == 0], probe, line)
+            for r in relas:
+                self.assertEqual(r[0] % 8, 0, line)
+                self.assertLessEqual(r[0] + 8, sec.size, line)
+                self.assertIn(r[1], fuzzmod.RELA_TYPES, line)
+            if all(p.startswith("probe site: ") for p in parts):
+                alone += 1
+                self.assertEqual(kind, "e", line)
+                self.assertLessEqual({i for i in range(len(data))
+                                      if data[i] != seed.data[i]}, own, line)
+                pm = module.PatchModule(os.path.join(out, name))
+                self.assertEqual((pm.sets, pm.relocs), (view.sets,
+                                                        view.relocs), line)
+                pm.elf.close()
+        self.assertGreater(alone, 20)
+
     def test_command_line(self):
         out = os.path.join(self.tmp, "mutants-cli")
         script = os.path.join(HERE, "fuzzmod.py")
@@ -360,7 +445,7 @@ class FuzzScriptTest(unittest.TestCase):
         items, mods = vm.parse_script(os.path.join(HERE, "fuzz.vm"), fuzz=fuzz)
         declared = [m[0] for m in mods]
         self.assertEqual(declared, ["hostname_tag", "nanosleep_edom",
-                                    "dctcp_shift", "host_pt"])
+                                    "dctcp_shift", "host_pt", "priv_note"])
         # One is switched thread by thread: it has room for stubs, behind
         # a symbol that is damaged too, and its sets go through stubs.
         self.assertEqual([m[0] for m in mods if "--per-thread" in m],

@@ -33,6 +33,7 @@ One or two changes per mutant, of these kinds:
     mark     the mark put on an undefined symbol
     info     the kpatch_info symbol: value, size, section, binding
     string   a byte of a string the records point to, or its terminator
+    site     a record of a DTrace SDT probe site (m_site() below)
 
 OUTDIR gets the mutants and an 'index' file, one line per mutant:
 
@@ -68,6 +69,10 @@ from kpb import elf, module  # noqa: E402
 RECORD_SECTIONS = (".kpatch.info", ".kpatch.sets", ".kpatch.funcs",
                    ".kpatch.relocs", ".kpatch.objs", ".kpatch.replaces",
                    ".kpatch.objhooks")
+# The records of the probe sites (sys/sdt.h): the probe, the site, where
+# its jump leads, and a list entry that sdt fills.
+SITE_SECTION = "set_sdt_tracepoint_set"
+SITE_SIZE, SITE_PROBE, SITE_ENTRY = 32, 0, 24
 SYM_SIZE = 24                   # Elf64_Sym: name, info, other, shndx, value,
 SYM_INFO, SYM_SHNDX, SYM_VALUE, SYM_SIZE_OFF = 4, 6, 8, 16      # size
 RELA_SIZE = 24                  # Elf64_Rela: offset, info, addend
@@ -133,6 +138,23 @@ class Seed:
                 r_off, = struct.unpack_from("<Q", self.data, off)
                 covered.add(target.offset + r_off)
         self.covered = covered          # fields a relocation overwrites
+        # The records of probe sites and their relocations; those of the
+        # probe itself stay as they are (see m_site).
+        self.sites = [(s.offset, s.size) for s in ef.sections
+                      if s.name == SITE_SECTION and
+                      s.type == elf.SHT_PROGBITS and s.size]
+        self.site_relas = []
+        for s in ef.sections:
+            if s.type != elf.SHT_RELA or \
+                    ef.sec(s.info).name != SITE_SECTION:
+                continue
+            target = ef.sec(s.info)
+            for i in range(s.size // RELA_SIZE):
+                off = s.offset + i * RELA_SIZE
+                r_off, = struct.unpack_from("<Q", self.data, off)
+                if r_off % SITE_SIZE != SITE_PROBE:
+                    self.site_relas.append((off, (target.offset,
+                                                  target.size)))
         self.rela_bytes = set()         # file offsets of those entries
         for off, _target in self.relas:
             self.rela_bytes.update(range(off, off + RELA_SIZE))
@@ -215,6 +237,17 @@ class Seed:
 
     def sym(self, index, field):
         return self.symoff + index * SYM_SIZE + field
+
+    def unread(self):
+        """The file offsets where a change leaves the patch what it was:
+        the ignored fields, and the records of probe sites with their
+        relocations."""
+        spans = list(self.ignored) + list(self.sites)
+        spans += [(off, RELA_SIZE) for off, _target in self.site_relas]
+        out = set()
+        for off, size in spans:
+            out.update(range(off, off + size))
+        return out
 
 
 def _value(rng, old, bits):
@@ -454,11 +487,56 @@ def m_string(seed, buf, rng):
     return "string at %#x: byte %d %#x -> %#x" % (off, pos, old, new)
 
 
+def m_site(seed, buf, rng):
+    """A record of a DTrace SDT probe site of the new code, when the
+    module carries such (set_sdt_tracepoint_set): a relocation of the
+    site's address or of where its jump leads (another addend, symbol,
+    place or type), or the word of the record that no relocation writes.
+    Such a mutant is one to enable: the kernel side reads the records in
+    every stop, writes a site only where the compiled nop still is in
+    the code of the patch, and only for a probe that is enabled, which
+    none is in that run (sdt, which trusts these records as the stock
+    linker trusts a module, is not loaded there).  No relocation is
+    moved onto the probe of a record, and that of the probe stays: the
+    kernel side only compares that pointer, yet the record is left such
+    that another reader could follow it."""
+    if not seed.sites:
+        return None
+    pick = rng.randrange(8)
+    if pick == 0 or not seed.site_relas:
+        soff, size = rng.choice(seed.sites)
+        off = soff + rng.randrange(size // SITE_SIZE) * SITE_SIZE + \
+            SITE_ENTRY
+        return _set(buf, off, 64, rng, "probe site: list entry at %#x" %
+                    (off - soff))
+    rela = rng.choice(seed.site_relas)
+    saved = seed.relas
+    seed.relas = [rela]
+    try:
+        if pick < 4:
+            what = m_addend(seed, buf, rng)
+        elif pick < 6:
+            what = m_symbol(seed, buf, rng)
+        elif pick < 7:
+            what = m_type(seed, buf, rng)
+        else:
+            off, (_toff, tsize) = rela
+            old, = struct.unpack_from("<Q", buf, off)
+            places = [o for o in range(0, tsize, 8)
+                      if o % SITE_SIZE != SITE_PROBE and o != old]
+            new = rng.choice(places)
+            struct.pack_into("<Q", buf, off, new)
+            what = "relocation at %#x: offset %#x -> %#x" % (off, old, new)
+    finally:
+        seed.relas = saved
+    return "probe site: " + what
+
+
 # Mutations and their weights.
 MUTATIONS = ((m_field, 5), (m_count, 3), (m_flags, 5), (m_buildid, 1),
              (m_addend, 4), (m_symbol, 3), (m_offset, 2), (m_type, 2),
              (m_marked, 2), (m_mark, 1), (m_info, 3), (m_string, 4),
-             (m_stubs, 3))
+             (m_stubs, 3), (m_site, 6))
 
 
 def _not_a_function(seed, buf):
@@ -497,11 +575,10 @@ def _not_a_function(seed, buf):
 
 
 def classify(seed, buf):
-    """'e' when buf differs from the module in ignored fields only, 'r'
-    when it must be refused (see _not_a_function), 'l' otherwise."""
-    ignored = set()
-    for off, size in seed.ignored:
-        ignored.update(range(off, off + size))
+    """'e' when buf differs from the module only in what the kernel side
+    ignores (Seed.unread()), 'r' when it must be refused (see
+    _not_a_function), 'l' otherwise."""
+    ignored = seed.unread()
     orig = seed.data
     diff = [i for i in range(len(orig)) if buf[i] != orig[i]]
     if all(i in ignored for i in diff):
