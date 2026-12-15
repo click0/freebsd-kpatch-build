@@ -668,9 +668,10 @@ livepatch, in the form that fits here:
   address behind the call in the function and a `jmp`, it leaves one
   that no `call` stands before any more, because the jump to the stub
   has overwritten it, so the reading of a stack (4.3) would not take
-  it for a return address. The rest need more than sixteen bytes (a
-  long `nop` before a loop that the function starts with) or are
-  written by hand (`rdtsc`, `mfence`, moves of control registers).
+  it for a return address. The rest start with a loop (a `nop` of
+  twelve bytes behind the frame: sixteen bytes with it, one more than
+  is taken), return within the first five bytes, or are written by
+  hand (`rdtsc`, `mfence`, moves of control registers).
   `kpatch-build` checks both rules when
   it builds the
   patch (`kpb/x86.py`, held to the kernel's own decoder by a test that

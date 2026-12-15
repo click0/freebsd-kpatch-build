@@ -1504,3 +1504,81 @@ Not tested:
   with some 30 ms between two for one CPU none came that early.
 - A machine check that cannot be returned from (it panics).
 - A processor's own machine checks, KVM, real hardware.
+
+### 2026-12-15: still more first instructions: tests, 16 bits, jumps on a condition
+
+A stub of `kernel/` runs the first instructions of a function in its
+place while a set is switched thread by thread (docs/DESIGN.md 4.9), so
+a function can be switched that way only when it starts with
+instructions the stub can run. Three kinds were left out and are now
+taken, with some smaller ones: a test with an immediate (`testb $1,
+4(%rdi)`), operations on 16 bits, and a jump on a condition. For a jump
+the stub writes one of its own, with 32 bits of distance, to the place
+in the function that the original aimed at; a short jump is four bytes
+longer in the stub, which both sides count against the stub's room.
+The upstream branch has no such switch.
+
+What `kernel-info --functions` counts as fit for a switch thread by
+thread, of the patchable functions:
+
+| Kernel | functions | before | now |
+|---|---|---|---|
+| `LIVEPATCH-MINI` | 17159 | 16301 (95.0%) | 16972 (98.9%) |
+| `LIVEPATCH-DEBUG` | 17471 | 16638 (95.2%) | 17282 (98.9%) |
+| `LIVEPATCH-GENERIC` | 39649 | 37963 (95.7%) | 39219 (98.9%) |
+| `LIVEPATCH-NOP` | 17165 | 17155 (99.9%) | 17155 (99.9%) |
+
+What each kind adds on `LIVEPATCH-DEBUG`, taken alone (they add up to
+more together, because a test is mostly followed by a jump): a jump on
+a condition 317, a test with an immediate 124, 16 bits 31, `inc` and
+`dec` 30, a mov of 64 bits to a register 20, shifts 17, the short
+forms for `%al` and `%eax` 15, `not` and `neg` 13, a mov of 8 bits 12,
+a `lock` prefix 10, `imul` 5.
+
+The 189 that are left on `LIVEPATCH-DEBUG`: 110 have a `call` in their
+first five bytes; 23 start with a loop (behind the frame comes a `nop`
+of twelve bytes, and with it the first instructions are sixteen bytes,
+one more than is taken); 6 return within the first five bytes (`test;
+je; ret`); one has two short jumps and more than the stub has room
+for; and the other 49 are written by hand or start with something
+rare (`rdtsc`, `mfence`, moves of control registers, `pushf`, `bswap`,
+a push of an immediate). A call is left out for a reason, not for want of
+code: called from a stub it leaves a return address into the stub on
+the stack of a thread that may sleep, and made of a `push` and a `jmp`
+it leaves the address of an instruction that no `call` stands before
+any more (the jump to the stub has overwritten it), which the reading
+of a stack would not take for a return address.
+
+The rule is in two places as before, `livepatch_md_movable()` and
+`x86.movable()`; besides the test of the suite, 800000 random byte
+strings gave the same answer from both (the kernel's function compiled
+on the host), 187763 of them a start that is taken.
+
+`tests/realkernel/perthread.vm` has a new part. The test module got
+three functions written by hand (`kpbmod_entry.c`): one starts with a
+test of a byte and a long jump, one with a short jump and a store of
+16 bits, one with a short jump and a locked count of a global, whose
+displacement the stub has to correct by the four bytes its jump is
+longer as well. `module-entry.patch` changes them and the function a
+writer of `debug.kpbmod.hold` sleeps in. On `LIVEPATCH-DEBUG`, 4 CPUs:
+
+| Step | Result |
+|---|---|
+| enabled, nobody inside | `test 101 102 word 103 -1 1234 0 count 104 0 1`: the new code |
+| a sleeper in the new code, then disabled | open, 1 thread to go, 4 entries lead to stubs |
+| `debug.kpbmod.entry` read 20 times meanwhile | `test 1 2 word 3 -1 1234 0 count 4 0 1` each time: the old code, its first instructions in the stubs, each function with its jump taken and not taken, the store made and the global counted once |
+| turned round, and back | the new answers, then the old ones again |
+| the sleeper woken | complete, disabled, nothing refused |
+
+`perthread.vm` alone: 102 checks, passed. The suite on
+`LIVEPATCH-DEBUG` (29 patch modules): 502 checks, passed.
+`nop.vm` on `LIVEPATCH-NOP` (all of `perthread.vm` with it; the
+functions written by hand have no `nop` at their entry there either):
+113 checks, passed.
+
+Not tested: a jump on a condition at the start of a function of the
+kernel itself in a stub (the three of the test module are the ones
+that ran; the tool and the kernel agree on the 644 more functions of
+`LIVEPATCH-DEBUG`, and the stub writer is checked on the host);
+`LIVEPATCH-GENERIC` was counted, not run; `fuzz.vm` was not run again
+(nothing that is read from a module changed).

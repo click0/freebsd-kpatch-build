@@ -174,7 +174,8 @@ not a plan to replace the author's subsystem.
       turned round; the first instructions that are still not taken
       (1% of the functions: most of them have a `call` in their
       first five bytes, which a stub cannot run, docs/DESIGN.md 4.9;
-      the others need more than sixteen bytes or are written by hand.
+      the others start with a loop, with sixteen bytes to move where
+      fifteen are taken, or are written by hand.
       Memory addressed by registers, by `%gs` and by `%rip` is taken
       since 2026-12-15, and so are a test with an immediate, 16-bit
       operations, a `lock` prefix and a jump on a condition: 98.9% of
