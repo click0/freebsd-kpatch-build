@@ -240,6 +240,41 @@ class ElfFuzzTest(fuzzlib.FuzzCase):
                 with open(seed, "wb") as fh:
                     fh.write(data)
 
+    def test_module_image_without_the_unstripped_one(self):
+        """A module as a port builds it: no demo.ko.full, and no file
+        symbols in demo.ko.  The objects next to it tell the files of
+        its static symbols; each is damaged in its place."""
+        d = os.path.join(self.tmp, "fuzz-port")
+        shutil.rmtree(d, True)
+        shutil.copytree(self.moddir, d)
+        os.unlink(os.path.join(d, "demo.ko.full"))
+        ko = os.path.join(d, "demo.ko")
+        tp.sh([shutil.which("llvm-objcopy") or "objcopy", "--strip-debug",
+               ko])
+        m = ModuleImage(ko)
+        self.assertFalse([s for s in m.elf.symbols
+                          if s.type == elf.STT_FILE])
+        self.assertGreater(self.walk_module(ko), 0)
+        for name in sorted(n for n in os.listdir(d) if n.endswith(".o")):
+            seed = os.path.join(d, name)
+            with open(seed, "rb") as fh:
+                data = fh.read()
+            spans = fuzzlib.structure(seed)
+
+            def gen(rng, seed=seed, data=data, spans=spans):
+                m = fuzzlib.mutate(data, spans, rng)
+                with open(seed, "wb") as fh:
+                    fh.write(m)
+                return m
+            try:
+                self.campaign("module image by its objects, " + name, gen,
+                              lambda _m: self.walk_module(ko),
+                              (elf.ElfError, KernelError),
+                              n=max(1, fuzzlib.N // 2))
+            finally:
+                with open(seed, "wb") as fh:
+                    fh.write(data)
+
     def test_patch_module_reader(self):
         path, gen = self.mutants(self.ko)
 

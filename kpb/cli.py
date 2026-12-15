@@ -162,6 +162,10 @@ def main(argv=None):
                         "was given it (VAR=value); more than once "
                         "(default: SYSDIR=SRCDIR/sys, which is also "
                         "added when no SYSDIR is given)")
+    b.add_argument("--skip-build-check", action="store_true",
+                   help="with --module-dir: do not compare the module's "
+                        "objects with what its make compiles now (not "
+                        "recommended)")
     b.add_argument("--skip-compiler-check", action="store_true")
     b.add_argument("--no-module", action="store_true",
                    help="stop after generating the module sources")

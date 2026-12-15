@@ -163,7 +163,9 @@ class CompileCmd:
         """The name of what the object is part of, as records have it."""
         return os.path.basename(self.module) if self.module else KERNEL
 
-    def variant(self, out):
+    def variant(self, out, sections=True):
+        """The command with another output; sections=False leaves the
+        code as the build's own command compiles it."""
         argv = []
         skip = False
         for a in self.argv:
@@ -176,7 +178,8 @@ class CompileCmd:
             if a in DROP_FLAGS or a.startswith(("-MF", "-MT", "-MQ")):
                 continue
             argv.append(a)
-        return argv + EXTRA_FLAGS + ["-o", out]
+        return argv + (EXTRA_FLAGS if sections else ["-Wno-error"]) + \
+            ["-o", out]
 
 
 SEPARATORS = (";", "&&", "||", "|", "&")
@@ -560,17 +563,62 @@ def output_names(cmds):
     return names
 
 
-def compile_all(cmds, outdir, objdir, env, jobs):
+def compile_all(cmds, outdir, objdir, env, jobs, sections=True):
     os.makedirs(outdir, exist_ok=True)
     names = output_names(cmds)
 
     def one(c):
         out = os.path.join(outdir, names[c.obj])
-        run(c.variant(out), cwd=c.cwd or objdir, env=env, capture=True)
+        run(c.variant(out, sections), cwd=c.cwd or objdir, env=env,
+            capture=True)
         return out
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
         return dict(zip([c.obj for c in cmds], ex.map(one, cmds)))
+
+
+def same_code(a, b):
+    """The names of the sections in which two objects differ, debug
+    information aside (it holds the path of the output); none for two
+    compiles of one source with one command."""
+    ea, eb = elf.ElfFile(a), elf.ElfFile(b)
+
+    def parts(e):
+        return [(s.name, s.type, s.data if s.type != elf.SHT_NOBITS
+                 else s.size) for s in e.sections
+                if s.type != elf.SHT_NULL and
+                not s.name.startswith((".debug", ".rela.debug"))]
+    pa, pb = parts(ea), parts(eb)
+    if [x[:2] for x in pa] != [x[:2] for x in pb]:
+        return ["the list of sections"]
+    return [x[0] for x, y in zip(pa, pb) if x[2] != y[2]]
+
+
+def check_same_build(cmds, workdir, objdir, env, jobs):
+    """The objects of a module built outside the kernel build against
+    what its sources give with the commands of its make now.  The tool
+    cannot see which arguments that build was given, and with others
+    (or with sources changed since) the new code would not be the
+    module's code with the patch in it."""
+    cmds = [c for c in cmds if os.path.isfile(
+        c.obj if os.path.isabs(c.obj) else os.path.join(objdir, c.obj))]
+    again = compile_all(cmds, os.path.join(workdir, "asbuilt"), objdir,
+                        env, jobs, False)
+    for c in cmds:
+        built = c.obj if os.path.isabs(c.obj) else os.path.join(objdir, c.obj)
+        try:
+            other = same_code(built, again[c.obj])
+        except elf.ElfError as e:
+            raise BuildError("%s: %s" % (built, e))
+        if other:
+            raise BuildError(
+                "%s is not what its source gives with the commands of "
+                "this make (%s differ%s): rebuild the module, or give "
+                "the arguments its make was given (--module-make-arg)" % (
+                    built, ", ".join(other[:4]) +
+                    (" and %d more" % (len(other) - 4)
+                     if len(other) > 4 else ""),
+                    "s" if len(other) == 1 else ""))
 
 
 def finalize_command():
@@ -968,6 +1016,10 @@ def build(args):
                            env, args.jobs)
     finally:
         sp.restore_times()
+    if emods is not None and not getattr(args, "skip_build_check", False):
+        log("comparing the module's objects with what its make "
+            "compiles now")
+        check_same_build(clist, workdir, objdir, env, args.jobs)
 
     pairs = [(os.path.basename(c.src), orig[c.obj], patched[c.obj],
               images.get(c.module)) for c in clist]
