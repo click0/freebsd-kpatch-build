@@ -26,6 +26,7 @@ input in a directory it prints.
 | `test_fuzz_x86.py` | the instruction length decoder on random bytes and random encodings | contiguous instructions of 1 to 15 bytes or `DecodeError`; the lengths of llvm-objdump |
 | `test_fuzz_patchmap.py` | line maps of random edits; damaged diffs and sources | the map of `difflib`; nothing but `ValueError` |
 | `test_fuzz_bmeta.py` | damaged bmake meta files and `.depend` files | compile commands, or `MetaError` / `BuildError` |
+| `test_fuzz_publish.py` | damaged manifests of snapshots (`kpb/snapshot.py`) and lists of patches (`kpb/index.py`) | `SnapshotError` / `IndexFileError`; what is accepted can be checked, selected from and written again |
 | `test_fuzz_scripts.py` | random VM scripts for `tools/vmtest/vm.py`; damaged sources for `tools/b10-workaround.sh` | a message, no endless include, no half-done change |
 | `test_fuzz_vm.py` | the pieces of the VM run below, checked on the host | mutants are repeatable, stay loadable objects and are sorted into the right kinds; `fuzz-guest.sh` counts right |
 

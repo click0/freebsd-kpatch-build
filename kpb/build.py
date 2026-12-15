@@ -32,7 +32,7 @@ import shutil
 import subprocess
 import sys
 
-from . import bmeta, diff, elf, extract, meta, module, patchmap
+from . import bmeta, diff, elf, extract, meta, module, patchmap, snapshot
 from .kernel import KernelError, KernelImage, ModuleImage
 
 COMPILERS = re.compile(r"(^|/)(cc|c\+\+|clang(\+\+)?(-\d+)?|gcc\d*|"
@@ -936,11 +936,34 @@ def build(args):
     else:
         psrc = srcdir
 
+    how = getattr(args, "commands", None) or "auto"
+    # A build directory unpacked from a snapshot (snapshot.py): the
+    # kernel's objects are not there for make to look at, and nothing
+    # but the manifest says whether these are the sources of the build.
+    snap = snapshot.load(objdir)
+    if snap is not None:
+        n = snapshot.check(snap, srcdir, objdir, kimg.build_id_hex)
+        log("build directory from a snapshot%s: %d source file(s) are as "
+            "the build read them%s" % (
+                " of revision %s" % snap["revision"]
+                if snap["revision"] else "", n,
+                "" if snap["modules"] else "; the modules are not in it"))
+        if emods is None:
+            if how == "make":
+                raise BuildError("--commands make: a snapshot has no "
+                                 "objects for make to compare; the "
+                                 "commands are in its meta files")
+            how = "meta"
+            if not snap["modules"]:
+                if only - {KERNEL}:
+                    raise BuildError("--only %s: the snapshot was made "
+                                     "without the modules" %
+                                     ", ".join(sorted(only - {KERNEL})))
+                only = {KERNEL}
     sp = SourcePatch(psrc, args.patches, args.strip)
     sp.check()
     # The meta files answer for the tree as it is; make is asked about
     # the patched one.
-    how = getattr(args, "commands", None) or "auto"
     cmds = None
     if how != "make":
         try:
