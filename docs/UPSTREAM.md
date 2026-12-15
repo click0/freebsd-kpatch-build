@@ -995,3 +995,105 @@ CPU when the CPUs are stopped (the rule is the same, the frame pointer
 comes from the stop's own handler), one under a trap frame, and code
 built without frame pointers (the rule finds no chain there and counts
 every word, as before).
+
+### 2026-12-15: shadow variables that go with their objects
+
+A shadow variable of `kernel/` lived until the patch freed it. A patch
+that does not change the code where its object dies had no place to do
+that: the variable of a prison that was removed stayed, and the next
+object at that address found it. `livepatch_shadow_follow()` now has
+the allocators tell (`free(9)`, `uma_zfree(9)`, `uma_zfree_smr(9)`;
+docs/DESIGN.md 4.7), and the template of `hooks-template --shadow`
+asks for it in its `pre_patch` callback. The upstream branch has no
+shadow variables.
+
+`follow.vm` uses the patch of `shadow.vm` (a count for every prison
+that reads the host name; nothing of the code that frees a prison is
+changed) with three sets of callbacks:
+
+| Step | Seen |
+|---|---|
+| the template's callbacks; three prisons read, one jail removed | 3 variables, then 2; `kern.patch.shadow_freed` +1; a new jail of that name starts at "read1" |
+| 40 jails made and removed, 26 of them after a read | 3 variables as before, `shadow_freed` +26 |
+| the set disabled | no variable left, nothing followed |
+| a destructor of the patch module (`follow-hooks.c`); a jail removed after 3 reads | the destructor ran once and read the prison's name and the count: "kpbfollow: prison kpbtwo is freed after 3 reads" |
+| a cumulative patch replaces that set, then the first module is unloaded | "shadow variables 0x5364f9d are no longer freed with their objects"; nothing followed; the variables are the new set's, which frees them when it is disabled |
+| at the end | `vmstat -m`: nothing of `livepatch_shadow` in use; no line of the kernel's log names the patch code (`WITNESS` and `INVARIANTS` were on) |
+
+The allocators are changed in every kernel with `options LIVEPATCH`,
+so everything was run again (the suite has `follow.vm` and `extmod.vm`,
+below, since this change):
+
+| Run | Result |
+|---|---|
+| `follow.vm` on `LIVEPATCH-DEBUG` (4 CPUs) | 30 checks |
+| `--suite` on `LIVEPATCH-DEBUG` (4 CPUs, `WITNESS`, `INVARIANTS`) | 414 checks, 29 of them `follow.vm`, 17 `extmod.vm`; 234 NMIs put off in the 300 switches of `nmi.vm`, 57 in the 100 |
+| `fuzz.vm` on `LIVEPATCH-DEBUG` | 1200 damaged modules: none bad, nothing left allocated |
+| `--suite` on `LIVEPATCH-NOP` (2 CPUs) | 414 checks; 114 NMIs put off in the 300 switches, 35 in the 100 |
+| `nop.vm` on `LIVEPATCH-NOP` (2 CPUs) | 84 checks |
+| `--suite` on `LIVEPATCH-GENERIC` (4 CPUs) | 414 checks; 247 NMIs put off in the 300 switches, 93 in the 100 |
+
+Not tested: an object of a zone of its own (`uma_zfree(9)`,
+`uma_zfree_smr(9)`) and one freed with `zfree(9)`: the test's object is
+a prison, which `free(9)` gives back; what a free costs while an id is
+followed (every free then looks at a chain of the table; not measured);
+and an object freed in an interrupt or with a spin lock held (the rules
+for a destructor say what it may do there; the prisons are freed by a
+thread).
+
+### 2026-12-15: a patch for a module built outside the kernel build
+
+The modules the tool could patch were the ones the kernel's make
+builds. A module of a port, or a driver of one's own, has a directory
+with a Makefile and its objects, and is not in the source tree. `build
+--module-dir DIR` takes such a module (docs/DESIGN.md 4.8): the patch
+is for the sources in that directory, the commands come from the
+module's own make, and before anything is compared the tool compiles
+the unpatched sources once more and holds the result against the
+objects that are there. `kernel/` only: the upstream branch patches
+the kernel alone.
+
+The test module `tests/realkernel/extmod` (`kpbext.ko`: two files with
+a static `kpbext_show()`, `kpbext_add()` and `kpbext_value` in each)
+is built as a port builds one: in a copy of its directory outside the
+tree, with the tree's make, `SYSDIR` and no debug information, so
+there is no `kpbext.ko.full` and the module's symbol table names no
+source files. `extmod.patch` changes the second `kpbext_show()`;
+which of the two it is, and which `kpbext_value` it reads, the tool
+has to work out from the objects next to the module.
+
+| Step (`extmod.vm`, `LIVEPATCH-DEBUG`, 4 CPUs: 18 checks) | Seen |
+|---|---|
+| the module loaded, the patch loaded and enabled | `kern.patch.trampolines` names `kpbext_show:1`; `debug.kpbext.b` 52 becomes 7072, `debug.kpbext.a` (the function of that name in the other file) stays 11 |
+| `b_value` of the module written, then `a_value` | 7046, and no change: the new code reads the `kpbext_value` of its own file |
+| the module unloaded and loaded under the enabled patch | "kpbext.ko is loaded, 1 function(s) redirected"; 7072 again |
+| the patch loaded and enabled before the module | "kpbext.ko is not loaded; its functions are patched when it is", `kern.patch.ext_fix.pending` 1; 0 and 7072 once the module is loaded |
+
+The same script is part of the suite on the three kernels (the table
+above).
+
+What the tool says of that patch, and that its three references to
+the module go by position:
+
+```
+kpatch-build: meta files not used (the module in .../ext/extmod was not built in meta mode); asking make
+kpatch-build: module .../ext/extmod/kpbext.ko: 6 function(s), id 83342796
+kpatch-build: comparing the module's objects with what its make compiles now
+  func  kpbext_show #1 (kpbext.ko) -> __kpb_new_0_kpbext_show
+  reloc 0: kpbext_add #1 (kpbext.ko) <- __kpb_0_kpbext_add
+  reloc 1: kpbext_scale #0 (kpbext.ko) <- __kpb_0_kpbext_scale
+  reloc 2: kpbext_value #1 (kpbext.ko) <- __kpb_0_kpbext_value
+```
+
+The check of the build, with an argument the module's own build did not
+have (`--module-make-arg DEBUG_FLAGS=-g`), ends it there:
+
+```
+kpatch-build: error: .../ext/extmod/kpbext_b.o is not what its source gives with the commands of this make (.strtab, .rela.text, .rela.data, .llvm_addrsig and 1 more differ): rebuild the module, or give the arguments its make was given (--module-make-arg)
+```
+
+Not tested: a module from the ports tree (the test module has a
+Makefile of three lines), one built with a compiler other than the
+kernel's, a module whose make needs more than `SYSDIR` to print the
+commands of its build, and one patch for the kernel and such a module
+together (two patches for now).
