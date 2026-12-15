@@ -1097,3 +1097,47 @@ Makefile of three lines), one built with a compiler other than the
 kernel's, a module whose make needs more than `SYSDIR` to print the
 commands of its build, and one patch for the kernel and such a module
 together (two patches for now).
+
+### 2026-12-15: a snapshot of a real build directory
+
+`kpatch-build snapshot` keeps of a kernel build directory what a later
+`build` reads, and `build` in a directory unpacked from one checks it
+against the manifest first (docs/PUBLISHING.md). Until now that ran on
+the test trees only. On the real tree: `LIVEPATCH-META`
+(`LIVEPATCH-MINI` with `WITH_META_MODE=yes -DNO_FILEMON`, the tree with
+`kernel/`; `cc_dctcp.ko`, the test module `kpbmod.ko` and the DTrace
+modules are built with it).
+
+| | |
+|---|---|
+| the build directory | 255 MB |
+| the snapshot | 2791 entries (2759 files, 32 links), 87 MB; 168 MB left out (1088 files: the kernel's objects, the split debug files); 2256 source files listed with their SHA-256 |
+| as `.tar.xz` | 19 MB, 42 seconds, 139 MB of memory |
+| the archive against the directory | every file the same, every link with the target of the build's |
+| `build` where only what the snapshot holds is left, the 23 patches of the suite (kernel, modules, hooks, `--per-thread`, `--replace`) | "build directory from a snapshot of revision 16c6a7d5…+: 2256 source file(s) are as the build read them"; the 23 modules are the ones the whole directory gives, byte for byte |
+| one line added to `sys/kern/kern_mib.c` | "… is not the source tree this kernel was built from: sys/kern/kern_mib.c differs from what the build read; check out revision 16c6a7d5…" |
+
+**Found: the links.** The build directory has 32 symbolic links, 27 of
+them into the source tree (`machine`, `x86`, `i386` in the kernel's
+directory and in every module's). The `tar` of this host makes no link
+that leads outside the directory it unpacks into and writes a plain
+file in its place; a build there ended in a compiler error about a
+header. The manifest now lists the links, and `build` names the first
+that is missing before it compiles anything:
+
+```
+kpatch-build: error: …/sys/LIVEPATCH-META: i386 and 26 more are not the symbolic links of the build (i386 -> …/src-lp/sys/i386/include): unpack the snapshot with a tar that keeps them
+```
+
+For the same reason the build above did not run in a directory this
+host's `tar` unpacked: it ran in the build directory itself, after
+everything that is not in the archive was moved away and the manifest
+put in. What that leaves out is below.
+
+Not tested: a directory unpacked by a `tar` that makes the links (the
+unit tests do that with Python's `tarfile` on the test trees; FreeBSD's
+`tar` on a real one was not tried), a kernel the size of `GENERIC`
+(the numbers above are of the small one), a build directory made with
+filemon(4), a snapshot taken in a `make release`, and a source tree
+checked out again at the revision of the manifest (the tree here was
+the one the kernel was built from).

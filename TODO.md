@@ -111,9 +111,11 @@ here; the work on this repository's own kernel side has a section below.
       patches need (one archive, with the sources the build read by
       their SHA-256), and `kpatch-build index` lists the published
       patches by the kernel's build-id (2026-12-10;
-      docs/PUBLISHING.md; `tests/test_publish.py`).
+      docs/PUBLISHING.md; `tests/test_publish.py`; on the real tree
+      `LIVEPATCH-META` 2026-12-15, docs/UPSTREAM.md).
 - [ ] Published kernels, what is left: a run in a real `make release`
-      on a FreeBSD host; a snapshot of a kernel that was not built in
+      on a FreeBSD host; a real build directory unpacked by FreeBSD's
+      `tar` (the cloud host's makes no links out of the directory); a snapshot of a kernel that was not built in
       meta mode; the compiler of the build (not in the snapshot);
       signatures for the list of patches (it is a description only).
 - [x] FreeBSD port (`sysutils/kpatch-build`): in the repository,
