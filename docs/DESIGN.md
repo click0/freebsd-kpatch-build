@@ -1085,7 +1085,11 @@ open; the branch's form has neither.
   cannot be patched in any way.
 - **One switch thread by thread at a time**, and while it is under way
   no other set is switched and the modules it concerns neither come
-  nor go (4.9).
+  nor go (4.9). One bit of a thread says which side it is on, and the
+  stubs of every function test that bit; two switches at once would
+  need a bit each and an order between sets that share a function.
+  Linux has one transition at a time too (a second patch gets
+  `EBUSY` until the first is through).
 - **Conservative scan.** A return address left by a call that has
   returned, in a slot the current frames do not overwrite, still counts
   where 4.12 cannot tell it: after a call through a pointer or of a
@@ -1146,8 +1150,11 @@ open; the branch's form has neither.
    from the frame below it.
 3. `-fpatchable-function-entry` NOPs (done: 4.9, `LIVEPATCH-NOP`) and
    scans that do not stop every CPU (done for a switch thread by
-   thread); what is left: the `int3`-first protocol (`text_poke_bp` in
-   Linux) for the writes, and the switch with all threads at once.
+   thread). Not planned: the `int3`-first protocol (`text_poke_bp` in
+   Linux) for the writes (4.9 says why: three rounds to all CPUs for
+   one short stop, and a hook in the trap path); a switch with all
+   threads at once without the stop, which is what that model is (no
+   thread may be in the code, and only stopped threads can be asked).
 4. Per-task consistency model, asynchronous transitions (done: 4.9,
    `build --per-thread`; threads change sides at the edge of the
    kernel and sleepers are woken on request; the first instructions

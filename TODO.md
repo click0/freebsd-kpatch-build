@@ -146,7 +146,13 @@ not a plan to replace the author's subsystem.
       (the `int3`-first protocol of Linux; it needs a hook in the
       breakpoint trap path, docs/DESIGN.md 4.9); a switch with all
       threads at once, which still reads every stack with the CPUs
-      stopped.
+      stopped. *(Looked at on 2026-12-15, and proposed to be dropped:
+      the stop of a switch thread by thread on a kernel with `nop`
+      entries only writes a few bytes, and the protocol would put
+      three rounds of interrupts to all CPUs and a hook in the trap
+      path, next to DTrace's, in its place; a switch with all
+      threads at once needs the stop by what it is. The owner
+      decides.)*
 - [x] Per-task consistency model with asynchronous transitions, for
       functions that are always on some stack: `build --per-thread`,
       `LIVEPATCH_SET_PERTHREAD`, stubs in the patch module that choose
@@ -165,7 +171,9 @@ not a plan to replace the author's subsystem.
       (a test of a byte, 16-bit operations, a jump: 5% of the
       functions, a few of each kind; memory addressed by registers,
       by `%gs` and by `%rip` is taken since 2026-12-15, 95% of the
-      functions instead of 76%); more than one switch at a time.
+      functions instead of 76%); more than one switch at a time
+      (one bit of a thread says which side it is on; Linux has one
+      transition at a time too: proposed to be left as a limit).
       (The check that no jump of a function aims into the
       instructions the stub runs is the kernel's too since
       2026-12-15: `livepatch_md_entry_jumps()`.)
