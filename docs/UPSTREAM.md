@@ -1243,3 +1243,127 @@ damaged record with sdt loaded (the fuzz run has no sdt in the kernel,
 which would trust the records); a probe of a module, or a static one,
 in new code (the tool leaves those sites out and says so); and what
 the entry of 2026-12-10 lists.
+
+### 2026-12-15: switches thread by thread: the way to user mode, more first instructions, jumps
+
+Three changes to the sets that are switched thread by thread
+(docs/DESIGN.md 4.9), all in `kernel/` and the tool; the upstream
+branch has no such sets.
+
+**The way to user mode.** A scan can move only a thread it finds
+outside the stubs, and a thread asleep in a system call under one
+stays where it is. Now such a thread is asked to look for itself when
+it leaves the kernel (`TDA_LIVEPATCH`, `livepatch_ast()`;
+`kern.patch.crossed` counts), and `kern.patch.transition_wake=1` ends
+the interruptible sleeps of the threads that are in the way
+(`sleepq_abort()` with `ERESTART`; `kern.patch.woken`). The write is
+a request for the switch that is open; nothing wakes a thread
+unasked, because a program can see the interrupted call.
+
+**More first instructions.** A stub runs the first instructions of
+the old function in their place, so they must be ones that can run
+elsewhere. Instructions with a memory operand are now among them,
+also relative to `%gs` and to `%rip` (for the last the kernel corrects
+the displacement when it writes the stub). What `kernel-info
+--functions` counts as fit for such a switch:
+
+| Kernel | functions | fit before | with memory operands | with `%rip` as well |
+|---|---|---|---|---|
+| `LIVEPATCH-MINI` | 17160 | 13116 (76%) | 15755 | 16301 (95.0%) |
+| `LIVEPATCH-DEBUG` | 17472 | | | 16639 (95.2%) |
+| `LIVEPATCH-GENERIC` | 39646 | | | 37960 (95.7%) |
+| `LIVEPATCH-NOP` | 17166 | | | 17155 (99.9%) |
+
+The rest start with a test of a byte in memory, an operation of 16
+bits or a jump: a long tail.
+
+**Jumps into those instructions.** That no jump of a function aims
+into the instructions a stub runs was checked by the tool only. The
+kernel now reads the function itself (`livepatch_md_insn()`, a decoder
+of instruction lengths with the tables of `kpb/x86.py`), and a set
+with a function that fails, or that it cannot read, is switched with
+all threads at once. Both decoders on every function of the four
+kernels, the kernel's compiled on the host:
+
+| Kernel | functions read | differences | with such a jump | not readable |
+|---|---|---|---|---|
+| `LIVEPATCH-DEBUG` | 17565 | 0 | 0 | 0 |
+| `LIVEPATCH-GENERIC` | 39743 | 0 | 0 | 0 |
+| `LIVEPATCH-NOP` | 17259 | 0 | 0 | 0 |
+| `LIVEPATCH-MINI` | 17231 | 0 | 0 | 0 |
+
+No function of these kernels has such a jump, so the test module has
+one written by hand (`kpbmod_back.c`), whose jump a sysctl points
+into its first instructions and back.
+
+| Run | Result |
+|---|---|
+| `perthread.vm` on `LIVEPATCH-DEBUG` (4 CPUs) | 94 checks |
+| `--suite` on `LIVEPATCH-DEBUG` (4 CPUs), `LIVEPATCH-NOP` (2 CPUs) and `LIVEPATCH-GENERIC` (4 CPUs), with the next entry's code | 467 checks each, 93 of them `perthread.vm` |
+| `nop.vm` on `LIVEPATCH-NOP` (2 CPUs) | 105 checks |
+| `fuzz.vm` on `LIVEPATCH-DEBUG` | 1500 damaged modules (47, 48, 30, 36 and 84 of each 300 meant to enable): none bad, nothing left allocated |
+
+These suites are also the first on `LIVEPATCH-NOP` and
+`LIVEPATCH-GENERIC` with the second check of a patch's pointers (the
+entry before this one).
+
+What `perthread.vm` saw that it could not before:
+
+| Step | Result |
+|---|---|
+| a set for `kern_clock_nanosleep()` enabled over a `sleep` | the switch stays open, the sleeper is named |
+| `kern.patch.transition_wake=1` | the switch completes; `kern.patch.woken` counts the sleeper, the `sleep` is still there (its call was started again), and `kern.patch.crossed` has counted threads on their way out |
+| the same for the way back | the same |
+| `pt_entry`: a patch for three functions whose first instructions read memory, one of them through `%rip` (`sysctl_intrnames()`) | enabled thread by thread; each answers from the new code (`prot=64 osrel=4000000`, 8 bytes of `hw.intrnames`), and from the old code again after the way back |
+| `pt_back` with the jump of `kpbmod_back()` aimed into its first instructions | `livepatch: pt_back: not switched thread by thread (kpbmod_back: a jump in it aims into its first instructions, which run in a stub); all threads at once instead`, for the enable and for the disable; the function answers 71, then 17 |
+| the jump aimed back | switched thread by thread, no new message |
+
+Not tested: kernel threads that never leave the kernel and sleep
+without `PCATCH` (the request does not reach them; the scans still
+do); a program that does not restart its call; a function whose
+displacement does not fit after the move (`ERANGE`, in the host
+harness only); a kinst probe inside a function under the kernel's
+check of jumps (its breakpoint reads as an instruction that cannot be
+told apart: all threads at once, by the code, not by a run); real
+hardware.
+
+### 2026-12-15: return addresses left over, by the code that called
+
+The rule of 2026-12-10 gives up after a call through a pointer and
+next to the words of a context that an interrupt saved; `stale.vm`
+was refused once in a run of the suite (the entry before the last),
+perhaps by such words in the sleeper's buffer. A second test now
+decides where the first cannot (docs/DESIGN.md 4.12,
+`kern.patch.unwind=2`, the default): the return address above the
+frame below the word lies inside a function that makes its frame
+before anything else, so the frame above the word is that function's
+and the word is in its own storage.
+
+What `stale.vm` saw (26 checks alone on `LIVEPATCH-DEBUG`, 4 CPUs; 25
+in each of the three suites above):
+
+| Sleeper | `kern.patch.unwind=1` | `kern.patch.unwind=2` |
+|---|---|---|
+| after a call by name, the stack below cleared first | enabled, `kern.patch.stale` counts | |
+| after a call through a pointer | `Device busy`: `thread … is in kpbmod_stale_work` | enabled, counted |
+| after a call by name, with `%rip`, `%cs` and `%rflags` of an interrupted kernel context written into its buffer | `Device busy` | enabled, counted |
+
+The third row is the refusal of the suite run, made on purpose: so
+words like these do stop the first rule. That it was what happened
+then is still not shown. The test module now clears the stack below
+its handler before it makes a sleeper, which takes the chance out of
+the first row.
+
+The argument needs the entry code of interrupts and traps to lie
+inside no function with a frame. In the four test kernels the code
+that calls `trap()`, `trap_check()`, `amd64_syscall()`,
+`lapic_handle_timer()`, `lapic_handle_intr()`,
+`smp_rendezvous_action()`, the handlers of the other IPIs, `ast()` and
+`fork_exit()` from assembly is inside no function symbol with a size
+(the calls from C, as from `trap_fred_extint()`, are inside functions
+with a frame, which are links of the chain themselves).
+
+Not tested: a word in the frame of a module that no loaded patch
+changes, or of assembly (they count as before, by the code); a kernel
+without the symbols of its static functions (the function is not
+found then, and the first rule decides); arm64.
