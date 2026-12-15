@@ -70,7 +70,8 @@ kernel/               kernel side: sys/ overlay, link_elf_obj.c.diff, apply.sh
                       the question into sdt, and apply.sh inserts it
                       into fbt and kinst; patches/cpu_machdep.c.diff:
                       the handler of an NMI asks whether a switch is
-                      being made; patches/kern_malloc.c.diff and
+                      being made, and patches/mca.c.diff: the handler
+                      of a machine check does; patches/kern_malloc.c.diff and
                       uma_core.c.diff: free(9) and uma_zfree(9) report
                       what they free while a shadow variable is
                       followed)
@@ -147,13 +148,18 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       nmi.vm: sets switched under NMIs that QEMU
                       sends, one a patch for the function the test
                       module's NMI handler counts in;
+                      mce.vm: sets switched under machine checks
+                      that QEMU sends, one a patch for mca_scan()
+                      (mca-scan.patch, made for mca.c with kernel/
+                      applied);
                       preload.vm: the
                       patch loaded by the boot loader;
                       stress.vm: switching and load cycles under load;
                       stress-upstream.vm: the same for the upstream branch;
                       boot.vm, included by all; suite*.vm: all in one boot)
 tools/vmtest/vm.py    drives a FreeBSD VM in QEMU over the serial console
-                      (`@nmi N`: NMIs from QEMU while a command runs)
+                      (`@nmi N`: NMIs from QEMU while a command runs;
+                      `@mce N`: machine checks)
 tools/vmtest/run-cycle.sh  kernel + live patch + VM test in one command
 tools/vmtest/relaxko.py  copies a module for the transfer disk without
                       the GOT references of the host's clang 18
@@ -298,7 +304,7 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   `run-cycle.sh --overlay -k LIVEPATCH-DEBUG --suite` (`SMP=4`): hostname,
   nanosleep, shadow, follow, replace, replace-set, module, twomodules,
   extmod, busy,
-  stale, objhooks, perthread, dtrace, nmi and stress in one boot,
+  stale, objhooks, perthread, dtrace, nmi, mce and stress in one boot,
   then preload with two more. After a
   change to what it reads from a module (`livepatch_read()`, the link
   hooks), also run
@@ -402,10 +408,36 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   patched: the names are listed twice, `livepatch_md_untouchable()` in
   the kernel (refused at the load) and `kernel.NMI_PATH` in the tool
   (`problems()`, side `livepatch` only); a test compares the lists.
-  Machine checks are not held back. In `nmi.vm` the test module takes
+  In `nmi.vm` the test module takes
   the NMIs (`debug.kpbmod.nmi`): unclaimed ones at that rate hung the
   guest in QEMU with no patch loaded. `kpbmod_nmi.c` is a file of its own because
   the patches for the other two files name their lines.
+- A machine check is held back by the same state
+  (`kernel/patches/mca.c.diff`: `mca_intr()` asks
+  `livepatch_md_mc_enter()`), but nothing can send it again: after the
+  stop the thread that made it binds itself to each CPU that has put
+  one off and calls `mca_intr()` there (`livepatch_mc_again()`,
+  `livepatch_md_mc_again()`; `kern.patch.mc_seen`, `mc_held`,
+  `mc_again`), never from the action of the rendezvous: the handler
+  may wake a thread, which an action must not. Only one with `RIPV` in `MCG_STATUS` is put off, and
+  `MCIP` is cleared for it (a second machine check under `MCIP` shuts
+  the processor down); one without runs its handler at once, which
+  panics. `mca_intr` is in both lists of names. `mce.vm` uses QEMU's
+  `mce` monitor command (`@mce` of `vm.py`) with a status that is
+  uncorrected and not enabled, which FreeBSD's handler returns from
+  and leaves in the bank: the script ends with a scan
+  (`hw.mca.force_scan`) so that no later one writes to the console.
+  A command takes `@nmi` or `@mce`, not both (one QMP client).
+  QEMU resets the guest when a machine check comes to a CPU that has
+  not finished the one before ("Previous MCE still in progress"),
+  which happens when QEMU has thrown its translated code away: it
+  does when its buffer is full, every half minute while the guest
+  starts program after program. So `VM.settle()` has the guest fill
+  the buffer before machine checks begin, and a command under `@mce`
+  must start few programs (`mce.vm` gives one `sysctl` all the
+  values). Do not take `MCIP` out of what `@mce` sends to get rid of
+  the reset: the second machine check then overwrites the frame of
+  the first and its CPU hangs in `iretq`.
 - The scan of a stack takes a return address into the code that is
   left for a thread inside it, unless `livepatch_stale()` shows that a
   call long over left it (docs/DESIGN.md 4.12): the frame pointers

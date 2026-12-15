@@ -1411,3 +1411,89 @@ header in their tree, `test_a_header_of_the_tree`); a snapshot of a
 real kernel together with such a module (the host tests build from a
 snapshot of their tree). Not tested at all: a module from the ports
 tree.
+
+### 2026-12-15: machine checks during a switch
+
+`kernel/` now holds machine checks back while the CPUs are stopped for
+a switch (docs/DESIGN.md 4.11; `patches/mca.c.diff`), as it does NMIs
+since 2026-12-10. The upstream branch has nothing of the kind.
+
+Where the handler runs for the ones put off was decided twice. The
+first version called `mca_intr()` from the action of the rendezvous,
+on each CPU, before the stop was over; `mce.vm` passed with it (300
+switches under 12147 machine checks, 34 put off). Reading
+`smp_rendezvous_action()` then showed that it must not: an action may
+not make a thread runnable, and the handler queues a task for an
+error it has recorded; on the CPU that started the stop it would also
+take the locks of a sleep queue under `smp_ipi_mtx`. Now the thread
+that made the stop binds itself to each CPU that has put one off,
+after the stop, and calls the handler there.
+
+`tests/realkernel/mce.vm` on `LIVEPATCH-DEBUG`, 4 CPUs, QEMU's own
+processor (the numbers of one run):
+
+| Step | Machine checks sent | What the guest counted |
+|---|---|---|
+| none switched, 2 s | 99 | 99 seen, 0 put off, a record for each CPU at the next scan |
+| `hostname_tag` switched 2000 times | 631 | 41 put off, 41 calls of the handler after a stop |
+| `mca_quiet` enabled (a patch for `mca_scan()`), 2 s | 98 | 98 seen, no record at the scan: the handlers ran the new code |
+| `mca_quiet` switched 500 times each way | 351 | 15 put off |
+| `mca_quiet` disabled, 2 s | 99 | records again; none left after the unload and a scan |
+
+In the suite on `LIVEPATCH-DEBUG` (4 CPUs, `mca_quiet` next to the
+other 27 patch modules): 494 checks, 12 of them in `mce.vm`; there 51
+of 697 machine checks fell into the 2000 switches and 24 of 423 into
+the 1000 of `mca_quiet`. The scripts before it had left QEMU's buffer
+of translated code 83% full, see below.
+
+The test first failed for a reason that has nothing to do with the
+switch, and that is worth knowing for any test with QEMU's `mce`
+command:
+
+- With the switches made by a loop of `sysctl` commands and 400
+  machine checks a second, the guest was reset in two runs of three,
+  without a message of its own. QEMU's log of interrupts (`log
+  int,cpu_reset`) had its line for it: `CPU 2: Previous MCE still in
+  progress, raising triple fault`. QEMU does that when it is asked to
+  send a machine check to a CPU whose `MCG_STATUS` still has `MCIP`,
+  as a processor would shut down.
+- The same happened with no patch loaded and nothing switched: 3000
+  runs of `sysctl kern.hostname` under the machine checks, reset
+  after 21623 of them. So it is not the code of this change.
+- In the log 8430 machine checks were delivered in the order they
+  were sent, one CPU after the other. Then the ones for two idle CPUs
+  came late, after that of the CPU sent to after them, and the next
+  one for the first of the two found its handler unfinished.
+- The cause is QEMU's buffer of translated code. `info jit` in the
+  monitor showed it growing by 33 MB a second under that loop (each
+  program that starts is translated anew) and emptied when it reached
+  its 1 GB: `TB flush count` went from 4 to 10 in three minutes, once
+  every 30 seconds. After that every CPU has its handler translated
+  again at its next machine check, which took longer than the 14 ms
+  until the one after it.
+- Leaving `MCIP` out of what is sent does not help: the guest then
+  hung. One CPU stood at `doreti_iret` on the stack of the machine
+  check, returning to that same instruction (the second machine
+  check had overwritten the frame of the first), and the others
+  waited for it in a rendezvous.
+
+So `vm.py` asks the monitor how full the buffer is before it sends
+machine checks, and when it is more than half full it has the guest
+start programs until QEMU has emptied it (`VM.settle()`); and `mce.vm`
+switches a set with one `sysctl` that is given all the values, so that
+nothing is translated while the machine checks come. That also makes
+the test short: 2000 switches in 5 seconds.
+
+Not tested:
+
+- A machine check that leaves an error to record. On QEMU's default
+  processor (an AMD family 15) every uncorrected error that is
+  enabled is fatal to FreeBSD, so the handler never got as far as
+  recording one and queueing its task, neither at once nor in the
+  call after a stop. The test's machine checks are of the kind the
+  handler returns from at once.
+- A second machine check for a CPU between the one it put off and its
+  call of the handler (what clearing `MCIP` at the put-off is for):
+  with some 30 ms between two for one CPU none came that early.
+- A machine check that cannot be returned from (it panics).
+- A processor's own machine checks, KVM, real hardware.

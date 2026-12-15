@@ -21,11 +21,12 @@ leave any idea from it.
 |---|---|---|
 | `sys/sys/livepatch.h` | `sys/sys/` | record layout, hooks for the module linker, MD interface, shadow variables |
 | `sys/kern/kern_livepatch.c` | `sys/kern/` | records, sysctls, transitions (rendezvous + stack scan), cumulative sets, modules as targets, shadow variables |
-| `sys/amd64/amd64/livepatch_machdep.c` | `sys/amd64/amd64/` | `jmp rel32`, text write, stack bounds and frame pointers, NMIs held back during a switch |
+| `sys/amd64/amd64/livepatch_machdep.c` | `sys/amd64/amd64/` | `jmp rel32`, text write, stack bounds and frame pointers, NMIs and machine checks held back during a switch |
 | `patches/link_elf_obj.c.diff` | `sys/kern/link_elf_obj.c` | four hooks in the module linker, one function for the live-patching code |
 | `sys/sys/textown.h`, `sys/kern/subr_textown.c` | `sys/sys/`, `sys/kern/` | who writes the kernel's text where: the entries that hold a jump of a patch, and the question other writers ask before they write (in every kernel) |
 | `patches/sdt_machdep.c.diff` | `sys/x86/x86/sdt_machdep.c` | DTrace's sdt asks that question |
 | `patches/cpu_machdep.c.diff` | `sys/x86/x86/cpu_machdep.c` | the handler of an NMI asks first whether a switch is being made |
+| `patches/mca.c.diff` | `sys/x86/x86/mca.c` | the handler of a machine check asks the same |
 | `patches/kern_malloc.c.diff`, `patches/uma_core.c.diff` | `sys/kern/kern_malloc.c`, `sys/vm/uma_core.c` | `free(9)` and `uma_zfree(9)` report what they are given while a patch has asked for its shadow variables to go with their objects |
 | `apply.sh` | | puts all of the above in place |
 
@@ -237,8 +238,24 @@ kern.patch.nmi_resent: 187
 handlers call can be patched like any other. Four cannot: `trap()`,
 `trap_fred_k()`, `trap_fred_u()` and `nmi_handle_intr()` run before an
 NMI can be held back, and a patch for one of them is refused when it
-is loaded (`kpatch-build` refuses to build it). A machine check is not
-held back. See `../docs/DESIGN.md`, 4.11.
+is loaded (`kpatch-build` refuses to build it).
+
+A machine check is held back by the same state, but nothing can send
+it again: `mca_intr()` asks first (`patches/mca.c.diff`), and after the
+stop the thread that made it goes to each CPU that has put one off and
+calls the handler there, which reads what the processor recorded in
+its banks. Only one that the interrupted code can go on after
+(`RIPV` in `MCG_STATUS`) is put off; another one stops the kernel at
+once, as it does without a patch.
+
+```
+kern.patch.mc_seen: 771
+kern.patch.mc_held: 41
+kern.patch.mc_again: 41
+```
+
+`mca_intr()` is the fifth name that cannot be patched. See
+`../docs/DESIGN.md`, 4.11.
 
 ### A set that stays busy
 
@@ -303,9 +320,9 @@ contributions; the rest of the kpatch-build repository is BSD 3-Clause.
 Each file starts with the FreeBSD template for new files (copyright line
 and `SPDX-License-Identifier: BSD-2-Clause`), followed by the repository's
 own header, which can be dropped for a submission. The changes in
-`patches/link_elf_obj.c.diff`, `patches/sdt_machdep.c.diff` and
-`patches/uma_core.c.diff` are contributed under those files'
-BSD-2-Clause terms, the ones in `patches/cpu_machdep.c.diff` and
+`patches/link_elf_obj.c.diff`, `patches/sdt_machdep.c.diff`,
+`patches/mca.c.diff` and `patches/uma_core.c.diff` are contributed
+under those files' BSD-2-Clause terms, the ones in `patches/cpu_machdep.c.diff` and
 `patches/kern_malloc.c.diff` under those files' (the 4-clause and the
 3-clause BSD license of the University of California). The lines that
 `apply.sh` inserts into the two DTrace providers under the CDDL are

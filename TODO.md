@@ -211,11 +211,20 @@ not a plan to replace the author's subsystem.
       question are refused by the tool and by the kernel (2026-12-10;
       `patches/cpu_machdep.c.diff`, `kern.patch.nmi_held`;
       `tests/realkernel/nmi.vm`; docs/DESIGN.md 4.11).
-- [ ] What is left of it: a machine check is not held back (a
-      function `mca_intr()` calls, switched at that moment); a kernel
-      without `options SMP` holds nothing back; arm64 has no
-      counterpart; the test's NMIs come from QEMU, hwpmc(4) sampling
-      under a switch has not been run (TCG has no PMU).
+- [x] Machine checks during a switch: put off like the NMIs when the
+      kernel can go on after them, and handled by a call of
+      `mca_intr()` on their CPU after the switch (2026-12-15;
+      `patches/mca.c.diff`, `kern.patch.mc_held`, `kern.patch.mc_again`;
+      `tests/realkernel/mce.vm`; docs/DESIGN.md 4.11).
+- [ ] What is left of it: a machine check that cannot be returned
+      from runs its handler during the switch (it panics either way);
+      a kernel without `options SMP` holds nothing back; arm64 has no
+      counterpart; the test's NMIs and machine checks come from QEMU:
+      hwpmc(4) sampling under a switch has not been run (TCG has no
+      PMU), nor a processor that reports an error of its own, nor a
+      machine check that leaves an error for the handler to record
+      (on QEMU's processor FreeBSD takes every such one for fatal;
+      docs/UPSTREAM.md, 2026-12-15).
 - [x] Unwind frame pointers where the chain is intact, so that a stale
       return address left in an unused slot does not block a switch
       (2026-12-10; `livepatch_stale()`, `kern.patch.stale`,

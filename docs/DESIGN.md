@@ -930,7 +930,7 @@ For sdt (`sys/x86/x86/sdt_machdep.c`, BSD-2-Clause) there is
 `kernel/patches/sdt_machdep.c.diff`. The upstream branch has no
 counterpart; a registry like this one is what finding A3 suggests.
 
-### 4.11 NMIs during a switch
+### 4.11 NMIs and machine checks during a switch
 
 An NMI does not wait for the CPUs to be released. Its handlers run on a
 stack of their own (IST 2 on amd64) over whatever the CPU was doing:
@@ -978,20 +978,51 @@ not patch). The reader refuses a patch for one of them
 (`livepatch_md_untouchable()`), and the tool refuses to build one
 (`kernel.NMI_PATH`; a test holds the two lists together).
 
+A machine check (IST 3) is held back in the same way, by the same
+state, with two differences:
+
+- Nothing can send it again. `mca_intr()`, which every machine check
+  comes through, asks `livepatch_md_mc_enter()` first
+  (`kernel/patches/mca.c.diff`) and counts among the handlers that the
+  working CPU waits for. After the stop the thread that made it goes
+  to each CPU that has put a machine check off (`sched_bind()`) and
+  calls `mca_intr()` there (`livepatch_mc_again()`,
+  `livepatch_md_mc_again()`): the handler reads what the processor
+  recorded in its banks, which is still there, however many machine
+  checks it was. Not in the stop itself: the handler queues a task for
+  what it has recorded, and the action of a rendezvous must not make a
+  thread runnable. For one that is put off
+  the mark of a machine check in progress (`MCIP` of `MCG_STATUS`) is
+  cleared, as the handler does at its end: the processor shuts down at
+  a second machine check while the mark stands.
+- Not every machine check can wait. One after which the interrupted
+  code cannot go on (`MCG_STATUS` without `RIPV`) is not put off: its
+  handler stops the kernel, and does so at once, over whatever the
+  switch was doing. One that can be returned from but turns out to be
+  fatal when the banks are read is put off like the rest, and the
+  kernel stops for it after the switch, some milliseconds later than
+  it would have (the time of the stop and of one change of CPU). A
+  second error in the same bank meanwhile sets the
+  bank's overflow bit, as it does while a handler runs.
+
+`mca_intr()` runs before the question is answered and joins the names
+that cannot be patched; what it calls can be, like any other function.
+
 The other stacks of this kind: a double fault (IST 1) ends in a panic.
 A debug exception in the kernel (IST 4) is handled with interrupts off,
 so it is over before its CPU can be stopped, and a stopped CPU does
-nothing that raises one. A machine check (IST 3) is not held back: it
-cannot be sent again, and what it reports does not wait. A function
-that `mca_intr()` calls, switched at the moment of a machine check, is
-the case that is left (6).
+nothing that raises one.
 
 `kern.patch.nmi_held` counts the NMIs that were put off and
-`kern.patch.nmi_resent` the times a CPU sent itself one.
-`tests/realkernel/nmi.vm` has QEMU send the guest hundreds of NMIs a
-second while it switches sets (8). The upstream branch has no
-counterpart; Linux does not need one, because its text is written with
-a breakpoint first, which any context can run into.
+`kern.patch.nmi_resent` the times a CPU sent itself one;
+`kern.patch.mc_held` the machine checks that were put off,
+`kern.patch.mc_again` the times a CPU ran the handler for them, and
+`kern.patch.mc_seen` the times the handler asked (those calls
+included). `tests/realkernel/nmi.vm` has QEMU send the guest hundreds
+of NMIs a second while it switches sets, and `mce.vm` machine checks
+(8). The upstream branch has no counterpart; Linux does not need one,
+because its text is written with a breakpoint first, which any context
+can run into.
 
 ### 4.12 Return addresses left over on a stack
 
@@ -1103,11 +1134,14 @@ open; the branch's form has neither.
 
 ## 6. Limitations
 
-- **Machine checks are not held back during a switch** as NMIs are
-  (4.11): do not patch functions that `mca_intr()` calls. `trap()`,
-  `trap_fred_k()`, `trap_fred_u()` and `nmi_handle_intr()` cannot be
-  patched at all. A kernel without `options SMP` does not hold NMIs
-  back (it has no way to send one again).
+- **What an NMI or a machine check runs before it can be held back**
+  (4.11): `trap()`, `trap_fred_k()`, `trap_fred_u()`,
+  `nmi_handle_intr()` and `mca_intr()` cannot be patched at all. A
+  machine check that the interrupted code cannot be returned to after
+  is not held back: its handler runs during the switch, and ends in a
+  panic. A kernel without `options SMP` does not hold NMIs back (it
+  has no way to send one again). Machine checks were tried with the
+  ones QEMU makes, not on a processor that reports a real error.
 - **DTrace on a patched function** (4.10). A probe in the bytes of the
   jump does not fire while the function is patched. fbt and kinst
   loaded while a function is patched have no probes for it. The sdt
@@ -1216,8 +1250,9 @@ open; the branch's form has neither.
    number of variables, objects that are not the start of an
    allocation.
 7. Functions of modules as targets (done: 4.8); arm64.
-8. NMIs held back while a switch is made (done: 4.11); what is left:
-   machine checks.
+8. NMIs and machine checks held back while a switch is made (done:
+   4.11); what is left: both on real hardware (hwpmc(4) sampling, a
+   processor's own machine checks).
 
 ## 8. How it is tested
 
@@ -1407,6 +1442,22 @@ open; the branch's form has neither.
     only the old. Without the module's handler the guest stopped
     answering at this rate, with no live patch in it too
     (`UPSTREAM.md`);
+  - `tests/realkernel/mce.vm` (4.11): QEMU sends the CPUs of the
+    guest machine checks, one after the other, 200 a second (`@mce` of
+    `vm.py`: the monitor's `mce` command): an uncorrected error whose
+    reporting is not enabled, which the kernel's handler returns from,
+    leaving the record in the bank for the next scan. A set is
+    switched 2000 times under them: some fall into a stop, are put off
+    and handled after it (41 of 631 in one run). Then
+    `mca_scan()`, which the handler runs, is patched so that its new
+    code clears such a record, and switched 500 times each way under
+    the machine checks: with the set enabled a scan of the banks
+    finds nothing, with it disabled the records are there again.
+    A machine check must not come to a CPU that is still in the
+    handler of the one before (QEMU resets the guest, as a processor
+    shuts down), and QEMU's handling of its translated code made that
+    happen: `VM.settle()` of `vm.py` and `UPSTREAM.md` say how the
+    test keeps clear of it;
   - `tests/realkernel/preload.vm`: the boot loader loads the patch,
     alone (the module comes later) and together with its module;
   - `--suite` (`tests/realkernel/suite.vm`): all of them in one run of the VM

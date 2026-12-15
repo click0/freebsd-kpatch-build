@@ -45,8 +45,8 @@ Three kernel sides can load the modules this tool writes:
   stop-the-world switch that scans every kernel stack, unloading only when
   no thread can still run the module; cumulative patches that replace the
   enabled ones in one switch, shadow variables for new per-object
-  state, DTrace kept out of the entries it has patched, and NMIs held
-  back while a switch is made
+  state, DTrace kept out of the entries it has patched, and NMIs and
+  machine checks held back while a switch is made
   ([docs/DESIGN.md](docs/DESIGN.md)).
 
 `kernel/` is an **experimental reference implementation**. It exists to
@@ -353,10 +353,9 @@ kpatch-build inspect --kernel kernel.full fix.ko             # records, checked
   always on some thread's stack (the scheduler, sleep queues, idle
   loops): `--per-thread` on `kernel/` gets past the ones that every
   thread leaves now and then, not past a loop that a kernel thread
-  never leaves; the few functions an NMI runs before `kernel/` can
-  hold it back (`trap()`, `nmi_handle_intr()`); to be safe, also the
-  functions that the handler of a machine check calls
-  ([docs/DESIGN.md](docs/DESIGN.md#6-limitations)).
+  never leaves; the few functions an NMI or a machine check runs
+  before `kernel/` can hold it back (`trap()`, `nmi_handle_intr()`,
+  `mca_intr()`; [docs/DESIGN.md](docs/DESIGN.md#6-limitations)).
 
 DTrace and a live patch can want the same bytes: fbt and kinst put a
 breakpoint over an instruction, sdt a jump over a tracepoint. `kernel/`
@@ -372,8 +371,11 @@ An NMI does not wait for the stopped CPUs. `kernel/` puts off the ones
 that come while a switch is made and has each CPU send itself the NMI
 again afterwards, so a function that NMI handlers call (profiling with
 hwpmc, a watchdog) can be patched like any other
-(`kern.patch.nmi_held`, `kern.patch.nmi_resent`;
-[docs/DESIGN.md](docs/DESIGN.md#411-nmis-during-a-switch)).
+(`kern.patch.nmi_held`, `kern.patch.nmi_resent`). A machine check
+that the kernel can go on after is put off in the same way, and its
+CPU runs the handler when the switch is over (`kern.patch.mc_held`,
+`kern.patch.mc_again`;
+[docs/DESIGN.md](docs/DESIGN.md#411-nmis-and-machine-checks-during-a-switch)).
 
 A switch is refused with `EBUSY` while a thread is in the code it
 changes, which `kernel/` reads from the kernel stacks. A return address
@@ -469,6 +471,8 @@ fire in the new code of a function, also one enabled before the patch;
 `nmi.vm` has QEMU send the guest hundreds of NMIs a second while sets
 are switched, one of them a patch for a function the NMI handler runs:
 the NMIs that fall into a switch are put off and come again;
+`mce.vm` does the same with machine checks, and patches a function
+their handler runs;
 `nop.vm`, for the kernel `LIVEPATCH-NOP` with a `nop` at every
 function's entry, checks that a switch there reads only a few stacks
 with the CPUs stopped, and then runs `perthread.vm`;

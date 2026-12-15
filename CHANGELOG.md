@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+- Machine checks wait for a switch too (`kernel/`). They were the case
+  left over from the NMIs: a function that `mca_intr()` calls, switched
+  at the moment of a machine check. The handler now asks first
+  (`patches/mca.c.diff`): a machine check that comes while the CPUs
+  are stopped, and that the interrupted code can be returned to after,
+  is put off, and its CPU calls the handler when the switch is over;
+  the banks still hold what was recorded. One that cannot be returned
+  from is not put off (the kernel stops for it at once).
+  `kern.patch.mc_held` and `kern.patch.mc_again` count, and
+  `kern.patch.mc_seen` the machine checks as such. `mca_intr()` joins
+  the functions that `build` refuses a patch for on this kernel side.
+  `tests/realkernel/mce.vm` (in `--suite`): 200 machine checks a
+  second from QEMU while sets are switched, one of them a patch for
+  `mca_scan()`, which the handler runs. docs/DESIGN.md 4.11.
+- `tools/vmtest/vm.py`: `@mce PER_SECOND` sends the guest machine
+  checks through QEMU's monitor while the next command runs (an
+  uncorrected error that is not enabled, which FreeBSD returns from).
+  Before they begin the guest is made to fill QEMU's buffer of
+  translated code when it is more than half full: QEMU empties it
+  then, and not in the middle of the machine checks, where a CPU that
+  has to have its handler translated again gets the next one too
+  early and QEMU resets the guest.
 - `build --kernel-patch PATCH` (with `--module-dir`): one patch module
   for the kernel and a module built outside its build, which were two
   patches. The positional patches stay those for the module's sources;
