@@ -110,6 +110,18 @@
   a symbol is refused as ambiguous only when they cannot tell either.
   `tests/realkernel/extmod.vm` with the test module
   `tests/realkernel/extmod` (in `--suite`); docs/DESIGN.md 4.8.
+- Published kernels: `kpatch-build snapshot` and `kpatch-build index`
+  (docs/PUBLISHING.md). `snapshot` writes an archive of a kernel build
+  directory without what a later `build` does not read (the kernel's
+  objects, the split debug files), for a kernel built in meta mode,
+  and a manifest with the build-id and the SHA-256 of every source
+  file the build read. `build` in a directory unpacked from one takes
+  the commands from the meta files and first checks the place, the
+  kernel and the sources against the manifest: a tree of another
+  revision is refused instead of patched. `index` writes a list of
+  patch modules (file, size, SHA-256, the kernel's build-id, sets,
+  modules), prints the entries for one kernel (`--select BUILD-ID` or
+  `running`) and compares fetched files with it (`--verify DIR`).
 - NMIs are held back while a switch is made (`kernel/`). An NMI does
   not wait for the stopped CPUs, and its handlers (hwpmc(4) profiling,
   a watchdog, a request to stop) could run a function whose entry was

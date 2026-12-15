@@ -295,6 +295,27 @@ build did and compares them with the module's: a module built with
 other arguments or from other sources stops the build
 (`--skip-build-check` leaves the comparison out).
 
+Published kernels. Whoever builds kernels for other machines keeps of
+each build what later patches need, and says which kernel each patch
+is for:
+
+```sh
+kpatch-build snapshot -o kernel-GENERIC.tar.xz        # after buildkernel
+kpatch-build index -o patches.json --update fix_2.ko  # the list of patches
+kpatch-build index --select running patches.json      # on a machine
+```
+
+`snapshot` writes an archive of the kernel build directory without the
+kernel's objects and debug files (the kernel has to be built in meta
+mode, `WITH_META_MODE=yes`), with a list of the sources the build read.
+A `build` in the directory unpacked from it gives the same patch
+module, and first checks that the directory, the kernel and every
+source file are those of the build. `index` writes a list of patch
+modules (file, size, SHA-256, the kernel's build-id, sets), prints the
+entries for one kernel and compares fetched files with the list
+(`--verify DIR`). The steps are in
+[docs/PUBLISHING.md](docs/PUBLISHING.md).
+
 Lower-level subcommands, useful for debugging and on non-FreeBSD hosts:
 
 ```sh

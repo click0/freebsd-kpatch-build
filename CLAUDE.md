@@ -52,12 +52,17 @@ kpb/module.py         module records (kpatch_info), Makefile, finalize, reader
 kpb/meta.py           kpb_meta.c + Makefile for buildpatch.mk (--buildpatch)
 kpb/bmeta.py          bmake meta files (META_MODE): commands, files read
 kpb/hooks.py          template of a hooks file (callbacks, shadow variable)
+kpb/snapshot.py       what later patches need of a kernel build directory:
+                      an archive with a manifest (the sources the build
+                      read); build checks a directory unpacked from one
+kpb/index.py          a list of published patch modules by the kernel's
+                      build-id
 kpb/build.py          FreeBSD pipeline: patch, meta files or make -n
                       (the modules' objects: the meta files of their
                       directories, or make -n modules-all),
                       compile x2, revert
 kpb/cli.py            subcommands: build, diff, extract, finalize, inspect,
-                      kernel-info, hooks-template
+                      kernel-info, hooks-template, snapshot, index
 kernel/               kernel side: sys/ overlay, link_elf_obj.c.diff, apply.sh
                       (sys/kern/subr_textown.c, sys/sys/textown.h: the
                       patched entries, which other writers of kernel
@@ -77,7 +82,9 @@ tests/                unittest suite, fixtures (filemon/: meta files
                       also one built outside the kernel build;
                       test_docs: the three forms of HOW-IT-WORKS;
                       test_release: the release script; test_port:
-                      the port, and the tool where it installs it)
+                      the port, and the tool where it installs it;
+                      test_publish: snapshots of build directories,
+                      lists of patches)
 tests/fuzz/           fuzz tests (README.md there): test_fuzz_*.py, one
                       per reader, with fuzzlib.py; and the VM run
                       against kernel/: fuzz.vm, fuzzmod.py (damaged
@@ -169,6 +176,8 @@ docs/HOW-IT-WORKS.md  what the tool and kernel/ do, in pictures (Mermaid);
                       both languages, which loads nothing from the
                       network: change the three together
                       (tests/test_docs.py compares their shape)
+docs/PUBLISHING.md    live patches for published kernels: snapshot and
+                      index, step by step
 docs/UPSTREAM.md      tracked upstream state and log
 docs/drafts/          texts for the owner to send upstream (Status line)
 ```
@@ -452,6 +461,17 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   filemon: its records are tested on the meta files a FreeBSD bmake
   wrote for the test trees (`tests/fixtures/filemon`, `regen.sh` there
   writes them again in the VM after a change to those trees or flags).
+- Published kernels (docs/PUBLISHING.md): `snapshot` is for a kernel
+  built in meta mode only, because nothing else lets a later build do
+  without the objects and the timestamps; it refuses sources changed
+  after the target that read them was made. A build directory with
+  `kpb-snapshot.json` in it is one unpacked from a snapshot:
+  `snapshot.check()` compares the place, the build-id and every
+  listed source before the tree is touched, and the commands come
+  from the meta files only. The manifest and the index are read from
+  outside (`SnapshotError`, `IndexFileError`, both `ValueError`;
+  `tests/fuzz/test_fuzz_publish.py`). Neither command uploads
+  anything.
 - `build` leaves the source tree as it found it, timestamps included,
   however it ends (`tests/test_units.py` checks sources, objects and
   `make -n` after every build).
