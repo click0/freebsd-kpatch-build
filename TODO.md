@@ -168,14 +168,22 @@ not a plan to replace the author's subsystem.
       2026-12-10; `tests/realkernel/dtrace.vm`; docs/DESIGN.md 4.10).
       Found on the way: the tool refused every changed function with
       an SDT probe in it (its tracepoint records move with the code);
-      it now patches them and warns.
-- [ ] What is left of it: carry the SDT tracepoint records of a
-      changed function into the patch module, so that its probes fire
-      in the new code (now they are silent there); have a probe that
-      was enabled while its function was patched come back when the
-      patch goes (now it stays silent until it is enabled again, and
-      fbt loaded meanwhile has no probes for the function); arm64 and
-      the other providers' machine-dependent files.
+      it now patches them.
+- [x] The SDT probes of a changed function fire in its new code: the
+      patch carries the records of its probe sites, sdt takes them at
+      the load, and `kernel/` writes the sites of a probe that was
+      enabled before that at the end of the next stop
+      (`kern.patch.probe_sites`). A probe enabled or disabled while
+      its function was patched is in that state when the patch goes:
+      the write that was kept out is noted and made then
+      (`text_claimed_write()`, `kern.text_deferred`; 2026-12-15;
+      `dtrace.vm`, `priv-check.patch`; docs/DESIGN.md 4.10).
+- [ ] What is left of it: fbt and kinst loaded while a function is
+      patched have no probes for it until they are loaded again; the
+      sites of a probe that a module defines itself are not carried
+      (the build warns); the carried records on the other kernel
+      sides with DTrace are not tested; arm64 and the other
+      providers' machine-dependent files.
 - [x] Scan NMI/IST stacks, or refuse functions reachable from them:
       neither; the NMIs that come while the CPUs are stopped for a
       switch are put off and sent again after it, so their stacks have

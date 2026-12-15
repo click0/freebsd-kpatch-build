@@ -60,9 +60,27 @@
 - A changed function with DTrace SDT probes in it can be patched. Its
   probe sites are records of a linker set that move with its code,
   which `build` took for a change of the set and refused. They are now
-  compared function by function; those of a changed function are left
-  out of the patch, with a warning that the probes do not fire in the
-  new code (`tests/realkernel/cache-purge.patch`).
+  compared function by function (`tests/realkernel/cache-purge.patch`).
+- The SDT probes of a changed function fire in its new code. The patch
+  carries the records of the probe sites of the functions it defines
+  (`set_sdt_tracepoint_set`), bound to the new code, when the probe is
+  a global symbol of the kernel; `build` says how many go in, and
+  warns about a site it leaves out (a module's own probe, a static
+  one). sdt takes the records at the load of the patch like those of
+  any module. On `kernel/` a probe that was enabled before the patch
+  came fires there too: its sites in the new code are written at the
+  end of the next stop of the CPUs (`kern.patch.probe_sites`).
+- A probe that DTrace enabled or disabled while its function was
+  patched is in that state when the patch goes (`kernel/`). The
+  providers now ask with `text_claimed_write()`, which notes the write
+  that was kept out; the stop after which the place is no longer
+  claimed makes it (`kern.text_deferred`). Until now a probe enabled
+  under a patch stayed silent until it was enabled again.
+  `kernel/apply.sh` rewrites the question of an earlier version in a
+  tree that has it. `tests/realkernel/dtrace.vm`, with
+  `priv-check.patch` (a function with four probe sites);
+  `tests/fuzz/fuzz.vm` damages the records of the sites in a fifth
+  group of modules.
 - A return address left over on a stack no longer keeps a set from
   being switched (`kernel/`). The scan of the kernel stacks took every
   return address into the code that a switch changes for a thread

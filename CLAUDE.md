@@ -96,7 +96,8 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       (hostname, nanosleep, shadow, cumulative, module,
                       module-kernel, module-two, module-statics,
                       module-hold, module-hold-all, module-hold-two,
-                      cache-purge: a function with SDT probes);
+                      cache-purge: a function with SDT probes;
+                      priv-check: one with four probe sites);
                       obj-hooks.c: hooks for a module that count
                       their calls;
                       kpbmod/: a test module of two files with the
@@ -133,7 +134,8 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       (-k LIVEPATCH-NOP -s tests/realkernel/nop.vm;
                       not in the suite);
                       dtrace.vm: probes of fbt, kinst and sdt on a
-                      function before and after its patch, with the
+                      function before and after its patch, and sdt
+                      probes in the new code of one, with the
                       DTrace modules the LIVEPATCH-* configs build;
                       nmi.vm: sets switched under NMIs that QEMU
                       sends, one a patch for the function the test
@@ -348,7 +350,11 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   in flight; the list is worked out from the text at the end of every
   stop (`livepatch_claims()`), so a module that comes or goes under an
   enabled patch does so in a stop too. fbt, kinst and sdt ask before
-  they write and write nothing there. The other way round
+  they write (`text_claimed_write()`, which notes the last write kept
+  out of a place, 64 places at most) and write nothing there; the
+  stop after which the place is no longer claimed makes the noted
+  write (`text_deferred_run()`; `kern.text_deferred`), and the notes
+  of a file that is unloaded are forgotten. The other way round
   `livepatch_md_check()` refuses a function with a breakpoint where an
   instruction starts in the bytes of the jump (at bind in the whole
   16-byte window, at the write in what is replaced), and
@@ -402,8 +408,18 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
 - A changed function's SDT probe sites are records of
   `set_sdt_tracepoint_set` (32 bytes, the site's address at offset 8)
   that move with its code. `diff.diff_tracepoints()` compares that set
-  function by function; the patch does not carry the records, so the
-  probes are silent in the new code, and `build` warns.
+  function by function, and `extract` carries the records of the
+  functions the patch defines (`carry_sites()`) when the probe is a
+  global symbol of the kernel; for another probe `build` warns that
+  it is silent in the new code. sdt reads the set of every file at
+  its load and trusts it. It does not write the sites of a probe that
+  is enabled already: `livepatch_sites()` does at the end of every
+  stop, only in the code of a patch, and only where the one
+  instruction the compiler made still is
+  (`livepatch_md_tracepoint_made()`; a test compares those bytes with
+  what the assembler makes of sys/sdt.h's `nopw`). `fuzz.vm` damages
+  these records without sdt in the kernel, and never the probe a
+  record names.
 - Patches must be compiled with the same compiler as the kernel (checked
   against `.comment`); run `build` inside `make buildenv` of the same tree.
 - Targets: the `kernel` object on every side; on `kernel/` also a
