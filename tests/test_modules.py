@@ -831,6 +831,8 @@ class ExternalModuleTest(ModuleCase):
         cls.rootpatch = external_patch(os.path.join(cls.tmp, "one.patch"),
                                        "one/src/")
         cls.margs = ["SYSDIR=/kpb/sys"]
+        # For the kernel's tree: the patch of the test tree.
+        cls.kpatch = os.path.join(cls.tree, "fix-demo.patch")
 
     @classmethod
     def tearDownClass(cls):
@@ -1014,12 +1016,17 @@ class ExternalModuleTest(ModuleCase):
                          {"one.ko"})
 
     def test_refusals(self):
-        for kw in ({"module_make_arg": ["A=b"]}, {"module_src": self.ext}):
-            with self.assertRaisesRegex(build.BuildError, "--module-make-arg "
-                                        "and --module-src go with "
-                                        "--module-dir"):
+        for kw in ({"module_make_arg": ["A=b"]}, {"module_src": self.ext},
+                   {"kernel_patch": [self.kpatch]}):
+            with self.assertRaisesRegex(build.BuildError, "--module-make-arg, "
+                                        "--module-src and --kernel-patch go "
+                                        "with --module-dir"):
                 self.ext_build(module_dir=None, **dict(
                     {"module_make_arg": None, "module_src": None}, **kw))
+        for kw in ({}, {"module_dir": None}):
+            with self.assertRaisesRegex(build.BuildError, "--kernel-strip "
+                                        "goes with --kernel-patch"):
+                self.ext_build(kernel_strip=1, **kw)
         with self.assertRaisesRegex(build.BuildError, "a patch for a module "
                                     "cannot be built with --buildpatch"):
             self.ext_build(buildpatch="auto")
@@ -1052,6 +1059,98 @@ class ExternalModuleTest(ModuleCase):
                     "is %s the build directory of these sources, and are "
                     "the arguments of its make the same" % self.ext):
                 self.ext_build(patches=[patch])
+        finally:
+            os.unlink(other)
+
+    def functions(self, ko):
+        return sorted((f["name"], f["sympos"], f["object"])
+                      for f in self.report(ko)["patched_functions"])
+
+    def test_with_the_kernel(self):
+        """One patch module from a patch for the kernel's tree and one
+        for the sources of the module (--kernel-patch)."""
+        alone, _log = self.ext_build()
+        kernel, _log = self.build(patches=[self.kpatch], name="fix_kern")
+        ko, log = self.ext_build(kernel_patch=[self.kpatch])
+        self.assertIn("comparing the module's objects with what its make "
+                      "compiles now", log)
+        self.assertNotIn("change no object of", log)
+        want = sorted(self.functions(alone) + self.functions(kernel))
+        self.assertEqual(self.functions(ko), want)
+        self.assertEqual({o for _n, _p, o in want}, {"kernel", "extdemo.ko"})
+        self.assertEqual([m["name"] for m in self.report(ko)["modules"]],
+                         ["extdemo.ko"])
+        pm = module.PatchModule(ko)
+        self.assertEqual(len(pm.sets), 1)
+        self.assertEqual({f["old_obj"] for f in pm.sets[0]["funcs"]},
+                         {"kernel", "extdemo.ko"})
+        # The strip count of the kernel's patch is its own.
+        ko, _log = self.ext_build(kernel_patch=[self.kpatch],
+                                  kernel_strip=1, strip=1)
+        self.assertEqual(self.functions(ko), want)
+        with self.assertRaisesRegex(build.BuildError, "patch"):
+            self.ext_build(kernel_patch=[self.kpatch], kernel_strip=0)
+        # A patch for the module's sources is not one for the tree.
+        with self.assertRaisesRegex(build.BuildError, "patch"):
+            self.ext_build(kernel_patch=[self.extpatch])
+        # The patch for the tree may change a module built with the
+        # kernel too.
+        ko, _log = self.ext_build(kernel_patch=[self.kpatch, self.patch])
+        self.assertEqual([m["name"] for m in self.report(ko)["modules"]],
+                         ["demo.ko", "extdemo.ko"])
+        self.assertEqual({o for _n, _p, o in self.functions(ko)},
+                         {"kernel", "demo.ko", "extdemo.ko"})
+
+    def test_with_the_kernel_one_side_only(self):
+        ko, log = self.ext_build(kernel_patch=[self.kpatch],
+                                 only=["kernel"])
+        self.assertIn("note: mod_main.o of extdemo.ko left out (--only)",
+                      log)
+        self.assertEqual({o for _n, _p, o in self.functions(ko)},
+                         {"kernel"})
+        self.assertNotIn("comparing the module's objects", log)
+        ko, log = self.ext_build(kernel_patch=[self.kpatch],
+                                 only=["extdemo.ko"])
+        self.assertEqual({o for _n, _p, o in self.functions(ko)},
+                         {"extdemo.ko"})
+        # A file of the tree that nothing is made from: the build says
+        # which side has nothing, and goes on with the other.
+        other = os.path.join(self.srcdir, "sys", "kern", "NOTES")
+        with open(other, "w") as fh:
+            fh.write("one\n")
+        patch = os.path.join(self.tmp, "notes.patch")
+        with open(patch, "w") as fh:
+            fh.write("--- a/sys/kern/NOTES\n+++ b/sys/kern/NOTES\n"
+                     "@@ -1 +1 @@\n-one\n+two\n")
+        try:
+            ko, log = self.ext_build(kernel_patch=[patch])
+            self.assertIn("note: the patches change no object of the "
+                          "kernel build (%s)\n" % self.objdir, log)
+            self.assertEqual({o for _n, _p, o in self.functions(ko)},
+                             {"extdemo.ko"})
+            readme = os.path.join(self.ext, "README")
+            with open(readme, "w") as fh:
+                fh.write("one\n")
+            mpatch = os.path.join(self.tmp, "readme2.patch")
+            with open(mpatch, "w") as fh:
+                fh.write("--- a/README\n+++ b/README\n@@ -1 +1 @@\n-one\n"
+                         "+two\n")
+            try:
+                ko, log = self.ext_build(patches=[mpatch],
+                                         kernel_patch=[self.kpatch])
+                self.assertIn("note: the patches change no object of the "
+                              "modules (%s)\n" % self.ext, log)
+                self.assertEqual({o for _n, _p, o in self.functions(ko)},
+                                 {"kernel"})
+                with self.assertRaisesRegex(
+                        build.BuildError, "make -n reports nothing to "
+                        "rebuild; are %s and %s the build directories of "
+                        "this tree and of the module's sources, and are "
+                        "the arguments of the module's make the same" %
+                        (self.objdir, self.ext)):
+                    self.ext_build(patches=[mpatch], kernel_patch=[patch])
+            finally:
+                os.unlink(readme)
         finally:
             os.unlink(other)
 
@@ -1090,6 +1189,20 @@ class ExternalModuleTest(ModuleCase):
             self.assertEqual(a.read(), b.read())
         self.assertEqual(self.report(got)["modules"][0]["name"],
                          os.path.basename(ko))
+        # With a patch for the kernel's tree each build is asked for
+        # itself: this kernel was not built in meta mode.
+        both, log = self.ext_build(module_dir=[d], patches=[patch],
+                                   kernel_patch=[self.kpatch])
+        self.assertIn("compile commands from the meta files of %s\n" % d,
+                      log)
+        self.assertNotIn("meta files of %s\n" % self.objdir, log)
+        self.assertEqual({o for _n, _p, o in self.functions(both)},
+                         {"kernel", "metamod.ko"})
+        with self.assertRaisesRegex(
+                build.BuildError, "--commands meta: %s has no meta files" %
+                self.objdir):
+            self.ext_build(module_dir=[d], patches=[patch],
+                           kernel_patch=[self.kpatch], commands="meta")
 
     def test_command_line(self):
         w = self.work()
@@ -1103,6 +1216,20 @@ class ExternalModuleTest(ModuleCase):
                       err)
         self.assertTrue(os.path.exists(os.path.join(w, "out",
                                                     "fix_cli.ko")))
+        # And with a patch for the kernel's tree in the same module.
+        rc, _out, err = main(
+            "build", "-s", self.srcdir, "-d", self.objdir, "-n", "fix_both",
+            "-w", os.path.join(w, "work2"), "-O", os.path.join(w, "out"),
+            "--make", FAKEMAKE, "--module-dir", self.ext,
+            "--module-make-arg", "SYSDIR=/kpb/sys", "--kernel-patch",
+            self.kpatch, "--kernel-strip", "1", self.extpatch)
+        self.assertEqual(rc, 0, err)
+        rc, out, _err = main("inspect", "--kernel", self.kernel, "--target",
+                             self.extko, os.path.join(w, "out",
+                                                      "fix_both.ko"))
+        self.assertEqual(rc, 0, out)
+        self.assertRegex(out, r"func  mod_helper #0 = extdemo\.ko\+0x")
+        self.assertRegex(out, r"func  demo_handler #\d+ = (kernel\+)?0x")
 
 
 class ModulePiecesTest(unittest.TestCase):

@@ -157,6 +157,7 @@ class CompileCmd:
         self.argv = argv
         self.cwd = cwd          # where it runs: the line's last 'cd'
         self.module = None      # the .ko the object is part of, if any
+        self.external = False   # of a module built outside the kernel build
 
     @property
     def target(self):
@@ -405,7 +406,7 @@ def module_dirs(objdir):
     return found
 
 
-def discover_meta(objdir, files, modules=True, external=None):
+def discover_meta(objdir, files, modules=True, external=None, unread=None):
     """The same answer from the meta files of a kernel built in meta mode
     (bmeta.py): the compile commands of the objects that depend on one of
     files (the files a patch touches), as bmake ran them, without a look
@@ -413,8 +414,10 @@ def discover_meta(objdir, files, modules=True, external=None):
     modules built with the kernel, each with its module, as
     discover_modules() gives them.  external: the build directories of
     modules built outside the kernel build; then only those are looked
-    at.  Raises bmeta.MetaError when the meta files cannot tell, and
-    BuildError for what no way of asking would make right."""
+    at.  unread: a list for the files that no object reads, which are
+    reported here otherwise.  Raises bmeta.MetaError when the meta files
+    cannot tell, and BuildError for what no way of asking would make
+    right."""
     objdir = os.path.normpath(objdir)
     real = bmeta.Resolver()
     want = {real(objdir, f): f for f in files}
@@ -491,10 +494,14 @@ def discover_meta(objdir, files, modules=True, external=None):
             "no dependency data for %s (neither filemon data nor a .depend "
             "file)" % incomplete[0])
     for f in files:
-        if f not in used and os.path.exists(f):
+        if f in used or not os.path.exists(f):
+            continue
+        if unread is not None:
+            unread.append(f)
+        else:
             log("note: no object of the %s reads %s" %
-                ("modules" if external is not None else "kernel or its "
-                 "modules" if moddirs else "kernel", f))
+                ("modules" if external is not None else "kernel or "
+                 "its modules" if moddirs else "kernel", f))
     return cmds
 
 
@@ -600,7 +607,7 @@ def check_same_build(cmds, workdir, objdir, env, jobs):
     cannot see which arguments that build was given, and with others
     (or with sources changed since) the new code would not be the
     module's code with the patch in it."""
-    cmds = [c for c in cmds if os.path.isfile(
+    cmds = [c for c in cmds if c.external and os.path.isfile(
         c.obj if os.path.isabs(c.obj) else os.path.join(objdir, c.obj))]
     again = compile_all(cmds, os.path.join(workdir, "asbuilt"), objdir,
                         env, jobs, False)
@@ -919,12 +926,18 @@ def build(args):
         check_per_thread(kimg, args.buildpatch)
     only = set(getattr(args, "only", None) or ())
     # Modules built outside the kernel build: the patches are for their
-    # sources, and the tree of the kernel is left alone.
+    # sources.  The tree of the kernel is left alone, unless patches
+    # for it come along (--kernel-patch): then the one patch module
+    # changes the kernel and the module.
     ext = [os.path.abspath(d) for d in getattr(args, "module_dir", None)
            or ()]
     margs = list(getattr(args, "module_make_arg", None) or ())
     psrc = getattr(args, "module_src", None)
-    emods = None
+    kpatches = list(getattr(args, "kernel_patch", None) or ())
+    kstrip = getattr(args, "kernel_strip", None)
+    emods = ksp = msp = None
+    if kstrip is not None and not kpatches:
+        raise BuildError("--kernel-strip goes with --kernel-patch")
     if ext:
         check_targets(kimg, args.buildpatch)
         if not any(a.startswith("SYSDIR=") for a in margs):
@@ -934,13 +947,22 @@ def build(args):
                              "which directory the patches are for")
         psrc = os.path.abspath(psrc or ext[0])
         emods = external_modules(ext, env, make_argv(args), margs)
-    elif margs or psrc is not None:
-        raise BuildError("--module-make-arg and --module-src go with "
-                         "--module-dir")
+        msp = SourcePatch(psrc, args.patches, args.strip)
+        if kpatches:
+            ksp = SourcePatch(srcdir, kpatches,
+                              args.strip if kstrip is None else kstrip)
+    elif margs or psrc is not None or kpatches:
+        raise BuildError("--module-make-arg, --module-src and "
+                         "--kernel-patch go with --module-dir")
     else:
-        psrc = srcdir
+        ksp = SourcePatch(srcdir, args.patches, args.strip)
+    # The kernel's build answers for the kernel and the modules built
+    # with it (intree); the make of a module built outside it for that
+    # module.
+    sps = [sp for sp in (ksp, msp) if sp is not None]
+    intree = only != {KERNEL}
 
-    how = getattr(args, "commands", None) or "auto"
+    how = khow = getattr(args, "commands", None) or "auto"
     # A build directory unpacked from a snapshot (snapshot.py): the
     # kernel's objects are not there for make to look at, and nothing
     # but the manifest says whether these are the sources of the build.
@@ -952,51 +974,99 @@ def build(args):
                 " of revision %s" % snap["revision"]
                 if snap["revision"] else "", n,
                 "" if snap["modules"] else "; the modules are not in it"))
-        if emods is None:
+        if ksp is not None:
             if how == "make":
                 raise BuildError("--commands make: a snapshot has no "
                                  "objects for make to compare; the "
                                  "commands are in its meta files")
-            how = "meta"
+            khow = "meta"
             if not snap["modules"]:
-                if only - {KERNEL}:
+                mine = {os.path.basename(module_file(m))
+                        for _d, m in emods or ()}
+                if only - {KERNEL} - mine:
                     raise BuildError("--only %s: the snapshot was made "
-                                     "without the modules" %
-                                     ", ".join(sorted(only - {KERNEL})))
-                only = {KERNEL}
-    sp = SourcePatch(psrc, args.patches, args.strip)
-    sp.check()
+                                     "without the modules" % ", ".join(
+                                         sorted(only - {KERNEL} - mine)))
+                intree = False
+    for sp in sps:
+        sp.check()
+
+    def kept(found):
+        return {k: v for k, v in found.items()
+                if os.path.basename(v.src) not in ALWAYS_REBUILT}
+
+    def kernel_make():
+        found = kept(discover(objdir, target, env, make_argv(args)))
+        if intree:
+            found.update(discover_modules(objdir, env, make_argv(args)))
+        return found
+
+    def external_make():
+        return kept(discover_external(emods, objdir, env, make_argv(args),
+                                      margs))
+
+    # Each build is asked for itself: [name, where, how, its meta
+    # files, its make, the files no object reads, the commands].  The
+    # kernel's build does not read the sources of a module built
+    # outside it; that module may read what a patch for the kernel's
+    # tree changes.
+    parts = []
+    if ksp is not None:
+        parts.append(["the kernel build", objdir, khow, lambda u: (
+            discover_meta(objdir, ksp.files, intree,
+                          unread=None if msp is None else u)),
+                      kernel_make, None, None])
+    if msp is not None:
+        mdirs = [m for _d, m in emods]
+        parts.append(["the modules", ", ".join(mdirs), how, lambda u: (
+            discover_meta(objdir, [f for sp in sps for f in sp.files],
+                          True, mdirs, None if ksp is None else u)),
+                      external_make, None, None])
     # The meta files answer for the tree as it is; make is asked about
     # the patched one.
-    cmds = None
-    if how != "make":
+    for part in parts:
+        _name, where, phow, from_meta, _make, _unread, _cmds = part
+        if phow == "make":
+            continue
         try:
-            cmds = discover_meta(objdir, sp.files, only != {KERNEL},
-                                 None if emods is None else
-                                 [m for _d, m in emods])
-            log("compile commands from the meta files of %s" % (
-                objdir if emods is None else
-                ", ".join(m for _d, m in emods)))
+            unread = []
+            part[6] = kept(from_meta(unread))
+            part[5] = unread
+            log("compile commands from the meta files of %s" % where)
         except bmeta.MetaError as e:
-            if how == "meta":
+            if phow == "meta":
                 raise BuildError("--commands meta: %s" % e)
             if not isinstance(e, bmeta.NoMeta):
                 log("meta files not used (%s); asking make" % e)
+    if len(parts) > 1:
+        # A file is reported when no build that answered from its meta
+        # files reads it, and no build was left to ask make about it.
+        kunread, munread = parts[0][5], parts[1][5]
+        if munread is not None:
+            for f in munread:
+                if f not in ksp.files or (kunread is not None and
+                                          f in kunread):
+                    log("note: no object of %s reads %s" % (
+                        "the modules" if f not in ksp.files else
+                        "the kernel build or the modules", f))
+    asked = [part for part in parts if part[6] is None]
     # Whatever happens, the tree gets its sources and their timestamps
     # back, so the next make(1) there rebuilds nothing because of us.
     try:
         try:
-            sp.apply()
-            asked = cmds is None
-            if asked and emods is not None:
-                cmds = discover_external(emods, objdir, env,
-                                         make_argv(args), margs)
-            elif asked:
-                cmds = discover(objdir, target, env, make_argv(args))
-            cmds = {k: v for k, v in cmds.items()
-                    if os.path.basename(v.src) not in ALWAYS_REBUILT}
-            if asked and emods is None and only != {KERNEL}:
-                cmds.update(discover_modules(objdir, env, make_argv(args)))
+            for sp in sps:
+                sp.apply()
+            cmds = {}
+            for part in parts:
+                if part[6] is None:
+                    part[6] = part[4]()
+                if not part[6] and len(parts) > 1:
+                    log("note: the patches change no object of %s (%s)" %
+                        (part[0], part[1]))
+                cmds.update(part[6])
+            if msp is not None:
+                for c in parts[-1][6].values():
+                    c.external = True
             if only:
                 for c in sorted(cmds.values(), key=lambda c: c.obj):
                     if c.target not in only:
@@ -1011,14 +1081,23 @@ def build(args):
                 raise BuildError("assembly sources changed, not supported: "
                                  "%s" % ", ".join(asm))
             if not cmds:
-                raise BuildError("%s; is %s the build directory of %s?" % (
-                    "make -n reports nothing to rebuild" if asked else
-                    "no object depends on the patched files",
-                    objdir if emods is None else
-                    ", ".join(m for _d, m in emods),
-                    "this tree" if emods is None else "these sources, "
-                    "and are the arguments of its make the same "
-                    "(--module-make-arg)"))
+                said = []
+                if len(asked) < len(parts):
+                    said.append("no object depends on the patched files")
+                if asked:
+                    said.append("make -n reports nothing to rebuild")
+                if len(parts) > 1:
+                    q = ("are %s and %s the build directories of this "
+                         "tree and of the module's sources, and are the "
+                         "arguments of the module's make the same "
+                         "(--module-make-arg)" % (parts[0][1], parts[1][1]))
+                elif msp is not None:
+                    q = ("is %s the build directory of these sources, and "
+                         "are the arguments of its make the same "
+                         "(--module-make-arg)" % parts[0][1])
+                else:
+                    q = "is %s the build directory of this tree" % objdir
+                raise BuildError("%s; %s?" % (" and ".join(said), q))
             clist = sorted(cmds.values(), key=lambda c: c.obj)
             images = {}
             for c in clist:
@@ -1037,13 +1116,16 @@ def build(args):
             patched = compile_all(clist, os.path.join(workdir, "patched"),
                                   objdir, env, args.jobs)
         finally:
-            sp.revert()
+            for sp in reversed(sps):
+                sp.revert()
         log("compiling original sources")
         orig = compile_all(clist, os.path.join(workdir, "orig"), objdir,
                            env, args.jobs)
     finally:
-        sp.restore_times()
-    if emods is not None and not getattr(args, "skip_build_check", False):
+        for sp in sps:
+            sp.restore_times()
+    if any(c.external for c in clist) and \
+            not getattr(args, "skip_build_check", False):
         log("comparing the module's objects with what its make "
             "compiles now")
         check_same_build(clist, workdir, objdir, env, args.jobs)
@@ -1051,12 +1133,21 @@ def build(args):
     pairs = [(os.path.basename(c.src), orig[c.obj], patched[c.obj],
               images.get(c.module)) for c in clist]
     # The tree is back to the original: read the sources as they were.
-    pmaps = patchmap.parse_files(args.patches, args.strip)
-    rsrc = os.path.realpath(psrc)
-    line_ctx = {
-        patched[c.obj]: patchmap.context_for(
-            pmaps, os.path.relpath(os.path.realpath(c.src), rsrc), c.src)
-        for c in clist}
+    # A source file belongs to the patches of the directory it is in.
+    pmaps = [(os.path.realpath(sp.srcdir),
+              patchmap.parse_files(sp.patches, sp.strip)) for sp in sps]
+
+    def lines_of(c):
+        rels = [(os.path.relpath(os.path.realpath(c.src), root), pm)
+                for root, pm in pmaps]
+        inside = [r for r in rels if not r[0].startswith(os.pardir + os.sep)]
+        for rel, pm in inside or rels:
+            ctx = patchmap.context_for(pm, rel, c.src)
+            if ctx is not None:
+                return ctx
+        return None
+
+    line_ctx = {patched[c.obj]: lines_of(c) for c in clist}
     kmoddir = os.path.join(workdir, "kmod")
     diffs, extractions = analyze(pairs, kimg, kmoddir, line_ctx,
                                  getattr(args, "keep_line_only", False))
@@ -1080,7 +1171,8 @@ def build(args):
     objs = [x.out_path for x in extractions]
     native = not args.buildpatch
     write_module_sources(kmoddir, args.name, extractions, kimg, hooks,
-                         args.patches, srcdir, objdir, kpath, extra,
+                         [p for sp in sps for p in sp.patches], srcdir,
+                         objdir, kpath, extra,
                          None if native else args.buildpatch, replace,
                          replaces, obj_hooks, per_thread)
     if args.no_module:

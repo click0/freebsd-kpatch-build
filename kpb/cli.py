@@ -159,6 +159,15 @@ def main(argv=None):
     b.add_argument("--module-src", metavar="DIR",
                    help="with several --module-dir: the directory the "
                         "patches apply in (default: the one --module-dir)")
+    b.add_argument("--kernel-patch", action="append", metavar="PATCH",
+                   help="with --module-dir: a patch for SRCDIR that "
+                        "belongs to the same fix; the one patch module "
+                        "then changes the kernel (and the modules built "
+                        "with it) and the module of --module-dir; more "
+                        "than once")
+    b.add_argument("--kernel-strip", type=int, metavar="N",
+                   help="leading path components to strip from the "
+                        "names in --kernel-patch (default: as -p)")
     b.add_argument("--module-make-arg", action="append", metavar="ARG",
                    help="an argument of that module's make, as its build "
                         "was given it (VAR=value); more than once "
