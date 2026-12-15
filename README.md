@@ -199,6 +199,8 @@ kldunload fix_foo
 | `--only OBJECT` | patch only this object: `kernel`, or a module by its file name (`cc_dctcp.ko`); can be repeated (default: the kernel and every module built with it that the patch changes) |
 | `--module-dir DIR` | a module built outside the kernel build (a port, a driver of your own): the directory of its `Makefile`, with the module built there. The patches are then for its sources and apply in `DIR`, not in `SRCDIR`; can be repeated (`kernel/` only) |
 | `--module-src DIR` | with several `--module-dir`: the directory the patches apply in |
+| `--kernel-patch PATCH` | with `--module-dir`: a patch for `SRCDIR` that belongs to the same fix. The one patch module then changes the kernel (and the modules built with it) and the module of `--module-dir`; can be repeated |
+| `--kernel-strip N` | path components to strip from the names in `--kernel-patch` (default: as `-p`) |
 | `--module-make-arg ARG` | an argument that module's build gave its make (`VAR=value`); can be repeated. `SYSDIR=SRCDIR/sys` is added when none names `SYSDIR` |
 | `--skip-build-check` | with `--module-dir`: do not compare the module's objects with what its make compiles now (not recommended) |
 | `--check-running` | require the running kernel to have the same build-id |
@@ -282,8 +284,18 @@ kpatch-build build -s /usr/src -d /usr/obj/usr/src/amd64.amd64/sys/GENERIC \
 ```
 
 The patch is then for the module's sources (`a/driver.c`, as `git
-diff` in that directory writes it) and for nothing else: a fix that
-also changes the kernel is two patches. The tool asks the module's own
+diff` in that directory writes it). A fix that also changes the kernel
+comes as a second diff, for the kernel's tree, and both go into one
+patch module that is switched as a whole:
+
+```sh
+kpatch-build build -s /usr/src -d /usr/obj/usr/src/amd64.amd64/sys/GENERIC \
+    --module-dir /path/to/driver --kernel-patch kernel-half.patch \
+    -n driver_fix driver-half.patch
+```
+
+The new code of the module may call a function that the kernel's half
+adds: both halves are linked into the same module. The tool asks the module's own
 make where its objects are and how they are compiled, with
 `SYSDIR=SRCDIR/sys` and what `--module-make-arg` adds (give it what
 the module's build was given, `KERNBUILDDIR=...` for one). The kernel

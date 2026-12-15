@@ -90,8 +90,12 @@ here; the work on this repository's own kernel side has a section below.
       module's objects with what those commands give before it uses
       them, and tells the files of static symbols from the objects
       when there is no `foo.ko.full`.
-- [ ] Module targets, what is left: one patch for the kernel and a
-      module built outside its build (now two patches); a module of
+- [x] One patch for the kernel and a module built outside its build
+      (2026-12-15): `build --module-dir DIR --kernel-patch PATCH`, a
+      diff for each place and one patch module with one set; the new
+      code of the module may call what the kernel's diff adds
+      (`ext_both` in `tests/realkernel/extmod.vm`; docs/DESIGN.md 4.8).
+- [ ] Module targets, what is left: a module of
       which only the binary is at hand (no objects, no sources: not a
       target); a real port (the test module is built like one, with
       `SYSDIR` only; none from the ports tree was tried); modules the

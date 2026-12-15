@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- `build --kernel-patch PATCH` (with `--module-dir`): one patch module
+  for the kernel and a module built outside its build, which were two
+  patches. The positional patches stay those for the module's sources;
+  `--kernel-patch` names a diff for the kernel's tree
+  (`--kernel-strip N` when its names are cut differently from `-p`),
+  which may change modules built with the kernel too. Each build is
+  asked for itself, from its meta files or by its make; the module's
+  make is asked about the files of both diffs, for a header of the
+  tree that the module reads. The two halves are one set and are
+  switched together, and the new code of the module may call a
+  function that the kernel's half adds: `build` no longer warns that
+  the kernel lacks an external which another object of the same patch
+  defines. `tests/realkernel/extmod.vm` has such a patch (`ext_both`).
 - More return addresses left over on a stack are told from live ones
   (`kernel/`). The frames alone gave up after a call through a pointer
   and next to the words of a context that an interrupt had saved; a

@@ -238,9 +238,22 @@ kpatch-build build -s /usr/src -d /usr/obj/usr/src/amd64.amd64/sys/GENERIC \
     --module-dir /path/to/driver -n driver_fix driver-fix.patch
 ```
 
-Тоді патч стосується лише сирців модуля (`a/driver.c`, як пише `git
+Тоді патч стосується сирців модуля (`a/driver.c`, як пише `git
 diff` у тому каталозі) і застосовується в цьому каталозі, а не в
-`SRCDIR`: виправлення, що зачіпає ще й ядро, — це два патчі. `--module-dir`
+`SRCDIR`. Виправлення, що зачіпає ще й ядро, дають другим diff-файлом,
+для дерева ядра (`--kernel-patch PATCH`, можна повторювати;
+`--kernel-strip N`, якщо шляхи в ньому обрізаються інакше, ніж каже
+`-p`), і обидва потрапляють в один модуль-патч, який перемикається
+цілим:
+
+```sh
+kpatch-build build -s /usr/src -d /usr/obj/usr/src/amd64.amd64/sys/GENERIC \
+    --module-dir /path/to/driver --kernel-patch kernel-half.patch \
+    -n driver_fix driver-half.patch
+```
+
+Новий код модуля може викликати функцію, яку додає половина для ядра:
+обидві половини лінкуються в один модуль. `--module-dir`
 можна повторювати; якщо каталогів кілька, `--module-src DIR` каже,
 в якому з них застосовувати патчі. Де лежать об'єкти модуля і як вони
 компілюються, інструмент питає у make самого модуля, з

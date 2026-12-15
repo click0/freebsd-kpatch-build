@@ -1367,3 +1367,47 @@ Not tested: a word in the frame of a module that no loaded patch
 changes, or of assembly (they count as before, by the code); a kernel
 without the symbols of its static functions (the function is not
 found then, and the first rule decides); arm64.
+
+### 2026-12-15: one patch for the kernel and a module built outside its build
+
+`build --module-dir DIR --kernel-patch PATCH` (docs/DESIGN.md 4.8): a
+diff for the module's sources and one for the kernel's tree go into
+one patch module with one set. Until now such a fix was two patch
+modules, enabled one after the other. Nothing in `kernel/` changed for
+it: records for the kernel and for a module in one set were there
+since the module targets (`module-kernel.patch`).
+
+`ext_both` of `tests/realkernel/extmod.vm` is built from
+`extmod-both.patch` (the handler of `kpbext_b.c`) and
+`extmod-kernel.patch` (`sysctl_kern_supported_archs()` of
+`kern_mib.c`, and a new function `kpb_ext_base()` that the new code of
+both calls). What the build said and the guest did:
+
+| Kernel | The kernel's half | The module's half | `extmod.vm` |
+|---|---|---|---|
+| `LIVEPATCH-DEBUG` | `make -n` in the build directory | `make -n` in the module's directory | 33 checks |
+| `LIVEPATCH-META` (built with `WITH_META_MODE=yes -DNO_FILEMON`) | its meta files | `make -n` (the module was not built in meta mode) | 33 checks |
+
+In the suite on `LIVEPATCH-DEBUG` (4 CPUs), with `ext_both` next to
+the other 26 patch modules: 482 checks, 32 of them in `extmod.vm`.
+
+- The object of `kern_mib.c` gave one changed function, the new one,
+  and five whose `__LINE__` values moved (left out); the object of
+  `kpbext_b.c` one changed function with three references to statics
+  of the module by position. No warning about `kpb_ext_base`, which
+  the kernel does not have: the other object of the patch defines it.
+- Loaded before the module and enabled, the patch switched the
+  kernel's function at once (`kern.supported_archs` reads `kpatched
+  amd64`) and showed one function pending; `kldload kpbext` redirected
+  it (`debug.kpbext.b` 7372: 300 of it from the function in the patch
+  module). One write of 0 to `enable` took both back and one write of
+  1 brought both; with the module unloaded the kernel's function
+  stayed as the patch has it.
+
+Not tested on a real tree: a diff for the tree that changes a header
+the module reads (the module's make is asked about those files too,
+and its `.depend` or meta files decide; the host tests have such a
+header in their tree, `test_a_header_of_the_tree`); a snapshot of a
+real kernel together with such a module (the host tests build from a
+snapshot of their tree). Not tested at all: a module from the ports
+tree.

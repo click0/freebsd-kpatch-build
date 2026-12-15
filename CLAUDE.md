@@ -126,7 +126,9 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       second of two statics of a name; extmod.vm: a
                       patch for kpbext.ko of extmod/, a module that
                       run-cycle.sh builds outside the kernel build,
-                      as a port would; busy.vm: switches
+                      as a port would, and one for it and the kernel
+                      (extmod-both.patch with extmod-kernel.patch);
+                      busy.vm: switches
                       that find a thread in the code they change;
                       stale.vm: switches past a sleeper that has only
                       a left-over return address into that code;
@@ -479,7 +481,12 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   --module-dir DIR` (`--module-src`, `--module-make-arg`). The patches
   apply in that directory and the kernel's make is not asked
   (`build.external_modules()`, `discover_external()`); `SYSDIR` is
-  the tree's unless an argument gives it. `check_same_build()`
+  the tree's unless an argument gives it. With `--kernel-patch`
+  (`--kernel-strip`) the same patch module also takes a diff for the
+  kernel's tree: two `SourcePatch`es, each build asked for itself (the
+  kernel's about its own files, the module's make about the files of
+  both), and `extract.settle_externals()` drops the warning about an
+  external that another object of the patch defines. `check_same_build()`
   compiles the affected objects as the build did and compares them
   with the module's (`same_code()`), because the tool cannot see the
   arguments of that build. Without `foo.ko.full`

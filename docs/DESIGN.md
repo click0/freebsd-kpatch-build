@@ -547,8 +547,26 @@ kernel's make knows nothing about it, so three things are different:
 - The patches are for the module's sources. They apply in that
   directory (`--module-src` says in which, when there are several
   `--module-dir`), and the kernel's sources are left alone: neither
-  the kernel's make nor its meta files are asked, and a fix for the
-  module and the kernel is two patches.
+  the kernel's make nor its meta files are asked.
+- A fix for the module and the kernel is two diffs, because the
+  sources are in two places, and one patch module: `--kernel-patch
+  PATCH` names the diff for the kernel's tree (`--kernel-strip` when
+  its names are cut differently from `-p`). Each build is then asked
+  for itself. The kernel's build answers for the kernel and the
+  modules built with it, about the files of its own patches, from its
+  meta files or by its make as without `--module-dir`; the module's
+  make answers for the module, about the files of both, because a
+  module may read a header that the kernel's diff changes (its
+  `.depend` files or its meta files say so). One may answer from meta
+  files and the other by make: they are two builds, and the rule that
+  the kernel and its modules are asked the same way is about one. A
+  side that has nothing to rebuild is named (`the patches change no
+  object of ...`) and the build goes on with the other. The objects
+  of both are linked into one patch module with one set, so the
+  kernel's functions and the module's are switched together, and the
+  new code of the module may call a function that the kernel's diff
+  adds: the symbol is defined in the same module (the warning about
+  an external that the kernel does not have is dropped for it).
 - The module's own make says where the objects are (`make -V .OBJDIR`
   in the directory) and how they are compiled (`make -n` there after
   the patch is applied), with the arguments the module's build had:
@@ -1156,9 +1174,10 @@ open; the branch's form has neither.
 - **A module built on its own is not found, it is named** (`build
   --module-dir`, 4.8), with the arguments its make was given; the
   tool needs its build directory as that make left it (`foo.ko`, the
-  objects). One patch is for the kernel and the modules built with
-  it, or for modules built outside: not for both. A binary module
-  without its objects cannot be a target.
+  objects). One patch module for the kernel and such a module is
+  made from a diff for each (`--kernel-patch`); one diff cannot name
+  files of both, because they have no directory in common. A binary
+  module without its objects cannot be a target.
 - **A vetoed unload.** If an unload is refused after the `kld_unload_try`
   event (a module in the file vetoes it), the sets stay unusable until the
   file is unloaded.
@@ -1281,7 +1300,13 @@ open; the branch's form has neither.
     second file's handler: it is bound to the second symbol of that
     name and reads and calls that file's statics, which only the
     objects next to the module could tell; the module goes and comes
-    back patched, and the patch loaded first waits for it;
+    back patched, and the patch loaded first waits for it. A second
+    patch module is made from a diff for that file and one for
+    `kern_mib.c` of the tree (`--kernel-patch`), which adds a function
+    that the new code of both calls: the kernel's function is switched
+    at once and the module's when the module comes, one write to
+    `enable` takes both back, and the kernel's half stays when the
+    module goes;
   - `tests/realkernel/busy.vm`: a write to a sysctl of `kpbmod.ko`
     keeps its thread asleep in a function of the module until the
     script lets it go.  With the thread in the old function the set
