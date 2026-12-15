@@ -1446,6 +1446,13 @@ of 697 machine checks fell into the 2000 switches and 24 of 423 into
 the 1000 of `mca_quiet`. The scripts before it had left QEMU's buffer
 of translated code 83% full, see below.
 
+`mce.vm` alone on the other two kernels (4 CPUs, 12 checks each):
+
+| Kernel | Sent during the 2000 switches | Put off | Sent during the 1000 of `mca_quiet` | Put off |
+|---|---|---|---|---|
+| `LIVEPATCH-GENERIC` | 721 | 50 | 371 | 25 |
+| `LIVEPATCH-NOP` | 568 | 18 | 360 | 31 |
+
 The test first failed for a reason that has nothing to do with the
 switch, and that is worth knowing for any test with QEMU's `mce`
 command:
