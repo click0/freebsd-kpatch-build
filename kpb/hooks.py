@@ -7,8 +7,9 @@ with all four to start from; 'build --hooks FILE.c --pre-patch NAME ...'
 links it into the module.
 
 With shadow=True the template also shows a shadow variable: data that a
-fix keeps for an existing object without changing its structure.  That
-needs the kernel side of this repository (kernel/, <sys/livepatch.h>).
+fix keeps for an existing object without changing its structure, and
+that the kernel frees with the object.  That needs the kernel side of
+this repository (kernel/, <sys/livepatch.h>).
 
 With modules the template also has the two hooks of a set for each of
 those modules, which run as the module's part of the patch comes into
@@ -71,8 +72,37 @@ _SHADOW_HEAD = """\
  * and where the object is destroyed:
  *
  *	livepatch_shadow_free(obj, %(upper)s_SHADOW_ID, NULL);
+ *
+ * A patch that does not change that place needs no such line when
+ * %(name)s_pre_patch() below is one of its callbacks: it has the kernel
+ * free the variable when the memory of its object is freed.
  */
 #define	%(upper)s_SHADOW_ID	%(shadow_id)s
+"""
+
+_FOLLOW = """\
+	/*
+	 * From now on a variable goes when the memory of its object is
+	 * freed with free(9) or uma_zfree(9).  In place of NULL a function
+	 * 'void f(void *obj, void *data)' sees it first: in the thread that
+	 * frees, which cannot sleep there.  Leave the call out when the
+	 * patched code frees the variables itself.
+	 */
+	livepatch_shadow_follow(%(upper)s_SHADOW_ID, NULL);
+"""
+
+_UNFOLLOW = """\
+		/*
+		 * The switch failed.  (Leave this call out of a cumulative
+		 * patch that takes the variables of a set over: that set
+		 * is still enabled and has them.)
+		 */
+		livepatch_shadow_unfollow(%(upper)s_SHADOW_ID);
+"""
+
+_FREE = """\
+	/* Every variable that is left; they are followed no longer. */
+	livepatch_shadow_free_all(%(upper)s_SHADOW_ID, NULL);
 """
 
 _BODY = """\
@@ -85,7 +115,7 @@ int
 %(name)s_pre_patch(void)
 {
 
-	return (0);
+%(follow)s	return (0);
 }
 
 /*
@@ -97,8 +127,7 @@ void
 {
 
 	if (error != 0) {
-		/* The switch failed. */
-	}
+%(failed)s	}
 }
 
 /*
@@ -177,8 +206,12 @@ def render(name, shadow=False, modules=()):
         stems.append(stem)
     v = {"name": name, "upper": name.upper(), "version": __version__,
          "shadow_id": shadow_id(name),
-         "free": "\tlivepatch_shadow_free_all(%s_SHADOW_ID, NULL);\n" %
-                 name.upper() if shadow else ""}
+         "follow": "", "failed": "\t\t/* The switch failed. */\n",
+         "free": ""}
+    if shadow:
+        v["follow"] = _FOLLOW % v
+        v["failed"] = _UNFOLLOW % v
+        v["free"] = _FREE % v
     text = (_HEAD + (_SHADOW_HEAD if shadow else "") + _BODY) % v
     for obj, stem in zip(modules, stems):
         text += _OBJ % {"name": name, "obj": obj, "stem": stem}
