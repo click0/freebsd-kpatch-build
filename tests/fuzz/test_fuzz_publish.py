@@ -99,9 +99,11 @@ class PublishFuzzTest(fuzzlib.FuzzCase):
         good = {"format": 1, "tool": "kpatch-build", "objdir": obj,
                 "srcdir": src, "build_id": "ab" * 20, "revision": None,
                 "modules": True,
+                "links": {"machine": os.path.join(src, "sys")},
                 "sources": {"sys/a.c": snapshot.sha256(
                     os.path.join(src, "sys", "a.c")),
                             "sys/b.c": "0" * 64}}
+        os.symlink(os.path.join(src, "sys"), os.path.join(obj, "machine"))
         path = os.path.join(obj, snapshot.MANIFEST)
 
         def generate(rng):

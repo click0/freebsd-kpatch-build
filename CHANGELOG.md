@@ -117,8 +117,8 @@
   and a manifest with the build-id and the SHA-256 of every source
   file the build read. `build` in a directory unpacked from one takes
   the commands from the meta files and first checks the place, the
-  kernel and the sources against the manifest: a tree of another
-  revision is refused instead of patched. `index` writes a list of
+  kernel, the links into the source tree and the sources against the
+  manifest: a tree of another revision is refused instead of patched. `index` writes a list of
   patch modules (file, size, SHA-256, the kernel's build-id, sets,
   modules), prints the entries for one kernel (`--select BUILD-ID` or
   `running`) and compares fetched files with it (`--verify DIR`).

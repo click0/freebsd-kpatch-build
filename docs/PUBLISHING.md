@@ -99,6 +99,13 @@ touches anything, checks that
 
 - the directory is where the manifest says, and so is the source tree;
 - `kernel.full` there has the build-id of the manifest;
+- the symbolic links of the build directory are there (`machine`,
+  `x86`, ...: most lead into the source tree, and the manifest lists
+  them). A program that unpacks archives without such links leaves
+  plain files in their place, and the compiler would then not find
+  its headers (`... machine is not the symbolic link of the build
+  (machine -> /usr/src/sys/amd64/include): unpack the snapshot with a
+  tar that keeps them`);
 - every source file of the list is there with the content the build
   read (`... is not the source tree this kernel was built from:
   sys/kern/kern_mib.c differs from what the build read; check out

@@ -466,8 +466,10 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   without the objects and the timestamps; it refuses sources changed
   after the target that read them was made. A build directory with
   `kpb-snapshot.json` in it is one unpacked from a snapshot:
-  `snapshot.check()` compares the place, the build-id and every
-  listed source before the tree is touched, and the commands come
+  `snapshot.check()` compares the place, the build-id, the listed
+  links (`machine`, `x86`: absolute, into the source tree; not every
+  unpacker makes them) and every listed source before the tree is
+  touched, and the commands come
   from the meta files only. The manifest and the index are read from
   outside (`SnapshotError`, `IndexFileError`, both `ValueError`;
   `tests/fuzz/test_fuzz_publish.py`). Neither command uploads

@@ -22,6 +22,9 @@ and a manifest, kpb-snapshot.json, first in the archive:
     build_id    of the kernel
     revision    of the sources, when the tree is a git checkout
     modules     whether the modules are in it
+    links       {path in objdir: target} of the symbolic links in it
+                (machine, x86: into the source tree; the opt_*.h of
+                a module: to the kernel's)
     sources     {path in srcdir: SHA-256} of every source file the build
                 read, as its meta files tell
 
@@ -29,7 +32,8 @@ Left out: the kernel's own objects (*.o in the build directory itself)
 and the split debug files (*.debug).  'build' finds the manifest in a
 build directory that was unpacked from a snapshot, takes the commands
 from the meta files, and first compares the source tree with the list:
-a tree of another revision would give a patch for other code.
+a tree of another revision would give a patch for other code.  It also
+looks for the links: what unpacked the archive may have left them out.
 
 Author: Vladyslav V. Prodan
 Contact: github.com/click0
@@ -200,6 +204,12 @@ def save(srcdir, objdir, out, moddirs=(), modules=True):
                             "it the tree this kernel was built from?" %
                             (objdir, srcdir))
     names, size, left = kept(objdir, modules)
+    try:
+        man["links"] = {n: os.readlink(os.path.join(objdir, n))
+                        for n in names
+                        if os.path.islink(os.path.join(objdir, n))}
+    except OSError as e:
+        raise SnapshotError("%s: %s" % (e.filename, e.strerror or e))
     text = json.dumps(man, indent=1, sort_keys=True).encode() + b"\n"
     tmp = out + ".part"
     try:
@@ -256,13 +266,23 @@ def load(objdir):
     if rev is not None and not (isinstance(rev, str) and
                                 re.match(r"[0-9a-f]+\+?\Z", rev)):
         raise bad("bad revision")
+    def inside(rel):
+        return isinstance(rel, str) and not os.path.isabs(rel) and \
+            "\0" not in rel and \
+            not any(p in ("", ".", "..") for p in rel.split("/"))
+    links = man.setdefault("links", {})
+    if not isinstance(links, dict):
+        raise bad("bad list of links")
+    for rel, target in links.items():
+        if not inside(rel):
+            raise bad("bad path of a link %r" % (rel,))
+        if not isinstance(target, str) or not target or "\0" in target:
+            raise bad("bad target of the link %s" % rel)
     srcs = man.get("sources")
     if not isinstance(srcs, dict) or not srcs:
         raise bad("no list of sources")
     for rel, digest in srcs.items():
-        if not isinstance(rel, str) or os.path.isabs(rel) or \
-                "\0" in rel or \
-                any(p in ("", ".", "..") for p in rel.split("/")):
+        if not inside(rel):
             raise bad("bad source path %r" % (rel,))
         if not isinstance(digest, str) or len(digest) != 64 or \
                 not _HEX.match(digest):
@@ -284,6 +304,22 @@ def check(man, srcdir, objdir, build_id):
         raise SnapshotError("%s: the snapshot is of the kernel %s, "
                             "kernel.full there is %s" %
                             (objdir, man["build_id"], build_id))
+    gone = []
+    for rel in sorted(man["links"]):
+        try:
+            same = os.readlink(os.path.join(objdir, rel)) == \
+                man["links"][rel]
+        except (OSError, ValueError):
+            same = False            # not there, not a link, no name
+        if not same:
+            gone.append(rel)
+    if gone:
+        raise SnapshotError(
+            "%s: %s%s not the symbolic link%s of the build (%s -> %s): "
+            "unpack the snapshot with a tar that keeps them" % (
+                objdir, gone[0], " and %d more are" % (len(gone) - 1)
+                if len(gone) > 1 else " is", "s" if len(gone) > 1 else "",
+                gone[0], man["links"][gone[0]]))
     other = []
     for rel in sorted(man["sources"]):
         p = os.path.join(srcdir, rel)

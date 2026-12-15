@@ -138,6 +138,8 @@ class SnapshotTest(tu.BuildCase):
         self.assertEqual(man["build_id"], self.kimg.build_id_hex)
         self.assertIs(man["modules"], True)
         self.assertIsNone(man["revision"])      # not a git checkout
+        self.assertEqual(man["links"],
+                         {"machine": os.path.join(self.srcdir, "sys")})
         self.assertEqual(sorted(man["sources"]), [
             "sys/kern/" + n for n in sorted(
                 os.listdir(os.path.join(self.srcdir, "sys", "kern")))])
@@ -215,6 +217,35 @@ class SnapshotTest(tu.BuildCase):
                     snapshot.SnapshotError, r"kern_demo\.c and 2 more differ "
                     "from what the build read; check out revision "
                     "0123abcd$"):
+                self.plain()
+
+    def test_links_left_out(self):
+        link = os.path.join(self.objdir, "machine")
+        target = os.path.join(self.srcdir, "sys")
+        what = ("%s: machine is not the symbolic link of the build "
+                r"\(machine -> %s\): unpack the snapshot with a tar that "
+                "keeps them$" % (self.objdir, target))
+        with unpacked(self.tar, self.objdir):
+            self.assertEqual(os.readlink(link), target)
+            # An unpacker that writes the target into a file instead.
+            os.unlink(link)
+            tb.write(link, target)
+            with self.assertRaisesRegex(snapshot.SnapshotError, what):
+                self.plain()
+            os.unlink(link)
+            with self.assertRaisesRegex(snapshot.SnapshotError, what):
+                self.plain()
+            os.symlink(self.srcdir, link)
+            with self.assertRaisesRegex(snapshot.SnapshotError, what):
+                self.plain()
+            # Two of them.
+            path = os.path.join(self.objdir, snapshot.MANIFEST)
+            man = json.loads(read(path).decode())
+            man["links"]["x86"] = target
+            tb.write(path, json.dumps(man))
+            with self.assertRaisesRegex(
+                    snapshot.SnapshotError, "machine and 1 more are not "
+                    r"the symbolic links of the build \(machine -> "):
                 self.plain()
 
     def test_another_place(self):
@@ -405,6 +436,7 @@ class ManifestTest(tu.TmpCase):
     GOOD = {"format": 1, "objdir": "/usr/obj/sys/GENERIC",
             "srcdir": "/usr/src", "build_id": "ab12", "modules": True,
             "revision": None,
+            "links": {"machine": "/usr/src/sys/amd64/include"},
             "sources": {"sys/kern/kern_mib.c": "0" * 64}}
 
     def load(self, doc, raw=None):
@@ -422,6 +454,10 @@ class ManifestTest(tu.TmpCase):
         self.assertIsNone(self.load(
             {k: v for k, v in self.GOOD.items() if k != "revision"}
         )["revision"])
+        # One without links (a kernel without modules has two).
+        self.assertEqual(self.load(
+            {k: v for k, v in self.GOOD.items() if k != "links"}
+        )["links"], {})
         self.assertIsNone(snapshot.load(self.tmp))
 
     def test_bad(self):
@@ -438,6 +474,15 @@ class ManifestTest(tu.TmpCase):
                 (without("build_id"), "no build-id"),
                 (dict(self.GOOD, modules="yes"), "no word on modules"),
                 (dict(self.GOOD, revision="HEAD"), "bad revision"),
+                (dict(self.GOOD, links=[]), "bad list of links"),
+                (dict(self.GOOD, links={"../machine": "/usr/src"}),
+                 "bad path of a link '../machine'"),
+                (dict(self.GOOD, links={"/machine": "/usr/src"}),
+                 "bad path of a link"),
+                (dict(self.GOOD, links={"machine": ""}),
+                 "bad target of the link machine"),
+                (dict(self.GOOD, links={"machine": 5}),
+                 "bad target of the link machine"),
                 (dict(self.GOOD, sources={}), "no list of sources"),
                 (dict(self.GOOD, sources=[]), "no list of sources"),
                 (dict(self.GOOD, sources={"../x": "0" * 64}),
