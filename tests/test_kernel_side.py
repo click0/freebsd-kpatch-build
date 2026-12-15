@@ -890,7 +890,7 @@ int main(void)
     def test_file_headers(self):
         rk = os.path.join(ROOT, "tests", "realkernel")
         for path in (HEADER, MI, MD, DIFF, APPLY, SDT_DIFF, NMI_DIFF,
-                     MC_DIFF,
+                     MC_DIFF, os.path.join(rk, "mce.vm"),
                      TEXTOWN_H, TEXTOWN_C,
                      os.path.join(rk, "dtrace.vm"),
                      os.path.join(rk, "nmi.vm"),

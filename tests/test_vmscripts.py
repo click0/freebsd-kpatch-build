@@ -198,7 +198,7 @@ class VmScriptsTest(unittest.TestCase):
                           "pt_back",
                           "purge_null",
                           "priv_note",
-                          "nmi_step"])
+                          "nmi_step", "mca_quiet"])
         items, mods = vm.parse_script(os.path.join(RK, "suite-upstream.vm"))
         self.assertEqual([m[0] for m in mods], ["hostname_tag"])
         files = {label.split(":")[0] for label, _ in items}
@@ -645,6 +645,28 @@ class TestModuleTest(unittest.TestCase):
         items, mods = vm.parse_script(os.path.join(RK, "perthread.vm"))
         self.assertIn(("pt_back", "module-back.patch", "--per-thread"),
                       [(m[0], os.path.basename(m[1]), m[2]) for m in mods])
+
+    def test_machine_checks(self):
+        """mce.vm: a patch for the function that the handler of a machine
+        check scans the banks with, which is not one of those that
+        cannot be patched."""
+        from kpb import kernel
+        _, mods = vm.parse_script(os.path.join(RK, "mce.vm"))
+        self.assertEqual([(m[0], os.path.basename(m[1])) for m in mods],
+                         [("hostname_tag", "hostname.patch"),
+                          ("mca_quiet", "mca-scan.patch")])
+        with open(os.path.join(RK, "mca-scan.patch")) as f:
+            patch = f.read()
+        self.assertTrue(patch.startswith("--- a/sys/x86/x86/mca.c\n"))
+        self.assertIn("+\t\t\twrmsr(mca_msr_ops.status(bank), 0);\n", patch)
+        with open(os.path.join(RK, "mce.vm")) as f:
+            text = f.read()
+        self.assertIn("@expect mca_scan:0 ", text)
+        self.assertNotIn("mca_scan", kernel.NMI_PATH)
+        # A machine check and an NMI for one command would be two
+        # senders on one socket.
+        self.assertEqual(text.count("\n@mce "), 5)
+        self.assertNotIn("\n@nmi ", text)
 
     @unittest.skipUnless(shutil.which("patch"), "needs patch")
     def test_patches_apply(self):
