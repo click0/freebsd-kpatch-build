@@ -785,23 +785,33 @@ class ModuleMetaBuildTest(ModuleBuildTest):
             restore()
 
 
-def external_module(d, name, sub=""):
+def external_module(d, name, sub="", sysdir="/kpb/sys", header=None):
     """A module built outside the kernel build, in place: the sources of
     the test module in d/sub, a Makefile in d that wants the SYSDIR its
     build was given, and NAME.ko as bsd.kmod.mk leaves it where nothing
     asks for debug data (no NAME.ko.full, and NAME.ko without its file
-    symbols).  Returns the module."""
+    symbols).  header: a file of SYSDIR that one more source file of
+    the module reads (KPB_SCALE), as its Makefile knows.  Returns the
+    module."""
     src = os.path.join(d, sub)
     os.makedirs(src, exist_ok=True)
     for f in UNITS:
         shutil.copy(os.path.join(FIX, "module", f), src)
-    objs = " ".join(f[:-2] + ".o" for f in UNITS)
+    units = list(UNITS)
+    if header:
+        units.append("mod_hdr.c")
+        with open(os.path.join(src, "mod_hdr.c"), "w") as fh:
+            fh.write("#include <%s>\n\nint mod_hdr(int);\n\nint\n"
+                     "mod_hdr(int v)\n{\n\n\tif (v < 0)\n"
+                     "\t\treturn (-v * KPB_SCALE);\n"
+                     "\treturn (v * KPB_SCALE + 7);\n}\n" % header)
+    objs = " ".join(f[:-2] + ".o" for f in units)
     mk = ["ifeq ($(SYSDIR),)",
           "$(error SYSDIR is not set)",
           "endif",
           "CC=\t%s" % tp.CC,
-          "CFLAGS=\t%s -DKPB_EXT_SYSDIR=$(SYSDIR) $(KPB_EXT_FLAGS)" %
-          " ".join(tp.KFLAGS),
+          "CFLAGS=\t%s -DKPB_EXT_SYSDIR=$(SYSDIR) $(KPB_EXT_FLAGS)%s" %
+          (" ".join(tp.KFLAGS), " -I$(SYSDIR)" if header else ""),
           "",
           "all: %s.ko" % name,
           "%s.ko: %s" % (name, objs),
@@ -809,12 +819,14 @@ def external_module(d, name, sub=""):
           "\t%s %s %s.ko" % (OBJCOPY, " ".join(
               "-L " + n for n in LOCALIZED), name),
           "\t%s --strip-debug %s.ko" % (OBJCOPY, name)]
-    for f in UNITS:
-        mk += ["", "%s.o: %s" % (f[:-2], os.path.join(sub, f)),
+    for f in units:
+        mk += ["", "%s.o: %s%s" % (f[:-2], os.path.join(sub, f),
+                                   " $(SYSDIR)/" + header
+                                   if f == "mod_hdr.c" else ""),
                "\t$(CC) -c $(CFLAGS) -Werror %s" % os.path.join(sub, f)]
     with open(os.path.join(d, "Makefile"), "w") as fh:
         fh.write("\n".join(mk) + "\n")
-    tp.sh(["make", "SYSDIR=/kpb/sys"], cwd=d)
+    tp.sh(["make", "SYSDIR=" + sysdir], cwd=d)
     return os.path.join(d, name + ".ko")
 
 
@@ -1128,6 +1140,42 @@ class ExternalModuleTest(ModuleCase):
                          ["demo.ko", "extdemo.ko"])
         self.assertEqual({o for _n, _p, o in self.functions(ko)},
                          {"kernel", "demo.ko", "extdemo.ko"})
+
+    def test_a_header_of_the_tree(self):
+        """The module's make is asked about the files of the patch for
+        the kernel's tree too: the module may read one of them."""
+        sysdir = os.path.join(self.srcdir, "sys")
+        hdr = os.path.join(sysdir, "kpb_scale.h")
+        with open(hdr, "w") as fh:
+            fh.write("#define KPB_SCALE 3\n")
+        self.addCleanup(os.unlink, hdr)
+        d = os.path.join(self.tmp, "port", "work", "hdrmod-1.0")
+        external_module(d, "hdrmod", sysdir=sysdir, header="kpb_scale.h")
+        patch = os.path.join(self.tmp, "scale.patch")
+        with open(patch, "w") as fh:
+            fh.write("--- a/sys/kpb_scale.h\n+++ b/sys/kpb_scale.h\n"
+                     "@@ -1 +1 @@\n-#define KPB_SCALE 3\n"
+                     "+#define KPB_SCALE 5\n")
+        st = os.stat(hdr)
+        ko, log = self.ext_build(module_dir=[d], module_make_arg=None,
+                                 kernel_patch=[patch, self.kpatch])
+        self.assertEqual(
+            [f for f in self.functions(ko) if f[2] != "kernel"],
+            [("mod_hdr", 0, "hdrmod.ko"), ("mod_helper", 0, "hdrmod.ko"),
+             ("mod_run", 0, "hdrmod.ko")])
+        self.assertIn(("demo_handler", 0, "kernel"), self.functions(ko))
+        # Nothing of the kernel reads the header: its side is empty, and
+        # the header is as it was.
+        ko, log = self.ext_build(module_dir=[d], module_make_arg=None,
+                                 kernel_patch=[patch])
+        self.assertIn("note: the patches change no object of the kernel "
+                      "build (%s)\n" % self.objdir, log)
+        self.assertEqual(self.functions(ko), [
+            ("mod_hdr", 0, "hdrmod.ko"), ("mod_helper", 0, "hdrmod.ko"),
+            ("mod_run", 0, "hdrmod.ko")])
+        with open(hdr) as fh:
+            self.assertEqual(fh.read(), "#define KPB_SCALE 3\n")
+        self.assertEqual(os.stat(hdr).st_mtime_ns, st.st_mtime_ns)
 
     def test_with_the_kernel_one_side_only(self):
         ko, log = self.ext_build(kernel_patch=[self.kpatch],
