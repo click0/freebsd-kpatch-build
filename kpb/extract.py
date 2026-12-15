@@ -23,6 +23,7 @@ Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 """
 
 import re
+import struct
 
 from . import elf
 from .kernel import KernelError
@@ -115,6 +116,42 @@ def relax_gotpcrel(data, off, rtype):
         return elf.R_X86_64_PC32, off - 1
     raise ExtractError("GOT relocation at %#x in an instruction that cannot "
                        "be rewritten (opcode %#04x)" % (off, op))
+
+
+_RELA = struct.Struct("<QQq")       # r_offset, r_info, r_addend
+
+
+def relax_file(path):
+    """(the bytes of the file with every GOT reference of its code
+    rewritten as relax_gotpcrel() does it, their number).  For what the
+    compiler made of sources that are not a patch's code and go into a
+    module as they are: a hooks file, a module of the tests.  Nothing
+    moves: symbols, sizes and the other relocations stay."""
+    ef = elf.ElfFile(path)
+    with open(path, "rb") as fh:
+        buf = bytearray(fh.read())
+    count = 0
+    for sec in ef.sections:
+        if sec.type != elf.SHT_RELA:
+            continue
+        target = ef.sec(sec.info)
+        code = None
+        for i in range(sec.size // _RELA.size):
+            at = sec.offset + i * _RELA.size
+            offset, info, addend = _RELA.unpack_from(buf, at)
+            rtype = info & 0xFFFFFFFF
+            if rtype not in elf.RELAXABLE_GOT_RELOCS:
+                continue
+            if code is None:
+                code = bytearray(buf[target.offset:target.offset +
+                                     target.size])
+            rtype, offset = relax_gotpcrel(code, offset, rtype)
+            _RELA.pack_into(buf, at, offset, (info & ~0xFFFFFFFF) | rtype,
+                            addend)
+            count += 1
+        if code is not None:
+            buf[target.offset:target.offset + target.size] = code
+    return bytes(buf), count
 
 
 class _Extractor:

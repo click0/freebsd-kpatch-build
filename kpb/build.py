@@ -1095,6 +1095,15 @@ def build(args):
     ko = os.path.join(kmoddir, args.name + ".ko")
     if not os.path.exists(ko):
         raise BuildError("module build did not produce %s" % ko)
+    # The code of the patch has no GOT reference left (extract.py); what
+    # the compiler made of a hooks file may have, and the kernel's
+    # loader takes none.
+    data, relaxed = extract.relax_file(ko)
+    if relaxed:
+        with open(ko, "wb") as fh:
+            fh.write(data)
+        log("note:   %d GOT reference(s) of the hooks file rewritten as "
+            "direct ones" % relaxed)
     check_module(ko, args.name, extractions, kimg, per_thread)
     os.makedirs(args.output_dir, exist_ok=True)
     dest = os.path.join(args.output_dir, args.name + ".ko")

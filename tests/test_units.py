@@ -987,6 +987,24 @@ class BuildTest(BuildCase):
         self.assertIn("set hooked: post_unpatch=my_post pre_patch=my_pre",
                       out)
         self.assertEqual(pm.objhooks, [])
+        self.assertNotIn("GOT reference", _log)
+        # What a compiler reads through the GOT in a hooks file (clang up
+        # to 18: the stack protector's guard) is rewritten, as in the
+        # code of the patch: the kernel's loader takes no such
+        # relocation.
+        with open(hooks, "a") as fh:
+            fh.write('__asm__(".text\\n.globl my_guard\\nmy_guard:\\n"\n'
+                     '    "\\tmovq\\tkpb_guard@GOTPCREL(%rip), %rax\\n"\n'
+                     '    "\\tretq\\n");\n')
+        ko, log = self.build(hooks=hooks, pre_patch="my_pre", name="relaxed")
+        self.assertIn("note:   1 GOT reference(s) of the hooks file "
+                      "rewritten as direct ones\n", log)
+        ef = elf.ElfFile(ko)
+        types = {r.type for sec in ef.sections if sec.type == elf.SHT_RELA
+                 for r in ef.relas_for(sec.info)}
+        self.assertFalse(types & set(elf.RELAXABLE_GOT_RELOCS))
+        self.assertEqual(module.PatchModule(ko).sets[0]["hooks"],
+                         {"pre_patch": "my_pre"})
         # Hooks for a module belong to a patch that changes it.
         with self.assertRaisesRegex(
                 build.BuildError, "hooks for a.ko, b.ko, but the patch "
