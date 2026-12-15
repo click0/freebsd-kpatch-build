@@ -74,8 +74,10 @@ SDT=$SYS/x86/x86/sdt_machdep.c
 SDTDIFF=$HERE/patches/sdt_machdep.c.diff
 if [ ! -f "$SDT" ]; then
 	SDTS=none
-elif grep -q text_claimed "$SDT"; then
+elif grep -q text_claimed_write "$SDT"; then
 	SDTS=done
+elif grep -q text_claimed "$SDT"; then
+	SDTS=older
 else
 	SDTS=todo
 	(cd "$1" && patch -p1 -N -s --dry-run < "$SDTDIFF") > /dev/null ||
@@ -91,8 +93,12 @@ KINST_STORE='^	\*kp->kp_patchpoint = val;$'
 KINST_RANGE='^	limit = (uint8_t \*)symval->value + symval->size;$'
 provider() {	# FILE STORE RANGE: none, done or todo
 	[ -f "$1" ] || { echo none; return; }
-	if grep -q text_claimed "$1"; then
+	if grep -q text_claimed_write "$1"; then
 		echo done
+		return
+	fi
+	if grep -q text_claimed "$1"; then
+		echo older
 		return
 	fi
 	[ "$(grep -c "$2" "$1")" = 1 ] && [ "$(grep -c "$3" "$1")" = 1 ] &&
@@ -188,13 +194,23 @@ if [ "$SDTS" = todo ]; then
 	rm -f "$SDT.orig"
 	say "patched sys/x86/x86/sdt_machdep.c"
 fi
+# The question of an earlier version did not say what would be written
+# (text_claimed_write()): its lines are ours, and are changed in place.
+older() {	# FILE, then what is written and its size
+	sed -i.orig -e "s/text_claimed(\\(.*\\), sizeof($3))/text_claimed_write(\\1, $2, sizeof($3))/" "$1"
+	rm -f "$1.orig"
+	grep -q text_claimed_write "$1" ||
+	    die "cannot change ${1#"$SYS"/}"
+	say "${1#"$SYS"/} says what it would have written"
+}
+[ "$SDTS" != older ] || older "$SDT" instr instr
 # The question before the store of FILE (its pointer: PTR), and before
 # probes are made for a function.
 ask() {	# FILE STORE RANGE PTR
 	sed -i.orig -e '/^#include <sys\/param\.h>$/a\
 #include <sys/textown.h>
 ' -e "/$2/i\\
-	if (!text_claimed((uintptr_t)$4, sizeof(val)))
+	if (!text_claimed_write((uintptr_t)$4, \&val, sizeof(val)))
 " -e "/$2/s/^/	/" -e "/$3/a\\
 	if (text_claimed((uintptr_t)instr, 1))\\
 		return (0);
@@ -209,4 +225,6 @@ ask() {	# FILE STORE RANGE PTR
     ask "$FBT" "$FBT_STORE" "$FBT_RANGE" 'fbt->fbtp_patchpoint'
 [ "$KINSTS" != todo ] ||
     ask "$KINST" "$KINST_STORE" "$KINST_RANGE" 'kp->kp_patchpoint'
+[ "$FBTS" != older ] || older "$FBT" '\&val' val
+[ "$KINSTS" != older ] || older "$KINST" '\&val' val
 say "done; add 'options LIVEPATCH' to the kernel config"

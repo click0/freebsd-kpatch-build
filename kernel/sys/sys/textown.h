@@ -36,6 +36,12 @@
  * a claimed place does not fire, which is what it would do anyway: the
  * code there no longer runs.
  *
+ * A writer that asks with text_claimed_write() says what it would have
+ * written.  The last such write for a place is noted, and the owner of
+ * the claim makes it when the claim is gone (text_deferred_run()): the
+ * probe that was enabled meanwhile is in the code that runs again, and
+ * one that was enabled and disabled leaves nothing.
+ *
  * The claims change only while every CPU is stopped
  * (text_claims_set()).  That cannot happen while a CPU has interrupts
  * disabled, so an answer holds until the write that follows it, and no
@@ -49,7 +55,12 @@ struct text_claim {
 	uintptr_t	hi;		/* the byte after the last */
 };
 
+/* The most bytes of one write that is noted. */
+#define	TEXT_DEFERRED_LEN	8
+
 bool	text_claimed(uintptr_t addr, size_t len);
+/* The same question before a write of the len bytes at bytes. */
+bool	text_claimed_write(uintptr_t addr, const void *bytes, size_t len);
 /*
  * Replace the claims by the n at v, which stay the caller's to keep.
  * Returns the ones that were in force, for the caller to free once the
@@ -57,6 +68,20 @@ bool	text_claimed(uintptr_t addr, size_t len);
  */
 const struct text_claim *text_claims_set(const struct text_claim *v,
 	    size_t n);
+
+/*
+ * For the owner of the claims, with every CPU stopped and after
+ * text_claims_set(): make the noted writes whose places are no longer
+ * claimed, with write(), and forget them.
+ */
+void	text_deferred_run(void (*write)(uintptr_t, const uint8_t *, size_t));
+/*
+ * With every CPU stopped: the first byte of the write noted for addr, or
+ * -1 when there is none.
+ */
+int	text_deferred_byte(uintptr_t addr);
+/* Forget the writes noted for [lo, hi): text that is going away. */
+void	text_deferred_forget(uintptr_t lo, uintptr_t hi);
 
 #endif /* _KERNEL */
 #endif /* !_SYS_TEXTOWN_H_ */

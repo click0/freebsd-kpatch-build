@@ -78,6 +78,27 @@ livepatch_md_tracepoint_on(uintptr_t addr)
 	return (*(const volatile uint8_t *)addr == LIVEPATCH_JMP);
 }
 
+/*
+ * A tracepoint that never was a jump is the instruction of
+ * _SDT_ASM_PATCH_INSTR (nopw 0(%rax,%rax,1)): one instruction, which no
+ * thread can be in the middle of.  Once sdt has had a jump there it puts
+ * back five nops of a byte each, and that site is its own to write.
+ */
+bool
+livepatch_md_tracepoint_made(uintptr_t addr)
+{
+	static const uint8_t made[LIVEPATCH_JMP_LEN] =
+	    { 0x66, 0x0f, 0x1f, 0x04, 0x00 };
+
+	return (memcmp((const void *)addr, made, sizeof(made)) == 0);
+}
+
+bool
+livepatch_md_jump(int byte)
+{
+	return (byte == LIVEPATCH_JMP);
+}
+
 size_t
 livepatch_md_redirect(uint8_t *insn, uintptr_t from, uintptr_t to)
 {

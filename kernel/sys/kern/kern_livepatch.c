@@ -183,6 +183,8 @@ struct livepatch_file {
 	size_t			nobjhooks;
 	uintptr_t		stubs;		/* room for stubs; 0: none */
 	size_t			nstubs;
+	const void		*sites;		/* DTrace SDT tracepoints of */
+	const void		*sites_end;	/* the module's own code */
 	bool			linked;		/* livepatch_link_finish() passed */
 	bool			registered;	/* sysctls exist */
 	bool			dying;		/* unload under way */
@@ -215,6 +217,11 @@ SYSCTL_ULONG(_kern_patch, OID_AUTO, stop_stacks, CTLFLAG_RD,
     "Stacks that were read while every CPU was stopped");
 /* Return addresses that calls long over have left (livepatch_stale()). */
 static int livepatch_unwind = 1;
+static u_long livepatch_sites_written;
+SYSCTL_ULONG(_kern_patch, OID_AUTO, probe_sites, CTLFLAG_RD,
+    &livepatch_sites_written, 0,
+    "DTrace SDT probe sites in the code of patches that were written for "
+    "a probe enabled before them");
 static u_long livepatch_stale_seen;
 SYSCTL_INT(_kern_patch, OID_AUTO, unwind, CTLFLAG_RWTUN, &livepatch_unwind, 0,
     "Tell a return address left over on a stack from a live one by the "
@@ -1314,6 +1321,115 @@ livepatch_code_range(struct livepatch_file *f)
 	f->code_hi = hi;
 }
 
+/*
+ * The DTrace SDT probe sites in the code of a patch (the tool carries the
+ * records of the functions it replaces).  sdt reads the same set when the
+ * module is loaded, and from then on writes the sites as it enables and
+ * disables their probes.  A probe that was enabled before that is not
+ * written by it; livepatch_sites() is.
+ */
+#if defined(KDTRACE_HOOKS) && defined(_SDT_TRACEPOINT_SET)
+static const struct sdt_tracepoint *livepatch_ksites, *livepatch_ksites_end;
+
+static void
+livepatch_sites_find(struct livepatch_file *f)
+{
+	struct sdt_tracepoint *start, *stop;
+
+	if (livepatch_ksites == NULL && linker_file_lookup_set(
+	    linker_kernel_file, __XSTRING(_SDT_TRACEPOINT_SET), &start, &stop,
+	    NULL) == 0) {
+		livepatch_ksites = start;
+		livepatch_ksites_end = stop;
+	}
+	if (linker_file_lookup_set(f->lf, __XSTRING(_SDT_TRACEPOINT_SET),
+	    &start, &stop, NULL) == 0 &&
+	    livepatch_in_file(f->lf, start, (uintptr_t)stop -
+	    (uintptr_t)start)) {
+		f->sites = start;
+		f->sites_end = stop;
+	}
+}
+
+/*
+ * Is the probe enabled?  sdt keeps no such state; its sites in the kernel
+ * show it.  One that we keep sdt out of shows it by the write sdt wanted
+ * to make there.
+ */
+static bool
+livepatch_probe_on(const struct sdt_probe *probe, const struct text_claim *c,
+    size_t n)
+{
+	const struct sdt_tracepoint *tp;
+	size_t i;
+	int byte;
+
+	for (tp = livepatch_ksites; tp < livepatch_ksites_end; tp++) {
+		if (tp->probe != probe)
+			continue;
+		byte = text_deferred_byte(tp->patchpoint);
+		if (byte >= 0) {
+			if (livepatch_md_jump(byte))
+				return (true);
+			continue;
+		}
+		for (i = 0; i < n; i++) {
+			if (tp->patchpoint >= c[i].lo &&
+			    tp->patchpoint < c[i].hi)
+				break;
+		}
+		if (i == n && livepatch_md_tracepoint_on(tp->patchpoint))
+			return (true);
+	}
+	return (false);
+}
+
+/*
+ * With every CPU stopped: a site in the code of a patch that sdt has
+ * never written, and whose probe is enabled, becomes the jump sdt would
+ * have written.  The site is one instruction until then, so a thread in
+ * the new code is before it or after it.  sdt puts nops back itself when
+ * the probe is disabled, the record being in its list by then.
+ */
+static void
+livepatch_sites(const struct text_claim *c, size_t n)
+{
+	const struct sdt_tracepoint *tp;
+	struct livepatch_file *f;
+	uint8_t insn[LIVEPATCH_TEXT_MAX];
+	size_t len;
+
+	TAILQ_FOREACH(f, &livepatch_files, link) {
+		for (tp = f->sites; tp < (const struct sdt_tracepoint *)
+		    f->sites_end; tp++) {
+			if (tp->patchpoint < f->code_lo ||
+			    tp->patchpoint >= f->code_hi ||
+			    tp->target < f->code_lo ||
+			    tp->target >= f->code_hi)
+				continue;
+			len = livepatch_md_redirect(insn, tp->patchpoint,
+			    tp->target);
+			if (len == 0 || len > f->code_hi - tp->patchpoint ||
+			    !livepatch_md_tracepoint_made(tp->patchpoint) ||
+			    !livepatch_probe_on(tp->probe, c, n))
+				continue;
+			livepatch_md_write(tp->patchpoint, insn, len);
+			livepatch_sites_written++;
+		}
+	}
+}
+#else
+static void
+livepatch_sites_find(struct livepatch_file *f __unused)
+{
+}
+
+static void
+livepatch_sites(const struct text_claim *c __unused, size_t n __unused)
+{
+}
+#endif
+
 static bool	livepatch_tr_concerns(const struct livepatch_file *f);
 
 static int	livepatch_rendezvous(struct livepatch_rv *rv);
@@ -1561,6 +1677,7 @@ livepatch_link_finish(linker_file_t lf)
 	}
 	if (f != NULL && error == 0) {
 		livepatch_code_range(f);
+		livepatch_sites_find(f);
 		f->linked = true;
 	}
 	if (f == NULL)
@@ -1999,6 +2116,13 @@ livepatch_claims(struct livepatch_rv *rv)
 	/* Without a claim nothing is kept (and nothing stays allocated). */
 	rv->claims_old = text_claims_set(n != 0 ? c : NULL, n);
 	rv->claims_kept = n != 0;
+	/*
+	 * What the others were kept from writing where there is no claim
+	 * any more: the entry of a function is its own code again, and a
+	 * probe that was enabled meanwhile belongs there now.
+	 */
+	text_deferred_run(livepatch_md_write);
+	livepatch_sites(c, n);
 }
 
 static void
@@ -3412,6 +3536,9 @@ livepatch_link_unload(linker_file_t lf)
 	size_t i;
 
 	livepatch_shadow_unload(lf);
+	/* Nothing waits to be written into text that is going away. */
+	text_deferred_forget((uintptr_t)lf->address,
+	    (uintptr_t)lf->address + lf->size);
 	sx_xlock(&livepatch_lock);
 	f = livepatch_file_find(lf);
 	if (f != NULL) {

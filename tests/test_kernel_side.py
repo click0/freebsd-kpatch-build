@@ -34,7 +34,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 
-from kpb import module, x86  # noqa: E402
+from kpb import elf, module, x86  # noqa: E402
 
 KERNEL = os.path.join(ROOT, "kernel")
 HEADER = os.path.join(KERNEL, "sys", "sys", "livepatch.h")
@@ -156,6 +156,169 @@ class KernelSideTest(unittest.TestCase):
         # SHN_LOOS + 1, as apply.sh defines it when the tree lacks it.
         self.assertEqual(module.SHN_FREEBSD_KPATCH, 0xff20 + 1)
         self.assertIn("SHN_FREEBSD_KPATCH\t(SHN_LOOS + 1)", read(APPLY))
+
+    # -- other writers of kernel text (sys/textown.h) -------------------------
+
+    @unittest.skipUnless(shutil.which(CC), "needs clang")
+    def test_writes_that_were_kept_out(self):
+        # subr_textown.c as it is in the kernel, over a buffer that stands
+        # for the text.  A line is 'C LO HI ...' (the claims), 'W AT HEX'
+        # (a writer asks), 'R' (the owner makes the noted writes: prints
+        # them), 'B AT', 'F LO HI' or 'N' (how many are noted, and lost).
+        code = read(TEXTOWN_C)
+        body = code[code.index("/*\n * A write that was kept out"):]
+        tmp = tempfile.mkdtemp(prefix="kpb-textown.")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        src = os.path.join(tmp, "textown.c")
+        with open(src, "w") as f:
+            f.write("""\
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+typedef unsigned int u_int;
+typedef unsigned long u_long;
+#include <sys/types.h>
+struct mtx { int held; };
+#define _KERNEL
+#include "textown.h"
+#define MTX_SYSINIT(...) struct unused_a
+#define SYSCTL_ULONG(...) struct unused_b
+#define SYSCTL_UINT(...) struct unused_c
+static int intr_off;
+static register_t intr_disable(void) { return (intr_off++); }
+static void intr_restore(register_t was) { intr_off = was; }
+#define atomic_add_long(p, v) (*(p) += (v))
+#define mtx_lock_spin(m) ((m)->held++)
+#define mtx_unlock_spin(m) ((m)->held--)
+%s
+static uint8_t text[4096];
+static void put(uintptr_t addr, const uint8_t *bytes, size_t len)
+{
+	size_t i;
+
+	printf(" %%zu:", (size_t)(addr - (uintptr_t)text));
+	for (i = 0; i < len; i++)
+		printf("%%02x", bytes[i]);
+	memcpy((void *)addr, bytes, len);
+}
+int main(void)
+{
+	static struct text_claim claims[8];
+	char line[256], hex[64];
+	uint8_t bytes[32];
+	unsigned long lo, hi;
+	unsigned b;
+	char *p;
+	size_t n;
+	int used;
+
+	while (fgets(line, sizeof(line), stdin) != NULL) {
+		if (line[0] == 'C') {
+			n = 0;
+			p = line + 1;
+			while (sscanf(p, "%%lu %%lu%%n", &lo, &hi, &used) == 2) {
+				claims[n].lo = (uintptr_t)text + lo;
+				claims[n++].hi = (uintptr_t)text + hi;
+				p += used;
+			}
+			text_claims_set(claims, n);
+			printf("%%zu\\n", n);
+		} else if (sscanf(line, "W %%lu %%63s", &lo, hex) == 2) {
+			for (n = 0; n < sizeof(bytes) && sscanf(hex + 2 * n,
+			    "%%2x", &b) == 1; n++)
+				bytes[n] = b;
+			printf("%%d\\n", (int)text_claimed_write(
+			    (uintptr_t)text + lo, bytes, n));
+		} else if (line[0] == 'R') {
+			printf("run");
+			text_deferred_run(put);
+			printf("\\n");
+		} else if (sscanf(line, "B %%lu", &lo) == 1) {
+			printf("%%d\\n", text_deferred_byte((uintptr_t)text +
+			    lo));
+		} else if (sscanf(line, "F %%lu %%lu", &lo, &hi) == 2) {
+			text_deferred_forget((uintptr_t)text + lo,
+			    (uintptr_t)text + hi);
+			printf("ok\\n");
+		} else if (line[0] == 'N') {
+			printf("%%u %%lu %%lu %%d %%d\\n", text_ndeferrals,
+			    text_deferrals_lost, text_refusals, intr_off,
+			    text_deferred_mtx.held);
+		}
+	}
+	return (0);
+}
+""" % body)
+        exe = os.path.join(tmp, "textown")
+        p = subprocess.run([CC, "-std=gnu11", "-O1", "-Wall", "-Werror",
+                            "-I", os.path.dirname(TEXTOWN_H), "-o", exe,
+                            src], stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, universal_newlines=True)
+        self.assertEqual(p.returncode, 0, p.stdout)
+        jump, nops = "e901020304", "9090909090"
+        script = [
+            # Nothing is claimed: the writer writes, nothing is noted.
+            ("W 16 " + jump, "0"), ("N", "0 0 0 0 0"),
+            # A claimed place: kept out and noted; the last write counts.
+            ("C 16 21 100 105", "2"),
+            ("W 16 " + jump, "1"), ("B 16", "233"), ("N", "1 0 1 0 0"),
+            ("W 16 " + nops, "1"), ("B 16", "144"), ("N", "1 0 2 0 0"),
+            ("W 16 " + jump, "1"),
+            # A byte of another writer at the same place is one more.
+            ("W 16 cc", "1"), ("W 100 cc", "1"), ("N", "3 0 5 0 0"),
+            # One that overlaps a claim without starting in it.
+            ("W 14 " + jump, "1"), ("B 14", "233"), ("B 15", "-1"),
+            # Still claimed: nothing is made.
+            ("R", "run"), ("N", "4 0 6 0 0"),
+            # One claim goes: its writes are made, the other waits.
+            ("C 100 105", "1"),
+            ("R", "run 16:%s 14:%s 16:cc" % (jump, jump)),
+            ("N", "1 0 6 0 0"), ("B 16", "-1"), ("B 100", "204"),
+            # What is there already is not written again, and forgotten.
+            ("C 16 21 100 105", "2"), ("W 16 cc", "1"), ("C 100 105", "1"),
+            ("R", "run"), ("N", "1 0 7 0 0"),
+            # Text that goes away takes its notes along.
+            ("C 100 105 200 205", "2"), ("W 200 cc", "1"),
+            ("F 100 101", "ok"), ("N", "1 0 8 0 0"), ("B 200", "204"),
+            ("F 0 4096", "ok"), ("N", "0 0 8 0 0"),
+            # More than a note holds: kept out, and counted as lost.
+            ("W 200 " + "90" * 9, "1"), ("N", "0 1 9 0 0"),
+        ]
+        # No room for a 65th place.
+        script.append(("C 1000 2000", "1"))
+        script += [("W %d cc" % (1000 + i), "1") for i in range(65)]
+        script += [("N", "64 2 74 0 0"), ("W 1000 90", "1"),
+                   ("N", "64 2 75 0 0"), ("B 1000", "144"),
+                   ("B 1064", "-1"), ("C", "0")]
+        q = subprocess.run([exe], input="".join(l + "\n" for l, _ in script),
+                           stdout=subprocess.PIPE, universal_newlines=True)
+        self.assertEqual(q.returncode, 0)
+        self.assertEqual(q.stdout.split("\n")[:-1], [w for _, w in script])
+
+    @unittest.skipUnless(shutil.which(CC), "needs clang")
+    def test_probe_site_as_compiled(self):
+        # The kernel side writes a probe site of a patch only while it is
+        # the instruction sys/sdt.h compiled there: the bytes it compares
+        # with are that instruction's.
+        md = read(MD)
+        at = md.index("\nlivepatch_md_tracepoint_made(")
+        m = re.search(r"made\[LIVEPATCH_JMP_LEN\] =\s*\{([^}]*)\}", md[at:])
+        made = bytes(int(x, 16) for x in m.group(1).replace(",", " ").split())
+        name = re.search(r"_SDT_ASM_PATCH_INSTR \((.*?)\):", md[:at]).group(1)
+        tmp = tempfile.mkdtemp(prefix="kpb-site.")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        src = os.path.join(tmp, "site.s")
+        with open(src, "w") as f:
+            f.write("\t.text\n\t%s\n" % name)
+        subprocess.check_call([CC, "-c", "-o", src[:-2] + ".o", src])
+        obj = elf.ElfFile(src[:-2] + ".o")
+        self.addCleanup(obj.close)
+        text = [s for s in obj.sections if s.name == ".text"][0]
+        self.assertEqual(bytes(text.data), made)
+        self.assertEqual(len(made), 5)
 
     # -- the machine-dependent part of a switch thread by thread -------------
 
@@ -711,10 +874,12 @@ provide(linker_symval_t *symval)
             text = self.get(rel)
             self.assertIn("#include <sys/param.h>\n"
                           "#include <sys/textown.h>\n", text, rel)
-            # The store is asked for, with interrupts off already.
+            # The store is asked for, with interrupts off already, and
+            # says what it would write.
             self.assertIn(
                 "\tintr = intr_disable();\n"
-                "\tif (!text_claimed((uintptr_t)%s, sizeof(val)))\n"
+                "\tif (!text_claimed_write((uintptr_t)%s, &val, "
+                "sizeof(val)))\n"
                 "\t\t*%s = val;\n\tintr_restore(intr);\n" % (ptr, ptr),
                 text, rel)
             # No probes for a function whose entry is not its own.
@@ -725,7 +890,9 @@ provide(linker_symval_t *symval)
             self.assertFalse(os.path.exists(
                 os.path.join(self.tmp, rel + ".orig")))
         sdt = self.get(self.SDT)
-        self.assertEqual(sdt.count("text_claimed(patchpoint, "), 2)
+        self.assertEqual(sdt.count(
+            "\tif (text_claimed_write(patchpoint, instr, sizeof(instr)))\n"
+            "\t\treturn;\n"), 2)
         self.assertIn("#include <sys/textown.h>\n", sdt)
         self.assertIn("\nkern/subr_textown.c\t\tstandard\n",
                       self.get("sys/conf/files"))
@@ -760,6 +927,22 @@ provide(linker_symval_t *symval)
                       "NMI handler: done; allocators: done", out)
         rc, out = self.apply()
         self.assertEqual(rc, 0, out)
+        self.assertEqual([self.get(rel) for rel in files], first)
+        # A tree with the question of an earlier version, which did not
+        # say what would be written: those lines are changed in place.
+        for rel, what in ((self.FBT, "&val, "), (self.KINST, "&val, "),
+                          (self.SDT, "instr, ")):
+            text = self.get(rel)
+            self.assertIn("text_claimed_write(", text)
+            self.put(rel, re.sub(
+                r"text_claimed_write\((.*), " + what + r"sizeof\(",
+                r"text_claimed(\1, sizeof(", text))
+            self.assertNotIn("text_claimed_write", self.get(rel))
+        rc, out = self.apply("-n")
+        self.assertIn("DTrace sdt: older, fbt: older, kinst: older; ", out)
+        rc, out = self.apply()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out.count("says what it would have written"), 3)
         self.assertEqual([self.get(rel) for rel in files], first)
 
     @unittest.skipUnless(shutil.which("patch"), "needs patch")

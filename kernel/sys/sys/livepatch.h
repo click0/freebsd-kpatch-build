@@ -301,6 +301,10 @@ int	livepatch_md_check(uintptr_t addr, size_t size, size_t len,
 	    const char **why);
 /* Is the DTrace SDT tracepoint at addr a jump now, and not its nops? */
 bool	livepatch_md_tracepoint_on(uintptr_t addr);
+/* Is it still the one nop that sys/sdt.h compiled there? */
+bool	livepatch_md_tracepoint_made(uintptr_t addr);
+/* Is byte the first of the jump sdt writes at a tracepoint? */
+bool	livepatch_md_jump(int byte);
 /* Instruction that redirects from to to; returns its length or 0. */
 size_t	livepatch_md_redirect(uint8_t *insn, uintptr_t from, uintptr_t to);
 /* Write text; called with every CPU stopped and interrupts disabled. */
