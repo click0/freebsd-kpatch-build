@@ -13,6 +13,7 @@ Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 """
 
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -104,7 +105,7 @@ class ModuleMutantTest(unittest.TestCase):
         names = [line.split()[0] for line in self.lines]
         self.assertEqual(len(set(names)), len(names))
         for name, kind, what, data in self.entries():
-            self.assertRegex(name, r"^[elr]\d{4}\.ko$")  # 8.3 for msdosfs
+            self.assertRegex(name, r"^[eklr]\d{4}\.ko$")  # 8.3 for msdosfs
             self.assertEqual(name[0], kind)
             self.assertTrue(what)
             self.assertNotEqual(data, self.data, name)
@@ -242,6 +243,11 @@ class ModuleMutantTest(unittest.TestCase):
         self.assertEqual(kind((rela + 16, "<q", -8)), "l")   # not certain
         self.assertEqual(kind((rela + 8, "<Q", info(undefined))), "r")
         self.assertEqual(kind((rela + 8, "<Q", info(seed.info_sym))), "r")
+        # At a marked symbol, which gives an address outside the module
+        # or 0; at symbols that keep the value the file gives them.
+        self.assertEqual(kind((rela + 8, "<Q", info(seed.marked[0]))), "r")
+        for sym in self.kept_values(seed, ref):
+            self.assertEqual(kind((rela + 8, "<Q", info(sym))), "r")
         # The same place by other means stays loadable.
         self.assertEqual(kind((rela + 8, "<Q", info(new_sym, 6))), "l")
         self.assertEqual(kind((rela + 8, "<Q", info(new_sym, 7)),
@@ -267,6 +273,20 @@ class ModuleMutantTest(unittest.TestCase):
         self.assertEqual(kind((rela + 16, "<q", 4),
                               (seed.ignored[0][0], "<B", 0x55)), "l")
         self.assertEqual(kind((seed.ignored[0][0], "<B", 0x55)), "e")
+
+    def kept_values(self, seed, ref):
+        """Symbols whose value the kernel's linker leaves as it is, 0
+        here: a file's, and the one of a section it does not load."""
+        file_sym = [s.index for s in ref.symbols
+                    if s.type == elf.STT_FILE][0]
+        self.assertEqual(seed.symbols[file_sym], (elf.SHN_ABS, 0, False))
+        sec_sym = [s.index for s in ref.symbols
+                   if s.type == elf.STT_SECTION and
+                   ref.sec(s.shndx).name == ".llvm_addrsig"][0]
+        self.assertFalse(ref.sec(ref.symbols[sec_sym].shndx).is_alloc)
+        self.assertEqual(ref.symbols[sec_sym].value, 0)
+        self.assertIsNone(seed.sizes[ref.symbols[sec_sym].shndx])
+        return file_sym, sec_sym
 
     def test_hooks_for_a_module(self):
         # The same for the hooks of a set for a module, which are read
@@ -314,13 +334,45 @@ class ModuleMutantTest(unittest.TestCase):
                               (entry[base[0]] + 16, "<q", 1)), "l")
         self.assertEqual(kind((entry[places[0]] + 16, "<q", 1),
                               (entry[base[1]] + 16, "<q", 1)), "r")
+        # A hook at a symbol that keeps the value 0 of the file is no
+        # hook, which is allowed; with an addend it is not a function.
+        ref = elf.ElfFile(self.hooked_ko)
+        self.addCleanup(ref.close)
+
+        def info(sym):
+            return sym << 32 | 1
+
+        for sym in self.kept_values(seed, ref):
+            self.assertEqual(kind((going + 8, "<Q", info(sym))), "l")
+            self.assertEqual(kind((going + 8, "<Q", info(sym)),
+                                  (going + 16, "<q", 8)), "r")
+        # 'k': a hook at a marked symbol, 0 until the module with that
+        # symbol is loaded, and that alone.
+        marked = info(seed.marked[0])
+        self.assertEqual(sorted(seed.hook_relas),
+                         sorted(entry[p] for p in places if p in entry))
+        for place in (places[0], places[1], places[3]):
+            self.assertEqual(kind((entry[place] + 8, "<Q", marked)), "k")
+        self.assertEqual(kind((going + 8, "<Q", marked),
+                              (going + 16, "<q", 1)), "r")
+        self.assertEqual(kind((going + 8, "<Q", marked),
+                              (entry[places[0]] + 8, "<Q", marked)), "l")
+        self.assertEqual(kind((going + 8, "<Q", marked),
+                              (entry[base[0]] + 16, "<q", 1)), "l")
+        self.assertEqual(kind((going + 8, "<Q", marked),
+                              (seed.ignored[0][0], "<B", 0x55)), "l")
         # The mutants of such a module: every kind, the hooks included.
         out = os.path.join(self.tmp, "mutants-hooked-out")
         lines = fuzzmod.write_mutants(self.hooked_ko, out,
                                       max(fuzzlib.N, 300), fuzzlib.SEED)
         kinds = [line.split(" ", 2)[1] for line in lines]
-        for k in "elr":
+        for k in "eklr":
             self.assertGreater(kinds.count(k), 0, k)
+        self.assertIn("(a hook, marked)", "\n".join(lines))
+        for line in lines:
+            name, k, what = line.split(" ", 2)
+            self.assertEqual(k == "k", what.endswith("(a hook, marked)") and
+                             ";" not in what, line)
 
     def test_room_for_stubs(self):
         # The symbol of the room is damaged in a module that has one;
@@ -427,7 +479,8 @@ class ModuleMutantTest(unittest.TestCase):
                              universal_newlines=True)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertRegex(res.stdout, r"5 mutants in .* \(seed 3\), \d+ of "
-                         r"them to enable, \d+ to be refused")
+                         r"them to enable, \d+ to be refused, "
+                         r"\d+ once their module is loaded")
         self.assertEqual(len(os.listdir(out)), 6)
         res = subprocess.run([sys.executable, script, script, out],
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -476,6 +529,30 @@ class FuzzScriptTest(unittest.TestCase):
                                  r"^@expect FUZZ: %s: .* 0 bad$" % name)
             self.assertEqual([lines[i].endswith(" cc_dctcp") for i in run],
                              [False, True][:len(run)])
+        # The module patch has mutants whose hook takes its address from
+        # the module; the script looks for them, and for the message of
+        # the check that keeps the module out.
+        look = [i for i, line in enumerate(lines)
+                if line.startswith("grep -c ") and
+                line.endswith(" /mnt/fuzz/dctcp_shift/index")]
+        self.assertEqual(len(look), 1)
+        pattern = lines[look[0]].split("'")[1]
+        self.assertTrue(re.search(pattern, "k0083.ko k relocation at "
+                                  "0x2540: symbol 26 -> 29 (a hook, marked)"))
+        self.assertFalse(re.search(pattern, "l0084.ko l relocation at "
+                                   "0x2540: symbol 26 -> 29 (a hook, marked);"
+                                   " relocation at 0x2528: addend 0 -> 1"))
+        self.assertEqual(lines[look[0] + 1], r"@expect (?m)^[1-9]\d*\s*$")
+        said = [i for i, line in enumerate(lines)
+                if "is not a function of the module'" in line]
+        self.assertEqual(len(said), 1)
+        self.assertGreater(said[0], [i for i, line in enumerate(lines)
+                                     if line.endswith(" cc_dctcp")][0])
+        with open(os.path.join(fuzzlib.ROOT, "kernel", "sys", "kern",
+                               "kern_livepatch.c")) as fh:
+            source = " ".join(fh.read().replace('"', " ").split())
+        self.assertIn("set %s: hook for %s is not a function of the module",
+                      source)
         # No other script asks for mutants: the suites stay short.
         for name in sorted(os.listdir(RK)):
             if name.endswith(".vm"):
@@ -642,6 +719,15 @@ class FuzzGuestTest(unittest.TestCase):
             "more)",
             "FUZZ: demo: 4 mutants, 4 loaded, 0 refused, 2 enabled, 0 busy, "
             "5 bad"])
+        # 'k' with everything loaded already: as 'r'.
+        rc, out, log = self.run_guest([("k0001.ko", "k", "refuse"),
+                                       ("k0002.ko", "k", "fine")])
+        self.assertEqual((rc, out), (1, [
+            "FUZZ: k0002.ko: loaded, should be refused (changed fine; and "
+            "more)",
+            "FUZZ: demo: 2 mutants, 1 loaded, 1 refused, 0 enabled, 0 busy, "
+            "1 bad"]))
+        self.assertNotIn("enable", log)
 
     def test_module_after_the_patch(self):
         rc, out, log = self.run_guest([
@@ -649,9 +735,11 @@ class FuzzGuestTest(unittest.TestCase):
             ("l0002.ko", "l", "keepout"),
             ("l0003.ko", "l", "fine"),
             ("e0004.ko", "e", "refuse"),
+            ("k0005.ko", "k", "keepout"),
+            ("k0006.ko", "k", "refuse"),
         ], 'test -f "$STATE/enabled" && test -f "$STATE/target"', "target")
-        self.assertEqual(out, ["FUZZ: demo: 4 mutants, 3 loaded, 1 refused, "
-                               "1 enabled, 0 busy, 1 times target kept out, "
+        self.assertEqual(out, ["FUZZ: demo: 6 mutants, 4 loaded, 2 refused, "
+                               "1 enabled, 0 busy, 2 times target kept out, "
                                "0 bad"])
         self.assertEqual(rc, 0)
         self.assertEqual(log.splitlines(), [
@@ -664,20 +752,26 @@ class FuzzGuestTest(unittest.TestCase):
             "kldunload l0002.ko",
             "kldload l0003.ko", "sysctl kern.patch", "kldload target",
             "kldunload target", "kldunload l0003.ko",
-            "kldload e0004.ko"])
+            "kldload e0004.ko",
+            # loaded while its hook is none, and never enabled
+            "kldload k0005.ko", "sysctl kern.patch", "kldload target",
+            "kldunload k0005.ko",
+            "kldload k0006.ko"])
         self.assertFalse(os.path.exists(os.path.join(self.state, "target")))
 
     def test_module_and_misbehaving_mutants(self):
         rc, out, _log = self.run_guest([
             ("e0001.ko", "e", "keepout"),
             ("e0002.ko", "e", "holds"),
+            ("k0003.ko", "k", "fine"),
         ], 'test -f "$STATE/target"', "target")
         self.assertEqual(rc, 1)
         self.assertEqual(out, [
             "FUZZ: e0001.ko: target kept out (changed keepout; and more)",
             "FUZZ: e0002.ko: cannot unload target (changed holds; and more)",
-            "FUZZ: demo: 2 mutants, 2 loaded, 0 refused, 2 enabled, 0 busy, "
-            "1 times target kept out, 2 bad"])
+            "FUZZ: k0003.ko: target let in (changed fine; and more)",
+            "FUZZ: demo: 3 mutants, 3 loaded, 0 refused, 2 enabled, 0 busy, "
+            "1 times target kept out, 3 bad"])
 
 
 if __name__ == "__main__":

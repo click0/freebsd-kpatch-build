@@ -11,7 +11,9 @@
 # patch for a kernel module (cc_dctcp.ko) with hooks for that module:
 # its mutants also damage the list of the modules it changes and the
 # list of those hooks, and they are loaded twice, with the
-# module there before them and with the module coming after each.  The
+# module there before them and with the module coming after each (a
+# hook that takes its address from the module is found out either way:
+# the patch is refused, or the module kept out).  The
 # fourth is the first again, built to be switched thread by thread: its
 # mutants also damage the symbol of its room for stubs, and those that are
 # enabled are switched through stubs.  The fifth has DTrace SDT probe
@@ -57,6 +59,9 @@ sleep 0.2
 @expect-rc 0
 kldload cc_dctcp
 @expect-rc 0
+# Among them are hooks that take their address from the module.
+grep -c '^k[0-9]*\.ko k relocation at ' /mnt/fuzz/dctcp_shift/index
+@expect (?m)^[1-9]\d*\s*$
 @timeout 3600
 sh /mnt/fuzz-guest.sh /mnt/fuzz/dctcp_shift dctcp_shift 'test "$(sysctl -n net.inet.tcp.cc.dctcp.shift_g)" = 4004'
 @expect-rc 0
@@ -71,7 +76,10 @@ kldunload cc_dctcp
 @timeout 3600
 sh /mnt/fuzz-guest.sh /mnt/fuzz/dctcp_shift dctcp_shift 'test "$(sysctl -n net.inet.tcp.cc.dctcp.shift_g)" = 4004' cc_dctcp
 @expect-rc 0
-@expect FUZZ: dctcp_shift: \d+ mutants, .* [1-9]\d* enabled, \d+ busy, \d+ times cc_dctcp kept out, 0 bad
+@expect FUZZ: dctcp_shift: \d+ mutants, .* [1-9]\d* enabled, \d+ busy, [1-9]\d* times cc_dctcp kept out, 0 bad
+# The hooks that got an address of the module when it came.
+dmesg | grep -c 'hook for cc_dctcp.ko is not a function of the module'
+@expect (?m)^[1-9]\d*\s*$
 kldstat -q -n cc_dctcp.ko
 @expect-rc 1
 @timeout 3600

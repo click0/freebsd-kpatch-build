@@ -16,20 +16,21 @@
 # counted as busy, not as an error.  A set that is switched thread by
 # thread is given up to 10 s (FUZZ_SETTLE tenths) to complete each switch
 # (kern.patch.transition reads empty then).  Mutants of kind 'r' must be
-# refused.
+# refused, and so must those of kind 'k' without MODULE: a hook of theirs
+# takes its address from something of a module, or of the kernel.
 #
 # With MODULE, the kernel module that the patch changes and that is not
 # loaded, each mutant is loaded first and the module after it (for kind
 # 'e' with the set enabled already): the kernel side binds the records
 # then, or keeps the module out.  The module is unloaded again before the
 # set is disabled and the mutant unloaded.  One of kind 'e' must let the
-# module in.
+# module in, and one of kind 'k' that was loaded must keep it out.
 #
 # Prints one line 'FUZZ: SET: ...' with the counts; exits 1 when a mutant
 # misbehaves (one of kind 'r' that loads; a failed CHECK, disable or
 # unload; a switch that stays open; a module kept out by a mutant of
-# kind 'e'), with a 'FUZZ:' line for each.  A panic is the VM driver's to
-# notice.
+# kind 'e', or let in by one of kind 'k'), with a 'FUZZ:' line for each.
+# A panic is the VM driver's to notice.
 #
 # Author: Vladyslav V. Prodan
 # Contact: github.com/click0
@@ -61,7 +62,7 @@ while read -r file kind what; do
 	fi
 	loaded=$((loaded + 1))
 	sysctl kern.patch > /dev/null 2>&1
-	if [ "$kind" = r ]; then
+	if [ "$kind" = r ] || { [ "$kind" = k ] && [ -z "$module" ]; }; then
 		echo "FUZZ: $file: loaded, should be refused ($what)"
 		bad=$((bad + 1))
 	fi
@@ -79,6 +80,10 @@ while read -r file kind what; do
 	if [ -n "$module" ]; then
 		if kldload "$module" 2> /dev/null; then
 			came=1
+			if [ "$kind" = k ]; then
+				echo "FUZZ: $file: $module let in ($what)"
+				bad=$((bad + 1))
+			fi
 		else
 			kept=$((kept + 1))
 			if [ "$kind" = e ]; then

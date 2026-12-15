@@ -34,6 +34,7 @@ One or two changes per mutant, of these kinds:
     info     the kpatch_info symbol: value, size, section, binding
     string   a byte of a string the records point to, or its terminator
     site     a record of a DTrace SDT probe site (m_site() below)
+    hook     a hook's relocation: a marked symbol, not the function
 
 OUTDIR gets the mutants and an 'index' file, one line per mutant:
 
@@ -43,9 +44,10 @@ KIND is 'e' when the mutant differs from the module only in fields the
 kernel side ignores: if it loads, it must also work, so the guest enables
 it.  It is 'r' when only relocations changed and a replacement function
 or a hook no longer points to the start of a function of the module: the
-kernel side must refuse it.  Every other mutant is 'l': load (when the
-kernel takes it), read the sysctls, unload.  Enabling those would run
-whatever the damaged records point to, which no check can make safe.
+kernel side must refuse it.  'k': see _pointers().  Every other mutant
+is 'l': load (when the kernel takes it), read the sysctls, unload.
+Enabling those would run whatever the damaged records point to, which no
+check can make safe.
 
 The same seed gives the same mutants for the same module.
 
@@ -84,6 +86,9 @@ RELA_SIZE = 24                  # Elf64_Rela: offset, info, addend
 # calls into the module.
 RELA_TYPES = (0, 1, 2, 4, 6, 7, 11)
 R_64, R_GLOB_DAT, R_JMP_SLOT = 1, 6, 7
+# The sections the kernel's linker loads, when they are SHF_ALLOC and not
+# empty (SHT_X86_64_UNWIND, SHT_INIT_ARRAY, SHT_FINI_ARRAY).
+LOADED_TYPES = (elf.SHT_PROGBITS, elf.SHT_NOBITS, 0x70000001, 14, 15)
 HOOKS = ("pre_patch", "post_patch", "pre_unpatch", "post_unpatch")
 # (kind, field) ignored by the kernel side; (kind, offset, size) of padding.
 # Bit 0 of a set's flags makes it a cumulative set, which is enabled like
@@ -158,11 +163,16 @@ class Seed:
         self.rela_bytes = set()         # file offsets of those entries
         for off, _target in self.relas:
             self.rela_bytes.update(range(off, off + RELA_SIZE))
-        # For the 'r' kind: the symbols as (section, value), the sizes of
-        # the sections, where the functions start, and the pointers that
-        # must lead there as (file offset, may be NULL).
-        self.symbols = [(s.shndx, s.value) for s in ef.symbols]
-        self.sizes = [s.size for s in ef.sections]
+        # For the 'r' kind: the symbols as (section, value, weak), the
+        # sizes of the sections the kernel loads (None for another: a
+        # symbol of it keeps the value the file gives it), where the
+        # functions start, and the pointers that must lead there as
+        # (file offset, may be NULL).
+        self.symbols = [(s.shndx, s.value, s.bind == elf.STB_WEAK)
+                        for s in ef.symbols]
+        self.sizes = [s.size if s.is_alloc and s.size and
+                      s.type in LOADED_TYPES else None
+                      for s in ef.sections]
         self.starts = {(s.shndx, s.value) for s in ef.symbols
                        if s.type == elf.STT_FUNC and
                        0 < s.shndx < len(ef.sections)}
@@ -186,6 +196,9 @@ class Seed:
                 for h in module.OBJHOOK_NAMES:
                     self.code.append((sec.offset + off + f[h], True))
                     self.reached[self.code[-1][0]] = list(names)
+        # The hooks that are there: the relocation entry of each.
+        self.hook_relas = [entry[place] for place, hook in self.code
+                           if hook and place in entry]
         self.symoff = ef.symtab.offset
         self.nsyms = ef.symtab.size // SYM_SIZE
         self.marked = [s.index for s in ef.symbols
@@ -375,6 +388,23 @@ def m_type(seed, buf, rng):
     return "relocation at %#x: type %d -> %d" % (off, old, new)
 
 
+def m_hook(seed, buf, rng):
+    """A hook that takes its address from a marked symbol: something of
+    the kernel, or of a module the patch changes, which gives 0 (no
+    hook) until that module is loaded."""
+    if not seed.hook_relas or not seed.marked:
+        return None
+    off = rng.choice(seed.hook_relas)
+    info, = struct.unpack_from("<Q", buf, off + 8)
+    old = info >> 32
+    new = rng.choice(seed.marked)
+    if new == old:
+        return None
+    struct.pack_into("<Q", buf, off + 8, new << 32 | info & 0xFFFFFFFF)
+    return "relocation at %#x: symbol %d -> %d (a hook, marked)" % (
+        off, old, new)
+
+
 def m_marked(seed, buf, rng):
     if not seed.marked:
         return None
@@ -536,19 +566,27 @@ def m_site(seed, buf, rng):
 MUTATIONS = ((m_field, 5), (m_count, 3), (m_flags, 5), (m_buildid, 1),
              (m_addend, 4), (m_symbol, 3), (m_offset, 2), (m_type, 2),
              (m_marked, 2), (m_mark, 1), (m_info, 3), (m_string, 4),
-             (m_stubs, 3), (m_site, 6))
+             (m_stubs, 3), (m_site, 6), (m_hook, 1))
 
 
-def _not_a_function(seed, buf):
+def _pointers(seed, buf):
     """With only relocations changed: does a replacement or a hook of buf
-    point to something else than the start of a function?  True only when
+    point to something else than the start of a function?  'r' only when
     that is certain: a place written by one whole 64-bit relocation, or by
     none, a target inside its section, and for a hook for a module the
-    list read as far as its record."""
+    list read as far as its record.  'k' when a hook takes the address of
+    a marked symbol and nothing else was changed: 0, which is no hook,
+    while the module that has the symbol is not loaded, and an address
+    outside the patch from then on.  The kernel side must refuse such a
+    mutant when the module is loaded, and keep the module out when the
+    patch is.  None otherwise."""
     relas = []                          # (file offset of the place, ...)
+    changed = 0
     for off, (toff, _tsize) in seed.relas:
         r_off, info, addend = struct.unpack_from("<QQq", buf, off)
         relas.append((toff + r_off, info >> 32, info & 0xFFFFFFFF, addend))
+        changed += buf[off:off + RELA_SIZE] != seed.data[off:off + RELA_SIZE]
+    marked = False
     for place, hook in seed.code:
         if any(buf[o:o + RELA_SIZE] != seed.data[o:o + RELA_SIZE]
                for o in seed.reached.get(place, ())):
@@ -557,35 +595,51 @@ def _not_a_function(seed, buf):
         if not near:
             # NULL (or whatever the file holds): fine for a hook only.
             if not hook or any(buf[place:place + 8]):
-                return True
+                return "r"
             continue
         at, sym, rtype, addend = near[0]
         if len(near) > 1 or at != place or \
                 rtype not in (R_64, R_GLOB_DAT, R_JMP_SLOT):
             continue
-        shndx, value = seed.symbols[sym]
-        if shndx == elf.SHN_UNDEF or shndx >= len(seed.sizes):
-            return True                 # a kernel address, or none at all
-        if rtype == R_64:
+        shndx, value, weak = seed.symbols[sym]
+        if rtype != R_64:
+            addend = 0
+        if shndx == module.SHN_FREEBSD_KPATCH:
+            # An address of the kernel or of a module, or 0.
+            if not hook or addend:
+                return "r"
+            marked = True
+        elif shndx == elf.SHN_UNDEF:
+            # A kernel address, or none at all; 0 for a weak symbol
+            # that nothing defines.
+            if not weak:
+                return "r"
+        elif shndx >= len(seed.sizes) or seed.sizes[shndx] is None:
+            # Not loaded: the value of the file, which is no address of
+            # the kernel.  0 is no hook.
             value += addend
-        if 0 <= value < seed.sizes[shndx] and \
-                (shndx, value) not in seed.starts:
-            return True
-    return False
+            if (not hook or value) and 0 <= value < 1 << 47:
+                return "r"
+        else:
+            value += addend
+            if 0 <= value < seed.sizes[shndx] and \
+                    (shndx, value) not in seed.starts:
+                return "r"
+    return "k" if marked and changed == 1 else None
 
 
 def classify(seed, buf):
     """'e' when buf differs from the module only in what the kernel side
-    ignores (Seed.unread()), 'r' when it must be refused (see
-    _not_a_function), 'l' otherwise."""
+    ignores (Seed.unread()), 'r' when it must be refused and 'k' when it
+    must be refused once everything it names is loaded (see _pointers),
+    'l' otherwise."""
     ignored = seed.unread()
     orig = seed.data
     diff = [i for i in range(len(orig)) if buf[i] != orig[i]]
     if all(i in ignored for i in diff):
         return "e"
-    if all(i in seed.rela_bytes for i in diff) and \
-            _not_a_function(seed, buf):
-        return "r"
+    if all(i in seed.rela_bytes for i in diff):
+        return _pointers(seed, buf) or "l"
     return "l"
 
 
@@ -647,9 +701,9 @@ def main(argv=None):
         sys.exit("fuzzmod.py: %s" % e)
     kinds = [line.split()[1] for line in lines]
     print("fuzzmod.py: %s: %d mutants in %s (seed %d), %d of them to enable,"
-          " %d to be refused" % (os.path.basename(a.module), len(lines),
-                                 a.outdir, a.seed, kinds.count("e"),
-                                 kinds.count("r")))
+          " %d to be refused, %d once their module is loaded" % (
+              os.path.basename(a.module), len(lines), a.outdir, a.seed,
+              kinds.count("e"), kinds.count("r"), kinds.count("k")))
     return 0
 
 

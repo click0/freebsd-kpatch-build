@@ -71,7 +71,7 @@ list of hooks for modules, the relocations and symbols of the record
 sections, strings, the records of probe sites but for the probe they
 name):
 the stock module linker trusts section headers and relocation offsets of
-any module. Each copy is of one of three kinds, the first letter of its
+any module. Each copy is of one of four kinds, the first letter of its
 file name:
 
 - `e`: differs only in the records of probe sites or in fields the
@@ -86,12 +86,18 @@ file name:
 - `r`: a replacement function or a hook no longer points to the start of
   a function (a hook for a module only when its list is still read as
   far as its record). It must be refused.
+- `k`: a hook takes its address from something of the module the patch
+  changes, and nothing else is changed. While that module is not loaded
+  the address is 0, which is no hook: the copy must be refused in the
+  first run, and in the second it may load but must then keep the
+  module out.
 - `l`: anything else. Loaded when the kernel takes it, its sysctls are
   read, and it is unloaded; never enabled.
 
 In the second run a copy may also keep the module out (the load of
 `cc_dctcp.ko` fails with the kernel's message), except one of kind
-`e`, whose target must load and work patched.
+`e`, whose target must load and work patched; one of kind `k` that was
+loaded must.
 
 No copy may panic the kernel, fail a check, stay loaded or leave memory
 behind, and the undamaged modules must still work afterwards. Results
