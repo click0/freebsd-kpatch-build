@@ -13,6 +13,12 @@
  *
  *	debug.kpbmod.stale=N	stale_last = 3 * N + 1
  *
+ * What the stack held before is cleared first, so that the buffer keeps
+ * that one address and nothing an interrupt left there.  The next
+ * sleeper can be made harder to tell (debug.kpbmod.stale_mode): with 1
+ * its buffer holds what reads as a context saved by an interrupt, with 2
+ * the call was made through a pointer.
+ *
  * A file of its own, like kpbmod_nmi.c.
  *
  * Author: Vladyslav V. Prodan
@@ -27,17 +33,27 @@
 #include <sys/sysctl.h>
 
 #include <machine/atomic.h>
+#include <machine/psl.h>
+#include <machine/segments.h>
 
 #include "kpbmod.h"
 
 #define	KPBMOD_STALE_PAD	64	/* above the call in _work() */
 #define	KPBMOD_STALE_BUF	512	/* over its place in _wait() */
+#define	KPBMOD_STALE_DEEP	1024	/* cleared below the handler */
+#define	KPBMOD_STALE_SAVED	1	/* stale_mode: a saved context */
+#define	KPBMOD_STALE_PTR	2	/* stale_mode: a call by pointer */
 /* The compiler keeps a buffer as large as it is declared, and unwritten. */
 #define	KPBMOD_KEEP(buf)	__asm __volatile("" : : "r" (buf) : "memory")
 
 static int kpbmod_stale_n;	/* threads asleep in kpbmod_stale_wait() */
 static int kpbmod_stale_gen;	/* a write of 0 moves it on */
 static int kpbmod_stale_last;
+static int kpbmod_stale_mode;
+SYSCTL_INT(_debug_kpbmod, OID_AUTO, stale_mode, CTLFLAG_RW,
+    &kpbmod_stale_mode, 0,
+    "the next sleeper: 1 with a saved context in its buffer, 2 after a "
+    "call through a pointer");
 SYSCTL_INT(_debug_kpbmod, OID_AUTO, stale_last, CTLFLAG_RD,
     &kpbmod_stale_last, 0, "what kpbmod_stale_work() returned last");
 
@@ -48,6 +64,8 @@ kpbmod_stale_leaf(int v)
 	return (2 * v);
 }
 
+static int (*volatile kpbmod_stale_fn)(int) = kpbmod_stale_leaf;
+
 static __noinline int
 kpbmod_stale_work(int v)
 {
@@ -55,16 +73,41 @@ kpbmod_stale_work(int v)
 
 	pad[0] = 1;
 	KPBMOD_KEEP(pad);
+	if ((atomic_load_int(&kpbmod_stale_mode) & KPBMOD_STALE_PTR) != 0)
+		return (kpbmod_stale_fn(v) + v + pad[0]);
 	return (kpbmod_stale_leaf(v) + v + pad[0]);
+}
+
+/* What earlier calls and interrupts left where the next two will be. */
+static __noinline void
+kpbmod_stale_clear(void)
+{
+	char deep[KPBMOD_STALE_DEEP];
+
+	explicit_bzero(deep, sizeof(deep));
+	KPBMOD_KEEP(deep);
 }
 
 static __noinline int
 kpbmod_stale_wait(void)
 {
 	char buf[KPBMOD_STALE_BUF];
+	uintptr_t *saved;
 	int error, gen;
 
 	buf[0] = 0;		/* and no other byte of it */
+	if ((atomic_load_int(&kpbmod_stale_mode) & KPBMOD_STALE_SAVED) != 0) {
+		/*
+		 * But for these, at its low end, far from the address:
+		 * the words an interrupt of kernel code pushes first
+		 * (%rip, %cs, %rflags).
+		 */
+		saved = (uintptr_t *)roundup2((uintptr_t)buf,
+		    sizeof(uintptr_t));
+		saved[0] = 0;
+		saved[1] = GSEL(GCODE_SEL, SEL_KPL);
+		saved[2] = PSL_KERNEL | PSL_I;
+	}
 	KPBMOD_KEEP(buf);
 	error = buf[0];
 	gen = atomic_load_int(&kpbmod_stale_gen);
@@ -92,6 +135,7 @@ kpbmod_stale(SYSCTL_HANDLER_ARGS)
 		wakeup(&kpbmod_stale_gen);
 		return (0);
 	}
+	kpbmod_stale_clear();
 	atomic_store_int(&kpbmod_stale_last, kpbmod_stale_work(v));
 	return (kpbmod_stale_wait());
 }

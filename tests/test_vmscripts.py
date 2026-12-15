@@ -366,24 +366,68 @@ class TestModuleTest(unittest.TestCase):
         for fn in ("kpbmod_stale_leaf", "kpbmod_stale_work",
                    "kpbmod_stale_wait"):
             self.assertRegex(text, r"(?m)^static __noinline int\n%s\(" % fn)
-        self.assertEqual(text.count("KPBMOD_KEEP("), 3)    # and its define
+        self.assertEqual(text.count("KPBMOD_KEEP("), 4)    # and its define
         self.assertRegex(text, r"char buf\[KPBMOD_STALE_BUF\];")
         self.assertEqual(len(re.findall(r"\bbuf\[", text)), 3)
+        # What was on the stack before is cleared, deeper than the
+        # buffer reaches, before the call that leaves the address.
+        sizes = dict(re.findall(r"(?m)^#define\tKPBMOD_STALE_(\w+)\t(\d+)\t",
+                                text))
+        self.assertGreater(int(sizes["DEEP"]),
+                           int(sizes["BUF"]) + int(sizes["PAD"]) + 256)
+        self.assertRegex(text, r"\tkpbmod_stale_clear\(\);\n\tatomic_store_int"
+                         r"\(&kpbmod_stale_last, kpbmod_stale_work\(v\)\);")
+        # The two harder sleepers: the words of a saved context in the
+        # buffer, away from the address, and a call through a pointer.
+        self.assertEqual((sizes["SAVED"], sizes["PTR"]), ("1", "2"))
+        self.assertIn("\t\tsaved[1] = GSEL(GCODE_SEL, SEL_KPL);\n"
+                      "\t\tsaved[2] = PSL_KERNEL | PSL_I;\n", text)
+        self.assertIn("static int (*volatile kpbmod_stale_fn)(int) = "
+                      "kpbmod_stale_leaf;", text)
+        self.assertIn("\t\treturn (kpbmod_stale_fn(v) + v + pad[0]);\n", text)
         # The call whose return address stays is not the last thing the
         # function does (a jump would leave none).
         self.assertIn("return (kpbmod_stale_leaf(v) + v + pad[0]);", text)
         for name in self.STATICS:
             self.assertNotRegex(text, r"\b%s\b" % name)
         with open(os.path.join(RK, "module-stale.patch")) as f:
-            self.assertIn("+\treturn (kpbmod_stale_leaf(v) + v + pad[0] + "
-                          "1000);", f.read())
+            patch = f.read()
+        for call in ("\tkpbmod_stale_leaf", "\t\tkpbmod_stale_fn"):
+            call = call.replace("kpb", "return (kpb")
+            self.assertIn("+%s(v) + v + pad[0] + 1000);" % call, patch)
         items, mods = vm.parse_script(os.path.join(RK, "stale.vm"))
         self.assertEqual([(m[0], os.path.basename(m[1])) for m in mods],
                          [("mod_stale", "module-stale.patch")])
         text = "\n".join(cmd for _, cmd in items if isinstance(cmd, str))
         # Both ways, each first without the frame pointers.
         self.assertEqual(text.count("kern.patch.unwind=0"), 2)
-        self.assertEqual(text.count("kern.patch.unwind=1"), 2)
+        # Then the two the frames alone cannot tell: refused with them,
+        # switched with the symbols of the calling code as well.
+        self.assertEqual(text.count("kern.patch.unwind=1"), 4)
+        self.assertEqual(text.count("kern.patch.unwind=2"), 2)
+        lines = text.split("\n")
+        modes = [i for i, line in enumerate(lines)
+                 if "debug.kpbmod.stale_mode=" in line]
+        self.assertEqual([lines[i].split("stale_mode=")[1][0] for i in modes],
+                         ["2", "1", "0"])
+        for a, b in zip(modes, modes[1:]):
+            part = lines[a:b]
+            alone = part.index("sysctl kern.patch.unwind=1 "
+                               "kern.patch.transition_tries=2")
+            both = [i for i, line in enumerate(part)
+                    if "kern.patch.unwind=2 " in line][0]
+            on = [i for i, line in enumerate(part)
+                  if line == "sysctl kern.patch.mod_stale.enable=1"]
+            self.assertEqual(len(on), 2)
+            self.assertLess(alone, on[0])
+            self.assertLess(on[0], both)
+            self.assertLess(both, on[1])
+        # The default is the second: the sysctl of the kernel side.
+        with open(os.path.join(ROOT, "kernel", "sys", "kern",
+                               "kern_livepatch.c")) as f:
+            self.assertIn("static int livepatch_unwind = 2;", f.read())
+        with open(os.path.join(RK, "stale.vm")) as f:
+            self.assertIn("@expect (?s)^2\\s+20\\s*$", f.read())
 
     def test_variables_that_go_with_their_object(self):
         """follow.vm: the template's callbacks, then a destructor whose

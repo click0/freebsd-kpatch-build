@@ -5,9 +5,10 @@
 # for return addresses into the code it changes.  One that a call long
 # over has left, under a buffer that nobody filled since, looks the same
 # as one of a call that is under way, and kept a set out for as long as
-# its thread slept.  The kernel side now follows the frame pointers of
-# the stack and tells the two apart where it can (kern.patch.unwind;
-# kern.patch.stale counts the addresses found to be left over).
+# its thread slept.  The kernel side tells the two apart where it can
+# (kern.patch.stale counts): with kern.patch.unwind=1 by the frames and
+# the call before the address, with 2, the default, also by the code
+# that called the function the sleeper is in.
 #
 # The test module makes such a sleeper (kpbmod_stale.c): a write to
 # debug.kpbmod.stale calls kpbmod_stale_work(), which module-stale.patch
@@ -15,6 +16,8 @@
 # of the first one's call inside its buffer.
 #
 #	debug.kpbmod.stale=N	stale_last = 3 * N + 1	+1000 mod_stale
+#	debug.kpbmod.stale_mode	1: a saved context in the buffer;
+#				2: the call through a pointer
 #
 # busy.vm is the other half: there the sleeper is in the function, and
 # every switch must be refused, with the frame pointers followed as well.
@@ -31,7 +34,7 @@ kldstat -q -n kpbmod.ko
 kldload kpbmod && kldload /mnt/mod_stale.ko
 @expect-rc 0
 sysctl -n kern.patch.unwind kern.patch.transition_tries
-@expect (?s)^1\s+20\s*$
+@expect (?s)^2\s+20\s*$
 
 # A sleeper that has called the old function and left it.
 daemon -f -p /tmp/stale.pid sysctl debug.kpbmod.stale=1
@@ -54,7 +57,8 @@ dmesg | grep 'try again later' | tail -1
 sysctl -n kern.patch.mod_stale.enable
 @expect (?m)^0\s*$
 
-# With the frame pointers followed the address is seen to be left over.
+# With the frame pointers followed the address is seen to be left over:
+# the call before it names a function that would have a frame.
 st0=$(sysctl -n kern.patch.stale); sysctl kern.patch.unwind=1 kern.patch.transition_tries=20
 @expect-rc 0
 sysctl kern.patch.mod_stale.enable=1
@@ -94,6 +98,63 @@ sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.stale)" = 0 ] || [ $n = 100 ]; do 
 @expect (?m)^0\s*$
 sysctl -n debug.kpbmod.stale_last
 @expect (?m)^1007\s*$
+
+# What the frames alone cannot tell.  A call through a pointer: the bytes
+# before the address do not name the function that was called.
+kldload /mnt/mod_stale.ko && sysctl debug.kpbmod.stale_mode=2
+@expect-rc 0
+daemon -f -p /tmp/stale3.pid sysctl debug.kpbmod.stale=3
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.stale)" = 1 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n debug.kpbmod.stale debug.kpbmod.stale_last'
+@expect (?s)^1\s+10\s*$
+sysctl kern.patch.unwind=1 kern.patch.transition_tries=2
+@expect-rc 0
+sysctl kern.patch.mod_stale.enable=1
+@expect-rc 1
+@expect Device busy
+dmesg | grep 'try again later' | tail -1
+@expect livepatch: mod_stale: thread \d+ \(pid \d+, sysctl\) is in kpbmod_stale_work \(0x[0-9a-f]+\); try again later
+# The code that called the function the sleeper is in decides: it is in
+# a function with a frame, so the address lies in that function's own
+# storage.
+st0=$(sysctl -n kern.patch.stale); sysctl kern.patch.unwind=2 kern.patch.transition_tries=20
+@expect-rc 0
+sysctl kern.patch.mod_stale.enable=1
+@expect-rc 0
+echo "stale=$(( $(sysctl -n kern.patch.stale) - st0 ))"
+@expect stale=[1-9]\d*\b
+sysctl kern.patch.mod_stale.enable=0 && sysctl debug.kpbmod.stale=0
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.stale)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n debug.kpbmod.stale'
+@expect (?m)^0\s*$
+
+# The words of a context that an interrupt saved, in the buffer of the
+# sleeper (the test module writes them; on its own such a thing is left
+# there by an interrupt long over, now and then).  Next to them the
+# frames alone tell nothing.
+sysctl debug.kpbmod.stale_mode=1
+@expect-rc 0
+daemon -f -p /tmp/stale4.pid sysctl debug.kpbmod.stale=4
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.stale)" = 1 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n debug.kpbmod.stale debug.kpbmod.stale_last'
+@expect (?s)^1\s+13\s*$
+sysctl kern.patch.unwind=1 kern.patch.transition_tries=2
+@expect-rc 0
+sysctl kern.patch.mod_stale.enable=1
+@expect-rc 1
+@expect Device busy
+st0=$(sysctl -n kern.patch.stale); sysctl kern.patch.unwind=2 kern.patch.transition_tries=20
+@expect-rc 0
+sysctl kern.patch.mod_stale.enable=1
+@expect-rc 0
+echo "stale=$(( $(sysctl -n kern.patch.stale) - st0 ))"
+@expect stale=[1-9]\d*\b
+sysctl debug.kpbmod.stale=0
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.stale)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n debug.kpbmod.stale'
+@expect (?m)^0\s*$
+sysctl kern.patch.mod_stale.enable=0 && kldunload mod_stale && sysctl debug.kpbmod.stale_mode=0
+@expect-rc 0
 kldunload kpbmod
 @expect-rc 0
 vmstat -m | awk '$1 == "livepatch" { print "livepatch=" $2 }'
