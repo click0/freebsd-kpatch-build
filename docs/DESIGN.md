@@ -621,13 +621,18 @@ livepatch, in the form that fits here:
   function's own code, its first instructions, which the jump at the
   entry has overwritten, run in the stub; so they must be instructions
   that do the same anywhere (`endbr64`, `push`/`pop` of a register,
-  `mov`, arithmetic and tests between registers, `sub $imm,%rsp` and
-  the like; no memory operand, nothing relative to `%rip`), whole
-  instructions that cover the five bytes of the jump within sixteen,
-  and no jump of the function may aim into them. On the test kernel
-  (`LIVEPATCH-MINI`, frame pointers) 13116 of the 17164 patchable
-  functions start so, 76%; most of the others read `curthread` or a
-  global first. `kpatch-build` checks both rules when it builds the
+  `mov`, `movzx`, `lea`, arithmetic and tests between registers or a
+  register and memory, the same with an immediate, `sub $imm,%rsp`
+  and the like; memory addressed by registers or at a fixed offset in
+  `%gs`, as the load of `curthread` is; nothing relative to `%rip`),
+  whole instructions that cover the five bytes of the jump within
+  sixteen, and no jump of the function may aim into them. On the test
+  kernel (`LIVEPATCH-MINI`, frame pointers) 15755 of the 17160
+  patchable functions start so, 92% (13116, 76%, before memory
+  operands were taken; 2026-12-15); `LIVEPATCH-DEBUG` 92%,
+  `LIVEPATCH-GENERIC` 94%. Most of the others read a global first,
+  which is relative to `%rip`. `kpatch-build` checks both rules when
+  it builds the
   patch (`kpb/x86.py`, held to the kernel's own decoder by a test that
   compiles `livepatch_machdep.c` on the host) and refuses
   `--per-thread` for a function that fails them; the kernel checks the
@@ -1130,10 +1135,10 @@ open; the branch's form has neither.
    Linux) for the writes, and the switch with all threads at once.
 4. Per-task consistency model, asynchronous transitions (done: 4.9,
    `build --per-thread`; threads change sides at the edge of the
-   kernel and sleepers are woken on request); what is left of it:
-   more first instructions a stub can run
-   (a load of `curthread`), unloading by reference count instead of a
-   stack check.
+   kernel and sleepers are woken on request; the first instructions
+   may read memory); what is left of it: first instructions relative
+   to `%rip` (a load of a global), unloading by reference count
+   instead of a stack check.
 5. Text ownership shared with DTrace fbt, kinst and sdt, the sdt probe
    sites of a changed function in the patch module, and probes that
    come back by themselves when a patch goes (done: 4.10); what is

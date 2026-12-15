@@ -348,7 +348,9 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   change the two together (`tests/test_kernel_side.py` compiles the
   kernel's function on the host and compares them on random code).
   That no jump of the function aims into those instructions only the
-  tool checks (`x86.per_thread_problem()`). `nop` is one of them: a
+  tool checks (`x86.per_thread_problem()`). An instruction may have
+  a memory operand, but never one relative to `%rip`: the stub is
+  elsewhere. `nop` is one of them: a
   kernel built with `-fpatchable-function-entry=5` starts every C
   function with one of five bytes (`livepatch_md_entry_single()`,
   `x86.entry_single()`: no thread can be stopped inside what the jump
