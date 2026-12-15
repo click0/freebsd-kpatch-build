@@ -1,0 +1,90 @@
+# extmod.vm — a patch for a module built outside the kernel build (kpatch-build)
+#
+# Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh on a tree
+# with kernel/ (also part of --suite).  kpbext.ko is a test module of two
+# source files (tests/realkernel/extmod) that run-cycle.sh builds the way
+# a port builds one: in a directory of its own, with SYSDIR for the
+# kernel's sources, without debug information.  There is no
+# kpbext.ko.full, and the symbol table of kpbext.ko names no source
+# files: that the changed kpbext_show() is the second symbol of its name,
+# and which kpbext_value and kpbext_add() it uses, the tool works out
+# from the objects next to the module (build --module-dir).
+#
+#	debug.kpbext.a		1 + a_value		11
+#	debug.kpbext.b		2 + b_value + 30	52, patched 7052 + b_value
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.2.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+
+@module ext_fix extmod.patch --module-dir extmod
+@include boot.vm
+kldstat -q -n kpbext.ko
+@expect-rc 1
+
+kldload kpbext
+@expect-rc 0
+sysctl -n debug.kpbext.a
+@expect (?m)^11\s*$
+sysctl -n debug.kpbext.b
+@expect (?m)^52\s*$
+kldload /mnt/ext_fix.ko
+@expect-rc 0
+sysctl kern.patch.ext_fix.enable=1
+@expect-rc 0
+sysctl kern.patch.trampolines
+@expect kpbext_show:1 0x[0-9a-f]+ -> 0x[0-9a-f]+ \(ext_fix\)
+sysctl -n kern.patch.trampolines | grep -c kpbext_show
+@expect (?m)^1\s*$
+sysctl -n debug.kpbext.b
+@expect (?m)^7072\s*$
+sysctl -n debug.kpbext.a
+@expect (?m)^11\s*$
+# The new code reads the second file's variable, not the first one's.
+sysctl debug.kpbext.b_value=7
+@expect-rc 0
+sysctl -n debug.kpbext.b
+@expect (?m)^7046\s*$
+sysctl debug.kpbext.a_value=50
+@expect-rc 0
+sysctl -n debug.kpbext.b
+@expect (?m)^7046\s*$
+sysctl -n debug.kpbext.a
+@expect (?m)^51\s*$
+# The module goes and comes back with its first values, patched again.
+kldunload kpbext && kldload kpbext
+@expect-rc 0
+dmesg | grep 'livepatch:' | tail -1
+@expect livepatch: ext_fix\.ko: kpbext\.ko is loaded, 1 function\(s\) redirected
+sysctl -n debug.kpbext.b
+@expect (?m)^7072\s*$
+sysctl -n debug.kpbext.a
+@expect (?m)^11\s*$
+sysctl kern.patch.ext_fix.enable=0
+@expect-rc 0
+sysctl -n debug.kpbext.b
+@expect (?m)^52\s*$
+kldunload ext_fix && kldunload kpbext
+@expect-rc 0
+
+# The patch before its module.
+kldload /mnt/ext_fix.ko
+@expect-rc 0
+dmesg | grep 'livepatch: ext_fix' | tail -1
+@expect livepatch: ext_fix\.ko: kpbext\.ko is not loaded; its functions are patched when it is
+sysctl kern.patch.ext_fix.enable=1
+@expect-rc 0
+sysctl -n kern.patch.ext_fix.pending
+@expect (?m)^1\s*$
+kldload kpbext
+@expect-rc 0
+sysctl -n debug.kpbext.b
+@expect (?m)^7072\s*$
+sysctl -n kern.patch.ext_fix.pending
+@expect (?m)^0\s*$
+sysctl kern.patch.ext_fix.enable=0 && kldunload ext_fix && kldunload kpbext
+@expect-rc 0
+kldstat
+sysctl kern.patch
+dmesg | tail -20

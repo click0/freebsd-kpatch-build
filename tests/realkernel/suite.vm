@@ -20,6 +20,7 @@
 @include replace-set.vm
 @include module.vm
 @include twomodules.vm
+@include extmod.vm
 @include busy.vm
 @include stale.vm
 @include objhooks.vm

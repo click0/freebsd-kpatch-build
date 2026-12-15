@@ -20,7 +20,8 @@ Script format (one item per line):
                         to the script) with the further arguments for
                         'kpatch-build build' (one that names a file next
                         to the script, as in '--hooks hooks.c', is taken
-                        as that file); read by run-cycle.sh (--modules),
+                        as that file, and so is the directory after
+                        --module-dir); read by run-cycle.sh (--modules),
                         skipped when running
     @fuzz NAME COUNT [SEED]
                         the script wants COUNT damaged copies of NAME.ko
@@ -327,9 +328,14 @@ def parse_script(path, seen=None, modules=None, fuzz=None):
                 if len(parts) < 3:
                     sys.exit("vm.py: %s:%d: expected @module NAME PATCH "
                              "[ARG...]" % (name, n))
+                # A word that names a file next to the script is that
+                # file; so is a directory, as the source directory of
+                # a module.
                 more = [os.path.join(base, a)
-                        if os.path.isfile(os.path.join(base, a)) else a
-                        for a in parts[3:]]
+                        if os.path.isfile(os.path.join(base, a)) or
+                        (flag in ("--module-dir", "--module-src") and
+                         os.path.isdir(os.path.join(base, a))) else a
+                        for flag, a in zip(parts[2:], parts[3:])]
                 mod = (parts[1], os.path.join(base, parts[2])) + tuple(more)
                 same = [m for m in modules if m[0] == mod[0]]
                 if same and same[0] != mod:
