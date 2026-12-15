@@ -81,9 +81,21 @@ here; the work on this repository's own kernel side has a section below.
       of its build directory, when the kernel was built in meta mode
       (2026-12-08; `build.discover_meta()`; checked on `LIVEPATCH-META`
       with its two modules; docs/UPSTREAM.md).
-- [ ] Module targets, what is left: modules built outside the kernel
-      build (ports); modules the kernel loads with `link_elf.c` (shared
-      objects: none on amd64).
+- [x] A patch for a module built outside the kernel build (a port, a
+      driver of one's own): `build --module-dir DIR`, with
+      `--module-src` and `--module-make-arg` (2026-12-10;
+      `tests/realkernel/extmod.vm` with the test module
+      `tests/realkernel/extmod`; docs/DESIGN.md 4.8). The module's make
+      is asked for the objects and the commands; the tool compares the
+      module's objects with what those commands give before it uses
+      them, and tells the files of static symbols from the objects
+      when there is no `foo.ko.full`.
+- [ ] Module targets, what is left: one patch for the kernel and a
+      module built outside its build (now two patches); a module of
+      which only the binary is at hand (no objects, no sources: not a
+      target); a real port (the test module is built like one, with
+      `SYSDIR` only; none from the ports tree was tried); modules the
+      kernel loads with `link_elf.c` (shared objects: none on amd64).
 - [x] Module targets in a real kernel: one patch that changes two
       modules; a module of several source files with statics of one
       name (2026-12-08; `tests/realkernel/twomodules.vm` with the test

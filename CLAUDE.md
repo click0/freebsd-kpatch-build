@@ -73,7 +73,8 @@ tests/                unittest suite, fixtures (filemon/: meta files
                       from a FreeBSD host), stubs, fetch_upstream.sh
                       (test_pipeline: the good path; test_units: error
                       paths one by one; test_bmeta: builds from meta
-                      files; test_modules: a patch for a module;
+                      files; test_modules: a patch for a module,
+                      also one built outside the kernel build;
                       test_docs: the three forms of HOW-IT-WORKS;
                       test_release: the release script; test_port:
                       the port, and the tool where it installs it)
@@ -109,7 +110,10 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       which comes and goes, one of them also for a
                       function of the kernel; twomodules.vm: one
                       patch for cc_dctcp.ko and kpbmod.ko, one for the
-                      second of two statics of a name; busy.vm: switches
+                      second of two statics of a name; extmod.vm: a
+                      patch for kpbext.ko of extmod/, a module that
+                      run-cycle.sh builds outside the kernel build,
+                      as a port would; busy.vm: switches
                       that find a thread in the code they change;
                       stale.vm: switches past a sleeper that has only
                       a left-over return address into that code;
@@ -274,7 +278,8 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   return addresses (call-preceded) and trap-frame PCs in the affected
   code; disable checks the module's functions. Test changes there with
   `run-cycle.sh --overlay -k LIVEPATCH-DEBUG --suite` (`SMP=4`): hostname,
-  nanosleep, shadow, follow, replace, replace-set, module, twomodules, busy,
+  nanosleep, shadow, follow, replace, replace-set, module, twomodules,
+  extmod, busy,
   stale, objhooks, perthread, dtrace, nmi and stress in one boot,
   then preload with two more. After a
   change to what it reads from a module (`livepatch_read()`, the link
@@ -413,6 +418,17 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   the module's build directory (`foo.ko`, `foo.ko.full`, the objects)
   and refuses such a patch with `--buildpatch` or another kernel side;
   `build --only kernel` leaves modules out.
+- A module built outside the kernel build is named, not found: `build
+  --module-dir DIR` (`--module-src`, `--module-make-arg`). The patches
+  apply in that directory and the kernel's make is not asked
+  (`build.external_modules()`, `discover_external()`); `SYSDIR` is
+  the tree's unless an argument gives it. `check_same_build()`
+  compiles the affected objects as the build did and compares them
+  with the module's (`same_code()`), because the tool cannot see the
+  arguments of that build. Without `foo.ko.full`
+  `ModuleImage._files_from_objects()` fits the objects next to the
+  module to its local symbols; what they cannot tell stays unknown
+  and `find()` reports such a symbol as ambiguous: never guess there.
 - The cloud host's clang 18 reads `__stack_chk_guard` through the GOT;
   the kernel's module loader refuses that relocation in a stock module
   (not in a patch module: `extract.relax_gotpcrel`). `run-cycle.sh`

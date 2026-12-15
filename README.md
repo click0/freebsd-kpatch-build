@@ -196,6 +196,10 @@ kldunload fix_foo
 | `--replace-set SET` | a cumulative patch that takes the place of the patch `SET` only and leaves the other enabled ones alone; can be repeated (`kernel/` only) |
 | `--per-thread` | a patch that is switched thread by thread: enabling and disabling do not fail while threads are in the functions, each thread moves to the other code when it has left them (`kernel/` only) |
 | `--only OBJECT` | patch only this object: `kernel`, or a module by its file name (`cc_dctcp.ko`); can be repeated (default: the kernel and every module built with it that the patch changes) |
+| `--module-dir DIR` | a module built outside the kernel build (a port, a driver of your own): the directory of its `Makefile`, with the module built there. The patches are then for its sources and apply in `DIR`, not in `SRCDIR`; can be repeated (`kernel/` only) |
+| `--module-src DIR` | with several `--module-dir`: the directory the patches apply in |
+| `--module-make-arg ARG` | an argument that module's build gave its make (`VAR=value`); can be repeated. `SYSDIR=SRCDIR/sys` is added when none names `SYSDIR` |
+| `--skip-build-check` | with `--module-dir`: do not compare the module's objects with what its make compiles now (not recommended) |
 | `--check-running` | require the running kernel to have the same build-id |
 | `--skip-compiler-check` | do not compare compiler versions (not recommended) |
 | `--no-module` | stop after writing the module sources (debugging) |
@@ -266,6 +270,30 @@ module loaded, or the module is loaded under the enabled patch, before
 any of its code runs), `--obj-going foo.ko=FUNC` when they go (the
 patch is disabled, or the module is unloaded). `hooks-template --module
 foo.ko` writes both to start from.
+
+A module that was built on its own (a port, a driver outside the tree)
+is named by the directory of its `Makefile`, where it was built:
+
+```sh
+cd /usr/src && make buildenv
+kpatch-build build -s /usr/src -d /usr/obj/usr/src/amd64.amd64/sys/GENERIC \
+    --module-dir /path/to/driver -n driver_fix driver-fix.patch
+```
+
+The patch is then for the module's sources (`a/driver.c`, as `git
+diff` in that directory writes it) and for nothing else: a fix that
+also changes the kernel is two patches. The tool asks the module's own
+make where its objects are and how they are compiled, with
+`SYSDIR=SRCDIR/sys` and what `--module-make-arg` adds (give it what
+the module's build was given, `KERNBUILDDIR=...` for one). The kernel
+build directory is still needed, for the kernel the module was built
+for. Such a module usually has no `foo.ko.full`; the tool then tells
+the static symbols of one name apart by the objects next to the
+module, and says so when they cannot tell. Before it uses the
+commands of that make, it compiles the affected objects once as the
+build did and compares them with the module's: a module built with
+other arguments or from other sources stops the build
+(`--skip-build-check` leaves the comparison out).
 
 Lower-level subcommands, useful for debugging and on non-FreeBSD hosts:
 

@@ -93,6 +93,23 @@
   `hooks-template --shadow` writes a `pre_patch` callback that follows
   the id and a `post_patch` that takes it back after a failed switch.
   `tests/realkernel/follow.vm` (in `--suite`); docs/DESIGN.md 4.7.
+- `build --module-dir DIR`: a patch for a module that was built outside
+  the kernel build, a port or a driver of one's own (`kernel/` only).
+  `DIR` is the directory of the module's `Makefile`, with the module
+  built there; the patches are for its sources and apply in that
+  directory (`--module-src` picks it when `--module-dir` is given more
+  than once), and the kernel's sources are left alone. The module's
+  own make says where the objects are and how they are compiled, with
+  `SYSDIR=SRCDIR/sys` and what `--module-make-arg` adds. Before it
+  trusts those commands the tool compiles the affected objects as the
+  build did and compares them with the module's; a module built with
+  other arguments, or from other sources, stops the build
+  (`--skip-build-check`). A module without `foo.ko.full`, as a port
+  builds one, no longer leaves static symbols of one name ambiguous:
+  the objects next to the module are fitted to its symbol table, and
+  a symbol is refused as ambiguous only when they cannot tell either.
+  `tests/realkernel/extmod.vm` with the test module
+  `tests/realkernel/extmod` (in `--suite`); docs/DESIGN.md 4.8.
 - NMIs are held back while a switch is made (`kernel/`). An NMI does
   not wait for the stopped CPUs, and its handlers (hwpmc(4) profiling,
   a watchdog, a request to stop) could run a function whose entry was
