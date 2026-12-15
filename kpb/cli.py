@@ -147,6 +147,21 @@ def main(argv=None):
                         "be given more than once (default: the kernel "
                         "and every module built with it that the patch "
                         "changes; kernel/ only patches modules)")
+    b.add_argument("--module-dir", action="append", metavar="DIR",
+                   help="a module built outside the kernel build (a port, "
+                        "a driver of one's own): the directory of its "
+                        "Makefile, with the module built there.  The "
+                        "patches are then for its sources, not for "
+                        "SRCDIR; can be given more than once (kernel/ "
+                        "only)")
+    b.add_argument("--module-src", metavar="DIR",
+                   help="with several --module-dir: the directory the "
+                        "patches apply in (default: the one --module-dir)")
+    b.add_argument("--module-make-arg", action="append", metavar="ARG",
+                   help="an argument of that module's make, as its build "
+                        "was given it (VAR=value); more than once "
+                        "(default: SYSDIR=SRCDIR/sys, which is also "
+                        "added when no SYSDIR is given)")
     b.add_argument("--skip-compiler-check", action="store_true")
     b.add_argument("--no-module", action="store_true",
                    help="stop after generating the module sources")
