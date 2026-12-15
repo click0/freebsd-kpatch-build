@@ -70,8 +70,29 @@ class Extraction:
         self.copied = []     # unchanged locals copied into the patch
         self.relaxed = 0     # GOT references rewritten as direct ones
         self.probe_sites = 0  # DTrace SDT tracepoint records carried
+        self.provides = set()  # global symbols the object defines
+        self.missing = []    # externals the kernel does not have
         self.warnings = []
         self.errors = []
+
+
+def missing_external(name):
+    return ("external '%s' is not in the kernel symbol table; the module "
+            "will fail to load unless another module provides it" % name)
+
+
+def settle_externals(extractions):
+    """The objects of one patch are linked into one module: what one of
+    them defines is not missing in another (a function the patch adds
+    to the kernel and calls from the new code of a module)."""
+    made = set()
+    for ex in extractions:
+        made |= ex.provides
+    for ex in extractions:
+        for name in ex.missing:
+            if name in made:
+                ex.warnings.remove(missing_external(name))
+        ex.missing = [n for n in ex.missing if n not in made]
 
 
 def _ident(s):
@@ -222,6 +243,8 @@ class _Extractor:
             wsec = self.include_section(sym.shndx, newname)
             self.symmap[key] = self.w.add_symbol(name, sym.value, sym.size,
                                                  bind, sym.type, wsec)
+            if bind == elf.STB_GLOBAL:
+                self.res.provides.add(name)
         return self.symmap[key]
 
     def undef(self, name, bind=elf.STB_GLOBAL):
@@ -240,10 +263,8 @@ class _Extractor:
             bind = elf.STB_WEAK if sym.bind == elf.STB_WEAK else elf.STB_GLOBAL
             if (bind != elf.STB_WEAK and ("undef", name) not in self.symmap
                     and not self.k.matches(name)):
-                self.res.warnings.append(
-                    "external '%s' is not in the kernel symbol table; the "
-                    "module will fail to load unless another module "
-                    "provides it" % name)
+                self.res.missing.append(name)
+                self.res.warnings.append(missing_external(name))
             return self.undef(name, bind)
         if sym.shndx >= elf.SHN_LORESERVE:
             raise ExtractError("symbol %s has special section index %#x" %

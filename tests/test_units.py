@@ -1520,6 +1520,17 @@ class BuildTest(BuildCase):
         self.assertIn("a copy is linked into the patch", warnings)
         self.assertIn("external 'ghost_extern' is not in the kernel symbol "
                       "table", warnings)
+        self.assertEqual(ex.missing, ["ghost_extern"])
+        # Another object of the same patch that defines it: one module
+        # is linked from both, and nothing is missing.
+        other = extract.Extraction(1, "other.c", "kpb_tu1.o")
+        extract.settle_externals([ex, other])
+        self.assertIn("ghost_extern", "\n".join(ex.warnings))
+        other.provides.add("ghost_extern")
+        extract.settle_externals([ex, other])
+        self.assertEqual(ex.missing, [])
+        self.assertNotIn("ghost_extern", "\n".join(ex.warnings))
+        self.assertIn("ghost_helper", "\n".join(ex.warnings))
         self.assertIn("ghost_helper", ex.copied)
         self.assertIn("ghost_table", ex.copied)
         self.assertEqual([f.name for f in ex.funcs], ["demo_handler"])

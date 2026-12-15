@@ -830,6 +830,7 @@ def analyze(pairs, kimg, kmoddir, line_ctx=None, keep_line_only=False):
         ex = extract.extract(d, pi, kimg, tu, out, target)
         extractions.append(ex)
         tu += 1
+    extract.settle_externals(extractions)
     return diffs, extractions
 
 

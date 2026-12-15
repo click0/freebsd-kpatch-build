@@ -404,12 +404,14 @@ class LineOnlyDiffTest(unittest.TestCase):
         kmod = os.path.join(self.tmp, "kmod")
         seen = []
 
+        made = build.extract.Extraction(0, "t.c", "kpb_tu0.o")
+
         def fake_extract(d, _obj, _kimg, _tu, _out, _target=None):
             seen.append(list(d.changed))
-            return "extraction"
+            return made
         with mock.patch.object(build.extract, "extract", fake_extract):
             diffs, exs = build.analyze(pairs, None, kmod, line_ctx)
-            self.assertEqual(exs, ["extraction"])
+            self.assertEqual(exs, [made])
             self.assertEqual(diffs[0].changed, ["constant", "edited"])
             self.assertFalse(getattr(diffs[0], "kept_line_only", False))
             diffs, _exs = build.analyze(pairs, None, kmod, line_ctx,
