@@ -1506,6 +1506,67 @@ livepatch_rv_simple(int (*work)(struct livepatch_rv *),
 }
 
 /*
+ * The pointers to code that the records hold, once the relocations of
+ * the file are applied: every replacement the start of a function of the
+ * module, every hook that or NULL.  Asked again whenever the relocations
+ * are applied again (a module the patch changes has come): a record
+ * whose pointer takes its value from a symbol of that module is a
+ * damaged one, and had the value 0 until then.  With bound, the
+ * replacements must also be the ones the file was linked with.
+ */
+static int
+livepatch_pointers_ok(struct livepatch_file *f, bool bound)
+{
+	const struct livepatch_md_objhook *oh;
+	struct livepatch_md_set *ms;
+	struct livepatch_set *s;
+	linker_file_t lf;
+	uintptr_t addr;
+	size_t i, j;
+
+	lf = f->lf;
+	for (i = 0; i < f->nsets; i++) {
+		s = &f->sets[i];
+		ms = s->md;
+		if ((ms->pre_patch != NULL &&
+		    !livepatch_func_ok(lf, (uintptr_t)ms->pre_patch)) ||
+		    (ms->post_patch != NULL &&
+		    !livepatch_func_ok(lf, (uintptr_t)ms->post_patch)) ||
+		    (ms->pre_unpatch != NULL &&
+		    !livepatch_func_ok(lf, (uintptr_t)ms->pre_unpatch)) ||
+		    (ms->post_unpatch != NULL &&
+		    !livepatch_func_ok(lf, (uintptr_t)ms->post_unpatch))) {
+			printf("livepatch: %s: set %s: hook is not a function "
+			    "of the module\n", lf->filename, s->name);
+			return (EINVAL);
+		}
+		for (j = 0; j < s->nfuncs; j++) {
+			addr = (uintptr_t)ms->funcs[j].new_addr;
+			if (!livepatch_func_ok(lf, addr) ||
+			    (bound && addr != s->funcs[j].new_addr)) {
+				printf("livepatch: %s: set %s: replacement of "
+				    "%s is not a function of the module\n",
+				    lf->filename, s->name, s->funcs[j].name);
+				return (EINVAL);
+			}
+		}
+	}
+	for (i = 0; i < f->nobjhooks; i++) {
+		oh = &f->objhooks[i];
+		if ((oh->coming != NULL &&
+		    !livepatch_func_ok(lf, (uintptr_t)oh->coming)) ||
+		    (oh->going != NULL &&
+		    !livepatch_func_ok(lf, (uintptr_t)oh->going))) {
+			printf("livepatch: %s: set %s: hook for %s is not a "
+			    "function of the module\n", lf->filename, oh->set,
+			    oh->obj);
+			return (EINVAL);
+		}
+	}
+	return (0);
+}
+
+/*
  * A module has been linked and none of its code has run yet: bind the
  * records of every loaded patch that names it, and give the code of the
  * patch the addresses.  What an enabled set patches is redirected here,
@@ -1520,6 +1581,7 @@ livepatch_coming(linker_file_t lf)
 	const char *what;
 	size_t i, n;
 	int error;
+	bool again;
 
 	sx_assert(&livepatch_lock, SA_XLOCKED);
 	TAILQ_FOREACH(f, &livepatch_files, link) {
@@ -1545,11 +1607,24 @@ livepatch_coming(linker_file_t lf)
 			error = EFTYPE;
 		else
 			error = livepatch_bind(f, t, lf);
-		/* A patch that is being loaded itself is relocated later. */
-		if (error == 0 && f->linked)
+		/*
+		 * A patch that is being loaded itself is relocated later.
+		 * What the relocations wrote must not have changed where
+		 * the records lead; if it has, they are applied once more
+		 * without the module, which leaves those places as they
+		 * were.
+		 */
+		again = false;
+		if (error == 0 && f->linked) {
+			again = true;
 			error = link_elf_obj_livepatch_relocate(f->lf);
+			if (error == 0)
+				error = livepatch_pointers_ok(f, true);
+		}
 		if (error != 0) {
 			livepatch_unbind(f, t);
+			if (again)
+				(void)link_elf_obj_livepatch_relocate(f->lf);
 			printf("livepatch: %s does not fit the loaded patch %s "
 			    "and is not loaded; unload the patch first\n",
 			    lf->filename, f->lf->filename);
@@ -1622,7 +1697,6 @@ int
 livepatch_link_finish(linker_file_t lf)
 {
 	struct livepatch_file *f;
-	struct livepatch_md_set *ms;
 	struct livepatch_set *s;
 	struct livepatch_func *fn;
 	size_t i, j;
@@ -1631,48 +1705,18 @@ livepatch_link_finish(linker_file_t lf)
 	error = 0;
 	sx_xlock(&livepatch_lock);
 	f = livepatch_file_find(lf);
+	if (f != NULL)
+		error = livepatch_pointers_ok(f, false);
 	for (i = 0; f != NULL && i < f->nsets && error == 0; i++) {
 		s = &f->sets[i];
-		ms = s->md;
-		if ((ms->pre_patch != NULL &&
-		    !livepatch_func_ok(lf, (uintptr_t)ms->pre_patch)) ||
-		    (ms->post_patch != NULL &&
-		    !livepatch_func_ok(lf, (uintptr_t)ms->post_patch)) ||
-		    (ms->pre_unpatch != NULL &&
-		    !livepatch_func_ok(lf, (uintptr_t)ms->pre_unpatch)) ||
-		    (ms->post_unpatch != NULL &&
-		    !livepatch_func_ok(lf, (uintptr_t)ms->post_unpatch))) {
-			printf("livepatch: %s: set %s: hook is not a function "
-			    "of the module\n", lf->filename, s->name);
-			error = EINVAL;
-			break;
-		}
 		for (j = 0; j < s->nfuncs; j++) {
 			fn = &s->funcs[j];
-			fn->new_addr = (uintptr_t)ms->funcs[j].new_addr;
-			if (!livepatch_func_ok(lf, fn->new_addr)) {
-				printf("livepatch: %s: set %s: replacement of "
-				    "%s is not a function of the module\n",
-				    lf->filename, s->name, fn->name);
-				error = EINVAL;
-				break;
-			}
+			fn->new_addr = (uintptr_t)s->md->funcs[j].new_addr;
 			if (fn->old_addr == 0)
 				continue;
 			error = livepatch_redirect(s, fn);
 			if (error != 0)
 				break;
-		}
-	}
-	for (i = 0; f != NULL && error == 0 && i < f->nobjhooks; i++) {
-		if ((f->objhooks[i].coming != NULL && !livepatch_func_ok(lf,
-		    (uintptr_t)f->objhooks[i].coming)) ||
-		    (f->objhooks[i].going != NULL && !livepatch_func_ok(lf,
-		    (uintptr_t)f->objhooks[i].going))) {
-			printf("livepatch: %s: set %s: hook for %s is not a "
-			    "function of the module\n", lf->filename,
-			    f->objhooks[i].set, f->objhooks[i].obj);
-			error = EINVAL;
 		}
 	}
 	if (f != NULL && error == 0) {
