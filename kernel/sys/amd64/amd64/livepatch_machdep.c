@@ -380,54 +380,123 @@ livepatch_md_pad(const uint8_t *p, size_t n)
 }
 
 /*
+ * Length of a ModRM byte at p with what belongs to it (SIB byte,
+ * displacement; n bytes are readable); 0 when it is cut short or
+ * addresses by the program counter, which a copy elsewhere would not.
+ */
+static size_t
+livepatch_md_modrm(const uint8_t *p, size_t n)
+{
+	size_t k;
+	uint8_t m;
+
+	if (n == 0)
+		return (0);
+	m = p[0];
+	k = 1;
+	if ((m >> 6) == 3)
+		return (k);
+	if ((m & 7) == 4) {				/* SIB */
+		if (n < 2)
+			return (0);
+		if ((m >> 6) == 0 && (p[1] & 7) == 5)
+			k += 4;
+		k++;
+	} else if ((m >> 6) == 0 && (m & 7) == 5)	/* (%rip) */
+		return (0);
+	if ((m >> 6) == 1)
+		k += 1;
+	else if ((m >> 6) == 2)
+		k += 4;
+	return (k <= n ? k : 0);
+}
+
+/*
  * Length of the instruction at p (n bytes are readable) if it is one a
  * stub may run in a function's place, else 0.  Only what compilers start
  * a function with, in forms that neither use nor change the program
- * counter and have no memory operand: endbr64; push and pop of a register;
- * mov, add, sub, and, or, xor, cmp and test between registers; the same
- * arithmetic with an immediate (sub $n, %rsp); mov $imm32 to a register;
- * and nop in its forms of one to ten bytes (90 and 0f 1f /0, after up to
- * two 66), which is what -fpatchable-function-entry puts first.
+ * counter, so that they do the same wherever they stand: endbr64; push
+ * and pop of a register; mov $imm32 to a register; mov, movzx, movsx,
+ * movsxd, lea, add, sub, and, or, xor, cmp and test between registers or
+ * a register and memory, and the same arithmetic and mov with an
+ * immediate (sub $n, %rsp; movq $0, 8(%rdi)); memory addressed by
+ * registers, or at a fixed offset in %gs (mov %gs:0, %rax, the running
+ * thread), never by %rip; and nop in its forms of one to ten bytes (90
+ * and 0f 1f /0, after up to two 66), which is what
+ * -fpatchable-function-entry puts first.
  */
 static size_t
 livepatch_md_movable(const uint8_t *p, size_t n)
 {
-	size_t i;
-	uint8_t op, rex;
+	size_t i, imm, k;
+	uint8_t m, op, rex;
+	bool gs;
 
 	i = livepatch_md_pad(p, n);
 	if (i != 0)
 		return (i);
 	if (n > 0 && p[0] == 0x66)
 		return (0);
+	gs = n > 0 && p[0] == 0x65;
+	if (gs)
+		i++;
 	rex = 0;
-	if (n > 0 && (p[0] & 0xf0) == 0x40)
+	if (i < n && (p[i] & 0xf0) == 0x40)
 		rex = p[i++];
 	if (i >= n)
 		return (0);
 	op = p[i++];
-	if ((op & 0xf0) == 0x50)			/* push, pop */
+	if (!gs && (op & 0xf0) == 0x50)			/* push, pop */
 		return ((rex & 0x0e) == 0 ? i : 0);
-	if (op >= 0xb8 && op <= 0xbf)			/* mov $imm32, %r32 */
+	if (!gs && op >= 0xb8 && op <= 0xbf)		/* mov $imm32, %r32 */
 		return ((rex & 0x08) == 0 && n - i >= 4 ? i + 4 : 0);
-	if (i >= n || (p[i++] >> 6) != 3)		/* registers only */
-		return (0);
+	imm = 0;
+	if (op == 0x0f) {
+		if (i >= n)
+			return (0);
+		op = p[i++];
+		if (op != 0xb6 && op != 0xb7 &&		/* movzx */
+		    op != 0xbe && op != 0xbf)		/* movsx */
+			return (0);
+		op = 0x8b;				/* as a mov from here */
+	}
 	switch (op) {
 	case 0x01: case 0x03:				/* add */
 	case 0x09: case 0x0b:				/* or */
 	case 0x21: case 0x23:				/* and */
 	case 0x29: case 0x2b:				/* sub */
 	case 0x31: case 0x33:				/* xor */
-	case 0x39: case 0x3b:				/* cmp */
-	case 0x85:					/* test */
-	case 0x89: case 0x8b:				/* mov */
-		return (i);
-	case 0x83:					/* op $imm8, %reg */
-		return (n - i >= 1 ? i + 1 : 0);
-	case 0x81:					/* op $imm32, %reg */
-		return (n - i >= 4 ? i + 4 : 0);
+	case 0x38: case 0x39: case 0x3a: case 0x3b:	/* cmp */
+	case 0x63:					/* movsxd */
+	case 0x84: case 0x85:				/* test */
+	case 0x88: case 0x89: case 0x8a: case 0x8b:	/* mov */
+	case 0x8d:					/* lea */
+		break;
+	case 0x80: case 0x83:				/* op $imm8, r/m */
+	case 0xc6:					/* mov $imm8, r/m */
+		imm = 1;
+		break;
+	case 0x81:					/* op $imm32, r/m */
+	case 0xc7:					/* mov $imm32, r/m */
+		imm = 4;
+		break;
+	default:
+		return (0);
 	}
-	return (0);
+	k = livepatch_md_modrm(p + i, n - i);
+	if (k == 0)
+		return (0);
+	m = p[i];
+	/* In %gs only at a fixed offset: no base, no index. */
+	if (gs && ((m >> 6) != 0 || (m & 7) != 4 || p[i + 1] != 0x25))
+		return (0);
+	if (op == 0x8d && (m >> 6) == 3)
+		return (0);
+	/* c6 and c7 are mov with /0 only. */
+	if ((op == 0xc6 || op == 0xc7) && ((m >> 3) & 7) != 0)
+		return (0);
+	i += k + imm;
+	return (i <= n ? i : 0);
 }
 
 size_t

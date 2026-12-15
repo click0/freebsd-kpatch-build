@@ -340,18 +340,50 @@ def branch(code, ins):
 
 JMP_LEN = 5             # the jump that redirects a function
 ENTRY_MAX = 16          # LIVEPATCH_TEXT_MAX of the kernel side
-_REG_OPS = frozenset((0x01, 0x03, 0x09, 0x0B, 0x21, 0x23, 0x29, 0x2B,
-                      0x31, 0x33, 0x39, 0x3B, 0x85, 0x89, 0x8B))
+# opcode -> bytes of the immediate after its ModRM
+_MOVABLE_OPS = dict.fromkeys(
+    (0x01, 0x03, 0x09, 0x0B, 0x21, 0x23, 0x29, 0x2B, 0x31, 0x33, 0x38,
+     0x39, 0x3A, 0x3B, 0x63, 0x84, 0x85, 0x88, 0x89, 0x8A, 0x8B, 0x8D), 0)
+_MOVABLE_OPS.update({0x80: 1, 0x83: 1, 0xC6: 1, 0x81: 4, 0xC7: 4})
+_MOVABLE_0F = frozenset((0xB6, 0xB7, 0xBE, 0xBF))
+
+
+def _movable_modrm(code, pos, end):
+    """Length of the ModRM byte at code[pos:end] with its SIB byte and
+    displacement; 0 when it is cut short or addresses by %rip
+    (livepatch_md_modrm() of kernel/)."""
+    if pos >= end:
+        return 0
+    m = code[pos]
+    k = 1
+    if m >> 6 == 3:
+        return k
+    if m & 7 == 4:
+        if end - pos < 2:
+            return 0
+        if m >> 6 == 0 and code[pos + 1] & 7 == 5:
+            k += 4
+        k += 1
+    elif m >> 6 == 0 and m & 7 == 5:
+        return 0
+    if m >> 6 == 1:
+        k += 1
+    elif m >> 6 == 2:
+        k += 4
+    return k if pos + k <= end else 0
 
 
 def movable(code, pos, end):
     """Length of the instruction at code[pos:end] if a stub of kernel/ may
     run it in a function's place, else 0.  The rule of
     livepatch_md_movable() there, which must stay the same: endbr64; push
-    and pop of a register; mov, add, sub, and, or, xor, cmp and test
-    between registers; the same arithmetic with an immediate; mov $imm32
-    to a register; nop in its forms of one to ten bytes (90 and 0f 1f /0,
-    after up to two 66), which -fpatchable-function-entry puts first."""
+    and pop of a register; mov $imm32 to a register; mov, movzx, movsx,
+    movsxd, lea, add, sub, and, or, xor, cmp and test between registers
+    or a register and memory, and the same arithmetic and mov with an
+    immediate; memory addressed by registers, or at a fixed offset in
+    %gs, never by %rip; nop in its forms of one to ten bytes (90 and
+    0f 1f /0, after up to two 66), which -fpatchable-function-entry puts
+    first."""
     n = end - pos
     if n >= 4 and bytes(code[pos:pos + 4]) == b"\xf3\x0f\x1e\xfa":
         return 4
@@ -379,28 +411,41 @@ def movable(code, pos, end):
         return i if i <= n else 0
     if i:
         return 0
-    rex = 0
-    if n > 0 and code[pos] & 0xF0 == 0x40:
-        rex = code[pos]
+    gs = n > 0 and code[pos] == 0x65
+    if gs:
         i = 1
+    rex = 0
+    if i < n and code[pos + i] & 0xF0 == 0x40:
+        rex = code[pos + i]
+        i += 1
     if i >= n:
         return 0
     op = code[pos + i]
     i += 1
-    if op & 0xF0 == 0x50:
+    if not gs and op & 0xF0 == 0x50:
         return i if rex & 0x0E == 0 else 0
-    if 0xB8 <= op <= 0xBF:
+    if not gs and 0xB8 <= op <= 0xBF:
         return i + 4 if rex & 0x08 == 0 and n - i >= 4 else 0
-    if i >= n or code[pos + i] >> 6 != 3:
+    if op == 0x0F:
+        if i >= n or code[pos + i] not in _MOVABLE_0F:
+            return 0
+        i += 1
+        op = 0x8B
+    imm = _MOVABLE_OPS.get(op)
+    if imm is None:
         return 0
-    i += 1
-    if op in _REG_OPS:
-        return i
-    if op == 0x83:
-        return i + 1 if n - i >= 1 else 0
-    if op == 0x81:
-        return i + 4 if n - i >= 4 else 0
-    return 0
+    k = _movable_modrm(code, pos + i, end)
+    if k == 0:
+        return 0
+    m = code[pos + i]
+    if gs and (m >> 6 != 0 or m & 7 != 4 or code[pos + i + 1] != 0x25):
+        return 0
+    if op == 0x8D and m >> 6 == 3:
+        return 0
+    if op in (0xC6, 0xC7) and (m >> 3) & 7 != 0:
+        return 0
+    i += k + imm
+    return i if i <= n else 0
 
 
 def entry_len(code, start=0, end=None):

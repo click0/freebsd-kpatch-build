@@ -73,7 +73,9 @@ class X86FuzzTest(fuzzlib.FuzzCase):
                 if one:
                     m = x86.movable(code, start,
                                     min(len(code), start + x86.ENTRY_MAX))
-                    self.assertTrue(x86.JMP_LEN <= m <= 10, (start, m))
+                    # (the longest: %gs, REX, c7, ModRM, SIB, two
+                    # fields of four bytes)
+                    self.assertTrue(x86.JMP_LEN <= m <= 13, (start, m))
                     self.assertIn(n, (0, m))
                     self.assertEqual(x86.insn_length(code, start), m)
             why = x86.per_thread_problem(code)
