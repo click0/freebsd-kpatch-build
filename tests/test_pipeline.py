@@ -107,6 +107,25 @@ def fake_tree(t, patched=("patched", "kern_demo.c")):
     return src, objdir, patch, before
 
 
+# A probe site as sys/sdt.h compiles it: a nop, and a record of it in
+# the tracepoint set.
+SDT_SRC = """
+extern int sdt_demo_probe;
+int demo_sink(int);
+#define DEMO_PROBE() do {						\\
+	__asm__ goto("0: nopw 0(%%%%rax,%%%%rax,1)\\n"			\\
+	    ".pushsection set_sdt_tracepoint_set, \\"aw\\"\\n"		\\
+	    ".quad sdt_demo_probe\\n.quad 0b\\n.quad %%l0\\n.quad 0\\n"	\\
+	    ".popsection" : : : : out);					\\
+	break;								\\
+out:									\\
+	demo_sink(1);							\\
+} while (0)
+int demo_first(int x) { DEMO_PROBE(); return (x + %d); }
+int demo_second(int x) { %s return (x * 3); }
+"""
+
+
 @unittest.skipUnless(have(CC) and have(LD), "needs clang and ld.lld")
 class PipelineTest(unittest.TestCase):
 

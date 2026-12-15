@@ -740,23 +740,7 @@ GHOST_PATCHED = GHOST_ORIG.replace(
 RK = os.path.join(HERE, "realkernel")
 
 
-# A probe site as sys/sdt.h compiles it: a nop, and a record of it in
-# the tracepoint set.
-SDT_SRC = """
-extern int sdt_demo_probe;
-int demo_sink(int);
-#define DEMO_PROBE() do {						\\
-	__asm__ goto("0: nopw 0(%%%%rax,%%%%rax,1)\\n"			\\
-	    ".pushsection set_sdt_tracepoint_set, \\"aw\\"\\n"		\\
-	    ".quad sdt_demo_probe\\n.quad 0b\\n.quad %%l0\\n.quad 0\\n"	\\
-	    ".popsection" : : : : out);					\\
-	break;								\\
-out:									\\
-	demo_sink(1);							\\
-} while (0)
-int demo_first(int x) { DEMO_PROBE(); return (x + %d); }
-int demo_second(int x) { %s return (x * 3); }
-"""
+SDT_SRC = tp.SDT_SRC
 
 
 class HooksTemplateTest(TmpCase):
@@ -1554,26 +1538,19 @@ class BuildTest(BuildCase):
 
     def test_sdt_probe_in_a_changed_function(self):
         # The record of a probe site moves with the code of its function:
-        # no change of the set.  The patch leaves it out and says so.
+        # no change of the set.
         o, p = self.compile_pair("sdt", SDT_SRC % (1, "DEMO_PROBE();"),
                                  SDT_SRC % (2, "DEMO_PROBE();"))
         oi, pi = diff.ObjInfo(o), diff.ObjInfo(p)
         d = diff.diff_objects(oi, pi)
         self.assertEqual(d.changed, ["demo_first"])
-        self.assertEqual(d.errors, [])
-        self.assertEqual(d.warnings, [
-            "1 DTrace SDT probe site(s) in 'demo_first': the probes do "
-            "not fire in the patched code"])
+        self.assertEqual((d.errors, d.warnings), ([], []))
+        self.assertEqual(d.probe_sites, {"demo_first": 1})
+        self.assertEqual(d.as_dict()["probe_sites"], {"demo_first": 1})
         sets = [s for s in pi.elf.sections
                 if s.name == diff.SDT_TRACEPOINT_SET]
         recs = diff.tracepoints(pi, sets[0])
         self.assertEqual(sorted(recs), ["demo_first", "demo_second"])
-        out = os.path.join(self.tmp, "sdt.o")
-        ex = extract.extract(d, pi, self.kimg, 0, out)
-        new = elf.ElfFile(out)
-        self.addCleanup(new.close)
-        self.assertNotIn(diff.SDT_TRACEPOINT_SET,
-                         [s.name for s in new.sections])
         # A function that loses its probe site has changed itself.
         o, p = self.compile_pair("sdt2", SDT_SRC % (1, "DEMO_PROBE();"),
                                  SDT_SRC % (2, ""))
@@ -1590,6 +1567,79 @@ class BuildTest(BuildCase):
         self.assertEqual(d.changed, [])
         self.assertIn("linker set 'set_sdt_tracepoint_set' changed",
                       "\n".join(d.errors))
+
+    def sdt_extract(self, name, text):
+        """The patch object of a change to demo_handler(), a function of
+        the test kernel, with a probe site in it and one in another."""
+        text = text.replace("demo_first", "demo_handler").replace(
+            "demo_sink", "demo_switch")
+        o, p = self.compile_pair(name, text % (1, "DEMO_PROBE();"),
+                                 text % (2, "DEMO_PROBE();"))
+        pi = diff.ObjInfo(p)
+        d = diff.diff_objects(diff.ObjInfo(o), pi)
+        self.assertEqual((d.changed, d.errors), (["demo_handler"], []))
+        out = os.path.join(self.tmp, name + ".o")
+        ex = extract.extract(d, pi, self.kimg, 0, out)
+        self.assertEqual(ex.errors, [])
+        new = elf.ElfFile(out)
+        self.addCleanup(new.close)
+        return ex, new, pi
+
+    def test_sdt_probe_sites_go_into_the_patch(self):
+        # A probe of the kernel (here a global of the test kernel stands
+        # for one): the record of the changed function is carried, bound
+        # to the new code; the one of the other function is not.
+        ex, new, pi = self.sdt_extract(
+            "sdtk", SDT_SRC.replace("sdt_demo_probe", "demo_unchanged"))
+        self.assertEqual((ex.probe_sites, ex.warnings), (1, []))
+        sec = [s for s in new.sections
+               if s.name == diff.SDT_TRACEPOINT_SET]
+        self.assertEqual(len(sec), 1)
+        self.assertEqual(bytes(sec[0].data), bytes(32))
+        self.assertTrue(sec[0].flags & elf.SHF_WRITE)
+        relas = sorted(new.relas_for(sec[0].index), key=lambda r: r.offset)
+        self.assertEqual([(r.offset, r.type) for r in relas],
+                         [(0, elf.R_X86_64_64), (8, elf.R_X86_64_64),
+                          (16, elf.R_X86_64_64)])
+        syms = [new.symbols[r.sym] for r in relas]
+        self.assertEqual([s.name for s in syms],
+                         ["demo_unchanged", "__kpb_new_0_demo_handler",
+                          "__kpb_new_0_demo_handler"])
+        self.assertEqual(syms[0].shndx, elf.SHN_UNDEF)
+        func = syms[1]
+        code = bytes(new.sections[func.shndx].data)
+        site = func.value + relas[1].addend
+        # The site is the nop of the probe, and its target lies after it
+        # in the same function.
+        self.assertEqual(code[site:site + 5].hex(), "660f1f0400")
+        self.assertTrue(relas[1].addend + 5 <= relas[2].addend < func.size)
+        self.assertEqual(relas[0].addend, 0)
+        log = io.StringIO()
+        build.print_report([], [ex], log)
+        self.assertIn("note: 1 DTrace SDT probe site(s) of the new code go "
+                      "into the patch", log.getvalue())
+
+    def test_sdt_probe_sites_left_out(self):
+        # A probe that the linker of the kernel could not bind by its
+        # name when the patch is loaded: the record stays out, and the
+        # build says so.
+        for name, text, why in (
+                ("sdtn", SDT_SRC, "the probe 'sdt_demo_probe' is not a "
+                 "symbol of the kernel"),
+                ("sdts", SDT_SRC.replace(
+                    "extern int", "__attribute__((used)) static int"),
+                 "the probe 'sdt_demo_probe' is static"),
+                ("sdtr", SDT_SRC.replace("sdt_demo_probe", "demo_unchanged")
+                 .replace(".quad 0\\n", ".quad demo_unchanged\\n"),
+                 "its record is not as sys/sdt.h writes it")):
+            ex, new, _pi = self.sdt_extract(name, text)
+            self.assertEqual(ex.probe_sites, 0, name)
+            self.assertEqual(ex.warnings, [
+                "1 DTrace SDT probe site(s) in 'demo_handler' left out of "
+                "the patch (%s): no probe fires there in the patched code"
+                % why], name)
+            self.assertNotIn(diff.SDT_TRACEPOINT_SET,
+                             [s.name for s in new.sections], name)
 
     def crafted_pair(self, name, add):
         """Two hand-made objects with demo_handler(): the patched one

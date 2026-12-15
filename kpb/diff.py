@@ -338,20 +338,17 @@ def tracepoints(obj, sec):
 
 def diff_tracepoints(orig, osec, patched, psec, res):
     """Compare the SDT tracepoint sets.  The records of a function that
-    changed move with its code and are not a change of their own: the
-    patch leaves them out, and the probes do not fire in the new code.
-    False when something else differs."""
+    changed move with its code and are not a change of their own: they
+    go into the patch with the function (extract.carry_sites()).  False
+    when something else differs."""
     orecs, precs = tracepoints(orig, osec), tracepoints(patched, psec)
     moved = set(res.changed) | set(res.new_funcs) | set(res.removed_funcs)
     for name in set(orecs) | set(precs):
         if name not in moved and orecs.get(name) != precs.get(name):
             return False
-    lost = sorted(n for n in precs if n in res.changed or n in res.new_funcs)
-    if lost:
-        res.warnings.append(
-            "%d DTrace SDT probe site(s) in %s: the probes do not fire in "
-            "the patched code" % (sum(len(precs[n]) for n in lost),
-                                  ", ".join("'%s'" % n for n in lost)))
+    for name in precs:
+        if name in res.changed or name in res.new_funcs:
+            res.probe_sites[name] = len(precs[name])
     return True
 
 
@@ -367,6 +364,7 @@ class TUDiff:
         self.new_funcs = []      # only in patched
         self.removed_funcs = []  # only in orig
         self.new_objects = []    # only in patched
+        self.probe_sites = {}    # changed or new function -> SDT sites
         self.errors = []
         self.warnings = []
 
@@ -380,7 +378,8 @@ class TUDiff:
                 "line_only": self.line_only,
                 "new_functions": self.new_funcs,
                 "removed_functions": self.removed_funcs,
-                "new_objects": self.new_objects, "errors": self.errors,
+                "new_objects": self.new_objects,
+                "probe_sites": self.probe_sites, "errors": self.errors,
                 "warnings": self.warnings}
 
 

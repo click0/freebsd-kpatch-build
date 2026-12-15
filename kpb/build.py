@@ -860,6 +860,9 @@ def print_report(diffs, extractions, fh=sys.stderr):
         if ex.relaxed:
             print("    note: %d GOT reference(s) rewritten as direct ones" %
                   ex.relaxed, file=fh)
+        if ex.probe_sites:
+            print("    note: %d DTrace SDT probe site(s) of the new code go "
+                  "into the patch" % ex.probe_sites, file=fh)
         for r in ex.relocs:
             print("    static ref %s (%s, sympos %d%s)" %
                   (r.real_name, r.srcfile, r.sympos,

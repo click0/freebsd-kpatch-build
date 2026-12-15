@@ -65,6 +65,21 @@ class ElfFuzzTest(fuzzlib.FuzzCase):
                                                         per_thread=True)
         module.finalize(cls.stubs_ko,
                         [r.local_name for r in module.reloc_order([ex4])])
+        # Objects with a DTrace SDT probe site in the changed function:
+        # the patch carries its record.
+        cls.sdt = []
+        text = tp.SDT_SRC.replace("demo_first", "demo_handler").replace(
+            "demo_sink", "demo_switch").replace("sdt_demo_probe",
+                                                "demo_unchanged")
+        for tag, n in (("orig", 1), ("patched", 2)):
+            d = os.path.join(cls.tmp, "fuzz-sdt-" + tag)
+            os.makedirs(d)
+            src = os.path.join(d, "sdt.c")
+            with open(src, "w") as fh:
+                fh.write(text % (n, "DEMO_PROBE();"))
+            tp.sh([tp.CC, "-c"] + tp.KFLAGS + tp.SPLIT +
+                  [src, "-o", src[:-2] + ".o"])
+            cls.sdt.append(src[:-2] + ".o")
         cls.work = os.path.join(cls.tmp, "fuzz-work")
         os.makedirs(cls.work)
         cls.kimg = KernelImage(cls.kernel)
@@ -100,6 +115,10 @@ class ElfFuzzTest(fuzzlib.FuzzCase):
 
     def test_seeds_are_accepted(self):
         # The targets below must do real work on the unmodified files.
+        o, p = diff.ObjInfo(self.sdt[0]), diff.ObjInfo(self.sdt[1])
+        ex = extract.extract(diff.diff_objects(o, p), p, self.kimg, 0,
+                             os.path.join(self.work, "sdt.o"))
+        self.assertEqual((ex.errors, ex.probe_sites), ([], 1))
         self.walk_elf(self.orig)
         self.walk_elf(self.kernel)
         self.walk_elf(self.ko)
@@ -316,6 +335,11 @@ class ElfFuzzTest(fuzzlib.FuzzCase):
         path, gen = self.mutants(self.patched)
         self.campaign("extract", gen,
                       lambda _m: self.run_extract(self.orig, path),
+                      (elf.ElfError, diff.DiffError, extract.ExtractError,
+                       KernelError))
+        path, gen = self.mutants(self.sdt[1])
+        self.campaign("extract with probe sites", gen,
+                      lambda _m: self.run_extract(self.sdt[0], path),
                       (elf.ElfError, diff.DiffError, extract.ExtractError,
                        KernelError))
 

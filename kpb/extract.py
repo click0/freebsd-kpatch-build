@@ -26,6 +26,8 @@ import re
 import struct
 
 from . import elf
+from .diff import (DiffError, SDT_TRACEPOINT_PLACE, SDT_TRACEPOINT_SET,
+                   SDT_TRACEPOINT_SIZE)
 from .kernel import KernelError
 
 
@@ -67,6 +69,7 @@ class Extraction:
         self.relocs = []     # LocalReloc
         self.copied = []     # unchanged locals copied into the patch
         self.relaxed = 0     # GOT references rewritten as direct ones
+        self.probe_sites = 0  # DTrace SDT tracepoint records carried
         self.warnings = []
         self.errors = []
 
@@ -176,6 +179,8 @@ class _Extractor:
         self.symmap = {}      # key -> writer symbol
         self.queue = []
         self.prefix = "__kpb_%d_" % tu_id
+        self.tpsec = None     # writer section of the tracepoint records
+        self.tpdone = {}      # (section, record) -> None, or why left out
 
     # -- sections ------------------------------------------------------------
 
@@ -364,6 +369,121 @@ class _Extractor:
         if data is not None:
             wsec.data = bytes(data)
 
+    # -- DTrace SDT probe sites ----------------------------------------------
+
+    def site_owner(self, rela):
+        """The function of the patch that a field of a tracepoint record
+        points into, as (symbol of the object, offset), or None."""
+        sym = self.obj.elf.symbols[rela.sym]
+        off = rela.addend
+        if sym.type == elf.STT_SECTION:
+            try:
+                _, sym = self.obj.section_target(rela)
+            except DiffError:
+                return None
+            if sym is None:
+                return None
+            off -= sym.value
+        if sym.type != elf.STT_FUNC or \
+                self.obj.funcs.get(sym.name) is not sym or \
+                ("def", sym.index) not in self.symmap or \
+                not 0 <= off < max(sym.size, 1):
+            return None
+        return sym, off
+
+    def probe_of(self, rela):
+        """(name, None) of the probe a record names when the patch can
+        reach it, else (name, why not).  A probe is a variable; the
+        kernel's are global, and the linker of the kernel binds the
+        record to one by its name when the patch is loaded.  A module's
+        own would have to be found by position when the module comes,
+        which is after sdt has read the record."""
+        sym = self.obj.elf.symbols[rela.sym]
+        if sym.type == elf.STT_SECTION:
+            try:
+                _, sym = self.obj.section_target(rela)
+            except DiffError:
+                sym = None
+        if sym is None or not sym.name:
+            return "?", "its probe has no name"
+        name = sym.name
+        if sym.local:
+            return name, "the probe '%s' is static" % name
+        if self.t is not self.k and self.module_has_global(name):
+            return name, "the probe '%s' is the module's own" % name
+        try:
+            self.k.find(name, want_local=False)
+        except KernelError:
+            return name, "the probe '%s' is not a symbol of the kernel" % name
+        return name, None
+
+    def carry_sites(self):
+        """Copy the tracepoint records of the functions the patch
+        defines: sdt reads the set of every file that is loaded, the
+        patch module's too, and then its probes fire in the new code.
+        True when a record was added (which may ask for more code)."""
+        size = SDT_TRACEPOINT_SIZE
+        added = False
+        for sec in self.obj.elf.sections:
+            if sec.name != SDT_TRACEPOINT_SET or \
+                    sec.type != elf.SHT_PROGBITS:
+                continue
+            relas = {}
+            for r in self.obj.elf.relas_for(sec.index):
+                relas.setdefault(r.offset // size, []).append(r)
+            data = bytes(sec.data)
+            for k in range(len(data) // size):
+                if (sec.index, k) in self.tpdone:
+                    continue
+                recs = {r.offset % size: r for r in relas.get(k, ())}
+                place = recs.get(SDT_TRACEPOINT_PLACE)
+                owner = self.site_owner(place) if place is not None else None
+                if owner is None:
+                    continue    # not in the code of the patch (so far)
+                why = None
+                target = recs.get(2 * SDT_TRACEPOINT_PLACE)
+                if sorted(recs) != [0, SDT_TRACEPOINT_PLACE,
+                                    2 * SDT_TRACEPOINT_PLACE] or \
+                        len(relas[k]) != 3 or \
+                        any(r.type != elf.R_X86_64_64 for r in relas[k]):
+                    why = "its record is not as sys/sdt.h writes it"
+                else:
+                    other = self.site_owner(target)
+                    if other is None or other[0] is not owner[0]:
+                        why = "its code is not in the function"
+                    else:
+                        probe, why = self.probe_of(recs[0])
+                self.tpdone[(sec.index, k)] = (owner[0].name, why)
+                if why is not None:
+                    continue
+                if self.tpsec is None:
+                    self.tpsec = self.w.add_section(
+                        SDT_TRACEPOINT_SET, sec.type, sec.flags, b"",
+                        sec.addralign, sec.entsize)
+                at = len(self.tpsec.data)
+                self.tpsec.data += data[k * size:(k + 1) * size]
+                self.tpsec.size = len(self.tpsec.data)
+                self.w.add_rela(self.tpsec, at, self.undef(probe),
+                                elf.R_X86_64_64, recs[0].addend)
+                for r in (place, target):
+                    wsym, addend = self.target_of(r)
+                    self.w.add_rela(self.tpsec, at + r.offset % size, wsym,
+                                    r.type, addend)
+                self.res.probe_sites += 1
+                added = True
+        return added
+
+    def report_sites(self):
+        left = {}
+        for name, why in self.tpdone.values():
+            if why is not None:
+                left.setdefault((name, why), []).append(1)
+        for (name, why), n in sorted(left.items()):
+            self.res.warnings.append(
+                "%d DTrace SDT probe site(s) in '%s' left out of the patch "
+                "(%s): no probe fires there in the patched code" %
+                (len(n), name, why))
+
     # -- driver --------------------------------------------------------------
 
     def run(self):
@@ -403,8 +523,12 @@ class _Extractor:
             self.res.funcs.append(func)
         for name in self.d.new_funcs:
             self.define_included_func(fsyms[name])
-        while self.queue:
-            self.process(self.queue.pop(0))
+        while True:
+            while self.queue:
+                self.process(self.queue.pop(0))
+            if not self.carry_sites():
+                break
+        self.report_sites()
 
 
 def extract(tudiff, patched_obj, kimg, tu_id, out_path, target=None):
