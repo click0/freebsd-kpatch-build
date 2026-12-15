@@ -19,7 +19,8 @@
 # time, enabled and disabled in a loop; and the patch of nanosleep.vm for
 # kern_clock_nanosleep(), which every sleep(1) sleeps in: switched while
 # one sleeps (the next sleep(1) runs the new code, the sleeper finishes
-# in the old), and in a loop with four loops of short sleeps around it.
+# in the old, or is woken on request and sleeps on in the new), and in a
+# loop with four loops of short sleeps around it.
 #
 # Author: Vladyslav V. Prodan
 # Contact: github.com/click0
@@ -280,6 +281,40 @@ sysctl kern.patch.nano_pt.enable=0
 @expect-rc 0
 sh -c 'n=0; until [ "$(sysctl -n kern.patch.nano_pt.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n kern.patch.nano_pt.transition kern.patch.nano_pt.enable'
 @expect (?s)(^|\n)0\s+0\s*$
+# A sleeper is sent to the edge of the kernel on request.  Its sleep ends
+# as for a signal whose handler does nothing: sleep(1) asks again for the
+# rest of its time, which is in the new code, and the switch is complete
+# with the sleeper still there.  Without a switch there is nobody to wake.
+sysctl kern.patch.transition_wake=1
+@expect-rc 1
+@expect No such process
+sysctl -n kern.patch.transition_wake kern.patch.woken
+@expect (?s)^0\s+0\s*$
+daemon -f sleep 300
+@expect-rc 0
+sleep 1
+sysctl kern.patch.nano_pt.enable=1
+@expect-rc 0
+sysctl -n kern.patch.transition
+@expect ^nano_pt: enabling, scan \d+, \d+ thread\(s\) to go: .*\(pid \d+, sleep\) in kern_clock_nanosleep
+sysctl kern.patch.transition_wake=2
+@expect-rc 1
+sh -c 'a=$(sysctl -n kern.patch.woken); sysctl kern.patch.transition_wake=1 > /dev/null || exit 1; n=0; until [ "$(sysctl -n kern.patch.nano_pt.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; b=$(sysctl -n kern.patch.woken); echo "open=$(sysctl -n kern.patch.nano_pt.transition) enabled=$(sysctl -n kern.patch.nano_pt.enable) woken=$((b - a)) sleepers=$(pgrep -x sleep | wc -l | tr -d " ")"'
+@expect-rc 0
+@expect open=0 enabled=1 woken=[1-9]\d* sleepers=1\s
+# It now sleeps in the new code, and is in the way of the switch back.
+sysctl kern.patch.nano_pt.enable=0
+@expect-rc 0
+sysctl -n kern.patch.transition
+@expect ^nano_pt: disabling, scan \d+, \d+ thread\(s\) to go: .*\(pid \d+, sleep\) in
+sh -c 'a=$(sysctl -n kern.patch.woken); sysctl kern.patch.transition_wake=1 > /dev/null || exit 1; n=0; until [ "$(sysctl -n kern.patch.nano_pt.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; b=$(sysctl -n kern.patch.woken); echo "open=$(sysctl -n kern.patch.nano_pt.transition) enabled=$(sysctl -n kern.patch.nano_pt.enable) woken=$((b - a)) sleepers=$(pgrep -x sleep | wc -l | tr -d " ")"'
+@expect-rc 0
+@expect open=0 enabled=0 woken=[1-9]\d* sleepers=1\s
+# The threads that went by themselves on their way to user mode.
+sh -c 'echo "crossed=$(sysctl -n kern.patch.crossed)"'
+@expect (?m)^crossed=[1-9]\d*\s*$
+pkill -x sleep
+@expect-rc 0
 # To and fro with sleepers all the time: most switches find some, and
 # every one completes when they have woken.
 rm -f /tmp/pt.stop
