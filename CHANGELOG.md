@@ -32,16 +32,17 @@
   (`TDF_LIVEPATCH`). A function must start with instructions that can
   run in a stub and no jump may aim into them: `build` checks both and
   names the functions that fail, `kernel-info --functions` counts the
-  ones that pass (92% of the test kernel's), `inspect` prints
+  ones that pass (95% of the test kernel's), `inspect` prints
   `per-thread` and checks the room. A cumulative patch can be switched
   so too. `tests/realkernel/perthread.vm` (in `--suite`);
   docs/DESIGN.md 4.9.
 - More functions can be switched thread by thread: the first
   instructions of a function, which a stub runs in its place, may now
-  read and write memory that registers address, or `%gs` at a fixed
-  offset (the load of `curthread`); only what is relative to `%rip`
-  cannot be run elsewhere. 92% of the patchable functions of the test
-  kernels start so (76 to 80% before), 94% of `LIVEPATCH-GENERIC`.
+  read and write memory that registers address, `%gs` at a fixed
+  offset (the load of `curthread`), or `%rip` (a global variable: the
+  stub gives the instruction the displacement that reaches the same
+  place from where it is). 95% of the patchable functions of the test
+  kernels start so (76 to 80% before), 96% of `LIVEPATCH-GENERIC`.
   The rule is the kernel's and the tool's (`livepatch_md_movable()`,
   `x86.movable()`), compared on random code by a test.
 - A switch thread by thread no longer waits for a thread to be caught
@@ -70,7 +71,7 @@
   (`tests/realkernel/LIVEPATCH-NOP`): `nop` in all its forms is an
   instruction a stub can run, so every C function of such a kernel can
   be switched thread by thread (99.9% of the test kernel's patchable
-  functions, 92% without the option), and since one instruction makes
+  functions, 95% without the option), and since one instruction makes
   room for the jump there, the start of a switch reads no stack at all
   (4 stacks of 83 threads for a whole switch in the test).
   `kernel-info --functions` counts the functions with such an entry.

@@ -349,8 +349,9 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   kernel's function on the host and compares them on random code).
   That no jump of the function aims into those instructions only the
   tool checks (`x86.per_thread_problem()`). An instruction may have
-  a memory operand, but never one relative to `%rip`: the stub is
-  elsewhere. `nop` is one of them: a
+  a memory operand; for one relative to `%rip` `livepatch_md_stub()`
+  corrects the displacement, because the stub is elsewhere (the
+  tool only has to know the length). `nop` is one of them: a
   kernel built with `-fpatchable-function-entry=5` starts every C
   function with one of five bytes (`livepatch_md_entry_single()`,
   `x86.entry_single()`: no thread can be stopped inside what the jump

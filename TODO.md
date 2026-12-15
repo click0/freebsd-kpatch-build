@@ -161,11 +161,11 @@ not a plan to replace the author's subsystem.
       4.9).
 - [ ] What is left of it: a thread of the kernel, or one in a sleep
       that no signal ends, still keeps a switch open until it is
-      turned round; first instructions relative to `%rip` (a load
-      of a global: about 2% of the functions; the stub would have to
-      correct the displacement; memory addressed by registers and by
-      `%gs` is taken since 2026-12-15, 92% of the functions instead
-      of 76%); a check
+      turned round; the first instructions that are still not taken
+      (a test of a byte, 16-bit operations, a jump: 5% of the
+      functions, a few of each kind; memory addressed by registers,
+      by `%gs` and by `%rip` is taken since 2026-12-15, 95% of the
+      functions instead of 76%); a check
       in the kernel that no jump of a function aims into the
       instructions the stub runs (now the tool's only); more than one
       switch at a time.
