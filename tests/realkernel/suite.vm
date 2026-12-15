@@ -15,6 +15,7 @@
 @include hostname.vm
 @include nanosleep.vm
 @include shadow.vm
+@include follow.vm
 @include replace.vm
 @include replace-set.vm
 @include module.vm

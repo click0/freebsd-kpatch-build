@@ -1,0 +1,124 @@
+# follow.vm — shadow variables freed with their objects, in a FreeBSD VM (kpatch-build)
+#
+# Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh on a tree
+# with kernel/ (also part of --suite).  shadow.patch keeps a count for
+# every prison and frees none of them; the code that frees a prison is not
+# patched.  With the pre_patch callback of the template (shadow-hooks.c,
+# livepatch_shadow_follow()) the allocator tells: the variable of a jail
+# goes when the jail's memory does.  Then the same with a destructor
+# (follow-hooks.c), whose module is unloaded after a cumulative patch
+# took its set's place.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.2.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+
+@module shadow_follow shadow.patch --hooks shadow-hooks.c --pre-patch kpbtest_pre_patch --post-patch kpbtest_post_patch --post-unpatch kpbtest_post_unpatch
+@module shadow_dtor shadow.patch --hooks follow-hooks.c --pre-patch kpbfollow_pre_patch
+@module cumulative cumulative.patch --replace --hooks shadow-hooks.c --post-unpatch kpbtest_post_unpatch
+@include boot.vm
+sysctl -n kern.patch.shadow_count kern.patch.shadow_followed
+@expect (?m)^0\s+0\s*$
+# The number of variables becomes $1: a prison is freed a moment after
+# the command that removes its jail returns.
+shadows() { n=0; while [ "$(sysctl -n kern.patch.shadow_count)" != "$1" ] && [ $n -lt 100 ]; do sleep 0.1; n=$((n + 1)); done; echo "shadows=$(sysctl -n kern.patch.shadow_count)"; }
+kldload /mnt/shadow_follow.ko
+@expect-rc 0
+sysctl kern.patch.shadow_follow.enable=1
+@expect-rc 0
+sysctl -n kern.patch.shadow_followed
+@expect (?m)^1\s*$
+f0=$(sysctl -n kern.patch.shadow_freed)
+
+jail -c name=kpbone path=/ host.hostname=jailed persist && jail -c name=kpbtwo path=/ host.hostname=other persist
+@expect-rc 0
+jexec kpbone sysctl -n kern.hostname; jexec kpbtwo sysctl -n kern.hostname; jexec kpbtwo sysctl -n kern.hostname; sysctl -n kern.hostname
+@expect (?m)^jailed-read1\s*$
+@expect (?m)^other-read2\s*$
+@expect (?m)^freebsd-read\d+\s*$
+shadows 3
+@expect shadows=3\b
+# The jail goes, and its variable with it; the others stay.
+jail -r kpbtwo
+@expect-rc 0
+shadows 2
+@expect shadows=2\b
+echo "freed=$(( $(sysctl -n kern.patch.shadow_freed) - f0 ))"
+@expect freed=1\b
+jexec kpbone sysctl -n kern.hostname
+@expect (?m)^jailed-read2\s*$
+# A jail of the same name starts from nothing, wherever its prison is.
+jail -c name=kpbtwo path=/ host.hostname=other persist
+@expect-rc 0
+jexec kpbtwo sysctl -n kern.hostname
+@expect (?m)^other-read1\s*$
+# Jails that come and go, read and unread: nothing is left of them.
+i=0; while [ $i -lt 40 ]; do jail -c name=kpbloop$i path=/ host.hostname=loop persist && { [ $((i % 3)) = 0 ] || jexec kpbloop$i sysctl -n kern.hostname > /dev/null; } && jail -r kpbloop$i || break; i=$((i + 1)); done; echo "jails=$i"
+@expect jails=40\b
+shadows 3
+@expect shadows=3\b
+echo "freed=$(( $(sysctl -n kern.patch.shadow_freed) - f0 ))"
+@expect freed=27\b
+
+# Disabled: the callback frees what is left, and nothing is followed.
+sysctl kern.patch.shadow_follow.enable=0
+@expect-rc 0
+sysctl -n kern.patch.shadow_count kern.patch.shadow_followed
+@expect (?m)^0\s+0\s*$
+jail -r kpbtwo
+@expect-rc 0
+kldunload shadow_follow
+@expect-rc 0
+
+# A destructor sees the variable and its object before they go.
+kldload /mnt/shadow_dtor.ko && sysctl kern.patch.shadow_dtor.enable=1
+@expect-rc 0
+sysctl -n kern.patch.shadow_followed debug.kpbfollow.gone
+@expect (?m)^1\s+0\s*$
+jail -c name=kpbtwo path=/ host.hostname=other persist
+@expect-rc 0
+jexec kpbtwo sysctl -n kern.hostname; jexec kpbtwo sysctl -n kern.hostname; jexec kpbone sysctl -n kern.hostname; jexec kpbtwo sysctl -n kern.hostname
+@expect (?m)^other-read3\s*$
+@expect (?m)^jailed-read1\s*$
+c0=$(sysctl -n kern.patch.shadow_count); jail -r kpbtwo
+@expect-rc 0
+shadows $((c0 - 1))
+@expect shadows=[12]\b
+sysctl -n debug.kpbfollow.gone debug.kpbfollow.reads
+@expect (?m)^1\s+3\s*$
+dmesg | grep 'kpbfollow:' | tail -1
+@expect kpbfollow: prison kpbtwo is freed after 3 reads
+
+# A cumulative patch takes the set's place; the set's callbacks do not
+# run, so its destructor is still the one of the id when its module goes.
+# The id is followed no longer then, and the variables are left to the
+# new set, which frees them when it is disabled.
+kldload /mnt/cumulative.ko && sysctl kern.patch.cumulative.enable=1
+@expect-rc 0
+sysctl -n kern.patch.shadow_dtor.enable kern.patch.shadow_followed
+@expect (?m)^0\s+1\s*$
+kldunload shadow_dtor
+@expect-rc 0
+dmesg | grep 'no longer freed' | tail -1
+@expect livepatch: shadow_dtor\.ko: shadow variables 0x5364f9d are no longer freed with their objects
+sysctl -n kern.patch.shadow_followed
+@expect (?m)^0\s*$
+jexec kpbone sysctl -n kern.hostname
+@expect (?m)^jailed-seen2\s*$
+c0=$(sysctl -n kern.patch.shadow_count); jail -r kpbone
+@expect-rc 0
+sleep 1; echo "left=$(( $(sysctl -n kern.patch.shadow_count) - c0 ))"
+@expect left=0\b
+sysctl kern.patch.cumulative.enable=0
+@expect-rc 0
+sysctl -n kern.patch.shadow_count
+@expect (?m)^0\s*$
+kldunload cumulative
+@expect-rc 0
+sysctl -n kern.hostname
+@expect (?m)^freebsd\s*$
+vmstat -m | awk '$1 == "livepatch_shadow" { print "inuse=" $2 }'
+@expect inuse=0
+dmesg | grep -c -e 'livepatch_' -e 'kern_livepatch'
+@expect (?m)^0\s*$

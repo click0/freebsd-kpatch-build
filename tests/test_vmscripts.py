@@ -159,6 +159,7 @@ class VmScriptsTest(unittest.TestCase):
         _, mods = vm.parse_script(os.path.join(RK, "suite.vm"))
         self.assertEqual([m[0] for m in mods],
                          ["hostname_tag", "nanosleep_edom", "shadow_reads",
+                          "shadow_follow", "shadow_dtor",
                           "cumulative", "only_shadow", "dctcp_shift",
                           "cc_both",
                           "mod_statics", "mod_two", "mod_hold",
@@ -362,6 +363,34 @@ class TestModuleTest(unittest.TestCase):
         # Both ways, each first without the frame pointers.
         self.assertEqual(text.count("kern.patch.unwind=0"), 2)
         self.assertEqual(text.count("kern.patch.unwind=1"), 2)
+
+    def test_variables_that_go_with_their_object(self):
+        """follow.vm: the template's callbacks, then a destructor whose
+        module leaves without its callbacks."""
+        _, mods = vm.parse_script(os.path.join(RK, "follow.vm"))
+        got = {m[0]: [os.path.basename(a) for a in m[1:]] for m in mods}
+        self.assertEqual(got["shadow_follow"], [
+            "shadow.patch", "--hooks", "shadow-hooks.c", "--pre-patch",
+            "kpbtest_pre_patch", "--post-patch", "kpbtest_post_patch",
+            "--post-unpatch", "kpbtest_post_unpatch"])
+        # No callback that would end the following: the module's unload
+        # has to.
+        self.assertEqual(got["shadow_dtor"], [
+            "shadow.patch", "--hooks", "follow-hooks.c", "--pre-patch",
+            "kpbfollow_pre_patch"])
+        with open(os.path.join(RK, "follow-hooks.c")) as f:
+            text = f.read()
+        with open(os.path.join(RK, "shadow.patch")) as f:
+            patch = f.read()
+        sid = re.search(r"#define\tKPBFOLLOW_ID\t(0x[0-9a-f]+)\b",
+                        text).group(1)
+        self.assertIn("livepatch_shadow_get_or_alloc(pr, %s," % sid, patch)
+        self.assertIn("livepatch_shadow_follow(KPBFOLLOW_ID, kpbfollow_dtor)",
+                      text)
+        self.assertNotIn("unfollow", text)
+        self.assertNotIn("free_all", text)
+        # shadow.patch frees nothing itself.
+        self.assertNotIn("livepatch_shadow_free", patch)
 
     def test_headers(self):
         for name in os.listdir(self.MOD):
