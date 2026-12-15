@@ -238,9 +238,11 @@ not a plan to replace the author's subsystem.
       frame that was left over itself (2026-12-15: the code that
       called the function of the frame below decides,
       `kern.patch.unwind=2`; docs/DESIGN.md 4.12).
+- [x] The code that called, in any module that is loaded and not only
+      in those a patch changes (2026-12-15: `livepatch_mods`;
+      `stale.vm`; docs/DESIGN.md 4.12).
 - [ ] What is left of it: a word in the frame of code that is not
-      known for a function with a frame (assembly, a module no loaded
-      patch changes); arm64.
+      known for a function with a frame (assembly); arm64.
 - [x] Atomic replace, shadow variables (see above).
 - [x] Replace a chosen set instead of every enabled one: `build
       --replace-set NAME`, `livepatch_replaces` in the module

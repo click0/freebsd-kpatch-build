@@ -1582,3 +1582,50 @@ that ran; the tool and the kernel agree on the 644 more functions of
 `LIVEPATCH-DEBUG`, and the stub writer is checked on the host);
 `LIVEPATCH-GENERIC` was counted, not run; `fuzz.vm` was not run again
 (nothing that is read from a module changed).
+
+### 2026-12-15: return addresses left over: the calling code in any module
+
+The second rule of docs/DESIGN.md 4.12 calls a return address on a
+stack left over when the function of the frame below it was called
+from inside a function that makes its frame first. The calling code
+was looked up in the kernel, the patches and the modules they change;
+a thread asleep in any other module kept such a word, and the set
+out. `kernel/` now keeps a list of every module the linker has loaded
+(`livepatch_mods`, from `livepatch_link_finish()` to
+`livepatch_link_unload()`, with a malloc type of its own, so that
+`vmstat -m` still shows under `livepatch` only what the patches hold)
+and asks it in the two places that need it: `livepatch_func_of()`,
+which finds the function around an address, and
+`livepatch_code_ok()`, which says whether the start of that function
+may be read. The upstream branch does not read stacks this way.
+
+`tests/realkernel/stale.vm` has a new part: the sleeper of the test
+module calls `priv_check()` first, so that a return address into
+`priv_check_cred()` is left in the buffer it then sleeps over, next
+to words that look like a context an interrupt saved; the patch is
+`priv-check.patch`, for the kernel, and no patch for the test module
+is loaded. On `LIVEPATCH-DEBUG`, 4 CPUs:
+
+| Kernel side | `kern.patch.unwind=1` | `kern.patch.unwind=2` |
+|---|---|---|
+| as it was (control run) | refused, `is in priv_check_cred` | refused the same way after 20 tries: the script stops there, 28 checks passed |
+| with the list, the lookup only | refused | refused: the function was found, its first bytes were not read |
+| with the list in both places | refused | switched, `kern.patch.stale` one more; 31 checks, passed |
+
+The middle row is the first run of the change: the lookup found
+`kpbmod_stale_wait()`, and the check of its first instructions said
+no because it still knew only the patches' modules. A printout of
+what the rule saw (not kept in the code) showed the frame, the return
+address and the function found, with `push %rbp; mov %rsp,%rbp` at
+its start.
+
+The suite on `LIVEPATCH-DEBUG` (29 patch modules): 507
+checks, passed; the leak checks (`livepatch=0` after each script)
+hold with the list in a malloc type of its own.
+
+Not tested: a module loaded by the boot loader as the calling code
+(`link_elf_link_preload_finish()` calls the same hook; `preload.vm`
+loads patches that way, not the caller of a sleeper); `fuzz.vm` was
+not run again (the hooks read nothing new from a module: they note
+the file, and a file whose load fails is taken off the list by the
+unload that follows).

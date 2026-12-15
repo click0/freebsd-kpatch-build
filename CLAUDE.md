@@ -462,7 +462,9 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   whatever lies between the two frames and whatever the call before
   the word is, the function of the lower frame was called from inside
   a function that makes its frame first (`livepatch_func_of()`: the
-  symbols of the kernel, the patches and their modules;
+  symbols of the kernel and of every loaded module, which the link
+  hooks keep in `livepatch_mods`, with a malloc type of its own so
+  that `vmstat -m` still shows what the patches hold;
   `kern.patch.unwind=2`, the default). Every
   doubt counts as a thread inside: a new way to call a word left over
   needs an argument like the two of 4.12.

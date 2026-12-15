@@ -1103,11 +1103,16 @@ under way there. A context that is saved between two links and still
 live had its handler called by the entry code of interrupts and traps,
 which is assembly and inside no such function; so what reads as a
 saved context there was left over as well. The function is looked up
-in the symbol tables of the kernel, of the patches and of the modules
-they change (a function symbol with a size around the address before
-the return address; the entry code has symbols without a size: looked
-at for the four test kernels). Where the calling code is not known,
-another module or assembly, items 2 and 3 decide as before.
+in the symbol tables of the kernel and of every module that is loaded
+(a function symbol with a size around the address before the return
+address; the entry code has symbols without a size: looked at for the
+four test kernels). The kernel side hears of every module from the
+linker, which calls it when one is linked and when one goes, and keeps
+them in a list (`livepatch_mods`); until 2026-12-15 only the patches
+and the modules they change were asked, so a thread that slept in a
+driver nobody patched kept its left-over words. Where the calling code
+is not known (assembly, or a symbol table without the function),
+items 2 and 3 decide as before.
 
 What is taken on trust: a function with a frame does not end in a jump
 to a function without one that calls further (a tail call to assembly
@@ -1386,7 +1391,11 @@ open; the branch's form has neither.
     (`kern.patch.unwind=1`) do not get past: one whose call was made
     through a pointer, one with the words of a saved context in its
     buffer (the module writes them); with the code that called looked
-    up as well (`2`) the set is switched past both;
+    up as well (`2`) the set is switched past both. Last a sleeper
+    of that second kind that has called a function of the kernel
+    (`priv_check_cred()`), with a patch for the kernel and none for
+    the test module loaded: the calling code is in a module that no
+    patch changes, and the set is switched past it as well;
   - `tests/realkernel/objhooks.vm`: a patch for `kpbmod.ko` and
     `cc_dctcp.ko` with hooks for the first, which count their calls:
     none while that module is absent or the other one comes; `coming`

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- A return address left over on a stack is told from a live one in
+  more cases (`kernel/`): the code that called the function a thread
+  waits in is now looked up in every module that is loaded, not only
+  in the kernel, the patches and the modules they change. A thread
+  that sleeps in a driver nobody patches, with such a word in its
+  frame next to what an interrupt left there, no longer keeps a set
+  out. `tests/realkernel/stale.vm` has that sleeper. docs/DESIGN.md
+  4.12.
 - Still more functions can be switched thread by thread: 98.9% of the
   patchable functions of the test kernels instead of 95%. The first
   instructions of a function, which a stub runs in its place, may now
