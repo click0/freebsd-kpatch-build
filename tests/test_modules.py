@@ -725,6 +725,34 @@ class ModuleMetaBuildTest(ModuleBuildTest):
             with open(ko, "rb") as a, open(asked, "rb") as b:
                 self.assertEqual(a.read(), b.read())
 
+    def test_with_a_module_built_outside(self):
+        """--kernel-patch: two builds, each asked for itself.  The
+        kernel answers from its meta files and the module built outside
+        the kernel build by its make."""
+        ext = os.path.join(self.tmp, "port", "extdemo-1.0")
+        external_module(ext, "extdemo")
+        kw = dict(patches=[external_patch(os.path.join(self.tmp,
+                                                       "ext.patch"))],
+                  module_dir=[ext], module_make_arg=["SYSDIR=/kpb/sys"],
+                  module_src=None, name="fix_both",
+                  kernel_patch=[os.path.join(self.tree, "fix-demo.patch")])
+        ko, log = self.build(commands="auto", make=FAKEMAKE, **kw)
+        self.assertIn("compile commands from the meta files of %s\n" %
+                      self.objdir, log)
+        self.assertIn("meta files not used (the module in %s was not built "
+                      "in meta mode); asking make\n" % ext, log)
+        self.assertEqual({f["object"] for f in
+                          self.report(ko)["patched_functions"]},
+                         {"kernel", "extdemo.ko"})
+        asked, log = self.build(commands="make", make=FAKEMAKE, **kw)
+        self.assertNotIn("compile commands from the meta files", log)
+        with open(ko, "rb") as a, open(asked, "rb") as b:
+            self.assertEqual(a.read(), b.read())
+        with self.assertRaisesRegex(
+                build.BuildError, "--commands meta: the module in %s was "
+                "not built in meta mode" % ext):
+            self.build(make=FAKEMAKE, **kw)
+
     def test_module_without_meta_files(self):
         metas = [os.path.join(self.moddir, n)
                  for n in os.listdir(self.moddir) if n.endswith(".meta")]

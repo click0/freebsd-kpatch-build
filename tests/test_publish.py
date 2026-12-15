@@ -422,6 +422,67 @@ class ModuleSnapshotTest(tm.ModuleBuildTest):
             self.assertIn("build directory from a snapshot", err.getvalue())
             self.assertEqual(read(ko), read(whole))
 
+    def test_with_a_module_built_outside(self):
+        """A snapshot does not reach a module built outside the kernel
+        build; with --kernel-patch the kernel's half comes from the
+        snapshot and the module's from its own directory."""
+        ext = os.path.join(self.tmp, "port", "extdemo-1.0")
+        tm.external_module(ext, "extdemo")
+        kw = dict(patches=[tm.external_patch(os.path.join(self.tmp,
+                                                          "ext.patch"))],
+                  module_dir=[ext], module_make_arg=["SYSDIR=/kpb/sys"],
+                  module_src=None, name="fix_both", make=tm.FAKEMAKE,
+                  kernel_patch=[os.path.join(self.tree, "fix-demo.patch"),
+                                self.patch])
+        whole, _log = self.build(**kw)
+        tar = os.path.join(self.tmp, "kernel-only.tar")
+        snapshot.save(self.srcdir, self.objdir, tar, modules=False)
+        full = os.path.join(self.tmp, "all.tar")
+        snapshot.save(self.srcdir, self.objdir, full,
+                      build.module_dirs(self.objdir))
+
+        def again(**more):
+            w = self.work()
+            a = dict(srcdir=self.srcdir, objdir=self.objdir,
+                     workdir=os.path.join(w, "work"), strip=1, jobs=2,
+                     make_target=None, skip_compiler_check=False,
+                     check_running=False, no_module=False, hooks=None,
+                     buildpatch=None, output_dir=os.path.join(w, "out"),
+                     keep_line_only=False, pre_patch=None, post_patch=None,
+                     pre_unpatch=None, post_unpatch=None, only=None)
+            a.update(kw)
+            a.update(more)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                ko = build.build(tu.argparse.Namespace(**a))
+            with open(os.path.join(w, "work", "report.json")) as fh:
+                rep = json.load(fh)
+            return ko, err.getvalue(), {f["object"] for f in
+                                        rep["patched_functions"]}
+        with unpacked(full, self.objdir):
+            ko, log, objs = again()
+            self.assertIn("build directory from a snapshot", log)
+            self.assertIn("compile commands from the meta files of %s\n" %
+                          self.objdir, log)
+            self.assertEqual(objs, {"kernel", "demo.ko", "extdemo.ko"})
+            self.assertEqual(read(ko), read(whole))
+            # Make cannot be asked about a snapshot.
+            with self.assertRaisesRegex(build.BuildError, "--commands make: "
+                                        "a snapshot has no objects"):
+                again(commands="make")
+        with unpacked(tar, self.objdir):
+            # Without the modules of the kernel build: demo.ko is not
+            # looked at, the module built outside still is.
+            ko, log, objs = again()
+            self.assertIn("the modules are not in it\n", log)
+            self.assertEqual(objs, {"kernel", "extdemo.ko"})
+            ko, log, objs = again(only=["extdemo.ko"])
+            self.assertEqual(objs, {"extdemo.ko"})
+            with self.assertRaisesRegex(
+                    build.BuildError, r"--only demo\.ko: the snapshot was "
+                    "made without the modules"):
+                again(only=["demo.ko", "extdemo.ko"])
+
     def test_kept_without_modules(self):
         with_, _s, _l = snapshot.kept(self.objdir)
         without, _s, _l = snapshot.kept(self.objdir, modules=False)
