@@ -45,6 +45,12 @@
   kernels start so (76 to 80% before), 96% of `LIVEPATCH-GENERIC`.
   The rule is the kernel's and the tool's (`livepatch_md_movable()`,
   `x86.movable()`), compared on random code by a test.
+- `kernel/` checks by itself that no jump of a function aims into the
+  first instructions that a stub runs in its place (so far only the
+  tool did, when it built the patch): it reads the function with a
+  decoder of instruction lengths of its own, and switches a set with
+  such a function, or with one it cannot read, with all threads at
+  once. No function of the test kernels is one.
 - A switch thread by thread no longer waits for a thread to be caught
   outside the functions, nor for one that sleeps there for good
   (`kernel/`). A thread that a scan cannot move changes sides by

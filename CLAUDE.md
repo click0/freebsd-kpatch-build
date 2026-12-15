@@ -97,7 +97,9 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       module-kernel, module-two, module-statics,
                       module-hold, module-hold-all, module-hold-two,
                       cache-purge: a function with SDT probes;
-                      priv-check: one with four probe sites);
+                      priv-check: one with four probe sites;
+                      entry-forms: functions whose first
+                      instructions read memory; module-back);
                       obj-hooks.c: hooks for a module that count
                       their calls;
                       kpbmod/: a test module of two files with the
@@ -106,7 +108,10 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       a handler of NMIs (module-nmi: a patch for
                       it) and a fourth whose sleeper keeps the
                       return address of a call that is over
-                      (module-stale), which run-cycle.sh
+                      (module-stale) and a fifth with a function
+                      written by hand whose jump a sysctl points
+                      into its first instructions (module-back),
+                      which run-cycle.sh
                       copies to sys/modules/kpbmod of the tree
                       + .vm scripts (shadow.vm: shadow variables and a
                       callback, shadow-hooks.c; follow.vm: variables
@@ -347,8 +352,13 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   `kernel/sys/amd64/amd64/livepatch_machdep.c` and by `x86.entry_len()`:
   change the two together (`tests/test_kernel_side.py` compiles the
   kernel's function on the host and compares them on random code).
-  That no jump of the function aims into those instructions only the
-  tool checks (`x86.per_thread_problem()`). An instruction may have
+  That no jump of the function aims into those instructions both
+  check too (`x86.per_thread_problem()`; `livepatch_md_entry_jumps()`
+  with `livepatch_md_insn()`, a decoder of instruction lengths whose
+  tables are those of `kpb/x86.py`: a change to one is a change to
+  the other, and `test_instruction_lengths_are_the_tool_s` compares
+  them; a function the kernel cannot read so is switched with all
+  threads at once). An instruction may have
   a memory operand; for one relative to `%rip` `livepatch_md_stub()`
   corrects the displacement, because the stub is elsewhere (the
   tool only has to know the length). `nop` is one of them: a

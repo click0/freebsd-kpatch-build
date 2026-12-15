@@ -165,10 +165,10 @@ not a plan to replace the author's subsystem.
       (a test of a byte, 16-bit operations, a jump: 5% of the
       functions, a few of each kind; memory addressed by registers,
       by `%gs` and by `%rip` is taken since 2026-12-15, 95% of the
-      functions instead of 76%); a check
-      in the kernel that no jump of a function aims into the
-      instructions the stub runs (now the tool's only); more than one
-      switch at a time.
+      functions instead of 76%); more than one switch at a time.
+      (The check that no jump of a function aims into the
+      instructions the stub runs is the kernel's too since
+      2026-12-15: `livepatch_md_entry_jumps()`.)
 - [x] Text ownership shared with DTrace fbt, kinst and sdt (A3): the
       kernel side refuses a function with a probe in the bytes of its
       jump, and the providers ask before they write and leave patched

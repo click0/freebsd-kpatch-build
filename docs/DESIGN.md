@@ -640,8 +640,19 @@ livepatch, in the form that fits here:
   it builds the
   patch (`kpb/x86.py`, held to the kernel's own decoder by a test that
   compiles `livepatch_machdep.c` on the host) and refuses
-  `--per-thread` for a function that fails them; the kernel checks the
-  first again and cannot check the second, which is the builder's.
+  `--per-thread` for a function that fails them. The kernel checks
+  both again: the first on the entry, the second by reading the
+  function from those instructions to its end with a decoder of
+  instruction lengths of its own (`livepatch_md_insn()`,
+  `livepatch_md_entry_jumps()`; the tables are those of `kpb/x86.py`,
+  and a test compares the two decoders on every pair of first bytes,
+  on random bytes and on compiled code). A function that fails
+  either, or whose code cannot be read so (a breakpoint of kinst in
+  the middle of it), is switched with all threads at once instead.
+  In the test kernels no function has such a jump (0 of 38053 in
+  `LIVEPATCH-GENERIC`) and every one can be read: compilers do not
+  jump into a prologue, so the check guards against a patch built by
+  something else.
 - **The start**, one rendezvous: nothing may be stopped inside the
   first instructions of a function whose own code is one of the two
   (it would resume in the middle of the jump); the text is checked as
@@ -1074,8 +1085,7 @@ open; the branch's form has neither.
   cannot be patched in any way.
 - **One switch thread by thread at a time**, and while it is under way
   no other set is switched and the modules it concerns neither come
-  nor go (4.9). The check that no jump of a function aims into its
-  first instructions is the tool's, not the kernel's.
+  nor go (4.9).
 - **Conservative scan.** A return address left by a call that has
   returned, in a slot the current frames do not overwrite, still counts
   where 4.12 cannot tell it: after a call through a pointer or of a
@@ -1281,12 +1291,20 @@ open; the branch's form has neither.
     cannot be loaded during the switch; a `sleep 300` in the way of
     an enable and then of the disable is woken on request, sleeps on
     in the other code, and both switches complete with it still
-    there. Then the hostname patch is
+    there; a function of the test module with a jump that a sysctl
+    points into its first instructions is switched with all threads
+    at once, both ways, and thread by thread with the jump back
+    where it was. Then the hostname patch is
     switched 120 times under four reading loops (every read is the old
     or the new name), and the patch of `nanosleep.vm` is enabled while
     a `sleep 300` sleeps in the function (a new `sleep` runs the new
     code at once, and two seconds of scans stop no CPU) and switched
-    80 times among four loops of short sleeps; nothing stays allocated
+    80 times among four loops of short sleeps; last, a patch for
+    three functions whose first instructions read memory (the running
+    thread through `%gs`, a field of an argument, a global variable
+    by `%rip`) is switched over a sleeper both ways, and the threads
+    that run those instructions in the stubs meanwhile get the
+    functions' own answers; nothing stays allocated
     and no thread is left;
   - `tests/realkernel/nop.vm`, for `LIVEPATCH-NOP` (a kernel built
     with `-fpatchable-function-entry=5`; not part of the suite): a
