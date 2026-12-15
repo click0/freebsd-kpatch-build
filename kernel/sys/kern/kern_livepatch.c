@@ -2293,7 +2293,6 @@ livepatch_rv_action(void *arg)
 			cpu_spinwait();
 		livepatch_md_sync();
 		livepatch_md_nmi_resend();
-		livepatch_md_mc_again();
 		return;
 	}
 	while (atomic_load_acq_int(&rv->arrived) < rv->ncpus - 1)
@@ -2309,7 +2308,48 @@ livepatch_rv_action(void *arg)
 	livepatch_md_nmi_release();
 	atomic_store_rel_int(&rv->done, 1);
 	livepatch_md_nmi_resend();
-	livepatch_md_mc_again();
+}
+
+/*
+ * The machine checks that were put off during a stop: their handler runs
+ * on the CPU of each, in this thread.  (Not in the stop: the handler may
+ * make a thread runnable, which the action of a rendezvous must not.)
+ */
+static void
+livepatch_mc_again(void)
+{
+	struct thread *td;
+	u_int cpu, home;
+	bool any, bound;
+
+	if (!smp_started) {
+		livepatch_md_mc_again();
+		return;
+	}
+	any = false;
+	CPU_FOREACH(cpu)
+		any = any || livepatch_md_mc_late(cpu);
+	if (!any)
+		return;
+	td = curthread;
+	thread_lock(td);
+	bound = sched_is_bound(td);
+	home = td->td_oncpu;
+	thread_unlock(td);
+	CPU_FOREACH(cpu) {
+		if (!livepatch_md_mc_late(cpu))
+			continue;
+		thread_lock(td);
+		sched_bind(td, cpu);
+		thread_unlock(td);
+		livepatch_md_mc_again();
+	}
+	thread_lock(td);
+	if (bound)
+		sched_bind(td, home);
+	else
+		sched_unbind(td);
+	thread_unlock(td);
 }
 
 /* Stop every CPU and run rv->work on this one. */
@@ -2340,6 +2380,7 @@ livepatch_rendezvous(struct livepatch_rv *rv)
 	smp_rendezvous(NULL, livepatch_rv_action, NULL, rv);
 	sched_unpin();
 	sx_sunlock(&allproc_lock);
+	livepatch_mc_again();
 	/* Nobody reads the old claims any more: that takes interrupts off. */
 	free(__DECONST(void *, rv->claims_old), M_LIVEPATCH);
 	if (!rv->claims_kept)

@@ -339,7 +339,8 @@ uintptr_t livepatch_md_sp(void);
  *
  * The same holds for a machine check, with one difference: nothing can
  * send it again.  Its handler asks livepatch_md_mc_enter(), and after the
- * release each CPU that has put one off calls the handler itself
+ * stop the thread that made it goes to each CPU that has put one off
+ * (livepatch_md_mc_late()) and calls the handler there
  * (livepatch_md_mc_again()), which reads what the processor recorded.  A
  * machine check that the interrupted code cannot be returned to after is
  * not put off: the kernel stops for it at once.
@@ -351,6 +352,7 @@ bool	livepatch_md_nmi_enter(void);
 void	livepatch_md_nmi_exit(void);
 bool	livepatch_md_mc_enter(void);
 void	livepatch_md_mc_exit(void);
+bool	livepatch_md_mc_late(u_int cpu);
 void	livepatch_md_mc_again(void);
 bool	livepatch_md_untouchable(const char *name);
 /*

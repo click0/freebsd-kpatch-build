@@ -168,7 +168,8 @@ livepatch_md_sync(void)
  * A machine check does not wait either, and is no interrupt that could be
  * sent again: its handler asks the same question (livepatch_md_mc_enter()),
  * counts among the handlers that run, and one that is put off is handled
- * by a call of mca_intr() after the release (livepatch_md_mc_again()).
+ * by a call of mca_intr() on its CPU after the stop
+ * (livepatch_md_mc_again()).
  */
 #define	LIVEPATCH_NMI_NONE	0
 #define	LIVEPATCH_NMI_OTHERS	1
@@ -312,18 +313,29 @@ livepatch_md_mc_exit(void)
 	atomic_subtract_int(&livepatch_nmi_in[PCPU_GET(cpuid)], 1);
 }
 
+/* Whether a CPU has put a machine check off (any context). */
+bool
+livepatch_md_mc_late(u_int cpu)
+{
+	return (atomic_load_int(&livepatch_mc_late[cpu]) != 0);
+}
+
 /*
- * Runs on each CPU after the release, like livepatch_md_nmi_resend(): the
- * handler of machine checks, for those this CPU has put off.  It finds
- * in the banks what they left, however many they were.
+ * The handler of machine checks, for those this CPU has put off: it
+ * finds in the banks what they left, however many they were.  Called
+ * after the stop by a thread that is bound to the CPU, not in the stop:
+ * the handler queues a task for what it has recorded, and the action of
+ * a rendezvous may not make a thread runnable.
  */
 void
 livepatch_md_mc_again(void)
 {
-	if (atomic_readandclear_int(&livepatch_mc_late[PCPU_GET(cpuid)]) == 0)
-		return;
-	atomic_add_long(&livepatch_mc_handled, 1);
-	mca_intr();
+	critical_enter();
+	if (atomic_readandclear_int(&livepatch_mc_late[PCPU_GET(cpuid)]) != 0) {
+		atomic_add_long(&livepatch_mc_handled, 1);
+		mca_intr();
+	}
+	critical_exit();
 }
 
 uintptr_t
