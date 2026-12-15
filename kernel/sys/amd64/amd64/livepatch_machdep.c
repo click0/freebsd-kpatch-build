@@ -503,90 +503,183 @@ livepatch_md_modrm(const uint8_t *p, size_t n, size_t *pcrel)
 /*
  * Length of the instruction at p (n bytes are readable) if it is one a
  * stub may run in a function's place, else 0.  Only what compilers start
- * a function with, in forms that do not change the program counter and
- * use it at most to address memory: endbr64; push and pop of a register;
- * mov $imm32 to a register; mov, movzx, movsx, movsxd, lea, add, sub,
- * and, or, xor, cmp and test between registers or a register and memory,
- * and the same arithmetic and mov with an immediate (sub $n, %rsp; movq
- * $0, 8(%rdi)); memory addressed by registers, at a fixed offset in %gs
- * (mov %gs:0, %rax, the running thread) or by %rip (a global variable);
- * and nop in its forms of one to ten bytes (90 and 0f 1f /0, after up to
- * two 66), which is what -fpatchable-function-entry puts first.
+ * a function with, in forms that do not change the program counter, or
+ * only by a jump on a condition, and use it at most to address memory:
+ * endbr64; push and pop of a register; mov of an immediate to a register;
+ * mov, movzx, movsx, movsxd, lea, xchg, add, sub, and, or, xor, cmp, test
+ * and imul between registers or a register and memory, and the same
+ * arithmetic, test and mov with an immediate (sub $n, %rsp; movq $0,
+ * 8(%rdi); testb $1, 4(%rdi)), also in the short forms for %al and %eax;
+ * not, neg, inc, dec and the shifts shl, shr and sar by one or by an
+ * immediate; cmpxchg and xadd; all of these on 16 bits too (one 66), and
+ * those that write memory with a lock prefix; memory addressed by
+ * registers, at a fixed offset in %gs (mov %gs:0, %rax, the running
+ * thread) or by %rip (a global variable); a jump on a condition with a
+ * distance of 8 or 32 bits; and nop in its forms of one to ten bytes (90
+ * and 0f 1f /0, after up to two 66), which -fpatchable-function-entry
+ * puts first.
+ *
+ * No call: from a stub it would leave a return address into the stub,
+ * and made of a push and a jump one that no call stands before, which
+ * the reading of a stack does not take for a return address.  Nothing
+ * that can trap but by the memory it addresses (no div).
  *
  * *pcrel is the offset in the instruction of a displacement relative to
  * the program counter, which a copy elsewhere must have corrected
  * (livepatch_md_stub()), else 0.  A nop has none: it addresses nothing.
+ * *jcc is the size of the distance a jump on a condition ends with (1 or
+ * 4), else 0: the copy needs one that reaches the same place.
  */
 static size_t
-livepatch_md_movable(const uint8_t *p, size_t n, size_t *pcrel)
+livepatch_md_movable(const uint8_t *p, size_t n, size_t *pcrel, size_t *jcc)
 {
-	size_t i, imm, k, rel;
-	uint8_t m, op, rex;
-	bool gs;
+	size_t i, imm, k, rel, wide;
+	uint8_t m, op, r, rex;
+	bool gs, lock, lockable, o16, plain, two;
 
 	*pcrel = 0;
+	*jcc = 0;
 	i = livepatch_md_pad(p, n);
 	if (i != 0)
 		return (i);
-	if (n > 0 && p[0] == 0x66)
-		return (0);
-	gs = n > 0 && p[0] == 0x65;
-	if (gs)
-		i++;
+	gs = o16 = lock = false;
+	for (; i < n; i++) {
+		if (p[i] == 0x65 && !gs)
+			gs = true;
+		else if (p[i] == 0x66 && !o16)
+			o16 = true;
+		else if (p[i] == 0xf0 && !lock)
+			lock = true;
+		else
+			break;
+	}
 	rex = 0;
 	if (i < n && (p[i] & 0xf0) == 0x40)
 		rex = p[i++];
-	if (i >= n)
+	if (i >= n || (o16 && (rex & 0x08) != 0))
 		return (0);
 	op = p[i++];
-	if (!gs && (op & 0xf0) == 0x50)			/* push, pop */
+	plain = !gs && !o16 && !lock;
+	wide = o16 ? 2 : 4;
+	if (plain && (op & 0xf0) == 0x50)		/* push, pop */
 		return ((rex & 0x0e) == 0 ? i : 0);
-	if (!gs && op >= 0xb8 && op <= 0xbf)		/* mov $imm32, %r32 */
-		return ((rex & 0x08) == 0 && n - i >= 4 ? i + 4 : 0);
+	if (plain && rex == 0 && op >= 0x70 && op <= 0x7f) {	/* jcc rel8 */
+		*jcc = 1;
+		return (n - i >= 1 ? i + 1 : 0);
+	}
+	imm = SIZE_MAX;
+	if (plain && op >= 0xb0 && op <= 0xb7)		/* mov $imm8, %r8 */
+		imm = 1;
+	else if (!gs && !lock && op >= 0xb8 && op <= 0xbf)
+		imm = (rex & 0x08) != 0 ? 8 : wide;	/* mov $imm, %r */
+	else if (!gs && !lock && (op == 0xa8 || op == 0xa9 ||
+	    (op < 0x40 && (op & 0x06) == 0x04 && (op & 0x38) != 0x10 &&
+	    (op & 0x38) != 0x18)))			/* op $imm, %al, %eax */
+		imm = (op & 1) != 0 ? wide : 1;
+	if (imm != SIZE_MAX)
+		return (n - i >= imm ? i + imm : 0);
 	imm = 0;
-	if (op == 0x0f) {
+	lockable = false;
+	two = op == 0x0f;
+	if (two) {
 		if (i >= n)
 			return (0);
 		op = p[i++];
-		if (op != 0xb6 && op != 0xb7 &&		/* movzx */
-		    op != 0xbe && op != 0xbf)		/* movsx */
+		if (plain && rex == 0 && op >= 0x80 && op <= 0x8f) {
+			*jcc = 4;			/* jcc rel32 */
+			return (n - i >= 4 ? i + 4 : 0);
+		}
+		switch (op) {
+		case 0xaf:				/* imul */
+		case 0xb6: case 0xb7:			/* movzx */
+		case 0xbe: case 0xbf:			/* movsx */
+			break;
+		case 0xb0: case 0xb1:			/* cmpxchg */
+		case 0xc0: case 0xc1:			/* xadd */
+			lockable = true;
+			break;
+		default:
 			return (0);
-		op = 0x8b;				/* as a mov from here */
-	}
-	switch (op) {
-	case 0x01: case 0x03:				/* add */
-	case 0x09: case 0x0b:				/* or */
-	case 0x21: case 0x23:				/* and */
-	case 0x29: case 0x2b:				/* sub */
-	case 0x31: case 0x33:				/* xor */
-	case 0x38: case 0x39: case 0x3a: case 0x3b:	/* cmp */
-	case 0x63:					/* movsxd */
-	case 0x84: case 0x85:				/* test */
-	case 0x88: case 0x89: case 0x8a: case 0x8b:	/* mov */
-	case 0x8d:					/* lea */
-		break;
-	case 0x80: case 0x83:				/* op $imm8, r/m */
-	case 0xc6:					/* mov $imm8, r/m */
-		imm = 1;
-		break;
-	case 0x81:					/* op $imm32, r/m */
-	case 0xc7:					/* mov $imm32, r/m */
-		imm = 4;
-		break;
-	default:
-		return (0);
+		}
+	} else {
+		switch (op) {
+		case 0x01: case 0x09: case 0x21:	/* add, or, and, */
+		case 0x29: case 0x31:			/* sub, xor to r/m */
+		case 0x86: case 0x87:			/* xchg */
+		case 0xfe: case 0xff:			/* inc, dec */
+			lockable = true;
+			break;
+		case 0x03: case 0x0b: case 0x23:	/* the same to a */
+		case 0x2b: case 0x33:			/* register */
+		case 0x38: case 0x39: case 0x3a: case 0x3b:	/* cmp */
+		case 0x63:				/* movsxd */
+		case 0x84: case 0x85:			/* test */
+		case 0x88: case 0x89: case 0x8a: case 0x8b:	/* mov */
+		case 0x8d:				/* lea */
+		case 0xd0: case 0xd1:			/* shifts by one */
+			break;
+		case 0x80: case 0x83:			/* op $imm8, r/m */
+			lockable = true;
+			imm = 1;
+			break;
+		case 0x6b:				/* imul $imm8 */
+		case 0xc0: case 0xc1:			/* shifts by $imm8 */
+		case 0xc6:				/* mov $imm8, r/m */
+			imm = 1;
+			break;
+		case 0x81:				/* op $imm, r/m */
+			lockable = true;
+			imm = wide;
+			break;
+		case 0x69:				/* imul $imm */
+		case 0xc7:				/* mov $imm, r/m */
+			imm = wide;
+			break;
+		case 0xf6: case 0xf7:			/* test $imm, not, neg */
+			lockable = true;
+			break;
+		default:
+			return (0);
+		}
 	}
 	k = livepatch_md_modrm(p + i, n - i, &rel);
 	if (k == 0)
 		return (0);
 	m = p[i];
+	r = (m >> 3) & 7;
+	if (!two) {
+		switch (op) {
+		case 0xc6: case 0xc7:			/* mov is /0 only */
+			if (r != 0)
+				return (0);
+			break;
+		case 0xf6: case 0xf7:
+			if (r != 0 && r != 2 && r != 3)
+				return (0);
+			if (r == 0)			/* test: not locked */
+				imm = op == 0xf6 ? 1 : wide;
+			break;
+		case 0xfe: case 0xff:			/* no call, jmp, push */
+			if (r > 1)
+				return (0);
+			break;
+		case 0xc0: case 0xc1: case 0xd0: case 0xd1:
+			if (r != 4 && r != 5 && r != 7)	/* shl, shr, sar */
+				return (0);
+			break;
+		case 0x8d:
+			if ((m >> 6) == 3)
+				return (0);
+			break;
+		}
+	}
 	/* In %gs only at a fixed offset: no base, no index. */
 	if (gs && ((m >> 6) != 0 || (m & 7) != 4 || p[i + 1] != 0x25))
 		return (0);
-	if (op == 0x8d && (m >> 6) == 3)
-		return (0);
-	/* c6 and c7 are mov with /0 only. */
-	if ((op == 0xc6 || op == 0xc7) && ((m >> 3) & 7) != 0)
+	/* A lock only where memory is written: anything else traps. */
+	if (lock && (!lockable || (m >> 6) == 3 || (!two &&
+	    (((op == 0x80 || op == 0x81 || op == 0x83) && r == 7) ||
+	    ((op == 0xf6 || op == 0xf7) && r == 0)))))
 		return (0);
 	if (i + k + imm > n)
 		return (0);
@@ -598,23 +691,41 @@ livepatch_md_movable(const uint8_t *p, size_t n, size_t *pcrel)
 size_t
 livepatch_md_entry(const uint8_t *text, size_t n)
 {
-	size_t len, pcrel, pos;
+	int64_t to[LIVEPATCH_JMP_LEN];
+	size_t i, jcc, len, njumps, pcrel, pos, room;
 
+	n = MIN(n, LIVEPATCH_TEXT_MAX);
+	room = LIVEPATCH_TEXT_MAX;
+	njumps = 0;
 	for (pos = 0; pos < LIVEPATCH_JMP_LEN; pos += len) {
-		len = livepatch_md_movable(text + pos, n - pos, &pcrel);
+		len = livepatch_md_movable(text + pos, n - pos, &pcrel, &jcc);
 		if (len == 0)
 			return (0);
+		if (jcc == 0)
+			continue;
+		/* The stub's copy has a distance of 32 bits. */
+		room -= LIVEPATCH_JCC_LEN - len;
+		to[njumps++] = (int64_t)(pos + len) + (jcc == 1 ?
+		    (int8_t)text[pos + len - 1] :
+		    (int32_t)le32dec(text + pos + len - 4));
 	}
-	/* The function goes on after them. */
-	return (pos < n && pos <= LIVEPATCH_TEXT_MAX ? pos : 0);
+	/* The function goes on after them, and the stub has room for them. */
+	if (pos >= n || pos > room)
+		return (0);
+	/* None of them is jumped at by another: it would run in place. */
+	for (i = 0; i < njumps; i++)
+		if (to[i] > 0 && to[i] < (int64_t)pos)
+			return (0);
+	return (pos);
 }
 
 bool
 livepatch_md_entry_single(const uint8_t *text, size_t n)
 {
-	size_t pcrel;
+	size_t jcc, pcrel;
 
-	return (livepatch_md_movable(text, n, &pcrel) >= LIVEPATCH_JMP_LEN);
+	return (livepatch_md_movable(text, MIN(n, LIVEPATCH_TEXT_MAX), &pcrel,
+	    &jcc) >= LIVEPATCH_JMP_LEN);
 }
 
 /*
@@ -894,7 +1005,7 @@ int
 livepatch_md_check(uintptr_t addr, size_t size, size_t len, const char **why)
 {
 	uint8_t text[LIVEPATCH_TEXT_MAX];
-	size_t n, pcrel, pos, step;
+	size_t jcc, n, pcrel, pos, step;
 
 	if (size < LIVEPATCH_JMP_LEN) {
 		*why = "function shorter than 5 bytes";
@@ -916,7 +1027,7 @@ livepatch_md_check(uintptr_t addr, size_t size, size_t len, const char **why)
 		}
 		if (step != 0)
 			step = livepatch_md_movable(text + pos, n - pos,
-			    &pcrel);
+			    &pcrel, &jcc);
 	}
 	return (0);
 }
@@ -941,7 +1052,8 @@ livepatch_md_stub(uint8_t *code, uintptr_t at, uintptr_t on, uintptr_t off,
     const uint8_t *entry, size_t len, uintptr_t resume)
 {
 	int64_t disp;
-	size_t k, n, pcrel, pos;
+	uintptr_t start;
+	size_t jcc, k, n, pcrel, pos;
 	bool own;
 
 	own = on == 0 || off == 0;
@@ -977,24 +1089,45 @@ livepatch_md_stub(uint8_t *code, uintptr_t at, uintptr_t on, uintptr_t off,
 		/*
 		 * The function's first instructions.  One that addresses
 		 * memory by the program counter does so from here now: its
-		 * displacement takes up the way back.
+		 * displacement takes up the way back.  A jump on a
+		 * condition gets the distance from here to where it aimed,
+		 * in 32 bits whatever it had.
 		 */
-		memcpy(code + n, entry, len);
+		start = resume - len;
 		for (pos = 0; pos < len; pos += k) {
 			k = livepatch_md_movable(entry + pos, len - pos,
-			    &pcrel);
+			    &pcrel, &jcc);
 			if (k == 0)
 				return (EINVAL);
-			if (pcrel == 0)
+			if (jcc != 0) {
+				if (n + LIVEPATCH_JCC_LEN + LIVEPATCH_JMP_LEN >
+				    LIVEPATCH_STUB_SIZE)
+					return (EINVAL);
+				disp = (int64_t)(pos + k) + (jcc == 1 ?
+				    (int8_t)entry[pos + k - 1] :
+				    (int32_t)le32dec(entry + pos + k - 4));
+				code[n++] = 0x0f;
+				code[n++] = jcc == 1 ?
+				    entry[pos] + 0x10 : entry[pos + 1];
+				n += 4;
+				if (!livepatch_md_rel32(code + n - 4, at + n,
+				    start + disp))
+					return (ERANGE);
 				continue;
-			disp = (int32_t)le32dec(entry + pos + pcrel);
-			disp += (int64_t)(resume - len - (at + n));
-			if (disp < INT32_MIN || disp > INT32_MAX)
-				return (ERANGE);
-			le32enc(code + n + pos + pcrel,
-			    (uint32_t)(int32_t)disp);
+			}
+			if (n + k + LIVEPATCH_JMP_LEN > LIVEPATCH_STUB_SIZE)
+				return (EINVAL);
+			memcpy(code + n, entry + pos, k);
+			if (pcrel != 0) {
+				disp = (int32_t)le32dec(entry + pos + pcrel);
+				disp += (int64_t)(start + pos - (at + n));
+				if (disp < INT32_MIN || disp > INT32_MAX)
+					return (ERANGE);
+				le32enc(code + n + pcrel,
+				    (uint32_t)(int32_t)disp);
+			}
+			n += k;
 		}
-		n += len;
 	}
 	code[n++] = LIVEPATCH_JMP;
 	n += 4;

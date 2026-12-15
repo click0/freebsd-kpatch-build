@@ -339,13 +339,29 @@ def branch(code, ins):
 # -- the entry of a function, for a switch thread by thread (kernel/) -------
 
 JMP_LEN = 5             # the jump that redirects a function
+JCC_LEN = 6             # a jump on a condition with a 32-bit distance
 ENTRY_MAX = 16          # LIVEPATCH_TEXT_MAX of the kernel side
-# opcode -> bytes of the immediate after its ModRM
+# opcode -> bytes of the immediate after its ModRM (4: 2 after a 66)
 _MOVABLE_OPS = dict.fromkeys(
     (0x01, 0x03, 0x09, 0x0B, 0x21, 0x23, 0x29, 0x2B, 0x31, 0x33, 0x38,
-     0x39, 0x3A, 0x3B, 0x63, 0x84, 0x85, 0x88, 0x89, 0x8A, 0x8B, 0x8D), 0)
-_MOVABLE_OPS.update({0x80: 1, 0x83: 1, 0xC6: 1, 0x81: 4, 0xC7: 4})
-_MOVABLE_0F = frozenset((0xB6, 0xB7, 0xBE, 0xBF))
+     0x39, 0x3A, 0x3B, 0x63, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8A,
+     0x8B, 0x8D, 0xD0, 0xD1, 0xFE, 0xFF), 0)
+_MOVABLE_OPS.update({0x6B: 1, 0x80: 1, 0x83: 1, 0xC0: 1, 0xC1: 1, 0xC6: 1,
+                     0x69: 4, 0x81: 4, 0xC7: 4, 0xF6: 0, 0xF7: 0})
+# opcode -> the /r it is taken with (f6 and f7 /0 have an immediate)
+_MOVABLE_REG = {0xC6: (0,), 0xC7: (0,), 0xF6: (0, 2, 3), 0xF7: (0, 2, 3),
+                0xFE: (0, 1), 0xFF: (0, 1), 0xC0: (4, 5, 7),
+                0xC1: (4, 5, 7), 0xD0: (4, 5, 7), 0xD1: (4, 5, 7)}
+# what may follow a lock prefix, with memory as its destination
+_MOVABLE_LOCK = frozenset((0x01, 0x09, 0x21, 0x29, 0x31, 0x80, 0x81, 0x83,
+                           0x86, 0x87, 0xF6, 0xF7, 0xFE, 0xFF))
+# after 0f: movzx, movsx, imul; cmpxchg and xadd
+_MOVABLE_0F = frozenset((0xAF, 0xB0, 0xB1, 0xB6, 0xB7, 0xBE, 0xBF, 0xC0,
+                         0xC1))
+_MOVABLE_0F_LOCK = frozenset((0xB0, 0xB1, 0xC0, 0xC1))
+# op $imm, %al and op $imm, %eax: add, or, and, sub, xor, cmp, test
+_MOVABLE_ACC = frozenset((0x04, 0x05, 0x0C, 0x0D, 0x24, 0x25, 0x2C, 0x2D,
+                          0x34, 0x35, 0x3C, 0x3D, 0xA8, 0xA9))
 
 
 def _movable_modrm(code, pos, end):
@@ -373,18 +389,9 @@ def _movable_modrm(code, pos, end):
     return k if pos + k <= end else 0
 
 
-def movable(code, pos, end):
-    """Length of the instruction at code[pos:end] if a stub of kernel/ may
-    run it in a function's place, else 0.  The rule of
-    livepatch_md_movable() there, which must stay the same: endbr64; push
-    and pop of a register; mov $imm32 to a register; mov, movzx, movsx,
-    movsxd, lea, add, sub, and, or, xor, cmp and test between registers
-    or a register and memory, and the same arithmetic and mov with an
-    immediate; memory addressed by registers, at a fixed offset in %gs
-    or by %rip (the stub corrects that displacement); nop in its forms
-    of one to ten bytes (90 and 0f 1f /0, after up to two 66), which
-    -fpatchable-function-entry puts first."""
-    n = end - pos
+def _movable_pad(code, pos, n):
+    """Length of the endbr64 or nop at code[pos:pos + n], else 0
+    (livepatch_md_pad() of kernel/)."""
     if n >= 4 and bytes(code[pos:pos + 4]) == b"\xf3\x0f\x1e\xfa":
         return 4
     i = 0
@@ -394,73 +401,144 @@ def movable(code, pos, end):
         return i + 1
     if n - i >= 3 and code[pos + i] == 0x0F and code[pos + i + 1] == 0x1F \
             and code[pos + i + 2] & 0x38 == 0:
-        m = code[pos + i + 2]
-        i += 3
-        if m >> 6 != 3 and m & 7 == 4:
-            if i >= n:
-                return 0
-            if m >> 6 == 0 and code[pos + i] & 7 == 5:
-                i += 4
-            i += 1
-        elif m >> 6 == 0 and m & 7 == 5:
-            i += 4
-        if m >> 6 == 1:
-            i += 1
-        elif m >> 6 == 2:
-            i += 4
-        return i if i <= n else 0
+        k = _movable_modrm(code, pos + i + 2, pos + n)
+        return i + 2 + k if k else 0
+    return 0
+
+
+def _movable(code, pos, end):
+    """movable(), and the bytes of the distance the instruction ends
+    with when it is a jump on a condition (1 or 4), else 0."""
+    n = end - pos
+    i = _movable_pad(code, pos, n)
     if i:
-        return 0
-    gs = n > 0 and code[pos] == 0x65
-    if gs:
-        i = 1
+        return i, 0
+    gs = o16 = lock = False
+    while i < n:
+        b = code[pos + i]
+        if b == 0x65 and not gs:
+            gs = True
+        elif b == 0x66 and not o16:
+            o16 = True
+        elif b == 0xF0 and not lock:
+            lock = True
+        else:
+            break
+        i += 1
     rex = 0
     if i < n and code[pos + i] & 0xF0 == 0x40:
         rex = code[pos + i]
         i += 1
-    if i >= n:
-        return 0
+    if i >= n or (o16 and rex & 0x08):
+        return 0, 0
     op = code[pos + i]
     i += 1
-    if not gs and op & 0xF0 == 0x50:
-        return i if rex & 0x0E == 0 else 0
-    if not gs and 0xB8 <= op <= 0xBF:
-        return i + 4 if rex & 0x08 == 0 and n - i >= 4 else 0
-    if op == 0x0F:
-        if i >= n or code[pos + i] not in _MOVABLE_0F:
-            return 0
+    plain = not (gs or o16 or lock)
+    wide = 2 if o16 else 4
+    imm = -1
+    if plain and op & 0xF0 == 0x50:                 # push, pop
+        return (i if rex & 0x0E == 0 else 0), 0
+    if plain and not rex and 0x70 <= op <= 0x7F:    # jcc rel8
+        return (i + 1 if n - i >= 1 else 0), 1
+    if plain and 0xB0 <= op <= 0xB7:                # mov $imm8, %r8
+        imm = 1
+    elif not gs and not lock and 0xB8 <= op <= 0xBF:
+        imm = 8 if rex & 0x08 else wide             # mov $imm, %r
+    elif not gs and not lock and op in _MOVABLE_ACC:
+        imm = wide if op & 1 else 1
+    if imm >= 0:
+        return (i + imm if n - i >= imm else 0), 0
+    two = op == 0x0F
+    if two:
+        if i >= n:
+            return 0, 0
+        op = code[pos + i]
         i += 1
-        op = 0x8B
-    imm = _MOVABLE_OPS.get(op)
-    if imm is None:
-        return 0
+        if plain and not rex and 0x80 <= op <= 0x8F:    # jcc rel32
+            return (i + 4 if n - i >= 4 else 0), 4
+        if op not in _MOVABLE_0F:
+            return 0, 0
+        imm = 0
+        reg = None
+        lockable = op in _MOVABLE_0F_LOCK
+    else:
+        imm = _MOVABLE_OPS.get(op)
+        if imm is None:
+            return 0, 0
+        if imm == 4:
+            imm = wide
+        reg = _MOVABLE_REG.get(op)
+        lockable = op in _MOVABLE_LOCK
     k = _movable_modrm(code, pos + i, end)
     if k == 0:
-        return 0
+        return 0, 0
     m = code[pos + i]
+    r = (m >> 3) & 7
+    if reg is not None and r not in reg:
+        return 0, 0
+    if not two and op in (0xF6, 0xF7) and r == 0:       # test $imm, r/m
+        imm = 1 if op == 0xF6 else wide
+    # In %gs only at a fixed offset: no base, no index.
     if gs and (m >> 6 != 0 or m & 7 != 4 or code[pos + i + 1] != 0x25):
-        return 0
-    if op == 0x8D and m >> 6 == 3:
-        return 0
-    if op in (0xC6, 0xC7) and (m >> 3) & 7 != 0:
-        return 0
+        return 0, 0
+    if not two and op == 0x8D and m >> 6 == 3:
+        return 0, 0
+    if lock and (not lockable or m >> 6 == 3 or (
+            not two and ((op in (0x80, 0x81, 0x83) and r == 7) or
+                         (op in (0xF6, 0xF7) and r == 0)))):
+        return 0, 0
     i += k + imm
-    return i if i <= n else 0
+    return (i if i <= n else 0), 0
+
+
+def movable(code, pos, end):
+    """Length of the instruction at code[pos:end] if a stub of kernel/ may
+    run it in a function's place, else 0.  The rule of
+    livepatch_md_movable() there, which must stay the same: endbr64; push
+    and pop of a register; mov of an immediate to a register; mov, movzx,
+    movsx, movsxd, lea, xchg, add, sub, and, or, xor, cmp, test and imul
+    between registers or a register and memory, and the same arithmetic,
+    test and mov with an immediate, also in the short forms for %al and
+    %eax; not, neg, inc, dec and the shifts shl, shr and sar by one or by
+    an immediate; cmpxchg and xadd; all of these on 16 bits too (one 66),
+    and those that write memory with a lock prefix; memory addressed by
+    registers, at a fixed offset in %gs or by %rip (the stub corrects
+    that displacement); a jump on a condition with a distance of 8 or 32
+    bits (the stub's copy of it aims at the same place); nop in its forms
+    of one to ten bytes (90 and 0f 1f /0, after up to two 66), which
+    -fpatchable-function-entry puts first.  No call: it would leave a
+    return address into the stub, or one that no call stands before."""
+    return _movable(code, pos, end)[0]
 
 
 def entry_len(code, start=0, end=None):
     """How many bytes at the start of the function code[start:end] a stub
     runs in its place (livepatch_md_entry() of kernel/): whole movable
-    instructions that cover the jump.  0 when it does not start so."""
+    instructions that cover the jump.  0 when it does not start so, when
+    one of them is a jump into the others after the first, or when the
+    stub has no room for them (it gives a short jump a 32-bit
+    distance)."""
     end = len(code) if end is None else end
     lim = min(end, start + ENTRY_MAX)
     pos = start
+    room = ENTRY_MAX
+    jumps = []
     while pos - start < JMP_LEN:
-        n = movable(code, pos, lim)
+        n, rel = _movable(code, pos, lim)
         if n == 0:
             return 0
         pos += n
-    return pos - start if pos < lim else 0
+        if rel:
+            jumps.append(pos - start + int.from_bytes(
+                code[pos - rel:pos], "little", signed=True))
+            room -= JCC_LEN - n
+    n = pos - start
+    if pos >= lim or n > room:
+        return 0
+    for to in jumps:
+        if 0 < to < n:
+            return 0
+    return n
 
 
 def entry_single(code, start=0, end=None):

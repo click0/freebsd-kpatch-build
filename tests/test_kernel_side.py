@@ -606,7 +606,7 @@ int main(void)
                  ("488d0500000000c3", 7), ("488d47085dc3", 5),
                  ("488dc05555555555c3", 0), ("65488b0500000000c3", 0),
                  ("65488b470855c3", 0), ("6555555555555555", 0),
-                 ("65b80100000090", 0), ("f6471d019090c3", 0),
+                 ("65b80100000090", 0), ("f6471d019090c3", 5),
                  ("803f005555c3", 5), ("4863c75555c3", 5),
                  ("c647080155c3", 5), ("c64f080155c3", 0),
                  ("488b042500000000c3", 8), ("488b04c500000000c3", 8),
@@ -616,7 +616,7 @@ int main(void)
                  ("8b0500000000", 0), ("8b05000000", 0),
                  ("833d00000000", 0), ("55833d0000000000c3", 8),
                  ("654c8b0d00000000c3", 0), ("4c8b0d00000000c3", 7),
-                 ("f0480fb10f9090c3", 0),
+                 ("f0480fb10f9090c3", 5),
                  ("554889e54157", 0), ("4055405540554055405590", 6),
                  ("4855", 0), ("ebfe9090909090", 0), ("cc4889e5415741", 0),
                  # nop: what -fpatchable-function-entry=5 puts first, and
@@ -629,9 +629,53 @@ int main(void)
                  ("66660f1f840000000000c3", 10), ("0f1f0500000000c3", 7),
                  ("0f1f042500000000c3", 8), ("0f1fc09090c3", 5),
                  ("0f1f4800909090", 0), ("6666669090909090c3", 0),
-                 ("419090909090c3", 0), ("6689c8909090c3", 0),
-                 ("0f1f44", 0), ("0f1f84000000", 0)]
-        single = {"41b80100000090", "b801000000c3", "4881ec00010000c3",
+                 ("419090909090c3", 0),
+                 ("0f1f44", 0), ("0f1f84000000", 0),
+                 # a test with an immediate, the short forms for %al
+                 # and %eax, not and neg, but nothing that divides
+                 ("f6050000000001c3", 7), ("f7470400010000c3", 7),
+                 ("f737909090c3", 0), ("f7d89090905d", 5),
+                 ("a8019090905d", 5), ("3d00010000c3", 5),
+                 ("1500010000c3", 0),
+                 # 16 bits: one 66, with an immediate of two bytes
+                 ("6689c8909090c3", 5), ("66c70701009090", 5),
+                 ("66b80100c3", 0), ("66b8010090c3", 5),
+                 ("6681ec0001c3", 5), ("663d0001905d", 5),
+                 ("66488b07909090", 0),
+                 ("6566890425000000009090", 9),
+                 # a lock where memory is written, and nowhere else
+                 ("f0ff07909090", 5), ("f0ffc0909090", 0),
+                 ("f08b079090c3", 0), ("f0833f009090", 0),
+                 ("f083070190c3", 5), ("f0f6470401c3", 0),
+                 # mov to a register of 8 and of 64 bits, shifts, inc
+                 # and dec (not what else ff is: call, jmp, push), imul,
+                 # xchg
+                 ("b0019090905d", 5), ("48b8000000000000000090", 10),
+                 ("c1e8029090c3", 5), ("c1c8029090c3", 0),
+                 ("d1e89090905d", 5), ("ff07909090c3", 5),
+                 ("ff17909090c3", 0), ("ff27909090c3", 0),
+                 ("ff37909090c3", 0), ("6bc7039090c3", 5),
+                 ("69c700010000c3", 6), ("0fafc79090c3", 5),
+                 ("8707909090c3", 5),
+                 # a jump on a condition: not into the instructions
+                 # that run in the stub, and no more of them than the
+                 # stub has room for with 32 bits of distance each
+                 ("85ff7405b8110000005dc3", 9), ("85ff740055c3", 0),
+                 ("85ff740155c3", 5), ("85ff74fa55c3", 5),
+                 ("85ff74fc55c3", 5), ("85ff74fd55c3", 0),
+                 ("0f8400010000c3", 6), ("0f84000100", 0),
+                 ("0f84fbffffff55c3", 0), ("741074107410c3", 0),
+                 ("7410741055c3", 5), ("554889e57410c3", 6),
+                 ("741048c7050000000001000000c3", 0),
+                 ("741048c7470800000000c3", 10), ("487410909090c3", 0),
+                 ("e3109090909090", 0)]
+        single = {"48b80000000000000000", "f0480fb10f9090c3",
+                  "f6050000000001c3", "f7470400010000c3", "3d00010000c3",
+                  "66c70701009090", "6681ec0001c3",
+                  "6566890425000000009090", "48b8000000000000000090",
+                  "69c700010000c3", "0f8400010000c3",
+                  "0f84fbffffff55c3",
+                  "41b80100000090", "b801000000c3", "4881ec00010000c3",
                   "b801000000", "0f1f440000",
                   "0f1f440008554889e5", "0f1f440000c3", "660f1f440000c3",
                   "0f1f8000000000c3", "0f1f840000000000c3",
@@ -648,7 +692,9 @@ int main(void)
         pool = bytes.fromhex("55 48 89 e5 41 57 56 53 83 81 ec 31 c0 85 5d "
                              "c3 f3 0f 1e fa b8 e8 e9 8b 05 4c 4d 49 00 10 "
                              "0f 1f 44 66 90 0f 1f 84 80 40 65 25 04 "
-                             "47 c7 b6 8d 63 c6 08 24")
+                             "47 c7 b6 8d 63 c6 08 24 74 75 7e f0 f6 f7 "
+                             "fe ff c1 d1 a8 a9 3d 69 6b af b1 87 02 fc "
+                             "01 b0 84 07")
         cases = [bytes.fromhex(h) for h, _n in known]
         for _ in range(3000):
             n = rng.randrange(0, 20)
@@ -670,7 +716,12 @@ int main(void)
             "488d0500000000", "0fb60500000000", "48897df8",
             "4c8b7424f0", "488b8700010000", "8b07", "0fb707",
             "48833d0000000000", "8b0500000000", "48c7050000000001000000",
-            "803d0000000000", "65488b0500000000")]
+            "803d0000000000", "65488b0500000000",
+            "7405", "74fc", "75fe", "7e01", "0f8400010000",
+            "0f85f0ffffff", "f6470401", "f6050000000001", "f7d8",
+            "66c7070100", "6689c8", "66b80100", "66833f00", "f0ff07",
+            "f083070100"[:8], "f00fb10f", "c1e802", "d1e8", "ff07", "ff17",
+            "b001", "3d00010000", "a801", "6bc703", "0fafc7", "8707")]
         for _ in range(3000):
             cases.append(b"".join(rng.choice(parts)
                                   for _ in range(rng.randrange(1, 7))))
@@ -801,7 +852,16 @@ int main(void)
             "S %x 0 %x 55488b0534120000 %x" % (at, new, fn + 8),
             "S %x %x 0 803dfaffffff0055 %x" % (at, new, fn + 8),
             # and one the stub cannot reach
-            "S %x 0 %x 488b0500010080 %x" % (at, new, fn + 7)]
+            "S %x 0 %x 488b0500010080 %x" % (at, new, fn + 7),
+            # jumps on a condition: a short one to +9, a long one to
+            # +0x100, one before a global 0x1234 bytes behind the
+            # function's first nine, and more than a stub has room for
+            "S %x 0 %x 85ff740555 %x" % (at, new, fn + 5),
+            "S %x %x 0 0f84fa000000 %x" % (at, new, fn + 6),
+            "S %x 0 %x 7510488b0534120000 %x" % (at, new, fn + 9),
+            "S %x 0 %x 741074107410 %x" % (at, new, fn + 6),
+            # and one whose aim the stub cannot reach
+            "S %x 0 %x 0f84000000805555 %x" % (at, new, fn + 8)]
         tmp = tempfile.mkdtemp(prefix="kpb-ks.")
         try:
             got = [g.split() for g in self.md_harness(tmp)(asks)]
@@ -810,7 +870,8 @@ int main(void)
         import errno
         self.assertEqual([int(g[0]) for g in got],
                          [0, 0, 0, errno.ERANGE, errno.ERANGE, errno.EINVAL,
-                          errno.EINVAL, 0, 0, errno.ERANGE])
+                          errno.EINVAL, 0, 0, errno.ERANGE, 0, 0, 0,
+                          errno.EINVAL, errno.ERANGE])
         head = "654c8b1c2500000000" + "41f783" + \
             self.TD_FLAGS.to_bytes(4, "little").hex() + \
             self.TDF.to_bytes(4, "little").hex()
@@ -856,6 +917,32 @@ int main(void)
             self.assertEqual(code[26:field], own[:field - 26])
             self.assertEqual(code[field + 4:34], own[field - 26 + 4:])
             self.assertEqual(code[34], 0xe9)
+        # A jump on a condition aims from the stub at what it aimed at
+        # in the function, with 32 bits of distance, and what follows
+        # it is that much further on.
+        for g, lens, kind, where, back in (
+                (got[10], [2, 6, 1, 5], 0x84, fn + 9, fn + 5),
+                (got[11], [6, 5], 0x84, fn + 0x100, fn + 6),
+                (got[12], [6, 7, 5], 0x85, fn + 2 + 0x10, fn + 9)):
+            code = bytes.fromhex(g[1])
+            end = code.index(b"\xcc" * 3)
+            insns = x86.decode(code, 26, end)
+            self.assertEqual([n.length for n in insns], lens, code.hex())
+            jcc = [n for n in insns if n.length == 6][0]
+            self.assertEqual(code[jcc.start:jcc.start + 2],
+                             bytes((0x0f, kind)))
+            self.assertEqual(rel(code, jcc), where, code.hex())
+            self.assertEqual(code[insns[-1].start], 0xe9)
+            self.assertEqual(rel(code, insns[-1]), back, code.hex())
+            self.assertEqual(set(code[end:]), {0xcc})
+        code = bytes.fromhex(got[10][1])
+        self.assertEqual((code[26:28].hex(), code[34]), ("85ff", 0x55))
+        # The global behind the jump: four bytes later in the stub than
+        # in the function.
+        code = bytes.fromhex(got[12][1])
+        self.assertEqual(code[32:35].hex(), "488b05")
+        disp = int.from_bytes(code[35:39], "little", signed=True)
+        self.assertEqual(at + 39 + disp, fn + 9 + 0x1234)
         # In words, where a disassembler is at hand.
         objdump = shutil.which("llvm-objdump") or shutil.which("objdump")
         if objdump is None:

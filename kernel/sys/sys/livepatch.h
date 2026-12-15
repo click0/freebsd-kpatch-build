@@ -393,10 +393,13 @@ bool	livepatch_md_text(uintptr_t addr, size_t len);
  * first of a function, a stub has to run in the function's place: whole
  * instructions that cover the redirecting one and do the same wherever
  * they are, or can be made to (livepatch_md_stub()).  0 when the function
- * does not start with such instructions.
- * That no jump inside the function aims at one of them after the first is
- * another question (livepatch_md_entry_jumps()): this one reads no more
- * than the entry.
+ * does not start with such instructions, when one of them is a jump at
+ * another of them after the first, or when the stub has no room for them
+ * as it writes them (a short jump on a condition is four bytes longer
+ * there).
+ * That no jump of the rest of the function aims at one of them after the
+ * first is another question (livepatch_md_entry_jumps()): this one reads
+ * no more than the entry.
  */
 size_t	livepatch_md_entry(const uint8_t *text, size_t n);
 /*
@@ -421,7 +424,8 @@ const char *livepatch_md_entry_jumps(const uint8_t *text, size_t size,
  * 0, the function's own code: the len bytes at entry, then the rest of the
  * function at resume.  An instruction among them that addresses memory by
  * the program counter gets the displacement that reaches the same place
- * from the stub.  0, or ERANGE for a target out of reach.
+ * from the stub, and a jump on a condition a distance of 32 bits to where
+ * it aimed.  0, or ERANGE for a target out of reach.
  */
 int	livepatch_md_stub(uint8_t *code, uintptr_t at, uintptr_t on,
 	    uintptr_t off, const uint8_t *entry, size_t len, uintptr_t resume);

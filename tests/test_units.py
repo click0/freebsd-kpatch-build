@@ -522,8 +522,27 @@ class ReaderCornersTest(TmpCase):
         # A global variable, addressed by %rip: the stub corrects it.
         self.assertEqual(x86.entry_len(h("488b0500000000c3")), 7)
         for code in ("", "55", "554889e5", "554889e5c3", "e800000000c3",
-                     "f6050000000001c3", "b801000000"):
+                     "b801000000", "f737909090c3", "ff17909090c3",
+                     "f0ffc0909090c3", "66488b07909090"):
             self.assertEqual(x86.entry_len(h(code)), 0, code)
+        # A test of a byte, 16 bits, a lock, a shift.
+        for code, n in (("f6050000000001c3", 7), ("f6470401905d", 5),
+                        ("66c7070100c3", 5), ("6689c8909090", 5),
+                        ("f0ff079090c3", 5), ("c1e8029090c3", 5),
+                        ("48b8000000000000000090", 10)):
+            self.assertEqual(x86.entry_len(h(code)), n, code)
+        # A jump on a condition: the stub's copy aims at the same place,
+        # which must not be one of the instructions the stub runs, and
+        # takes 32 bits of distance, which the stub must have room for.
+        for code, n in (("85ff7405b8110000005dc3", 9), ("85ff740155c3", 5),
+                        ("85ff740055c3", 0), ("85ff74fc55c3", 5),
+                        ("85ff74fd55c3", 0), ("0f8400010000c3", 6),
+                        ("7410741055c3", 5), ("741074107410c3", 0),
+                        ("741048c7470800000000c3", 10),
+                        ("741048c7050000000001000000c3", 0)):
+            self.assertEqual(x86.entry_len(h(code)), n, code)
+        self.assertRegex(x86.per_thread_problem(h("85ff740055c3")),
+                         r"does not start with instructions that can run")
         # Inside a larger buffer, and never past 16 bytes of it.
         buf = h("9090") + h("554889e553") + h("c3")
         self.assertEqual(x86.entry_len(buf, 2), 5)
@@ -537,7 +556,7 @@ class ReaderCornersTest(TmpCase):
                         ("0f1f8000000000", 7), ("0f1f840000000000", 8),
                         ("660f1f840000000000", 9),
                         ("66660f1f840000000000", 10), ("0f1fc0", 3),
-                        ("0f1f0500000000", 7), ("4190", 0), ("6689c8", 0),
+                        ("0f1f0500000000", 7), ("4190", 0), ("6689c8", 3),
                         ("0f1f08", 0), ("0f1f44", 0), ("6666", 0),
                         ("66666690", 0)):
             self.assertEqual(x86.movable(h(code), 0, len(code) // 2), n,
