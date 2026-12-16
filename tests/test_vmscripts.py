@@ -763,14 +763,16 @@ class TestModuleTest(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("clang"), "needs clang")
     def test_entries_written_by_hand(self):
-        """perthread.vm: three functions that start with a test of a
-        byte, jumps on a condition of both lengths, 16 bits and a locked
-        count of a global, as the module's comment says they do."""
+        """perthread.vm: functions that start with a test of a byte,
+        jumps on a condition of both lengths, 16 bits and a locked
+        count of a global, with sixteen bytes before a loop, with
+        rdtsc, with a push of an immediate: as the module's comment
+        says they do."""
         self.assertIn("kpbmod_back.c \\\n\tkpbmod_entry.c\n",
                       self.read("Makefile"))
         text = self.read("kpbmod_entry.c")
         asm = re.findall(r"(?s)\n(__asm__\(.*?\);)\n", text)
-        self.assertEqual(len(asm), 3)
+        self.assertEqual(len(asm), 6)
         tmp = tempfile.mkdtemp(prefix="kpb-vm.")
         self.addCleanup(shutil.rmtree, tmp, True)
         with open(os.path.join(tmp, "entry.c"), "w") as f:
@@ -783,8 +785,13 @@ class TestModuleTest(unittest.TestCase):
             "test": ([3, 9, 14, 15, 20, 21], 9, (0x0f, 15)),
             "word": ([2, 4, 9, 14, 15, 20, 21], 9, (0x78, 15)),
             "count": ([2, 4, 11, 16, 17, 19, 20], 11, (0x74, 17)),
+            # A frame and a nop of twelve bytes: the head of the loop
+            # is the first byte that runs in place.
+            "loop": ([1, 4, 16, 19, 21, 23, 25, 26, 27], 16, None),
+            "time": ([2, 5, 10, 11], 5, None),
+            "push": ([2, 4, 6, 7, 9, 10], 6, None),
         }
-        for name, (ends, entry, (op, to)) in sorted(want.items()):
+        for name, (ends, entry, jump) in sorted(want.items()):
             sec = [s for s in ef.sections
                    if s.name == ".text.kpbmod_entry_" + name][0]
             sym = [s for s in ef.symbols
@@ -794,28 +801,51 @@ class TestModuleTest(unittest.TestCase):
             code = bytes(sec.data)
             insns = x86.decode(code)
             self.assertEqual([i.end for i in insns], ends, name)
-            self.assertEqual(code[insns[1].start], op, name)
-            self.assertEqual(x86.jump_target(code, insns[1]), to, name)
             self.assertEqual(x86.entry_len(code), entry, name)
             self.assertFalse(x86.entry_single(code), name)
             self.assertIsNone(x86.per_thread_problem(code), name)
             # The offsets of the file's comment.
             self.assertRegex(text, r"\tkpbmod_entry_%s\(.*\n \*\t\+0\t"
                              % name)
+            if jump is None:
+                continue
+            op, to = jump
+            self.assertEqual(code[insns[1].start], op, name)
+            self.assertEqual(x86.jump_target(code, insns[1]), to, name)
             self.assertIn(" *\t+%d\tj" % insns[1].start, text)
+        # The loop comes back to the byte behind what the stub runs, and
+        # one byte less far it could not be switched so.
+        code = bytes([s for s in ef.sections
+                      if s.name == ".text.kpbmod_entry_loop"][0].data)
+        jne = x86.decode(code)[5]
+        self.assertEqual((code[jne.start], x86.jump_target(code, jne)),
+                         (0x75, 16))
+        self.assertEqual(code[4:16].hex(), "6666662e0f1f840000000000")
+        back = bytearray(code)
+        back[jne.end - 1] -= 1
+        self.assertRegex(x86.per_thread_problem(bytes(back)),
+                         r"^a jump at \+0x15 aims at \+0xf, ")
         with open(os.path.join(RK, "module-entry.patch")) as f:
             patch = f.read()
-        for n in (101, 102, 103, 104):
+        for n in (101, 102, 103, 104, 106):
             self.assertEqual(patch.count("mov\t$%d, %%eax" % n), 1, n)
+        self.assertIn('+"1:\tadd\t$105, %esi\\n"', patch)
+        self.assertIn('+"\tpush\t$107\\n"', patch)
         self.assertIn("+\tv += 1000;\n", patch)
         items, mods = vm.parse_script(os.path.join(RK, "perthread.vm"))
         self.assertIn(("pt_forms", "module-entry.patch", "--per-thread"),
                       [(m[0], os.path.basename(m[1]), m[2]) for m in mods])
         text = "\n".join(str(i) for _l, i in items)
         self.assertEqual(text.count(
-            "test 1 2 word 3 -1 1234 0 count 4 0 1"), 4)
+            "test 1 2 word 3 -1 1234 0 count 4 0 1 loop 15 time 6 push 8"),
+            4)
         self.assertEqual(text.count(
-            "test 101 102 word 103 -1 1234 0 count 104 0 1"), 2)
+            "test 101 102 word 103 -1 1234 0 count 104 0 1 loop 315 "
+            "time 106 push 108"), 2)
+        # A stub for each of the six and for the handler of the patch.
+        self.assertIn("own=20 open=1 stubs=7", text)
+        self.assertIn('"loop %d time %d push %d"', self.read(
+            "kpbmod_entry.c"))
 
     def test_machine_checks(self):
         """mce.vm: a patch for the function that the handler of a machine

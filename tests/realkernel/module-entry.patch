@@ -11,7 +11,7 @@
  		return (error);
 --- a/sys/modules/kpbmod/kpbmod_entry.c
 +++ b/sys/modules/kpbmod/kpbmod_entry.c
-@@ -64,9 +64,9 @@
+@@ -91,9 +91,9 @@
  "	testb	$1, (%rdi)\n"
  "	.byte	0x0f, 0x85\n"		/* jne 1f, in its long form */
  "	.long	1f - . - 4\n"
@@ -23,7 +23,7 @@
  "	ret\n"
  "	.size	kpbmod_entry_test,.-kpbmod_entry_test\n"
  "	.text\n");
-@@ -79,7 +79,7 @@
+@@ -106,7 +106,7 @@
  "	test	%esi, %esi\n"
  "	.byte	0x78, 1f - . - 1\n"	/* js 1f, in its short form */
  "	movw	$0x1234, (%rdi)\n"
@@ -32,7 +32,7 @@
  "	ret\n"
  "1:	mov	$-1, %eax\n"
  "	ret\n"
-@@ -94,7 +94,7 @@
+@@ -121,7 +121,7 @@
  "	test	%edi, %edi\n"
  "	.byte	0x74, 1f - . - 1\n"	/* je 1f, in its short form */
  "	lock incl kpbmod_entry_calls(%rip)\n"
@@ -41,3 +41,30 @@
  "	ret\n"
  "1:	xor	%eax, %eax\n"
  "	ret\n"
+@@ -137,7 +137,7 @@
+ "	mov	%rsp, %rbp\n"
+ "	.byte	0x66, 0x66, 0x66, 0x2e, 0x0f, 0x1f, 0x84, 0x00\n"
+ "	.byte	0x00, 0x00, 0x00, 0x00\n"	/* nopw %cs:0(%rax,%rax,1) */
+-"1:	add	$5, %esi\n"
++"1:	add	$105, %esi\n"
+ "	dec	%edi\n"
+ "	.byte	0x75, 1b - . - 1\n"	/* jne 1b */
+ "	mov	%esi, %eax\n"
+@@ -153,7 +153,7 @@
+ "kpbmod_entry_time:\n"
+ "	rdtsc\n"
+ "	lfence\n"
+-"	mov	$6, %eax\n"
++"	mov	$106, %eax\n"
+ "	ret\n"
+ "	.size	kpbmod_entry_time,.-kpbmod_entry_time\n"
+ "	.text\n");
+@@ -163,7 +163,7 @@
+ "	.globl	kpbmod_entry_push\n"
+ "	.type	kpbmod_entry_push,@function\n"
+ "kpbmod_entry_push:\n"
+-"	push	$7\n"
++"	push	$107\n"
+ "	pause\n"
+ "	bswap	%edi\n"
+ "	pop	%rax\n"

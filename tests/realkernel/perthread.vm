@@ -411,19 +411,22 @@ kldunload pt_entry
 @expect-rc 0
 rm -f /tmp/pt.entry
 # Functions that start with a test of a byte, a jump on a condition, a
-# store of 16 bits and a locked count of a global: the three of
-# kpbmod_entry.c, written by hand.  A stub runs those instructions, with
-# a jump of its own to where each of theirs aimed, for every thread but
-# the one that sleeps in the new code while a disable waits for it;
-# debug.kpbmod.entry takes each function both ways.
+# store of 16 bits and a locked count of a global, with a frame and a
+# nop of twelve bytes before a loop (sixteen bytes, all a stub has room
+# for), with rdtsc and lfence, with a push of an immediate, pause and
+# bswap: the six of kpbmod_entry.c, written by hand.  A stub runs those
+# instructions, with a jump of its own to where each of theirs aimed,
+# for every thread but the one that sleeps in the new code while a
+# disable waits for it; debug.kpbmod.entry takes the first three both
+# ways.
 kldload kpbmod && kldload /mnt/pt_forms.ko
 @expect-rc 0
 sysctl -n kern.patch.pt_forms.per_thread debug.kpbmod.entry
-@expect (?s)^1\s+test 1 2 word 3 -1 1234 0 count 4 0 1\s*$
+@expect (?s)^1\s+test 1 2 word 3 -1 1234 0 count 4 0 1 loop 15 time 6 push 8\s*$
 sysctl kern.patch.pt_forms.enable=1
 @expect-rc 0
 sysctl -n kern.patch.pt_forms.transition debug.kpbmod.entry
-@expect (?s)^0\s+test 101 102 word 103 -1 1234 0 count 104 0 1\s*$
+@expect (?s)^0\s+test 101 102 word 103 -1 1234 0 count 104 0 1 loop 315 time 106 push 108\s*$
 daemon -f -p /tmp/hold.pid sysctl debug.kpbmod.hold=1
 @expect-rc 0
 sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.hold)" = 1001 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n debug.kpbmod.hold'
@@ -432,18 +435,18 @@ sysctl kern.patch.pt_forms.enable=0
 @expect-rc 0
 sysctl -n kern.patch.transition
 @expect ^pt_forms: disabling, scan \d+, 1 thread\(s\) to go: \d+ \(pid \d+, sysctl\) in pt_forms\.ko\s*$
-sh -c 'i=0; while [ $i -lt 20 ]; do [ "$(sysctl -n debug.kpbmod.entry)" = "test 1 2 word 3 -1 1234 0 count 4 0 1" ] || exit 1; i=$((i+1)); done; echo "own=$i open=$(sysctl -n kern.patch.pt_forms.transition) stubs=$(sysctl -n kern.text_claims)"'
+sh -c 'i=0; while [ $i -lt 20 ]; do [ "$(sysctl -n debug.kpbmod.entry)" = "test 1 2 word 3 -1 1234 0 count 4 0 1 loop 15 time 6 push 8" ] || exit 1; i=$((i+1)); done; echo "own=$i open=$(sysctl -n kern.patch.pt_forms.transition) stubs=$(sysctl -n kern.text_claims)"'
 @expect-rc 0
-@expect own=20 open=1 stubs=4\s
+@expect own=20 open=1 stubs=7\s
 # Turned round, they are the new code for everybody again; and back.
 sh -c 'sysctl kern.patch.pt_forms.enable=1 > /dev/null || exit 1; n=0; until [ "$(sysctl -n kern.patch.pt_forms.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; echo "open=$(sysctl -n kern.patch.pt_forms.transition) $(sysctl -n debug.kpbmod.entry)"; sysctl kern.patch.pt_forms.enable=0 > /dev/null || exit 1; echo "open=$(sysctl -n kern.patch.pt_forms.transition) $(sysctl -n debug.kpbmod.entry)"'
 @expect-rc 0
-@expect (?m)^open=0 test 101 102 word 103 -1 1234 0 count 104 0 1\s*$
-@expect (?m)^open=1 test 1 2 word 3 -1 1234 0 count 4 0 1\s*$
+@expect (?m)^open=0 test 101 102 word 103 -1 1234 0 count 104 0 1 loop 315 time 106 push 108\s*$
+@expect (?m)^open=1 test 1 2 word 3 -1 1234 0 count 4 0 1 loop 15 time 6 push 8\s*$
 sysctl debug.kpbmod.hold=0
 @expect-rc 0
 sh -c 'n=0; until [ "$(sysctl -n kern.patch.pt_forms.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; echo "open=$(sysctl -n kern.patch.pt_forms.transition) enabled=$(sysctl -n kern.patch.pt_forms.enable) $(sysctl -n debug.kpbmod.entry) refused=$(dmesg | grep -c "pt_forms: not switched thread by thread")"'
-@expect (?m)^open=0 enabled=0 test 1 2 word 3 -1 1234 0 count 4 0 1 refused=0\s*$
+@expect (?m)^open=0 enabled=0 test 1 2 word 3 -1 1234 0 count 4 0 1 loop 15 time 6 push 8 refused=0\s*$
 kldunload pt_forms && kldunload kpbmod
 @expect-rc 0
 service cron onestart
