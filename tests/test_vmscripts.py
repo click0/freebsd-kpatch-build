@@ -626,7 +626,7 @@ class TestModuleTest(unittest.TestCase):
         self.assertIn("livepatch_shadow_follow(KPBFOLLOW_ID, kpbfollow_dtor)",
                       text)
         self.assertNotIn("unfollow(KPBFOLLOW_ID", text)
-        self.assertNotIn("free_all", text)
+        self.assertNotIn("free_all(KPBFOLLOW_ID", text)
         # The objects the file makes itself have an id of their own,
         # one object for every way memory is given back, and the
         # script asks for the five counts.
@@ -644,6 +644,50 @@ class TestModuleTest(unittest.TestCase):
         self.assertIn("sysctl -n debug.kpbfollow.zfree debug.kpbfollow.zone "
                       "debug.kpbfollow.smr debug.kpbfollow.moved "
                       "debug.kpbfollow.left debug.kpbfollow.wrong\n", script)
+        # Many at a time: more than the first table and the two after it
+        # take at two variables a chain, fewer than the fourth would.
+        with open(os.path.join(ROOT, "kernel", "sys", "kern",
+                               "kern_livepatch.c")) as f:
+            kern = f.read()
+        first, grow, load = [int(re.search(
+            r"(?m)^#define\tLIVEPATCH_SHADOW_%s\t(\d+)\t" % name,
+            kern).group(1)) for name in ("HASH", "GROW", "LOAD")]
+        writers, each = re.search(
+            r"for n in ([\d ]+); do sysctl debug\.kpbfollow\.many=(\d+) "
+            r"> /dev/null & done", script).groups()
+        writers, each = len(writers.split()), int(each)
+        many = writers * each
+        # Whether they overlap or not: one writer alone is past the
+        # third table, all together are short of a fifth.
+        for n in (each, many):
+            chains, tables = first, 0
+            while n > chains * load:
+                chains *= grow
+                tables += 1
+            self.assertEqual((first, chains, tables), (1024, 65536, 3))
+        self.assertIn('[ "$(sysctl -n debug.kpbfollow.many_ready)" = %d ]'
+                      % writers, script)
+        self.assertIn("@expect (?s)ready=%d\\b.*freed=%d count=0\\b\n"
+                      % (writers, many // 2), script)
+        self.assertIn("@expect (?m)^%d\\s+0\\s+%d\\s*$\n" % (many, chains),
+                      script)
+        # Two writers' worth or more at a time: they ran together.
+        peak = re.search(r"@expect peak=(\S+)\\b\n", script).group(1)
+        for n, fits in ((2 * each - 1, False), (2 * each, True),
+                        (many, True), (many + 10000, False)):
+            self.assertEqual(bool(re.match(peak + "$", "%d" % n)), fits, n)
+        self.assertIn("@expect tables=%d\\b\n" % tables, script)
+        self.assertLessEqual(each, int(re.search(
+            r"#define\tKPBFOLLOW_MANY_MAX (\d+)\b", text).group(1)))
+        mid = re.search(r"#define\tKPBFOLLOW_MANY_ID (0x[0-9a-f]+)\b",
+                        text).group(1)
+        self.assertEqual(len({int(x, 16) for x in (sid, oid, mid)}), 3)
+        self.assertIn("((uintptr_t)curthread->td_tid << 32) | "
+                      "KPBFOLLOW_MANY_ID", text)
+        self.assertIn("livepatch_shadow_free_all(id, kpbfollow_many_dtor)",
+                      text)
+        self.assertIn('MALLOC_DEFINE(M_LIVEPATCH_SHTAB, "livepatch_shtab"',
+                      kern)
         # shadow.patch frees nothing itself.
         self.assertNotIn("livepatch_shadow_free", patch)
 

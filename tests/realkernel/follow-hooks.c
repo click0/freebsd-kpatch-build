@@ -29,6 +29,7 @@
 #include <sys/jail.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
+#include <sys/proc.h>
 #include <sys/sx.h>
 #include <sys/sysctl.h>
 #include <sys/livepatch.h>
@@ -187,6 +188,107 @@ kpbfollow_objects(SYSCTL_HANDLER_ARGS)
 SYSCTL_PROC(_debug_kpbfollow, OID_AUTO, objects,
     CTLTYPE_UINT | CTLFLAG_RW | CTLFLAG_MPSAFE, NULL, 0, kpbfollow_objects,
     "IU", "make and free this many objects of each kind");
+
+/*
+ * Many objects at a time, each with a variable: with enough of them the
+ * table of the variables gets more chains while they are made.  Every
+ * other one then goes with its object, the rest with
+ * livepatch_shadow_free_all().  Several callers at once each have an id
+ * of their own; many_hold keeps them back until all of them are there,
+ * and many_peak tells how many objects they had between them.
+ */
+#define	KPBFOLLOW_MANY_ID 0x0a77e5ed
+#define	KPBFOLLOW_MANY_MAX 200000
+
+static u_int kpbfollow_many_hold;
+static u_int kpbfollow_many_ready;
+static u_int kpbfollow_many_live;
+static u_int kpbfollow_many_peak;
+static u_int kpbfollow_many_gone;
+static u_int kpbfollow_many_wrong;
+SYSCTL_UINT(_debug_kpbfollow, OID_AUTO, many_hold, CTLFLAG_RW,
+    &kpbfollow_many_hold, 0, "writers of \"many\" wait while this is not 0");
+SYSCTL_UINT(_debug_kpbfollow, OID_AUTO, many_ready, CTLFLAG_RD,
+    &kpbfollow_many_ready, 0, "writers of \"many\" that wait");
+SYSCTL_UINT(_debug_kpbfollow, OID_AUTO, many_peak, CTLFLAG_RD,
+    &kpbfollow_many_peak, 0,
+    "the most objects the writers of \"many\" had at a time");
+SYSCTL_UINT(_debug_kpbfollow, OID_AUTO, many_gone, CTLFLAG_RD,
+    &kpbfollow_many_gone, 0, "variables of \"many\" its destructor saw");
+SYSCTL_UINT(_debug_kpbfollow, OID_AUTO, many_wrong, CTLFLAG_RD,
+    &kpbfollow_many_wrong, 0,
+    "... that were not found, not the object's, or found too long");
+
+static void
+kpbfollow_many_dtor(void *obj, void *data)
+{
+	if (*(void **)data != obj)
+		atomic_add_int(&kpbfollow_many_wrong, 1);
+	atomic_add_int(&kpbfollow_many_gone, 1);
+}
+
+static int
+kpbfollow_many(SYSCTL_HANDLER_ARGS)
+{
+	void **data, **objs;
+	uintptr_t id;
+	u_int i, live, n, peak, wrong;
+	int error;
+
+	n = 0;
+	error = sysctl_handle_int(oidp, &n, 0, req);
+	if (error != 0 || req->newptr == NULL)
+		return (error);
+	if (n == 0 || n > KPBFOLLOW_MANY_MAX)
+		return (EINVAL);
+	atomic_add_int(&kpbfollow_many_ready, 1);
+	while (atomic_load_int(&kpbfollow_many_hold) != 0)
+		pause("kpbmny", 1);
+	atomic_subtract_int(&kpbfollow_many_ready, 1);
+	id = ((uintptr_t)curthread->td_tid << 32) | KPBFOLLOW_MANY_ID;
+	wrong = 0;
+	objs = malloc(n * sizeof(*objs), M_TEMP, M_WAITOK | M_ZERO);
+	livepatch_shadow_follow(id, kpbfollow_many_dtor);
+	for (i = 0; i < n; i++) {
+		objs[i] = malloc(32, M_TEMP, M_WAITOK);
+		data = livepatch_shadow_alloc(objs[i], id, sizeof(*data),
+		    M_WAITOK);
+		if (data == NULL)
+			wrong++;
+		else
+			*data = objs[i];
+		live = atomic_fetchadd_int(&kpbfollow_many_live, 1) + 1;
+		do {
+			peak = atomic_load_int(&kpbfollow_many_peak);
+		} while (live > peak && atomic_cmpset_int(
+		    &kpbfollow_many_peak, peak, live) == 0);
+	}
+	/* Each is found, in whatever table it is by now. */
+	for (i = 0; i < n; i++) {
+		data = livepatch_shadow_get(objs[i], id);
+		if (data == NULL || *data != objs[i])
+			wrong++;
+	}
+	for (i = 0; i < n; i += 2) {
+		free(objs[i], M_TEMP);
+		if (livepatch_shadow_get(objs[i], id) != NULL)
+			wrong++;
+	}
+	/* The id is followed no longer after this. */
+	livepatch_shadow_free_all(id, kpbfollow_many_dtor);
+	for (i = 1; i < n; i += 2) {
+		if (livepatch_shadow_get(objs[i], id) != NULL)
+			wrong++;
+		free(objs[i], M_TEMP);
+	}
+	free(objs, M_TEMP);
+	atomic_subtract_int(&kpbfollow_many_live, n);
+	atomic_add_int(&kpbfollow_many_wrong, wrong);
+	return (0);
+}
+SYSCTL_PROC(_debug_kpbfollow, OID_AUTO, many,
+    CTLTYPE_UINT | CTLFLAG_RW | CTLFLAG_MPSAFE, NULL, 0, kpbfollow_many,
+    "IU", "keep this many objects with a variable each, then free them");
 
 int
 kpbfollow_pre_patch(void)

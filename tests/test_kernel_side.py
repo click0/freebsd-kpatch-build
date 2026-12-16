@@ -299,6 +299,448 @@ int main(void)
         self.assertEqual(q.returncode, 0)
         self.assertEqual(q.stdout.split("\n")[:-1], [w for _, w in script])
 
+    # -- the table of the shadow variables -----------------------------------
+
+    SHADOW_HARNESS = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/queue.h>
+typedef unsigned int u_int;
+typedef unsigned long u_long;
+#ifndef LIST_FOREACH_SAFE
+#define LIST_FOREACH_SAFE(var, head, field, tvar)			\
+	for ((var) = LIST_FIRST((head));				\
+	    (var) && ((tvar) = LIST_NEXT((var), field), 1);		\
+	    (var) = (tvar))
+#endif
+#define MALLOC_DEFINE(type, name, desc)	int type
+#define MTX_SYSINIT(a, b, c, d)	struct mtx_sysinit_ ## a
+#define SYSCTL_UINT(...)	struct sysctl_none
+#define SYSCTL_ULONG(...)	struct sysctl_none
+#define __read_mostly
+#define __aligned(n)	__attribute__((aligned(n)))
+#define __DECONST(type, var)	((type)(uintptr_t)(const void *)(var))
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#define M_NOWAIT 1
+#define M_WAITOK 2
+#define M_ZERO 0x100
+#define MA_OWNED 1
+struct mtx { int held; };
+static u_long locks;
+#define mtx_lock_spin(m)	do { assert(!(m)->held); (m)->held = 1; locks++; } while (0)
+/* What another CPU does while nobody has the mutex. */
+static void (*between)(void);
+static void
+mtx_unlock_spin(struct mtx *m)
+{
+	void (*fn)(void);
+
+	assert(m->held);
+	m->held = 0;
+	if ((fn = between) != NULL) {
+		between = NULL;
+		fn();
+		between = fn;
+	}
+}
+#define mtx_assert(m, what)	assert((m)->held)
+#define atomic_load_ptr(p)	(*(p))
+#define atomic_store_ptr(p, v)	(*(p) = (v))
+#define atomic_store_rel_ptr(p, v)	(*(p) = (v))
+#define pause(wmesg, t)	abort()
+typedef void livepatch_shadow_dtor_t(void *obj, void *data);
+static long in_use[2];		/* by malloc type: variables, tables */
+static int tables_fail;		/* a table cannot be had without waiting */
+static int M_LIVEPATCH_SHADOW, M_LIVEPATCH_SHTAB;
+#define malloc(size, type, flags)	kmalloc(size, &type, flags)
+#define free(p, type)	kfree(p, &type)
+static void *
+kmalloc(size_t size, int *type, int flags)
+{
+	assert((flags & M_ZERO) != 0);
+	if (type == &M_LIVEPATCH_SHTAB && tables_fail &&
+	    (flags & M_WAITOK) == 0)
+		return (NULL);
+	in_use[type == &M_LIVEPATCH_SHTAB]++;
+	return (calloc(1, size));
+}
+static void
+kfree(void *p, int *type)
+{
+	if (p == NULL)
+		return;
+	in_use[type == &M_LIVEPATCH_SHTAB]--;
+	(free)(p);
+}
+%(body)s
+
+/*
+ * What a free does before it takes the mutex, with a pointer to a table
+ * it may have read at any time: true when it would go on to the mutex.
+ */
+static bool
+reader_locks(struct livepatch_shadow_table *t, const void *obj)
+{
+	return (LIST_FIRST(&t->heads[livepatch_shadow_hash(obj) & t->mask]) !=
+	    NULL);
+}
+
+#define	ID	0x1234
+#define	OTHER	0x77
+static u_long dtors, dtor_bad;
+static void
+dtor(void *obj, void *data)
+{
+	dtors++;
+	if (*(void **)data != obj)
+		dtor_bad++;
+}
+
+/*
+ * livepatch_shadow_free_all() gives the mutex up between two pieces of
+ * its walk.  Here another CPU uses the first of those moments to make
+ * variables of another id until a table is begun, and "more" after that:
+ * none, some (the table is being filled when the walk goes on) or enough
+ * to have it filled.
+ */
+static void **others, **walked;
+static u_long nothers, more, nwalked, late;
+static int filling;		/* when the walk goes on */
+static void
+topup(void)
+{
+	void **data;
+	u_long after, i;
+	bool begun;
+
+	if (nothers != 0)
+		return;
+	/*
+	 * Objects of the id that is being freed go meanwhile, some from
+	 * chains the walk has not come to: their variables go with them
+	 * there and then, as the id is still followed.
+	 */
+	for (i = 0; i < nwalked; i += nwalked / 64) {
+		livepatch_shadow_object_freed(walked[i]);
+		if (livepatch_shadow_get(walked[i], ID) != NULL)
+			late++;
+	}
+	for (after = 0, begun = false; !begun || after < more;) {
+		if (livepatch_shadow_next != NULL)
+			begun = true;
+		if (begun)
+			after++;
+		others[nothers] = (malloc)(48);
+		data = livepatch_shadow_alloc(others[nothers], OTHER,
+		    sizeof(*data), M_WAITOK);
+		assert(data != NULL);
+		*data = others[nothers++];
+		assert(nothers < 20000);
+	}
+	filling = livepatch_shadow_next != NULL;
+}
+
+static int
+walk(void)
+{
+	struct livepatch_shadow_table *first;
+	u_long bad, i, n;
+	void **objs, **data;
+
+	n = 2 * 16384 - 8;
+	objs = calloc(n, sizeof(*objs));
+	others = calloc(20000, sizeof(*others));
+	for (i = 0; i < n; i++) {
+		objs[i] = (malloc)(48);
+		data = livepatch_shadow_alloc(objs[i], ID, sizeof(*data),
+		    M_WAITOK);
+		*data = objs[i];
+	}
+	walked = objs;
+	nwalked = n;
+	livepatch_shadow_follow(ID, dtor);
+	assert(livepatch_shadow_chains == 16384 &&
+	    livepatch_shadow_next == NULL);
+	first = livepatch_shadow_tab;
+	bad = 0;
+	between = topup;
+	livepatch_shadow_free_all(ID, dtor);
+	between = NULL;
+	/* The walk has filled what was begun. */
+	if (livepatch_shadow_next != NULL)
+		bad++;
+	for (i = 0; i < n; i++) {
+		if (livepatch_shadow_get(objs[i], ID) != NULL)
+			bad++;
+	}
+	for (i = 0; i < nothers; i++) {
+		data = livepatch_shadow_get(others[i], OTHER);
+		if (data == NULL || *data != others[i] ||
+		    !reader_locks(first, others[i]) ||
+		    !reader_locks(livepatch_shadow_tab, others[i]))
+			bad++;
+	}
+	printf("walk %%lu dtors %%lu wrong %%lu others %%lu left %%u chains %%lu "
+	    "filling %%d freed %%lu late %%lu followed %%u bad %%lu\n", n, dtors,
+	    dtor_bad, nothers, livepatch_shadow_count, livepatch_shadow_chains,
+	    filling, livepatch_shadow_freed, late, livepatch_shadow_followed,
+	    bad);
+	livepatch_shadow_free_all(OTHER, NULL);
+	printf("end %%u variables %%ld tables %%ld chains %%lu next %%d\n",
+	    livepatch_shadow_count, in_use[0], in_use[1],
+	    livepatch_shadow_chains, livepatch_shadow_next != NULL);
+	return (0);
+}
+
+int
+main(int argc, char **argv)
+{
+	struct livepatch_shadow_table *seen[16];
+	u_long bad, chains, i, j, n, nseen, mid, stop;
+	void **objs, **data;
+	int flags;
+
+	if (strcmp(argv[1], "walk") == 0) {
+		more = strtoul(argv[2], NULL, 0);
+		return (walk());
+	}
+	n = strtoul(argv[1], NULL, 0);
+	flags = argc > 2 && strcmp(argv[2], "nowait") == 0 ? M_NOWAIT :
+	    M_WAITOK;
+	tables_fail = argc > 3 && strcmp(argv[3], "fail") == 0;
+	/* Go on to the rest as soon as a table is being filled after this. */
+	stop = argc > 4 ? strtoul(argv[4], NULL, 0) : 0;
+	objs = calloc(n, sizeof(*objs));
+	bad = mid = nseen = 0;
+	seen[nseen++] = livepatch_shadow_tab;
+	livepatch_shadow_follow(ID, dtor);
+	for (i = 0; i < n; i++) {
+		objs[i] = (malloc)(48);
+		data = livepatch_shadow_alloc(objs[i], ID, sizeof(*data),
+		    flags);
+		if (data == NULL) {
+			bad++;
+			continue;
+		}
+		*data = objs[i];
+		/* A second one for the object is refused, or handed out. */
+		if (i %% 1000 == 0 && (livepatch_shadow_alloc(objs[i], ID, 8,
+		    flags) != NULL || livepatch_shadow_get_or_alloc(objs[i],
+		    ID, 8, flags) != data))
+			bad++;
+		if (seen[nseen - 1] != livepatch_shadow_tab) {
+			assert(nseen < 16);
+			seen[nseen++] = livepatch_shadow_tab;
+		}
+		if (livepatch_shadow_next != NULL)
+			mid++;
+		if (stop != 0 && i >= stop && livepatch_shadow_next != NULL &&
+		    livepatch_shadow_moved < 64) {
+			n = i + 1;
+			break;
+		}
+		/* Whatever table a free has read, it finds these. */
+		for (j = 0; j < 8; j++) {
+			u_long k = (i * 2654435761UL + j * 40503UL) %% (i + 1);
+			u_long s;
+
+			for (s = 0; s < nseen; s++) {
+				if (!reader_locks(seen[s], objs[k]))
+					bad++;
+			}
+			data = livepatch_shadow_get(objs[k], ID);
+			if (data == NULL || *data != objs[k])
+				bad++;
+		}
+	}
+	chains = livepatch_shadow_chains;
+	printf("made %%u chains %%lu tables %%lu mid %%lu filling %%d bad %%lu\n",
+	    livepatch_shadow_count, chains, nseen, mid,
+	    livepatch_shadow_next != NULL, bad);
+	/* Every one of them, and none under another id. */
+	for (i = 0; stop == 0 && i < n; i++) {
+		data = livepatch_shadow_get(objs[i], ID);
+		if (data == NULL || *data != objs[i] ||
+		    livepatch_shadow_get(objs[i], OTHER) != NULL)
+			bad++;
+	}
+	/*
+	 * A third goes with its object, as free(9) reports it; the first of
+	 * them, with "stop", while most chains are still in the old table.
+	 */
+	for (i = 0; i < n; i += 3) {
+		if (livepatch_shadow_next != NULL)
+			mid++;
+		livepatch_shadow_object_freed(objs[i]);
+		for (j = 0; j < nseen; j++) {
+			if (i + 1 < n && !reader_locks(seen[j], objs[i + 1]))
+				bad++;
+		}
+	}
+	for (i = 0; i < n; i += 3) {
+		if (livepatch_shadow_get(objs[i], ID) != NULL)
+			bad++;
+	}
+	printf("freed %%lu dtors %%lu left %%u bad %%lu\n",
+	    livepatch_shadow_freed, dtors, livepatch_shadow_count, bad);
+	/* A third one by one, some while a table is being filled. */
+	for (i = 1; i < n; i += 3) {
+		livepatch_shadow_free(objs[i], ID, dtor);
+		if (livepatch_shadow_get(objs[i], ID) != NULL)
+			bad++;
+	}
+	/* Some of another id among them; the rest all at once. */
+	for (i = 2; i < n; i += 300) {
+		data = livepatch_shadow_alloc(objs[i], OTHER, sizeof(*data),
+		    flags);
+		if (data == NULL)
+			bad++;
+	}
+	j = livepatch_shadow_count;
+	livepatch_shadow_free_all(ID, dtor);
+	printf("all %%lu dtors %%lu wrong %%lu left %%u followed %%u bad %%lu\n",
+	    j, dtors, dtor_bad, livepatch_shadow_count,
+	    livepatch_shadow_followed, bad);
+	/*
+	 * What a free costs that has nothing to find, with the few variables
+	 * that are left: the times it took the mutex.  (Eight bytes into an
+	 * object is no object's address.)
+	 */
+	locks = 0;
+	for (i = 0; i < n; i++)
+		livepatch_shadow_object_freed((char *)objs[i] + 0x4008);
+	printf("frees %%lu locked %%lu left %%u\n", n, locks,
+	    livepatch_shadow_count);
+	livepatch_shadow_free_all(OTHER, NULL);
+	printf("end %%u variables %%ld tables %%ld chains %%lu next %%d\n",
+	    livepatch_shadow_count, in_use[0], in_use[1],
+	    livepatch_shadow_chains, livepatch_shadow_next != NULL);
+	return (0);
+}
+"""
+
+    @unittest.skipUnless(shutil.which(CC), "needs clang")
+    def test_shadow_table_grows(self):
+        # The shadow variables of kern_livepatch.c as they are in the
+        # kernel, over stand-ins for the mutex and malloc(9), in one
+        # thread.  The program makes N objects with a variable each and
+        # after every one asks, for some of those made so far and for
+        # every table that has been the one a free reads, whether a free
+        # that read its pointer then would still go on to the mutex; then
+        # the variables go in the three ways there are.  Arguments: N,
+        # wait or nowait, fail (no table without waiting), and a count
+        # after which the rest begins as soon as a table is being filled.
+        code = read(MI)
+        body = (code[code.index("static MALLOC_DEFINE(M_LIVEPATCH_SHADOW,"):
+                     code.index("/*\n * A file is unloaded: the destructors")]
+                + code[code.index(
+                    "/*\n * The memory at obj is being given back."):])
+        self.assertIn("\nlivepatch_shadow_free_all(", body)
+        tmp = tempfile.mkdtemp(prefix="kpb-shadow.")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        src = os.path.join(tmp, "shadow.c")
+        with open(src, "w") as f:
+            f.write(self.SHADOW_HARNESS % {"body": body})
+        exe = os.path.join(tmp, "shadow")
+        p = subprocess.run([CC, "-std=gnu11", "-O1", "-Wall", "-Werror",
+                            "-Wno-unused-function", "-o", exe, src],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           universal_newlines=True)
+        self.assertEqual(p.returncode, 0, p.stdout)
+
+        def run(*args):
+            # A walk that never ends is a failure too, not a hang.
+            q = subprocess.run([exe] + [str(a) for a in args],
+                               stdout=subprocess.PIPE,
+                               universal_newlines=True, timeout=120)
+            self.assertEqual(q.returncode, 0, args)
+            got = {}
+            for line in q.stdout.splitlines():
+                # 'made 1500 chains 1024 ...': names and numbers in turn.
+                words = line.split()
+                got[words[0]] = dict(zip(words[0::2],
+                                         (int(w) for w in words[1::2])))
+            if args[0] == "walk":
+                self.assertEqual(sorted(got), ["end", "walk"], args)
+                self.assertEqual((got["end"]["end"], got["end"]["variables"],
+                                  got["end"]["next"]), (0, 0, 0), got)
+                return got
+            self.assertEqual(sorted(got), ["all", "end", "freed", "frees",
+                                           "made"], args)
+            self.assertEqual(got["made"]["bad"], 0, (args, got))
+            self.assertEqual(got["freed"]["bad"], 0, (args, got))
+            self.assertEqual(got["all"]["bad"], 0, (args, got))
+            self.assertEqual(got["all"]["wrong"], 0, (args, got))
+            self.assertEqual(got["all"]["followed"], 0, (args, got))
+            # Nothing is left, and no table is half filled for good.
+            self.assertEqual((got["end"]["end"], got["end"]["variables"],
+                              got["end"]["next"]), (0, 0, 0), (args, got))
+            return got
+
+        # Few: the table the kernel starts with is enough.
+        got = run(1500)
+        self.assertEqual((got["made"]["made"], got["made"]["chains"],
+                          got["made"]["tables"], got["end"]["tables"]),
+                         (1500, 1024, 1, 0))
+        self.assertEqual((got["freed"]["freed"], got["freed"]["dtors"],
+                          got["all"]["dtors"]), (500, 500, 1500))
+        # Many: three more tables, each four times the one before, and
+        # some of the variables were made while one was being filled.
+        for how in ("wait", "nowait"):
+            got = run(100000, how)
+            self.assertEqual((got["made"]["made"], got["made"]["chains"],
+                              got["made"]["tables"], got["end"]["tables"],
+                              got["end"]["chains"]),
+                             (100000, 65536, 4, 3, 65536), how)
+            self.assertGreater(got["made"]["mid"], 100, how)
+            self.assertEqual((got["freed"]["freed"], got["all"]["dtors"]),
+                             (33334, 100000), how)
+            # With 334 variables left in 65536 chains a free that has
+            # nothing to find takes the mutex about once in 200 times.
+            self.assertEqual(got["frees"]["left"], 334)
+            self.assertLess(got["frees"]["locked"], 100000 // 100, how)
+        # No memory for a table and no waiting: everything as before on
+        # the chains there are, and a free pays for it.
+        got = run(100000, "nowait", "fail")
+        self.assertEqual((got["made"]["chains"], got["made"]["tables"],
+                          got["end"]["tables"], got["all"]["dtors"]),
+                         (1024, 1, 0, 100000))
+        self.assertGreater(got["frees"]["locked"], 100000 // 5)
+        # The most chains there are; more variables make the chains long.
+        got = run(700000)
+        self.assertEqual((got["made"]["chains"], got["made"]["tables"],
+                          got["end"]["tables"], got["all"]["dtors"]),
+                         (1 << 20, 6, 5, 700000))
+        # The three ways out while the fourth table is being filled.
+        got = run(100000, "wait", "-", 30000)
+        self.assertEqual((got["made"]["made"], got["made"]["chains"],
+                          got["made"]["filling"], got["end"]["tables"],
+                          got["all"]["dtors"]), (32769, 65536, 1, 3, 32769))
+        # free_all gives the mutex up between the pieces of its walk,
+        # and another CPU begins a table just then: the walk starts
+        # again and still frees every variable of its id, whether the
+        # table is just begun, half filled (some chains ahead of the
+        # walk are in it already) or complete when it goes on.
+        for more, filling in ((0, 1), (100, 1), (5000, 0)):
+            got = run("walk", more)["walk"]
+            self.assertEqual((got["walk"], got["dtors"], got["wrong"],
+                              got["bad"], got["chains"]),
+                             (32760, 32760, 0, 0, 65536), more)
+            self.assertEqual(got["left"], got["others"], more)
+            # Objects freed in the middle of the walk: most from chains
+            # it had not come to, none with a variable left behind, and
+            # the id is followed no longer when the walk is over.
+            self.assertGreater(got["freed"], 32, more)
+            self.assertLess(got["freed"], 64, more)
+            self.assertEqual((got["late"], got["followed"]), (0, 0), more)
+            self.assertGreater(got["others"], 5000 + more, more)
+            self.assertEqual(got["filling"], filling, more)
+
     @unittest.skipUnless(shutil.which(CC), "needs clang")
     def test_probe_site_as_compiled(self):
         # The kernel side writes a probe site of a patch only while it is
