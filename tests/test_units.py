@@ -25,9 +25,12 @@ import io
 import json
 import os
 import shutil
+import signal
 import struct
+import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 from unittest import mock
@@ -1247,6 +1250,156 @@ class BuildTest(BuildCase):
             [r["old"] for r in module.PatchModule(
                 os.path.join(w, "fix_demo.ko")).replaces],
             ["fix_a", "fix_b"])
+
+    # -- a build that is ended ----------------------------------------------
+
+    SLOWMAKE = r"""
+import os, sys, time
+if "-n" in sys.argv:
+    # Asked about the patched tree: say so, and wait to be let on.
+    open(%(ready)r, "w").close()
+    for _ in range(1200):
+        if os.path.exists(%(go)r):
+            break
+        time.sleep(0.05)
+os.execv(sys.executable, [sys.executable, %(fakemake)r] + sys.argv[1:])
+"""
+
+    def stopped_build(self, send, ignore=None):
+        """A build on the command line, kept at its 'make -n' with the
+        tree patched; send(process) there.  Returns (exit code, what it
+        wrote, the directory of its module)."""
+        w = self.work()
+        os.makedirs(w)
+        ready, go = os.path.join(w, "ready"), os.path.join(w, "go")
+        slow = os.path.join(w, "slowmake.py")
+        with open(slow, "w") as fh:
+            fh.write(self.SLOWMAKE % dict(
+                ready=ready, go=go,
+                fakemake=os.path.join(HERE, "stubs", "fakemake.py")))
+        before = self.tree_state()
+
+        def ignoring():
+            signal.signal(ignore, signal.SIG_IGN)
+        p = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "kpatch-build"), "build",
+             "-s", self.srcdir, "-d", self.objdir, "-O",
+             os.path.join(w, "out"), "-w", os.path.join(w, "work"),
+             "--make", "%s %s" % (sys.executable, slow), self.patch],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            universal_newlines=True, start_new_session=True,
+            preexec_fn=ignoring if ignore is not None else None)
+        try:
+            for _ in range(1200):
+                if os.path.exists(ready) or p.poll() is not None:
+                    break
+                time.sleep(0.05)
+            self.assertTrue(os.path.exists(ready), "the build never asked "
+                            "make")
+            # The test is about a tree that is patched at this moment.
+            self.assertNotEqual(self.tree_state(), before)
+            send(p)
+            open(go, "w").close() if ignore is not None else None
+            _out, err = p.communicate(timeout=120)
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.communicate()
+            if self.tree_state() != before:
+                # Not to fail every test after this one.
+                tp.sh(["patch", "-R", "-p1", "-s", "-f", "-d", self.srcdir,
+                       "-i", self.patch])
+                for path, (mtime, _data) in before.items():
+                    os.utime(path, ns=(mtime, mtime))
+                self.fail("the tree was left patched")
+        self.assertEqual(self.tree_state(), before)
+        out = tp.sh(["make", "-n", "kernel.full"], cwd=self.objdir,
+                    env=dict(os.environ, LC_ALL="C"))
+        self.assertIn("is up to date", out)
+        return p.returncode, err, os.path.join(w, "out")
+
+    def test_signal_puts_the_tree_back(self):
+        # SIGTERM for the tool alone: its make is still running.
+        rc, err, out = self.stopped_build(
+            lambda p: p.send_signal(signal.SIGTERM))
+        self.assertEqual(rc, 128 + signal.SIGTERM, err)
+        self.assertIn("kpatch-build: stopped by signal %d; the source tree "
+                      "is as it was" % signal.SIGTERM, err)
+        self.assertNotIn("Traceback", err)
+        self.assertFalse(os.path.exists(os.path.join(out, "fix_demo.ko")))
+
+    def test_signal_for_the_group_puts_the_tree_back(self):
+        # A terminal that goes away: the tool and all it started get
+        # SIGHUP.  Whether the tool sees the signal first or the end of
+        # its make, the tree goes back.
+        rc, err, _out = self.stopped_build(
+            lambda p: os.killpg(p.pid, signal.SIGHUP))
+        self.assertIn(rc, (128 + signal.SIGHUP, 1), err)
+        self.assertNotIn("Traceback", err)
+
+    def test_ignored_signal_stays_ignored(self):
+        # Under nohup(1) the build goes on.
+        rc, err, out = self.stopped_build(
+            lambda p: p.send_signal(signal.SIGHUP), ignore=signal.SIGHUP)
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(os.path.exists(os.path.join(out, "fix_demo.ko")))
+
+    def test_patch_already_in_the_tree(self):
+        # What a build ended by SIGKILL leaves: said in so many words,
+        # and nothing is touched.
+        before = self.tree_state()
+        tp.sh(["patch", "-p1", "-s", "-f", "-d", self.srcdir, "-i",
+               self.patch])
+        try:
+            left = self.tree_state()
+            with self.assertRaises(build.BuildError) as cm, \
+                    contextlib.redirect_stderr(io.StringIO()):
+                build.build(self.args())
+            self.assertRegex(str(cm.exception),
+                             r"^%s is in the sources of %s already: take "
+                             r"it out \(patch -R\)" % (self.patch,
+                                                       self.srcdir))
+            self.assertEqual(self.tree_state(), left)
+        finally:
+            tp.sh(["patch", "-R", "-p1", "-s", "-f", "-d", self.srcdir,
+                   "-i", self.patch])
+            for path, (mtime, _data) in before.items():
+                os.utime(path, ns=(mtime, mtime))
+        self.assertEqual(self.tree_state(), before)
+        # A patch that fits neither way is refused as before.
+        other = self.write_patch("nowhere.diff", "sys/kern/demo.c",
+                                 "no such line\n", "another\n")
+        with self.assertRaises(build.BuildError) as cm:
+            self.build(patches=[other])
+        self.assertIn("command failed", str(cm.exception))
+
+    def test_held_signals_wait(self):
+        if signal.getsignal(signal.SIGINT) is not signal.default_int_handler:
+            self.skipTest("SIGINT is handled elsewhere")
+        steps = []
+        with self.assertRaises(KeyboardInterrupt):
+            with build.held():
+                os.kill(os.getpid(), signal.SIGINT)
+                time.sleep(0.05)
+                steps.append("end of what is held")
+            time.sleep(0.05)
+            steps.append("never")
+        self.assertEqual(steps, ["end of what is held"])
+        # And the handlers of a build are gone after it.
+        stop = build.Stops()
+        stop.begin()
+        try:
+            self.assertEqual(signal.getsignal(signal.SIGTERM), stop.handler)
+            with self.assertRaises(build.Stopped) as cm:
+                os.kill(os.getpid(), signal.SIGTERM)
+                time.sleep(0.05)
+            self.assertEqual(cm.exception.signum, signal.SIGTERM)
+            # The second one ends nothing.
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(0.05)
+        finally:
+            stop.end()
+        self.assertEqual(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
 
     def test_command_line_build_defaults(self):
         w = self.work()

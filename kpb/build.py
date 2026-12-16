@@ -29,8 +29,10 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 
 from . import bmeta, diff, elf, extract, meta, module, patchmap, snapshot
 from .kernel import KernelError, KernelImage, ModuleImage
@@ -53,6 +55,70 @@ ASSIGNMENT = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.S)
 
 class BuildError(Exception):
     pass
+
+
+class Stopped(BaseException):
+    """A signal asked the build to end.  Not an error of the build:
+    nothing that handles one of those and goes on may keep it."""
+
+    def __init__(self, signum):
+        BaseException.__init__(self, "stopped by signal %d" % signum)
+        self.signum = signum
+
+
+# The signals that end a build: the one of the keyboard, which Python
+# raises as KeyboardInterrupt, and those that would end the process
+# with the tree still patched.
+STOP_SIGNALS = [getattr(signal, n) for n in ("SIGINT", "SIGTERM", "SIGHUP")
+                if hasattr(signal, n)]
+
+
+class held:
+    """Nothing ends the build in here: a patch(1) that is ended halfway,
+    or one whose end is not written down, leaves a tree that the way
+    back does not fit.  The signals wait (also for the commands started
+    in here, which take the mask over) and come when it is left."""
+
+    def __enter__(self):
+        self.old = None
+        if hasattr(signal, "pthread_sigmask"):
+            self.old = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+        return self
+
+    def __exit__(self, *exc):
+        if self.old is not None:
+            signal.pthread_sigmask(signal.SIG_SETMASK, self.old)
+        return False
+
+
+class Stops:
+    """While the tree is patched, SIGTERM and SIGHUP end the build as an
+    error does, with the sources and their timestamps put back first,
+    not the process where it stands.  Only the first one: a second
+    must not end the way back.  A signal that is ignored stays so."""
+
+    def __init__(self):
+        self.old = {}
+        self.stopping = threading.Event()
+
+    def begin(self):
+        if threading.current_thread() is not threading.main_thread():
+            return              # handlers are the main thread's
+        for num in STOP_SIGNALS:
+            if num == signal.SIGINT:
+                continue
+            if signal.getsignal(num) is signal.SIG_DFL:
+                self.old[num] = signal.signal(num, self.handler)
+
+    def handler(self, signum, _frame):
+        if not self.stopping.is_set():
+            self.stopping.set()
+            raise Stopped(signum)
+
+    def end(self):
+        while self.old:
+            num, old = self.old.popitem()
+            signal.signal(num, old)
 
 
 def log(msg):
@@ -130,21 +196,37 @@ class SourcePatch:
 
     def check(self):
         for p in self.patches:
-            self._patch(p, dry=True)
+            try:
+                self._patch(p, dry=True)
+            except BuildError:
+                try:
+                    self._patch(p, reverse=True, dry=True)
+                except BuildError:
+                    pass
+                else:
+                    # What a build that was killed leaves behind.
+                    raise BuildError(
+                        "%s is in the sources of %s already: take it out "
+                        "(patch -R) and build again what was built from "
+                        "them since" % (p, self.srcdir))
+                raise
 
     def apply(self):
         for p in self.patches:
-            self._patch(p)
-            self.applied.append(p)
+            with held():
+                self._patch(p)
+                self.applied.append(p)
 
     def revert(self):
         while self.applied:
-            self._patch(self.applied.pop(), reverse=True)
+            with held():
+                self._patch(self.applied.pop(), reverse=True)
 
     def restore_times(self):
-        for path, (atime, mtime) in self.mtimes.items():
-            if os.path.exists(path):
-                os.utime(path, ns=(atime, mtime))
+        with held():
+            for path, (atime, mtime) in self.mtimes.items():
+                if os.path.exists(path):
+                    os.utime(path, ns=(atime, mtime))
         # Objects are untouched, so make(1) sees the tree as before.
 
 
@@ -585,11 +667,15 @@ def output_names(cmds):
     return names
 
 
-def compile_all(cmds, outdir, objdir, env, jobs, sections=True):
+def compile_all(cmds, outdir, objdir, env, jobs, sections=True, stop=None):
     os.makedirs(outdir, exist_ok=True)
     names = output_names(cmds)
 
     def one(c):
+        if stop is not None and stop.stopping.is_set():
+            # The pool is left only when every command given to it is
+            # over: those not begun yet must not hold the way back up.
+            raise BuildError("stopped")
         out = os.path.join(outdir, names[c.obj])
         run(c.variant(out, sections), cwd=c.cwd or objdir, env=env,
             capture=True)
@@ -1065,8 +1151,12 @@ def build(args):
     asked = [part for part in parts if part.cmds is None]
     # Whatever happens, the tree gets its sources and their timestamps
     # back, so the next make(1) there rebuilds nothing because of us.
+    # That holds for a signal that ends the build too (Stops), but for
+    # SIGKILL: after one of those the tree is to be looked at.
+    stop = Stops()
     try:
         try:
+            stop.begin()
             for sp in sps:
                 sp.apply()
             cmds = {}
@@ -1127,16 +1217,21 @@ def build(args):
             log("%d object(s) affected; compiling patched sources" %
                 len(clist))
             patched = compile_all(clist, os.path.join(workdir, "patched"),
-                                  objdir, env, args.jobs)
+                                  objdir, env, args.jobs, stop=stop)
         finally:
-            for sp in reversed(sps):
-                sp.revert()
+            with held():
+                for sp in reversed(sps):
+                    sp.revert()
         log("compiling original sources")
         orig = compile_all(clist, os.path.join(workdir, "orig"), objdir,
-                           env, args.jobs)
+                           env, args.jobs, stop=stop)
     finally:
-        for sp in sps:
-            sp.restore_times()
+        try:
+            with held():
+                for sp in sps:
+                    sp.restore_times()
+        finally:
+            stop.end()
     if any(c.external for c in clist) and \
             not getattr(args, "skip_build_check", False):
         log("comparing the module's objects with what its make "

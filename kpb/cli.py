@@ -309,6 +309,11 @@ def main(argv=None):
             ValueError) as e:
         print("kpatch-build: error: %s" % e, file=sys.stderr)
         return 1
+    except build.Stopped as e:
+        # Raised only while the build can put the tree back, and it has.
+        print("kpatch-build: %s; the source tree is as it was" % e,
+              file=sys.stderr)
+        return 128 + e.signum
 
 
 def cmd_build(args):
