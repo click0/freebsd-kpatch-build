@@ -1741,3 +1741,61 @@ Not covered: `SIGKILL`; a signal while the original sources are
 compiled (the tree is back by then, only the timestamps are still to
 restore: the same handler, not timed by a test); a tree that another
 program patched meanwhile.
+
+### 2026-12-16: first instructions of sixteen bytes, long nops, instructions without operands
+
+TODO.md said of the functions that could not be switched thread by
+thread that some "start with a loop, with sixteen bytes to move where
+fifteen are taken". Two things kept them out, and neither was the
+room of a stub, which holds sixteen bytes of first instructions:
+
+- `livepatch_md_entry()` was shown at most sixteen bytes and refused
+  instructions that used all it was shown, to be sure that the
+  function goes on behind them. It could not tell the end of a
+  function from the end of its own look. It is now given the
+  function's size (`x86.entry_len()`: the end of the code).
+- The nop that the compiler puts behind the frame to align the head
+  of a loop has twelve bytes there: `66 66 66 2e 0f 1f 84 00 00 00 00
+  00`. The rule took a nop after two `66` at most and no `2e`.
+
+While at it, the instructions without operands that the remaining
+functions start with were looked at one by one. Taken now: `push` of
+an immediate, `bswap`, `pause`, `rdtsc`, `rdtscp`, `lfence`, `mfence`,
+`sfence` (the same anywhere; they trap only on a processor that does
+not have them, where the function itself would). Left out on purpose:
+`sti`, `cli`, `pushf`, moves of control and debug registers, `fxsave`,
+`wbinvd`.
+
+Functions that can be switched thread by thread, of the patchable
+ones (`kernel-info --functions`):
+
+| Kernel | Before | Now |
+|---|---|---|
+| `LIVEPATCH-MINI` | 16972 of 17159, 98.9% | 17017, 99.2% |
+| `LIVEPATCH-DEBUG` | 17282 of 17471, 98.9% | 17324, 99.2% |
+| `LIVEPATCH-GENERIC` | 39219 of 39649, 98.9% | 39278, 99.1% |
+| `LIVEPATCH-NOP` | 17155 of 17165 | the same: every C function starts with one nop there |
+
+Of the 142 left in `LIVEPATCH-MINI`, 113 have a `call` in their first
+five bytes (docs/DESIGN.md 4.9: a stub cannot run one), 20 start with
+what was left out on purpose, and 9 with single instructions the rule
+does not list (`sbb`, `bt`, `bsr`, a rotation, `cdqe`, a locked `or`
+of a byte, a `jmp`).
+
+| Check | Result |
+|---|---|
+| the kernel's rule against the tool's (`tests/test_kernel_side.py`: the listed cases, 3000 random byte strings, 3000 sequences of instructions with the new forms among them) | the same answers |
+| `perthread.vm`: `kpbmod_entry_loop()` (frame, nop of twelve bytes, loop that comes back to byte 16), `kpbmod_entry_time()` (`rdtsc`, `lfence`), `kpbmod_entry_push()` (`push $7`, `pause`, `bswap`; the `pop` in place finds what the stub pushed) | `loop 15 time 6 push 8` through the stubs while a disable waits for a sleeper (20 reads, 7 stubs), `loop 315 time 106 push 108` with the patch |
+| the suite on `LIVEPATCH-DEBUG`, 4 CPUs | 512 checks, passed |
+| `fuzz.vm` on `LIVEPATCH-DEBUG` | 1500 damaged modules (47, 48, 30, 36 and 84 of each 300 meant to enable; 19, 5, 17, 18 and 2 to be refused): none bad, nothing left allocated |
+
+The fuzz run is also the one that the change of 2026-12-15 to the
+link hooks asked for (every loaded module is kept in a list for
+`livepatch_func_of()`), which was not run then.
+
+Not tested: `rdtscp`, `mfence` and `sfence` in a stub in the VM (the
+host compares the rule for them; whether the VM's processor has
+`rdtscp` was not looked at, so the test module does not use it); a
+function of the kernel itself that starts with a loop,
+switched in the VM (the test module's does); `LIVEPATCH-GENERIC` and
+`LIVEPATCH-NOP` were counted, not run.

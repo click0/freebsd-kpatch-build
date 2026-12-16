@@ -114,7 +114,7 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       (module-stale) and a fifth with a function
                       written by hand whose jump a sysctl points
                       into its first instructions (module-back),
-                      and a sixth with three such functions
+                      and a sixth with six such functions
                       (kpbmod_entry.c, module-entry), which run-cycle.sh
                       copies to sys/modules/kpbmod of the tree
                       + .vm scripts (shadow.vm: shadow variables and a
@@ -380,7 +380,10 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   `livepatch_md_entry()` and `x86.entry_len()`). Never a `call` (a
   return address into a stub, or one that no call stands before:
   docs/DESIGN.md 4.9), nothing that can trap but by its memory
-  operand (no `div`), a `lock` only where memory is written.
+  operand (no `div`), a `lock` only where memory is written, and
+  nothing that changes the interrupt flag or a control register. The
+  instructions may take all sixteen bytes when the function goes on
+  behind them (`livepatch_md_entry()` is given the function's size).
   `kpbmod_entry.c` of the test module has such functions, written by
   hand; `perthread.vm` runs them through their stubs. `nop` is one of them: a
   kernel built with `-fpatchable-function-entry=5` starts every C

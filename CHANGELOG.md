@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- A few more functions can be switched thread by thread: 99.2% of
+  the patchable functions of the test kernels instead of 98.9%. A
+  function that starts with a loop was refused because of one byte:
+  the compiler aligns the head of the loop with a long `nop` behind
+  the frame, sixteen bytes together, and a stub took fifteen. The
+  first instructions may now fill the sixteen bytes a stub has room
+  for, a `nop` may have any length, and a `push` of an immediate,
+  `bswap`, `pause`, `rdtsc`, `rdtscp`, `lfence`, `mfence` and `sfence`
+  are taken too. What is left starts with a `call` (four in five), or
+  with what changes the interrupt flag or a control register, which
+  stays out on purpose. `tests/realkernel/perthread.vm` runs three
+  more functions written by hand through their stubs.
 - `build` puts the source tree back when a signal ends it. `SIGTERM`
   and `SIGHUP` used to end the tool where it stood, with the patch
   still in the sources, and the next make there built from them

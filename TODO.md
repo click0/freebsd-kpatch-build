@@ -172,14 +172,17 @@ not a plan to replace the author's subsystem.
 - [ ] What is left of it: a thread of the kernel, or one in a sleep
       that no signal ends, still keeps a switch open until it is
       turned round; the first instructions that are still not taken
-      (1% of the functions: most of them have a `call` in their
-      first five bytes, which a stub cannot run, docs/DESIGN.md 4.9;
-      the others start with a loop, with sixteen bytes to move where
-      fifteen are taken, or are written by hand.
+      (0.8% of the functions: four in five of them have a `call` in
+      their first five bytes, which a stub cannot run, docs/DESIGN.md
+      4.9; most of the others change the interrupt flag or a control
+      register there and are left alone on purpose.
       Memory addressed by registers, by `%gs` and by `%rip` is taken
       since 2026-12-15, and so are a test with an immediate, 16-bit
-      operations, a `lock` prefix and a jump on a condition: 98.9% of
-      the functions instead of 76%); more than one switch at a time
+      operations, a `lock` prefix and a jump on a condition; since
+      2026-12-16 also first instructions of sixteen bytes, as a
+      function that starts with a loop has them, long nops, a `push`
+      of an immediate, `bswap`, `pause`, `rdtsc` and the fences: 99.2%
+      of the functions instead of 76%); more than one switch at a time
       (one bit of a thread says which side it is on; Linux has one
       transition at a time too: proposed to be left as a limit).
       (The check that no jump of a function aims into the
