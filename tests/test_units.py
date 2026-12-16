@@ -561,9 +561,48 @@ class ReaderCornersTest(TmpCase):
                         ("66660f1f840000000000", 10), ("0f1fc0", 3),
                         ("0f1f0500000000", 7), ("4190", 0), ("6689c8", 3),
                         ("0f1f08", 0), ("0f1f44", 0), ("6666", 0),
-                        ("66666690", 0)):
+                        ("66666690", 4), ("2e90", 0),
+                        # the long ones that align the head of a loop:
+                        # any number of 66 and a 2e, fifteen bytes at most
+                        ("2e0f1f840000000000", 9),
+                        ("662e0f1f840000000000", 10),
+                        ("6666662e0f1f840000000000", 12),
+                        ("6666666666662e0f1f840000000000", 15),
+                        ("666666666666662e0f1f840000000000", 0),
+                        ("66" * 14 + "90", 15), ("66" * 15 + "90", 0),
+                        ("6666662e0f1f8400000000", 0),
+                        # pause, a push of an immediate, the time and
+                        # what orders its reading, bswap
+                        ("f390", 2), ("6a00", 2), ("6800000000", 5),
+                        ("68000000", 0), ("416a00", 0), ("666a00", 0),
+                        ("0f31", 2), ("0f01f9", 3), ("0f01f8", 0),
+                        ("0f01", 0), ("0faee8", 3), ("0faef0", 3),
+                        ("0faef8", 3), ("0fae07", 0), ("0faee9", 0),
+                        ("400f31", 0), ("0fce", 2), ("480fce", 3),
+                        ("410fc8", 3), ("660fc8", 0), ("f00fc8", 0)):
             self.assertEqual(x86.movable(h(code), 0, len(code) // 2), n,
                              code)
+        # First instructions of sixteen bytes, all the stub has room
+        # for: a frame and the nop before a loop.  The function must go
+        # on behind them, and its loop may start right there.
+        long = h("554889e5" + "6666662e0f1f840000000000")
+        self.assertEqual(x86.entry_len(long), 0)
+        self.assertEqual(x86.entry_len(long + h("c3")), 16)
+        self.assertEqual(x86.entry_len(h("9090") + long + h("c3"), 2), 16)
+        self.assertEqual(x86.entry_len(h("9090") + long + h("c3"), 2, 18), 0)
+        self.assertIsNone(x86.per_thread_problem(
+            long + h("ffc0") + h("ebfc") + h("5dc3")))
+        self.assertRegex(x86.per_thread_problem(
+            long + h("ffc0") + h("ebf0") + h("5dc3")),
+            r"a jump at \+0x12 aims at \+0x4, one of its first 16 bytes")
+        # With a jump on a condition among them the stub is too small.
+        self.assertEqual(x86.entry_len(
+            h("7410") + h("662e0f1f840000000000") + h("c3")), 12)
+        self.assertEqual(x86.entry_len(
+            h("7410") + h("666666662e0f1f840000000000") + h("c3")), 0)
+        # rdtsc(), as the compiler makes it.
+        self.assertEqual(x86.entry_len(
+            h("554889e50f3189c048c1e2204809d05dc3")), 6)
         nop = h("0f1f440008")
         self.assertEqual(x86.entry_len(nop + h("e800000000c3")), 5)
         self.assertEqual(x86.entry_len(nop), 0)        # nothing follows

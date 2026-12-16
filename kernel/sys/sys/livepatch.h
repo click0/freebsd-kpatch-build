@@ -389,8 +389,9 @@ uintptr_t livepatch_md_call_target(uintptr_t v, uintptr_t lo);
 bool	livepatch_md_framed(const uint8_t *p, size_t n);
 bool	livepatch_md_text(uintptr_t addr, size_t len);
 /*
- * For a switch thread by thread.  How many of the n bytes at text, the
- * first of a function, a stub has to run in the function's place: whole
+ * For a switch thread by thread.  How many of the bytes at text, the
+ * first of a function of size bytes (LIVEPATCH_TEXT_MAX of them are
+ * read, or all it has), a stub has to run in the function's place: whole
  * instructions that cover the redirecting one and do the same wherever
  * they are, or can be made to (livepatch_md_stub()).  0 when the function
  * does not start with such instructions, when one of them is a jump at
@@ -401,7 +402,7 @@ bool	livepatch_md_text(uintptr_t addr, size_t len);
  * first is another question (livepatch_md_entry_jumps()): this one reads
  * no more than the entry.
  */
-size_t	livepatch_md_entry(const uint8_t *text, size_t n);
+size_t	livepatch_md_entry(const uint8_t *text, size_t size);
 /*
  * Whether the first of those instructions covers the redirecting one
  * alone, as the nop of -fpatchable-function-entry=5 does: then no thread

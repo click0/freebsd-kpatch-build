@@ -2789,7 +2789,7 @@ livepatch_site_init(struct livepatch_site *st, const char *name,
 		return ("its stub is out of reach");
 	n = 0;
 	if (st->from == NULL || st->to == NULL) {
-		n = livepatch_md_entry(st->own, st->nown);
+		n = livepatch_md_entry(st->own, size);
 		if (n == 0)
 			return ("its first instructions cannot run in a stub");
 		why = livepatch_md_entry_jumps((const uint8_t *)addr, size,

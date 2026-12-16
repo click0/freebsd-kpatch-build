@@ -341,6 +341,7 @@ def branch(code, ins):
 JMP_LEN = 5             # the jump that redirects a function
 JCC_LEN = 6             # a jump on a condition with a 32-bit distance
 ENTRY_MAX = 16          # LIVEPATCH_TEXT_MAX of the kernel side
+INSN_MAX = 15           # no instruction is longer
 # opcode -> bytes of the immediate after its ModRM (4: 2 after a 66)
 _MOVABLE_OPS = dict.fromkeys(
     (0x01, 0x03, 0x09, 0x0B, 0x21, 0x23, 0x29, 0x2B, 0x31, 0x33, 0x38,
@@ -395,14 +396,16 @@ def _movable_pad(code, pos, n):
     if n >= 4 and bytes(code[pos:pos + 4]) == b"\xf3\x0f\x1e\xfa":
         return 4
     i = 0
-    while i < 2 and i < n and code[pos + i] == 0x66:
+    while i < n and i < INSN_MAX and code[pos + i] == 0x66:
         i += 1
     if i < n and code[pos + i] == 0x90:
-        return i + 1
+        return i + 1 if i + 1 <= INSN_MAX else 0
+    if i < n and code[pos + i] == 0x2E:     # %cs: of a long one
+        i += 1
     if n - i >= 3 and code[pos + i] == 0x0F and code[pos + i + 1] == 0x1F \
             and code[pos + i + 2] & 0x38 == 0:
         k = _movable_modrm(code, pos + i + 2, pos + n)
-        return i + 2 + k if k else 0
+        return i + 2 + k if k and i + 2 + k <= INSN_MAX else 0
     return 0
 
 
@@ -413,6 +416,8 @@ def _movable(code, pos, end):
     i = _movable_pad(code, pos, n)
     if i:
         return i, 0
+    if n >= 2 and code[pos] == 0xF3 and code[pos + 1] == 0x90:  # pause
+        return 2, 0
     gs = o16 = lock = False
     while i < n:
         b = code[pos + i]
@@ -440,7 +445,11 @@ def _movable(code, pos, end):
         return (i if rex & 0x0E == 0 else 0), 0
     if plain and not rex and 0x70 <= op <= 0x7F:    # jcc rel8
         return (i + 1 if n - i >= 1 else 0), 1
-    if plain and 0xB0 <= op <= 0xB7:                # mov $imm8, %r8
+    if plain and not rex and op == 0x6A:            # push $imm8
+        imm = 1
+    elif plain and not rex and op == 0x68:          # push $imm32
+        imm = 4
+    elif plain and 0xB0 <= op <= 0xB7:              # mov $imm8, %r8
         imm = 1
     elif not gs and not lock and 0xB8 <= op <= 0xBF:
         imm = 8 if rex & 0x08 else wide             # mov $imm, %r
@@ -456,6 +465,17 @@ def _movable(code, pos, end):
         i += 1
         if plain and not rex and 0x80 <= op <= 0x8F:    # jcc rel32
             return (i + 4 if n - i >= 4 else 0), 4
+        if plain and not rex and op == 0x31:            # rdtsc
+            return i, 0
+        if plain and not rex and op in (0x01, 0xAE):
+            if i >= n:
+                return 0, 0
+            m = code[pos + i]
+            # rdtscp; lfence, mfence, sfence
+            ok = m == 0xF9 if op == 0x01 else m in (0xE8, 0xF0, 0xF8)
+            return (i + 1 if ok else 0), 0
+        if not (gs or lock or o16) and 0xC8 <= op <= 0xCF:  # bswap
+            return i, 0
         if op not in _MOVABLE_0F:
             return 0, 0
         imm = 0
@@ -533,7 +553,7 @@ def entry_len(code, start=0, end=None):
                 code[pos - rel:pos], "little", signed=True))
             room -= JCC_LEN - n
     n = pos - start
-    if pos >= lim or n > room:
+    if pos >= end or n > room:
         return 0
     for to in jumps:
         if 0 < to < n:

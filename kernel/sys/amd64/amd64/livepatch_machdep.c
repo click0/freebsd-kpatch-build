@@ -427,9 +427,13 @@ livepatch_md_trappc(const uintptr_t *w, uintptr_t top)
 /*
  * Length of what a compiler may put before the first instruction of a
  * function, at p (n bytes are readable), else 0: endbr64, and nop in its
- * forms of one to ten bytes (90 and 0f 1f /0, after up to two 66), which
- * is what -fpatchable-function-entry puts first.
+ * forms of one to fifteen bytes (90 and 0f 1f /0, after any number of
+ * 66, the longer one also after a 2e behind them), which is what
+ * -fpatchable-function-entry puts first and what aligns the head of a
+ * loop.  No instruction has more than fifteen bytes.
  */
+#define	LIVEPATCH_INSN_MAX	15
+
 static size_t
 livepatch_md_pad(const uint8_t *p, size_t n)
 {
@@ -439,10 +443,12 @@ livepatch_md_pad(const uint8_t *p, size_t n)
 	if (n >= 4 && p[0] == 0xf3 && p[1] == 0x0f && p[2] == 0x1e &&
 	    p[3] == 0xfa)
 		return (4);				/* endbr64 */
-	for (i = 0; i < 2 && i < n && p[i] == 0x66; i++)
+	for (i = 0; i < n && i < LIVEPATCH_INSN_MAX && p[i] == 0x66; i++)
 		;
 	if (i < n && p[i] == 0x90)			/* nop */
-		return (i + 1);
+		return (i + 1 <= LIVEPATCH_INSN_MAX ? i + 1 : 0);
+	if (i < n && p[i] == 0x2e)			/* %cs: of a long one */
+		i++;
 	if (n - i >= 3 && p[i] == 0x0f && p[i + 1] == 0x1f &&
 	    (p[i + 2] & 0x38) == 0) {			/* nop r/m */
 		m = p[i + 2];
@@ -459,7 +465,7 @@ livepatch_md_pad(const uint8_t *p, size_t n)
 			i += 1;
 		else if ((m >> 6) == 2)
 			i += 4;
-		return (i <= n ? i : 0);
+		return (i <= n && i <= LIVEPATCH_INSN_MAX ? i : 0);
 	}
 	return (0);
 }
@@ -542,6 +548,8 @@ livepatch_md_movable(const uint8_t *p, size_t n, size_t *pcrel, size_t *jcc)
 	i = livepatch_md_pad(p, n);
 	if (i != 0)
 		return (i);
+	if (n >= 2 && p[0] == 0xf3 && p[1] == 0x90)	/* pause */
+		return (2);
 	gs = o16 = lock = false;
 	for (; i < n; i++) {
 		if (p[i] == 0x65 && !gs)
@@ -568,7 +576,11 @@ livepatch_md_movable(const uint8_t *p, size_t n, size_t *pcrel, size_t *jcc)
 		return (n - i >= 1 ? i + 1 : 0);
 	}
 	imm = SIZE_MAX;
-	if (plain && op >= 0xb0 && op <= 0xb7)		/* mov $imm8, %r8 */
+	if (plain && rex == 0 && op == 0x6a)		/* push $imm8 */
+		imm = 1;
+	else if (plain && rex == 0 && op == 0x68)	/* push $imm32 */
+		imm = 4;
+	else if (plain && op >= 0xb0 && op <= 0xb7)	/* mov $imm8, %r8 */
 		imm = 1;
 	else if (!gs && !lock && op >= 0xb8 && op <= 0xbf)
 		imm = (rex & 0x08) != 0 ? 8 : wide;	/* mov $imm, %r */
@@ -589,6 +601,23 @@ livepatch_md_movable(const uint8_t *p, size_t n, size_t *pcrel, size_t *jcc)
 			*jcc = 4;			/* jcc rel32 */
 			return (n - i >= 4 ? i + 4 : 0);
 		}
+		/*
+		 * What reads the time and what orders it: no operands, and
+		 * no trap in the kernel of a processor that has them.
+		 */
+		if (plain && rex == 0 && op == 0x31)	/* rdtsc */
+			return (i);
+		if (plain && rex == 0 && (op == 0x01 || op == 0xae)) {
+			if (i >= n)
+				return (0);
+			m = p[i++];
+			if (op == 0x01 ? m == 0xf9 :	/* rdtscp */
+			    (m == 0xe8 || m == 0xf0 || m == 0xf8))
+				return (i);		/* l-, m-, sfence */
+			return (0);
+		}
+		if (!gs && !lock && !o16 && op >= 0xc8 && op <= 0xcf)
+			return (i);			/* bswap */
 		switch (op) {
 		case 0xaf:				/* imul */
 		case 0xb6: case 0xb7:			/* movzx */
@@ -689,12 +718,12 @@ livepatch_md_movable(const uint8_t *p, size_t n, size_t *pcrel, size_t *jcc)
 }
 
 size_t
-livepatch_md_entry(const uint8_t *text, size_t n)
+livepatch_md_entry(const uint8_t *text, size_t size)
 {
 	int64_t to[LIVEPATCH_JMP_LEN];
-	size_t i, jcc, len, njumps, pcrel, pos, room;
+	size_t i, jcc, len, n, njumps, pcrel, pos, room;
 
-	n = MIN(n, LIVEPATCH_TEXT_MAX);
+	n = MIN(size, LIVEPATCH_TEXT_MAX);
 	room = LIVEPATCH_TEXT_MAX;
 	njumps = 0;
 	for (pos = 0; pos < LIVEPATCH_JMP_LEN; pos += len) {
@@ -710,7 +739,7 @@ livepatch_md_entry(const uint8_t *text, size_t n)
 		    (int32_t)le32dec(text + pos + len - 4));
 	}
 	/* The function goes on after them, and the stub has room for them. */
-	if (pos >= n || pos > room)
+	if (pos >= size || pos > room)
 		return (0);
 	/* None of them is jumped at by another: it would run in place. */
 	for (i = 0; i < njumps; i++)
