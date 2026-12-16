@@ -34,6 +34,13 @@ IGNORED_PREFIXES = (".debug", ".comment", ".note", ".llvm_addrsig",
 # FreeBSD linker sets: SYSINIT, SYSCTL, MODULE metadata, DPCPU, VNET, ...
 LINKER_SET_PREFIX = "set_"
 
+# The set of DTrace's SDT tracepoints: one record (struct sdt_tracepoint
+# of sys/sdt.h, four pointers) for each place where a probe is compiled
+# in.  The second pointer is the place, in the function that has it.
+SDT_TRACEPOINT_SET = "set_sdt_tracepoint_set"
+SDT_TRACEPOINT_SIZE = 32
+SDT_TRACEPOINT_PLACE = 8
+
 # Possible distances from a 4-byte PC-relative field to the end of its
 # instruction: no immediate, imm8, imm16, imm32.
 POSSIBLE_BIASES = (4, 5, 6, 8)
@@ -303,6 +310,48 @@ def linker_set_signature(obj, sec):
              for r in obj.elf.relas_for(sec.index)])
 
 
+def tracepoints(obj, sec):
+    """The records of the SDT tracepoint set sec (None: no such set) by
+    the function they are in: {name or None: [signature]}.  None is for
+    a record whose function cannot be told."""
+    result = {}
+    if sec is None:
+        return result
+    size = SDT_TRACEPOINT_SIZE
+    relas = {}
+    for r in obj.elf.relas_for(sec.index):
+        relas.setdefault(r.offset // size, []).append(r)
+    data = bytes(sec.data)
+    for k in range((len(data) + size - 1) // size):
+        owner = None
+        sig = []
+        for r in sorted(relas.get(k, ()), key=lambda r: r.offset):
+            t = describe_target(obj, r)
+            if r.offset % size == SDT_TRACEPOINT_PLACE and \
+                    t[0] == "sym" and t[1] in obj.funcs:
+                owner = t[1]
+            sig.append((r.offset % size, r.type, t))
+        result.setdefault(owner, []).append(
+            (data[k * size:(k + 1) * size], sig))
+    return result
+
+
+def diff_tracepoints(orig, osec, patched, psec, res):
+    """Compare the SDT tracepoint sets.  The records of a function that
+    changed move with its code and are not a change of their own: they
+    go into the patch with the function (extract.carry_sites()).  False
+    when something else differs."""
+    orecs, precs = tracepoints(orig, osec), tracepoints(patched, psec)
+    moved = set(res.changed) | set(res.new_funcs) | set(res.removed_funcs)
+    for name in set(orecs) | set(precs):
+        if name not in moved and orecs.get(name) != precs.get(name):
+            return False
+    for name in precs:
+        if name in res.changed or name in res.new_funcs:
+            res.probe_sites[name] = len(precs[name])
+    return True
+
+
 class TUDiff:
     """Result of comparing one translation unit."""
 
@@ -315,6 +364,7 @@ class TUDiff:
         self.new_funcs = []      # only in patched
         self.removed_funcs = []  # only in orig
         self.new_objects = []    # only in patched
+        self.probe_sites = {}    # changed or new function -> SDT sites
         self.errors = []
         self.warnings = []
 
@@ -328,7 +378,8 @@ class TUDiff:
                 "line_only": self.line_only,
                 "new_functions": self.new_funcs,
                 "removed_functions": self.removed_funcs,
-                "new_objects": self.new_objects, "errors": self.errors,
+                "new_objects": self.new_objects,
+                "probe_sites": self.probe_sites, "errors": self.errors,
                 "warnings": self.warnings}
 
 
@@ -390,6 +441,9 @@ def diff_objects(orig, patched, line_ctx=None):
     psets = {s.name: s for s in patched.elf.sections
              if s.name.startswith(LINKER_SET_PREFIX)}
     for name in sorted(set(osets) | set(psets)):
+        if name == SDT_TRACEPOINT_SET and diff_tracepoints(
+                orig, osets.get(name), patched, psets.get(name), res):
+            continue
         if name not in osets or name not in psets or \
                 linker_set_signature(orig, osets[name]) != \
                 linker_set_signature(patched, psets[name]):

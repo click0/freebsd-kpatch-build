@@ -607,3 +607,1330 @@ have no compile command and are passed over.
 Not tested: a module built outside the kernel build (a port), whose
 meta files, if any, are in a build directory the tool is not told
 about.
+
+### 2026-12-08: one patch for two modules; statics of one name
+
+Two cases of module targets that only the unit tests of the tool had
+(entries of 2026-12-07) are now tried in real kernels. No stock module
+that loads in the test VM has two static functions of one name with an
+effect a script can read, so the test kernels are built with a module
+of this repository, `kpbmod.ko` (`tests/realkernel/kpbmod`, which
+`run-cycle.sh` copies to `sys/modules/kpbmod` of the tree): two source
+files, each with a static variable `kpbmod_value`, a static function
+`kpbmod_add()` and a static sysctl handler `kpbmod_show()`, and a
+global of the first file that the second calls and the module's build
+makes local.
+
+`tests/realkernel/twomodules.vm`, part of `--suite`:
+
+| Check | Result |
+|---|---|
+| `module-statics.patch` changes `kpbmod_show()` of the second file | bound to the second symbol of that name (`kpbmod_show:1` in `kern.patch.trampolines`; positions count from 0); `debug.kpbmod.b` changes, `debug.kpbmod.a` does not |
+| Its new code reads `kpbmod_value` and calls `kpbmod_add()`, both by position, and the global the build made local | the values are those of the second file, also after a write to that file's variable; a write to the first file's variable changes nothing in it |
+| The module is unloaded and loaded again under the enabled set | patched again, with the module's first values |
+| `module-two.patch`: `kpbmod_show()` of the first file and a function of `cc_dctcp.ko`, loaded and enabled before either module | `pending` 2; each half works when its module comes (`pending` 1, then 0) and stays when the other module goes |
+| Both patches enabled | both functions of the name are redirected, each by its own set |
+| The two-module set is disabled with both modules loaded | one switch restores both modules; the other set stays |
+
+The suite with it passes with 151 checks on `LIVEPATCH-DEBUG` (4
+CPUs), `LIVEPATCH-GENERIC` (4 CPUs) and `LIVEPATCH-META`
+(`LIVEPATCH-MINI` built in meta mode, 2 CPUs, `--commands meta`: all
+eight patch modules built from the meta files, those of `kpbmod`'s
+build directory included).
+
+Found on the way: `kpatch-build inspect` showed a symbol the module's
+build made local as a symbol of the module's last source file (the
+build puts such symbols after those of the last file). It is shown as
+global now; what the tool resolves was right before.
+
+Not tested in a real kernel: a module built outside the kernel build,
+and a module loaded by `link_elf.c` (none on amd64).
+
+### 2026-12-08: a switch over a thread in the code it changes
+
+What a switch does when a thread is in the affected code had one
+deterministic test, `nanosleep.vm` (a thread asleep in the old
+function of the kernel); a replace that fails as busy was only met by
+chance in the loops of `replace.vm`, and never with a thread in the
+*new* code of the set that is replaced. That needs a patched function
+a thread can be kept in, so the test module `kpbmod.ko` got one:
+a write of a non-zero value to `debug.kpbmod.hold` sleeps in
+`kpbmod_hold()` (`tsleep()` with `PCATCH`, in a loop) until 0 is
+written or a signal comes, and a read gives the number of threads
+asleep there. `module-hold.patch` changes that function;
+`module-hold-all.patch`, built with `--replace`, changes it and
+`kpbmod_show()` of the first file.
+
+`tests/realkernel/busy.vm`, part of `--suite`:
+
+| Check | Result |
+|---|---|
+| A thread asleep in the old `kpbmod_hold()`; `mod_hold` is enabled | `EBUSY`, `livepatch: mod_hold: thread N (pid N, sysctl) is in kpbmod_hold (0x...); try again later`; no trampoline; `kldunload kpbmod` is refused by the module |
+| The thread is let go | the set is enabled; a thread that enters now sleeps in the new code (`__kpb_new_0_kpbmod_hold` in `procstat -kk`) |
+| A thread in the new code; the cumulative `hold_all` is enabled | `EBUSY`, `... is in mod_hold.ko (0x...)`; `mod_hold` still enabled, `hold_all` not, the trampoline is that of `mod_hold`, `kpbmod_show()` (only in the cumulative patch) is not redirected, no `replaced by` line |
+| The same thread; `mod_hold` is disabled, then unloaded | `EBUSY` with the same line for `mod_hold`; `kldunload` refused |
+| `kern.patch.transition_tries=600`, the thread is let go once the switching thread is seen asleep between two attempts (`lpatch`) | the replace goes through in that one call, with no busy line; both functions are those of `hold_all`; `mod_hold` unloads |
+| A thread in the code of `hold_all`; it is disabled | `EBUSY`, `... is in hold_all.ko (0x...)`; after `kill` (the sleep ends with the signal) it is disabled |
+
+The suite with it passes with 185 checks on `LIVEPATCH-DEBUG` (4 CPUs;
+`WITNESS` has nothing to say about the sleep or the switches) and
+`LIVEPATCH-GENERIC` (4 CPUs); the script alone on `LIVEPATCH-MINI`
+(2 CPUs).
+
+Not tested: a busy switch whose thread is in a function of the kernel
+reached through a replaced set's new code (the scan covers the whole
+patch module either way), and more than one thread held at once.
+
+### 2026-12-08: a cumulative patch for the sets it names
+
+A cumulative set replaced every other enabled set (entry of 2026-12-07,
+DESIGN.md 4.6), which fits one line of fixes and nothing else: two
+unrelated fixes could not be updated one at a time. A patch can now name
+the sets it replaces: `kpatch-build build --replace-set NAME`
+(repeatable) writes a list behind the global symbol
+`livepatch_replaces` (`struct livepatch_md_replace`: a set of the
+patch, the name of a set it replaces), and `kernel/` replaces only the
+enabled sets on it. The conflict rule holds between such a set and
+every set it does not replace. `kern.patch.<set>.replaces` shows the
+names, `*` for a set that replaces every other one; `inspect` prints
+`replace=a,b` and reports a list the kernel side would refuse. The
+upstream side does not look for the symbol, as it ignores the flag.
+
+`tests/realkernel/replace-set.vm`, part of `--suite`
+(`cumulative.patch` built with `--replace-set shadow_reads`):
+
+| Check | Result |
+|---|---|
+| `shadow_reads` and `nanosleep_edom` enabled, then the new set | `shadow_reads: replaced by only_shadow`, once; `nanosleep_edom` stays enabled and `kern_clock_nanosleep()` patched; the shadow counter goes on |
+| The replaced module is unloaded | the set that names it works on |
+| `hostname_tag`, which it does not name, has `sysctl_hostname()` | `EBUSY`, `only_shadow: sysctl_hostname is already patched by hostname_tag`; nothing switched, no callback run |
+| The named set is not loaded | enabled like a plain set, no `replaced by` line |
+| `replace.vm`: the patch built with `--replace` | `replaces` is `*` |
+
+The suite with it passes with 214 checks on `LIVEPATCH-DEBUG` and
+`LIVEPATCH-GENERIC` (4 CPUs each); the script alone on
+`LIVEPATCH-MINI`. The list is one more thing the kernel side reads from
+a module, so `tests/fuzz/fuzz.vm` builds one of its three modules with
+`--replace-set` (two names, one of a set that does not exist) and
+`fuzzmod.py` damages the new section and its strings too: 900 damaged
+modules on `LIVEPATCH-DEBUG`, none bad (300 for each module: 69, 76
+and 76 loaded, the third again with its target loaded after it, 97);
+33 of them were refused for the list (`bad replace record`).
+
+Not tested: a module with more than one set, of which one is replaced
+(the tool writes one set per module), and a list with more entries than
+the kernel side takes other than through the fuzzers.
+
+### 2026-12-09: hooks of a set for a module that comes and goes
+
+The four hooks of a set run when the set is switched; a module that
+came later was patched without any of them running (DESIGN.md 6 listed
+it as a limitation). A set can now have two hooks for each module it
+changes: `kpatch-build build --obj-coming MODULE.ko=FUNC --obj-going
+MODULE.ko=FUNC` (functions of the `--hooks` file) writes a list behind
+the global symbol `livepatch_objhooks` (`struct livepatch_md_objhook`:
+set, module, `coming`, `going`), and `kernel/` runs `coming` when the
+set's functions in that module have come into effect and `going` when
+they go, by a switch of the set or by the module's load and unload
+(DESIGN.md 4.8). They take no argument and cannot refuse. `inspect`
+prints them and reports a list the kernel side would refuse;
+`hooks-template --module MODULE.ko` writes the two functions. The
+upstream side does not look for the symbol.
+
+`tests/realkernel/objhooks.vm`, part of `--suite` (`module-two.patch`,
+which changes `kpbmod.ko` and `cc_dctcp.ko`, with hooks for the first
+that count their calls, `tests/realkernel/obj-hooks.c`):
+
+| Step | Calls of `coming`, `going` |
+|---|---|
+| The patch is loaded and enabled, neither module is | 0, 0 |
+| `kldload kpbmod` | 1, 0; the console has `kpbmod.ko is loaded, 1 function(s) redirected`, then the hook's line; the patched handler answers |
+| `cc_dctcp.ko`, which has no hooks, comes and goes | 1, 0 |
+| `kldunload kpbmod` | 1, 1; the hook's line, then `kpbmod.ko is unloaded` |
+| The module again; the set disabled, enabled, disabled | 2, 1; 2, 2; 3, 2; 3, 3 |
+| The module goes and comes under the disabled set | 3, 3 |
+| The set enabled, then replaced by a cumulative set; the module unloaded | 4, 3 and no more |
+
+The suite with it passes with 233 checks on `LIVEPATCH-DEBUG` (4 CPUs;
+`WITNESS` and `INVARIANTS` have nothing to say about a hook run under
+the lock of the subsystem from the linker's hooks) and
+`LIVEPATCH-GENERIC` (4 CPUs); the script alone on `LIVEPATCH-MINI`
+(2 CPUs). The list is one more thing the kernel side reads from a
+module: `tests/fuzz/fuzz.vm` builds its patch for `cc_dctcp.ko` with
+both hooks, and `fuzzmod.py` damages the new section, its strings and
+its relocations: 900 damaged modules on `LIVEPATCH-DEBUG`, none bad
+(69, 76 and 81 of each 300 loaded; of the third, with its target loaded
+after it, 101, and `cc_dctcp.ko` was kept out 20 times). In the two
+runs of the third module 45 loads were refused for the list (`bad
+module hook record`) and 13 for a hook that is not the start of a
+function of the patch module.
+
+Not tested: hooks for two modules in one patch other than in the unit
+tests and the fuzz seeds of the host, a hook that sleeps, and a patch
+loaded by the boot loader with hooks for a module that the loader loads
+too.
+
+### 2026-12-09: the port
+
+`port/sysutils/kpatch-build` is a FreeBSD port of release 0.2.0, kept
+in this repository (not submitted to the ports tree). It installs the
+command, the tool under `share/kpatch-build`, `kernel/` for reference
+and the documentation. `tools/vmtest/port-check.sh` checks it in the
+test VM (15.2-STABLE) with `Mk`, `Templates` and `Keywords` of the
+ports tree of that day (`tests/port/stage.vm`, 28 checks):
+
+| Check | Result |
+|---|---|
+| The release file against `distinfo` (on the host and with `make checksum`) | the same |
+| `make -V` of the name, the distfile, the directories, the dependency | `kpatch-build-0.2.0`, the file of the tag `v0.2.0`, `lang/python312` at run time only |
+| `make stage` | the command starts the port's Python on the tool; the tool's first line names it too; no bytecode files |
+| `make check-plist`, with and without the `DOCS` option | no issues |
+
+The first run found that `USES=python` does not put `PYTHON_CMD` on the
+list of substitutions (the command had the placeholder in it); the port
+now does.
+
+Not tested: `portlint`, a build in poudriere, `make package` and
+`make install` (the VM has no network, no `pkg` and no Python, so the
+dependency cannot be installed there and the staged tool is not run;
+`tests/test_port.py` runs the tool from the same directories on the
+host).
+
+### 2026-12-10: sets switched thread by thread
+
+`kernel/` can switch a set without a moment at which no thread is in
+the code it changes (`build --per-thread`, docs/DESIGN.md 4.9): each
+thread moves on its own, when a scan finds it outside that code. The
+upstream branch has no counterpart yet (its switch is the one of
+finding A6); the names and the format stay compatible, the bit of the
+set flags is one it ignores.
+
+| Run | Result |
+|---|---|
+| `perthread.vm` on `LIVEPATCH-MINI` (2 CPUs) | 71 checks: a set enabled and disabled over a thread that sleeps in the old code, turned round in both directions, 60 switches under load without a wait, 40 against sleepers |
+| `--suite` on `LIVEPATCH-DEBUG` (4 CPUs, `WITNESS`, `INVARIANTS`) | 304 checks; no lock order report that names this code |
+| `--suite` on `LIVEPATCH-GENERIC` (4 CPUs) | 304 checks |
+| `--suite` on `LIVEPATCH-NOP` (2 CPUs) | 304 checks |
+| `fuzz.vm` on `LIVEPATCH-DEBUG` | 1200 damaged modules, 300 of them of a patch built with `--per-thread` and enabled through its stubs (44 of those meant to enable): none bad |
+
+A scan reads the stacks of the threads that are off the CPUs one by
+one, under their thread locks, with nothing stopped; the CPUs stop only
+for the threads that were running, and only when no other is in the
+way. Over a switch held open by a sleeper for 107 scans,
+`kern.patch.stops` did not move.
+
+**A nop at the entry.** A kernel built with
+`makeoptions CONF_CFLAGS="-fpatchable-function-entry=5"`
+(`tests/realkernel/LIVEPATCH-NOP`) starts every C function with one nop
+of five bytes. The jump to a stub then replaces one instruction, no
+thread can be stopped inside what is replaced, and the start of a
+switch reads no stack at all:
+
+| | `LIVEPATCH-MINI` | `LIVEPATCH-NOP` |
+|---|---|---|
+| functions | 17341 | 17341 |
+| can be switched thread by thread | 13116 (75.6 %) | 17115 (98.7 %) |
+| of them, by one instruction | 153 | 17100 |
+| text | 8115930 bytes | 8197517 (+1 %) |
+
+`nop.vm` there (2 CPUs, 83 checks): enabling a set read 4 stacks of 82
+threads with the CPUs stopped, the ones that were on a CPU or could not
+be read otherwise; disabling it the same.
+
+**A finding about the test rig, not the kernel.** The first run of the
+suite on the debug kernel stopped at a command of 441 characters: the
+guest's uart(4) keeps 384 characters of input, and the rest of a line
+typed faster than the shell reads is lost with its newline. `vm.py` now
+types a line in pieces of 96 characters, and when a command does not
+end it says what the console shows and asks the guest's debugger for
+the threads.
+
+Not tested: a switch thread by thread on real hardware or with KVM (the
+VM is emulated, so the timing of the scans is not that of a real
+machine), more than 4 CPUs, and a kernel with the nop entries under the
+debug options.
+
+### 2026-12-10: DTrace and a live patch on the same function
+
+Finding A3 of the review: fbt, kinst and the live-patching code write
+the same bytes and nothing coordinates them. `kernel/` now has the
+registry the finding suggests (`sys/sys/textown.h`, docs/DESIGN.md
+4.10): it refuses a function with a probe in the bytes of its jump, and
+the three providers of the base system ask before they write and leave
+patched entries alone. The upstream branch is as it was.
+
+| Run | Result |
+|---|---|
+| `dtrace.vm` on `LIVEPATCH-DEBUG` (4 CPUs), the guest's `dtrace` of 15.2 with the test kernel's modules | 38 checks |
+| `--suite` on `LIVEPATCH-DEBUG` (4 CPUs, `WITNESS`, `INVARIANTS`) | 342 checks; the only lock order reports are the stock pair of vtnet(4) and the sysctl lock |
+| `fuzz.vm` on `LIVEPATCH-DEBUG` | 1200 damaged modules (47, 46, 37 and 44 of each 300 meant to enable): none bad, nothing left allocated |
+| `--suite` on `LIVEPATCH-NOP` (2 CPUs) and on `LIVEPATCH-GENERIC` (4 CPUs), run with the next entry's code | 352 checks each, 35 of them `dtrace.vm`; on `LIVEPATCH-NOP` the probes behind the nop work under the patch, as the script expects there |
+
+What `dtrace.vm` saw, in both orders:
+
+| First | Then | Result |
+|---|---|---|
+| `kinst::sysctl_hostname:0` enabled | `kldload` of the patch | refused: `breakpoint at the entry (DTrace probe?)` |
+| patch loaded, then the kinst probe | `enable=1` | refused with the CPUs stopped: `the text of sysctl_hostname is not as expected (DTrace probe?)` |
+| patch enabled | the kinst probe | `No probe matches description`: no probe is made |
+| patch enabled | `fbt::sysctl_hostname:entry` | enabled, not written, `fired=0`; the patched function answers as before, the patch is disabled under the probe |
+| patch enabled | `kldload fbt` | no probe for the function; one again after the patch is gone and fbt is loaded again |
+| `fbt::sysctl_hostname:entry` enabled | `kldload` of the patch | refused |
+| patch for `cache_purge()` enabled | `vfs:namecache:purge:done` (a tracepoint at the entry) | its site in the patched entry is not written |
+| that probe enabled | `enable=1` | refused |
+
+**A finding about the tool.** The first patch for a function with an
+SDT probe in it (`cache_purge()`) did not build: `linker set
+'set_sdt_tracepoint_set' changed`. The probe sites of a function are
+records of that set and move with its code, so every such function was
+refused: 22 functions of `vfs_cache.c` alone. The set is now compared
+function by function, and the patch is built with a warning that the
+probes do not fire in the new code.
+
+How often a tracepoint lies where the jump goes (a nop of five bytes,
+`66 0f 1f 04 00`):
+
+| Kernel | tracepoints | within 5 bytes of an entry | within 16 |
+|---|---|---|---|
+| `LIVEPATCH-DEBUG` | 1376 | 3 | 25 |
+| `LIVEPATCH-GENERIC` | 1585 | 4 | 36 |
+| `LIVEPATCH-MINI` | 2614 | 4 | 96 |
+| `LIVEPATCH-NOP` | 2614 | 0 (they start at offset 5) | 16 |
+
+Not tested: DTrace with a set that is switched thread by thread while
+the switch is open (the stub sites are claimed, `perthread.vm` checks
+the count only), providers outside the base system, and dtrace(1) of
+the same version as the kernel (the guest's is 15.2, the kernel main).
+
+### 2026-12-10: NMIs while a set is switched
+
+A switch stops every CPU, and an NMI does not wait for that: the
+handlers of hwpmc(4), of a watchdog or of a request to stop could run
+a function whose entry is being written. `kernel/` now puts the NMIs
+of that time off and has each CPU send itself one afterwards
+(docs/DESIGN.md 4.11); the four functions an NMI runs before that
+question can be asked are refused by the tool and by the kernel. The
+upstream branch stops the CPUs in the same way; NMIs against it were
+not tried.
+
+The NMIs of the test come from QEMU (`inject-nmi` over QMP, to every
+CPU, 400 a second), and a handler of the test module takes them.
+
+| Run | Result |
+|---|---|
+| `nmi.vm` on `LIVEPATCH-DEBUG` (4 CPUs) | 11 checks |
+| `--suite` on `LIVEPATCH-DEBUG` (4 CPUs, `WITNESS`, `INVARIANTS`) | 352 checks; lock order reports: the stock pair of vtnet(4) and the sysctl lock only |
+| `fuzz.vm` on `LIVEPATCH-DEBUG` (the reader refuses four names now) | 1200 damaged modules: none bad, nothing left allocated |
+| `--suite` on `LIVEPATCH-NOP` (2 CPUs) | 352 checks; 81 NMIs put off in the 300 switches, 26 in the 100 |
+| `nop.vm` on `LIVEPATCH-NOP` (2 CPUs) | 84 checks |
+| `--suite` on `LIVEPATCH-GENERIC` (4 CPUs) | 352 checks; 231 NMIs put off in the 300 switches, 80 in the 100 |
+
+What `nmi.vm` counted on `LIVEPATCH-DEBUG` (two runs):
+
+| Step | NMIs sent by QEMU | Result |
+|---|---|---|
+| 2 seconds at 50 a second, no switch | 101, 100 | none put off; the handler counted 404 and 400 (one for each CPU) |
+| `hostname_tag` enabled and disabled 300 times | 11938, 12038 | 187 and 122 put off, each sent again (`nmi_held` = `nmi_resent`); the handler counted 47630 and 48064 |
+| the handler's function patched (`kpbmod_nmi_step()`), 2 seconds | 101 | 404 counted by the new code, none by the old |
+| that set disabled and enabled 100 times | 4097, 4075 | 48 and 50 put off; the new code counted 8353 and 8113, the old 7930 and 7886 |
+| the set disabled, 2 seconds | 101, 100 | the old code only |
+
+**Found on the way, in the stock path.** The first version of the test
+left the NMIs to the kernel (`machdep.panic_on_nmi=0`): an NMI that no
+handler takes ends in `isa_nmi()`, which writes a line to the log from
+the NMI handler. At 400 a second the guest stopped answering within
+seconds. Where its CPUs were, in two runs with switches: three in
+`nmi_call_kdb_smp()` waiting for its lock, the fourth in a loop of
+protection faults at the `%gs`-relative load of the fault entry
+(`prot_addrf`). A control run with the patch code idle (no patch
+loaded, no switch) ended the same way: the console went silent in the
+first second of the NMIs and the machine reset later. Whether that is
+the kernel or QEMU's emulation (TCG) was not looked into; a guest with
+a handler for its NMIs does not get there, and the test has one.
+
+Not tested: NMIs of a real source (hwpmc(4) sampling needs a PMU,
+which TCG does not have), a machine check during a switch (not held
+back), FRED entry (`trap_fred_k()`; not on this CPU model), and a
+kernel without `options SMP`.
+
+### 2026-12-10: return addresses left over on a stack
+
+A switch reads every kernel stack word by word and takes a
+call-preceded address into the code it changes for a thread inside that
+code. A stack also keeps what calls long over wrote, wherever a later
+function reserved room and did not fill it; such a word kept a set out
+for as long as its thread slept, and the report named a thread that was
+not there. `kernel/` now follows the frame pointers of the stack and
+passes a word by when it can show that no frame belongs to it
+(docs/DESIGN.md 4.12); what it cannot show still counts. The upstream
+branch reads no stacks.
+
+The test module makes the case: `kpbmod_stale_work()` calls a leaf and
+returns, and `kpbmod_stale_wait()` then sleeps above that return
+address, under a buffer it never writes (`stale.vm`,
+`module-stale.patch`).
+
+| Run | Result |
+|---|---|
+| `stale.vm` on `LIVEPATCH-DEBUG` (4 CPUs) | 17 checks |
+| `--suite` on `LIVEPATCH-DEBUG` (4 CPUs, `WITNESS`, `INVARIANTS`) | 368 checks, 16 of them `stale.vm`; 177 NMIs put off in the 300 switches of `nmi.vm`, 82 in the 100 |
+| `fuzz.vm` on `LIVEPATCH-DEBUG` | 1200 damaged modules: none bad, nothing left allocated |
+| `--suite` on `LIVEPATCH-NOP` (2 CPUs) | 368 checks; 122 NMIs put off in the 300 switches, 35 in the 100 |
+| `nop.vm` on `LIVEPATCH-NOP` (2 CPUs) | 84 checks |
+| `--suite` on `LIVEPATCH-GENERIC` (4 CPUs) | 368 checks; 274 NMIs put off in the 300 switches, 78 in the 100 |
+
+What `stale.vm` saw (the same in every run, on the three kernels):
+
+| Step | `kern.patch.unwind=0` | `kern.patch.unwind=1` |
+|---|---|---|
+| enable a patch for `kpbmod_stale_work()`, one sleeper above its left-over address | refused, `EBUSY`: "thread … (pid …, sysctl) is in kpbmod_stale_work" | enabled; `kern.patch.stale` +1 |
+| disable it, a second sleeper above an address of the patch module | refused: "… is in mod_stale.ko" | disabled; `kern.patch.stale` +1, and the module unloads |
+
+The sleepers woke afterwards and returned over their frames;
+`procstat -kk` had shown them in `kpbmod_stale_wait()` only. `busy.vm`,
+where the thread is in the code, refuses as before with the rule on.
+
+Not tested: a left-over address in the stack of a thread that is on a
+CPU when the CPUs are stopped (the rule is the same, the frame pointer
+comes from the stop's own handler), one under a trap frame, and code
+built without frame pointers (the rule finds no chain there and counts
+every word, as before).
+
+### 2026-12-15: shadow variables that go with their objects
+
+A shadow variable of `kernel/` lived until the patch freed it. A patch
+that does not change the code where its object dies had no place to do
+that: the variable of a prison that was removed stayed, and the next
+object at that address found it. `livepatch_shadow_follow()` now has
+the allocators tell (`free(9)`, `uma_zfree(9)`, `uma_zfree_smr(9)`;
+docs/DESIGN.md 4.7), and the template of `hooks-template --shadow`
+asks for it in its `pre_patch` callback. The upstream branch has no
+shadow variables.
+
+`follow.vm` uses the patch of `shadow.vm` (a count for every prison
+that reads the host name; nothing of the code that frees a prison is
+changed) with three sets of callbacks:
+
+| Step | Seen |
+|---|---|
+| the template's callbacks; three prisons read, one jail removed | 3 variables, then 2; `kern.patch.shadow_freed` +1; a new jail of that name starts at "read1" |
+| 40 jails made and removed, 26 of them after a read | 3 variables as before, `shadow_freed` +26 |
+| the set disabled | no variable left, nothing followed |
+| a destructor of the patch module (`follow-hooks.c`); a jail removed after 3 reads | the destructor ran once and read the prison's name and the count: "kpbfollow: prison kpbtwo is freed after 3 reads" |
+| 25 objects each that the hooks file makes and gives back with `zfree(9)`, `uma_zfree(9)` of a zone of its own, `uma_zfree_smr(9)`, and a `realloc(9)` that moves them; 25 more freed after `livepatch_shadow_unfollow()` | a second destructor saw 25 of each kind, every object still whole and the one of its variable; `shadow_freed` +100; the last 25 variables stayed behind their objects |
+| a cumulative patch replaces that set, then the first module is unloaded | "shadow variables 0x5364f9d are no longer freed with their objects"; nothing followed; the variables are the new set's, which frees them when it is disabled |
+| at the end | `vmstat -m`: nothing of `livepatch_shadow` in use; no line of the kernel's log names the patch code (`WITNESS` and `INVARIANTS` were on) |
+
+The allocators are changed in every kernel with `options LIVEPATCH`,
+so everything was run again (the suite has `follow.vm` and `extmod.vm`,
+below, since this change):
+
+| Run | Result |
+|---|---|
+| `follow.vm` on `LIVEPATCH-DEBUG` (4 CPUs) | 30 checks |
+| `--suite` on `LIVEPATCH-DEBUG` (4 CPUs, `WITNESS`, `INVARIANTS`) | 414 checks, 29 of them `follow.vm`, 17 `extmod.vm`; 234 NMIs put off in the 300 switches of `nmi.vm`, 57 in the 100 |
+| `fuzz.vm` on `LIVEPATCH-DEBUG` | 1200 damaged modules: none bad, nothing left allocated |
+| `--suite` on `LIVEPATCH-NOP` (2 CPUs) | 414 checks; 114 NMIs put off in the 300 switches, 35 in the 100 |
+| `nop.vm` on `LIVEPATCH-NOP` (2 CPUs) | 84 checks |
+| `--suite` on `LIVEPATCH-GENERIC` (4 CPUs) | 414 checks; 247 NMIs put off in the 300 switches, 93 in the 100 |
+| `follow.vm` with the objects of the other allocators (the row above), on `LIVEPATCH-DEBUG` | 33 checks |
+| `--suite` with that `follow.vm`, on `LIVEPATCH-DEBUG` (4 CPUs) | 417 checks, 32 of them `follow.vm`; 270 NMIs put off in the 300 switches, 120 in the 100 |
+| the same on `LIVEPATCH-NOP` (2 CPUs) | 417 checks; 127 NMIs put off in the 300 switches, 40 in the 100 |
+| the same on `LIVEPATCH-GENERIC` (4 CPUs) | 417 checks; 266 NMIs put off in the 300 switches, 99 in the 100 |
+
+**Found on the way, in the tool.** The function that makes those
+objects has a local the compiler protects, and clang 18 reads the
+stack protector's guard through the GOT. The code of a patch has such
+references rewritten when it is extracted; a hooks file is compiled by
+the module's make as it is, and the kernel refused the module
+("unexpected relocation type 42"). `build` now rewrites what is left
+in the module after its make ("1 GOT reference(s) of the hooks file
+rewritten as direct ones").
+
+Not tested: what a free costs while an id is followed (every free then
+looks at a chain of the table; not measured), an object freed in an
+interrupt or with a spin lock held (the rules for a destructor say what
+it may do there; the test's objects are freed by a thread), and an SMR
+zone whose readers still hold an object when its variable goes.
+
+### 2026-12-15: a patch for a module built outside the kernel build
+
+The modules the tool could patch were the ones the kernel's make
+builds. A module of a port, or a driver of one's own, has a directory
+with a Makefile and its objects, and is not in the source tree. `build
+--module-dir DIR` takes such a module (docs/DESIGN.md 4.8): the patch
+is for the sources in that directory, the commands come from the
+module's own make, and before anything is compared the tool compiles
+the unpatched sources once more and holds the result against the
+objects that are there. `kernel/` only: the upstream branch patches
+the kernel alone.
+
+The test module `tests/realkernel/extmod` (`kpbext.ko`: two files with
+a static `kpbext_show()`, `kpbext_add()` and `kpbext_value` in each)
+is built as a port builds one: in a copy of its directory outside the
+tree, with the tree's make, `SYSDIR` and no debug information, so
+there is no `kpbext.ko.full` and the module's symbol table names no
+source files. `extmod.patch` changes the second `kpbext_show()`;
+which of the two it is, and which `kpbext_value` it reads, the tool
+has to work out from the objects next to the module.
+
+| Step (`extmod.vm`, `LIVEPATCH-DEBUG`, 4 CPUs: 18 checks) | Seen |
+|---|---|
+| the module loaded, the patch loaded and enabled | `kern.patch.trampolines` names `kpbext_show:1`; `debug.kpbext.b` 52 becomes 7072, `debug.kpbext.a` (the function of that name in the other file) stays 11 |
+| `b_value` of the module written, then `a_value` | 7046, and no change: the new code reads the `kpbext_value` of its own file |
+| the module unloaded and loaded under the enabled patch | "kpbext.ko is loaded, 1 function(s) redirected"; 7072 again |
+| the patch loaded and enabled before the module | "kpbext.ko is not loaded; its functions are patched when it is", `kern.patch.ext_fix.pending` 1; 0 and 7072 once the module is loaded |
+
+The same script is part of the suite on the three kernels (the table
+above).
+
+What the tool says of that patch, and that its three references to
+the module go by position:
+
+```
+kpatch-build: meta files not used (the module in .../ext/extmod was not built in meta mode); asking make
+kpatch-build: module .../ext/extmod/kpbext.ko: 6 function(s), id 83342796
+kpatch-build: comparing the module's objects with what its make compiles now
+  func  kpbext_show #1 (kpbext.ko) -> __kpb_new_0_kpbext_show
+  reloc 0: kpbext_add #1 (kpbext.ko) <- __kpb_0_kpbext_add
+  reloc 1: kpbext_scale #0 (kpbext.ko) <- __kpb_0_kpbext_scale
+  reloc 2: kpbext_value #1 (kpbext.ko) <- __kpb_0_kpbext_value
+```
+
+The check of the build, with an argument the module's own build did not
+have (`--module-make-arg DEBUG_FLAGS=-g`), ends it there:
+
+```
+kpatch-build: error: .../ext/extmod/kpbext_b.o is not what its source gives with the commands of this make (.strtab, .rela.text, .rela.data, .llvm_addrsig and 1 more differ): rebuild the module, or give the arguments its make was given (--module-make-arg)
+```
+
+Not tested: a module from the ports tree (the test module has a
+Makefile of three lines), one built with a compiler other than the
+kernel's, a module whose make needs more than `SYSDIR` to print the
+commands of its build, and one patch for the kernel and such a module
+together (two patches for now).
+
+### 2026-12-15: a snapshot of a real build directory
+
+`kpatch-build snapshot` keeps of a kernel build directory what a later
+`build` reads, and `build` in a directory unpacked from one checks it
+against the manifest first (docs/PUBLISHING.md). Until now that ran on
+the test trees only. On the real tree: `LIVEPATCH-META`
+(`LIVEPATCH-MINI` with `WITH_META_MODE=yes -DNO_FILEMON`, the tree with
+`kernel/`; `cc_dctcp.ko`, the test module `kpbmod.ko` and the DTrace
+modules are built with it).
+
+| | |
+|---|---|
+| the build directory | 255 MB |
+| the snapshot | 2791 entries (2759 files, 32 links), 87 MB; 168 MB left out (1088 files: the kernel's objects, the split debug files); 2256 source files listed with their SHA-256 |
+| as `.tar.xz` | 19 MB, 42 seconds, 139 MB of memory |
+| the archive against the directory | every file the same, every link with the target of the build's |
+| the archive unpacked by the `tar` of FreeBSD 15.2-STABLE, in the guest | 2760 files with the SHA-256 of the archive's, 32 links with the targets of the manifest |
+| `build` where only what the snapshot holds is left, the 23 patches of the suite (kernel, modules, hooks, `--per-thread`, `--replace`) | "build directory from a snapshot of revision 16c6a7d5…+: 2256 source file(s) are as the build read them"; the 23 modules are the ones the whole directory gives, byte for byte |
+| one line added to `sys/kern/kern_mib.c` | "… is not the source tree this kernel was built from: sys/kern/kern_mib.c differs from what the build read; check out revision 16c6a7d5…" |
+
+**Found: the links.** The build directory has 32 symbolic links, 27 of
+them into the source tree (`machine`, `x86`, `i386` in the kernel's
+directory and in every module's). The `tar` of this host makes no link
+that leads outside the directory it unpacks into and writes a plain
+file in its place; a build there ended in a compiler error about a
+header. The manifest now lists the links, and `build` names the first
+that is missing before it compiles anything:
+
+```
+kpatch-build: error: …/sys/LIVEPATCH-META: i386 and 26 more are not the symbolic links of the build (i386 -> …/src-lp/sys/i386/include): unpack the snapshot with a tar that keeps them
+```
+
+For the same reason the build above did not run in a directory this
+host's `tar` unpacked: it ran in the build directory itself, after
+everything that is not in the archive was moved away and the manifest
+put in. What that leaves out is below.
+
+Not tested: a build in a directory that FreeBSD's `tar` unpacked (the
+guest unpacked the archive right, as the table says, but has no
+toolchain of this tree; the unit tests build in a directory Python's
+`tarfile` unpacked, on the test trees), a kernel the size of `GENERIC`
+(the numbers above are of the small one), a build directory made with
+filemon(4), a snapshot taken in a `make release`, and a source tree
+checked out again at the revision of the manifest (the tree here was
+the one the kernel was built from).
+
+### 2026-12-15: SDT probes in the new code; probes that come back
+
+Two things the entry of 2026-12-10 left open. A patch built for a
+function with SDT probes carried none of their sites, so the probes
+were silent in the new code; and a probe that a provider was kept from
+writing while its function was patched stayed unwritten after the
+patch had gone. Now the patch carries the records of the probe sites
+of the functions it defines (`set_sdt_tracepoint_set`), sdt reads them
+at its load, `kernel/` writes the sites of a probe that was enabled
+before the patch came (`kern.patch.probe_sites`), and the providers
+leave a note of the write that was kept out, which the stop that ends
+the claim makes (`kern.text_deferred`; docs/DESIGN.md 4.10). The
+upstream branch is as it was.
+
+| Run | Result |
+|---|---|
+| `dtrace.vm` on `LIVEPATCH-DEBUG` (4 CPUs) | 56 checks |
+| `--suite` on `LIVEPATCH-DEBUG` (4 CPUs), `LIVEPATCH-NOP` (2 CPUs) and `LIVEPATCH-GENERIC` (4 CPUs) | 437 checks each, 55 of them `dtrace.vm` |
+| `fuzz.vm` on `LIVEPATCH-DEBUG`, with a fifth group of 300 for the records of probe sites | stopped at one copy of the third group: see below |
+| after the two changes below: `fuzz.vm` on `LIVEPATCH-DEBUG` | 1500 damaged modules (47, 48, 30, 36 and 84 of each 300 meant to enable; 19, 5, 17, 18 and 2 to be refused; 2 of the new kind): none bad, nothing left allocated |
+| after them: `--suite` on `LIVEPATCH-DEBUG` | 437 checks, at the second attempt: see "Seen once" |
+
+What `dtrace.vm` saw that it could not before:
+
+| First | Then | Result |
+|---|---|---|
+| patch for `sysctl_hostname()` enabled, `fbt::sysctl_hostname:entry` enabled over it (not written, `kern.text_deferred` 1) | the set disabled | the probe is written then and fires in the function's own code; `kern.text_deferred` 0 |
+| patch for `cache_purge()` enabled | `vfs:namecache:purge:done` | fires: the site of the new code came with the patch ("1 DTrace SDT probe site(s) of the new code go into the patch") |
+| that probe on, the set disabled under it | | the jump sdt was kept from writing at the entry is written, and the probe fires in the old code |
+| `priv:kernel:priv_check:priv-ok` enabled | the patch for `priv_check_cred()` (4 sites) loaded and enabled | sdt wrote nothing at the load; the stop that enables the set writes the sites of the new code (`kern.patch.probe_sites` +2), and the probe fires there |
+| the patch first | the probe | sdt writes the sites itself (`probe_sites` +0) |
+| the patch unloaded while the probe is on | | the probe stays in the kernel's own code and fires |
+
+**Found by the fuzz run: the test was wrong.** One copy of the module
+patch loaded though the test expected a refusal: the relocation of its
+hook for the module's unload named another symbol. The symbol was the
+one of a section the kernel's linker does not load (`.llvm_addrsig`),
+which keeps the value 0 of the file: the hook was NULL, no hook, and
+the kernel was right to load the copy. `fuzzmod.py` now knows which
+sections are loaded and expects a refusal only for a value that is not
+0.
+
+**Found by reading the code for it: a pointer that changes later.**
+When a module that a loaded patch changes comes, the relocations of
+the patch are applied a second time. A damaged record could take a
+hook from a symbol of that module: NULL when the patch was loaded, so
+it passed the check, and an address inside the module afterwards,
+which nothing looked at again; an enable would have called it. No tool
+writes such a record, and no copy of the earlier fuzz runs held one.
+The checks of the new functions and the hooks now run again after the
+second relocation, and a patch that fails keeps the module out. The
+fuzz run makes such copies on purpose (kind `k`, two of the 300 of the
+module patch):
+
+```
+livepatch: k0056.ko: set dctcp_shift: hook for cc_dctcp.ko is not a function of the module
+linker_load_file: /mnt/fuzz/dctcp_shift/k0056.ko - unsupported file type
+```
+
+with the module loaded first, and with the copy loaded first:
+
+```
+livepatch: k0056.ko: cc_dctcp.ko is not loaded; its functions are patched when it is
+livepatch: k0056.ko: set dctcp_shift: hook for cc_dctcp.ko is not a function of the module
+livepatch: cc_dctcp.ko does not fit the loaded patch k0056.ko and is not loaded; unload the patch first
+```
+
+**Seen once: `stale.vm` refused.** The first run of the suite after
+these changes stopped at `stale.vm`: with the frame pointers followed
+the set was still refused for the sleeper (`thread … is in
+kpbmod_stale_work`). The script alone passed right after (17 checks),
+and so did the whole suite at the second attempt; the suite had passed
+on three kernels before with the same code but for the check above,
+which that path does not reach. The cause was not established.
+One that fits: the sleeper's buffer, never written, held the words of
+a context that an interrupt had saved there earlier, and next to such
+words the rule of 2026-12-10 does not call an address left over (a
+limit it names). The next entry is about that rule.
+
+Not tested: `LIVEPATCH-NOP` and `LIVEPATCH-GENERIC` with the second
+check (their suites ran before it); the carried records on the two
+upstream kernel sides with DTrace (the tool writes them for every
+side, and sdt reads the set of any module); `livepatch_sites()` on a
+damaged record with sdt loaded (the fuzz run has no sdt in the kernel,
+which would trust the records); a probe of a module, or a static one,
+in new code (the tool leaves those sites out and says so); and what
+the entry of 2026-12-10 lists.
+
+### 2026-12-15: switches thread by thread: the way to user mode, more first instructions, jumps
+
+Three changes to the sets that are switched thread by thread
+(docs/DESIGN.md 4.9), all in `kernel/` and the tool; the upstream
+branch has no such sets.
+
+**The way to user mode.** A scan can move only a thread it finds
+outside the stubs, and a thread asleep in a system call under one
+stays where it is. Now such a thread is asked to look for itself when
+it leaves the kernel (`TDA_LIVEPATCH`, `livepatch_ast()`;
+`kern.patch.crossed` counts), and `kern.patch.transition_wake=1` ends
+the interruptible sleeps of the threads that are in the way
+(`sleepq_abort()` with `ERESTART`; `kern.patch.woken`). The write is
+a request for the switch that is open; nothing wakes a thread
+unasked, because a program can see the interrupted call.
+
+**More first instructions.** A stub runs the first instructions of
+the old function in their place, so they must be ones that can run
+elsewhere. Instructions with a memory operand are now among them,
+also relative to `%gs` and to `%rip` (for the last the kernel corrects
+the displacement when it writes the stub). What `kernel-info
+--functions` counts as fit for such a switch:
+
+| Kernel | functions | fit before | with memory operands | with `%rip` as well |
+|---|---|---|---|---|
+| `LIVEPATCH-MINI` | 17160 | 13116 (76%) | 15755 | 16301 (95.0%) |
+| `LIVEPATCH-DEBUG` | 17472 | | | 16639 (95.2%) |
+| `LIVEPATCH-GENERIC` | 39646 | | | 37960 (95.7%) |
+| `LIVEPATCH-NOP` | 17166 | | | 17155 (99.9%) |
+
+The rest start with a test of a byte in memory, an operation of 16
+bits or a jump: a long tail.
+
+**Jumps into those instructions.** That no jump of a function aims
+into the instructions a stub runs was checked by the tool only. The
+kernel now reads the function itself (`livepatch_md_insn()`, a decoder
+of instruction lengths with the tables of `kpb/x86.py`), and a set
+with a function that fails, or that it cannot read, is switched with
+all threads at once. Both decoders on every function of the four
+kernels, the kernel's compiled on the host:
+
+| Kernel | functions read | differences | with such a jump | not readable |
+|---|---|---|---|---|
+| `LIVEPATCH-DEBUG` | 17565 | 0 | 0 | 0 |
+| `LIVEPATCH-GENERIC` | 39743 | 0 | 0 | 0 |
+| `LIVEPATCH-NOP` | 17259 | 0 | 0 | 0 |
+| `LIVEPATCH-MINI` | 17231 | 0 | 0 | 0 |
+
+No function of these kernels has such a jump, so the test module has
+one written by hand (`kpbmod_back.c`), whose jump a sysctl points
+into its first instructions and back.
+
+| Run | Result |
+|---|---|
+| `perthread.vm` on `LIVEPATCH-DEBUG` (4 CPUs) | 94 checks |
+| `--suite` on `LIVEPATCH-DEBUG` (4 CPUs), `LIVEPATCH-NOP` (2 CPUs) and `LIVEPATCH-GENERIC` (4 CPUs), with the next entry's code | 467 checks each, 93 of them `perthread.vm` |
+| `nop.vm` on `LIVEPATCH-NOP` (2 CPUs) | 105 checks |
+| `fuzz.vm` on `LIVEPATCH-DEBUG` | 1500 damaged modules (47, 48, 30, 36 and 84 of each 300 meant to enable): none bad, nothing left allocated |
+
+These suites are also the first on `LIVEPATCH-NOP` and
+`LIVEPATCH-GENERIC` with the second check of a patch's pointers (the
+entry before this one).
+
+What `perthread.vm` saw that it could not before:
+
+| Step | Result |
+|---|---|
+| a set for `kern_clock_nanosleep()` enabled over a `sleep` | the switch stays open, the sleeper is named |
+| `kern.patch.transition_wake=1` | the switch completes; `kern.patch.woken` counts the sleeper, the `sleep` is still there (its call was started again), and `kern.patch.crossed` has counted threads on their way out |
+| the same for the way back | the same |
+| `pt_entry`: a patch for three functions whose first instructions read memory, one of them through `%rip` (`sysctl_intrnames()`) | enabled thread by thread; each answers from the new code (`prot=64 osrel=4000000`, 8 bytes of `hw.intrnames`), and from the old code again after the way back |
+| `pt_back` with the jump of `kpbmod_back()` aimed into its first instructions | `livepatch: pt_back: not switched thread by thread (kpbmod_back: a jump in it aims into its first instructions, which run in a stub); all threads at once instead`, for the enable and for the disable; the function answers 71, then 17 |
+| the jump aimed back | switched thread by thread, no new message |
+
+Not tested: kernel threads that never leave the kernel and sleep
+without `PCATCH` (the request does not reach them; the scans still
+do); a program that does not restart its call; a function whose
+displacement does not fit after the move (`ERANGE`, in the host
+harness only); a kinst probe inside a function under the kernel's
+check of jumps (its breakpoint reads as an instruction that cannot be
+told apart: all threads at once, by the code, not by a run); real
+hardware.
+
+### 2026-12-15: return addresses left over, by the code that called
+
+The rule of 2026-12-10 gives up after a call through a pointer and
+next to the words of a context that an interrupt saved; `stale.vm`
+was refused once in a run of the suite (the entry before the last),
+perhaps by such words in the sleeper's buffer. A second test now
+decides where the first cannot (docs/DESIGN.md 4.12,
+`kern.patch.unwind=2`, the default): the return address above the
+frame below the word lies inside a function that makes its frame
+before anything else, so the frame above the word is that function's
+and the word is in its own storage.
+
+What `stale.vm` saw (26 checks alone on `LIVEPATCH-DEBUG`, 4 CPUs; 25
+in each of the three suites above):
+
+| Sleeper | `kern.patch.unwind=1` | `kern.patch.unwind=2` |
+|---|---|---|
+| after a call by name, the stack below cleared first | enabled, `kern.patch.stale` counts | |
+| after a call through a pointer | `Device busy`: `thread … is in kpbmod_stale_work` | enabled, counted |
+| after a call by name, with `%rip`, `%cs` and `%rflags` of an interrupted kernel context written into its buffer | `Device busy` | enabled, counted |
+
+The third row is the refusal of the suite run, made on purpose: so
+words like these do stop the first rule. That it was what happened
+then is still not shown. The test module now clears the stack below
+its handler before it makes a sleeper, which takes the chance out of
+the first row.
+
+The argument needs the entry code of interrupts and traps to lie
+inside no function with a frame. In the four test kernels the code
+that calls `trap()`, `trap_check()`, `amd64_syscall()`,
+`lapic_handle_timer()`, `lapic_handle_intr()`,
+`smp_rendezvous_action()`, the handlers of the other IPIs, `ast()` and
+`fork_exit()` from assembly is inside no function symbol with a size
+(the calls from C, as from `trap_fred_extint()`, are inside functions
+with a frame, which are links of the chain themselves).
+
+Not tested: a word in the frame of a module that no loaded patch
+changes, or of assembly (they count as before, by the code); a kernel
+without the symbols of its static functions (the function is not
+found then, and the first rule decides); arm64.
+
+### 2026-12-15: one patch for the kernel and a module built outside its build
+
+`build --module-dir DIR --kernel-patch PATCH` (docs/DESIGN.md 4.8): a
+diff for the module's sources and one for the kernel's tree go into
+one patch module with one set. Until now such a fix was two patch
+modules, enabled one after the other. Nothing in `kernel/` changed for
+it: records for the kernel and for a module in one set were there
+since the module targets (`module-kernel.patch`).
+
+`ext_both` of `tests/realkernel/extmod.vm` is built from
+`extmod-both.patch` (the handler of `kpbext_b.c`) and
+`extmod-kernel.patch` (`sysctl_kern_supported_archs()` of
+`kern_mib.c`, and a new function `kpb_ext_base()` that the new code of
+both calls). What the build said and the guest did:
+
+| Kernel | The kernel's half | The module's half | `extmod.vm` |
+|---|---|---|---|
+| `LIVEPATCH-DEBUG` | `make -n` in the build directory | `make -n` in the module's directory | 33 checks |
+| `LIVEPATCH-META` (built with `WITH_META_MODE=yes -DNO_FILEMON`) | its meta files | `make -n` (the module was not built in meta mode) | 33 checks |
+
+In the suite on `LIVEPATCH-DEBUG` (4 CPUs), with `ext_both` next to
+the other 26 patch modules: 482 checks, 32 of them in `extmod.vm`.
+
+- The object of `kern_mib.c` gave one changed function, the new one,
+  and five whose `__LINE__` values moved (left out); the object of
+  `kpbext_b.c` one changed function with three references to statics
+  of the module by position. No warning about `kpb_ext_base`, which
+  the kernel does not have: the other object of the patch defines it.
+- Loaded before the module and enabled, the patch switched the
+  kernel's function at once (`kern.supported_archs` reads `kpatched
+  amd64`) and showed one function pending; `kldload kpbext` redirected
+  it (`debug.kpbext.b` 7372: 300 of it from the function in the patch
+  module). One write of 0 to `enable` took both back and one write of
+  1 brought both; with the module unloaded the kernel's function
+  stayed as the patch has it.
+
+Not tested on a real tree: a diff for the tree that changes a header
+the module reads (the module's make is asked about those files too,
+and its `.depend` or meta files decide; the host tests have such a
+header in their tree, `test_a_header_of_the_tree`); a snapshot of a
+real kernel together with such a module (the host tests build from a
+snapshot of their tree). Not tested at all: a module from the ports
+tree.
+
+### 2026-12-15: machine checks during a switch
+
+`kernel/` now holds machine checks back while the CPUs are stopped for
+a switch (docs/DESIGN.md 4.11; `patches/mca.c.diff`), as it does NMIs
+since 2026-12-10. The upstream branch has nothing of the kind.
+
+Where the handler runs for the ones put off was decided twice. The
+first version called `mca_intr()` from the action of the rendezvous,
+on each CPU, before the stop was over; `mce.vm` passed with it (300
+switches under 12147 machine checks, 34 put off). Reading
+`smp_rendezvous_action()` then showed that it must not: an action may
+not make a thread runnable, and the handler queues a task for an
+error it has recorded; on the CPU that started the stop it would also
+take the locks of a sleep queue under `smp_ipi_mtx`. Now the thread
+that made the stop binds itself to each CPU that has put one off,
+after the stop, and calls the handler there.
+
+`tests/realkernel/mce.vm` on `LIVEPATCH-DEBUG`, 4 CPUs, QEMU's own
+processor (the numbers of one run):
+
+| Step | Machine checks sent | What the guest counted |
+|---|---|---|
+| none switched, 2 s | 99 | 99 seen, 0 put off, a record for each CPU at the next scan |
+| `hostname_tag` switched 2000 times | 631 | 41 put off, 41 calls of the handler after a stop |
+| `mca_quiet` enabled (a patch for `mca_scan()`), 2 s | 98 | 98 seen, no record at the scan: the handlers ran the new code |
+| `mca_quiet` switched 500 times each way | 351 | 15 put off |
+| `mca_quiet` disabled, 2 s | 99 | records again; none left after the unload and a scan |
+
+In the suite on `LIVEPATCH-DEBUG` (4 CPUs, `mca_quiet` next to the
+other 27 patch modules): 494 checks, 12 of them in `mce.vm`; there 51
+of 697 machine checks fell into the 2000 switches and 24 of 423 into
+the 1000 of `mca_quiet`. The scripts before it had left QEMU's buffer
+of translated code 83% full, see below.
+
+`mce.vm` alone on the other two kernels (4 CPUs, 12 checks each):
+
+| Kernel | Sent during the 2000 switches | Put off | Sent during the 1000 of `mca_quiet` | Put off |
+|---|---|---|---|---|
+| `LIVEPATCH-GENERIC` | 721 | 50 | 371 | 25 |
+| `LIVEPATCH-NOP` | 568 | 18 | 360 | 31 |
+
+The test first failed for a reason that has nothing to do with the
+switch, and that is worth knowing for any test with QEMU's `mce`
+command:
+
+- With the switches made by a loop of `sysctl` commands and 400
+  machine checks a second, the guest was reset in two runs of three,
+  without a message of its own. QEMU's log of interrupts (`log
+  int,cpu_reset`) had its line for it: `CPU 2: Previous MCE still in
+  progress, raising triple fault`. QEMU does that when it is asked to
+  send a machine check to a CPU whose `MCG_STATUS` still has `MCIP`,
+  as a processor would shut down.
+- The same happened with no patch loaded and nothing switched: 3000
+  runs of `sysctl kern.hostname` under the machine checks, reset
+  after 21623 of them. So it is not the code of this change.
+- In the log 8430 machine checks were delivered in the order they
+  were sent, one CPU after the other. Then the ones for two idle CPUs
+  came late, after that of the CPU sent to after them, and the next
+  one for the first of the two found its handler unfinished.
+- The cause is QEMU's buffer of translated code. `info jit` in the
+  monitor showed it growing by 33 MB a second under that loop (each
+  program that starts is translated anew) and emptied when it reached
+  its 1 GB: `TB flush count` went from 4 to 10 in three minutes, once
+  every 30 seconds. After that every CPU has its handler translated
+  again at its next machine check, which took longer than the 14 ms
+  until the one after it.
+- Leaving `MCIP` out of what is sent does not help: the guest then
+  hung. One CPU stood at `doreti_iret` on the stack of the machine
+  check, returning to that same instruction (the second machine
+  check had overwritten the frame of the first), and the others
+  waited for it in a rendezvous.
+
+So `vm.py` asks the monitor how full the buffer is before it sends
+machine checks, and when it is more than half full it has the guest
+start programs until QEMU has emptied it (`VM.settle()`); and `mce.vm`
+switches a set with one `sysctl` that is given all the values, so that
+nothing is translated while the machine checks come. That also makes
+the test short: 2000 switches in 5 seconds.
+
+Not tested:
+
+- A machine check that leaves an error to record. On QEMU's default
+  processor (an AMD family 15) every uncorrected error that is
+  enabled is fatal to FreeBSD, so the handler never got as far as
+  recording one and queueing its task, neither at once nor in the
+  call after a stop. The test's machine checks are of the kind the
+  handler returns from at once.
+- A second machine check for a CPU between the one it put off and its
+  call of the handler (what clearing `MCIP` at the put-off is for):
+  with some 30 ms between two for one CPU none came that early.
+- A machine check that cannot be returned from (it panics).
+- A processor's own machine checks, KVM, real hardware.
+
+### 2026-12-15: still more first instructions: tests, 16 bits, jumps on a condition
+
+A stub of `kernel/` runs the first instructions of a function in its
+place while a set is switched thread by thread (docs/DESIGN.md 4.9), so
+a function can be switched that way only when it starts with
+instructions the stub can run. Three kinds were left out and are now
+taken, with some smaller ones: a test with an immediate (`testb $1,
+4(%rdi)`), operations on 16 bits, and a jump on a condition. For a jump
+the stub writes one of its own, with 32 bits of distance, to the place
+in the function that the original aimed at; a short jump is four bytes
+longer in the stub, which both sides count against the stub's room.
+The upstream branch has no such switch.
+
+What `kernel-info --functions` counts as fit for a switch thread by
+thread, of the patchable functions:
+
+| Kernel | functions | before | now |
+|---|---|---|---|
+| `LIVEPATCH-MINI` | 17159 | 16301 (95.0%) | 16972 (98.9%) |
+| `LIVEPATCH-DEBUG` | 17471 | 16638 (95.2%) | 17282 (98.9%) |
+| `LIVEPATCH-GENERIC` | 39649 | 37963 (95.7%) | 39219 (98.9%) |
+| `LIVEPATCH-NOP` | 17165 | 17155 (99.9%) | 17155 (99.9%) |
+
+What each kind adds on `LIVEPATCH-DEBUG`, taken alone (they add up to
+more together, because a test is mostly followed by a jump): a jump on
+a condition 317, a test with an immediate 124, 16 bits 31, `inc` and
+`dec` 30, a mov of 64 bits to a register 20, shifts 17, the short
+forms for `%al` and `%eax` 15, `not` and `neg` 13, a mov of 8 bits 12,
+a `lock` prefix 10, `imul` 5.
+
+The 189 that are left on `LIVEPATCH-DEBUG`: 110 have a `call` in their
+first five bytes; 23 start with a loop (behind the frame comes a `nop`
+of twelve bytes, and with it the first instructions are sixteen bytes,
+one more than is taken); 6 return within the first five bytes (`test;
+je; ret`); one has two short jumps and more than the stub has room
+for; and the other 49 are written by hand or start with something
+rare (`rdtsc`, `mfence`, moves of control registers, `pushf`, `bswap`,
+a push of an immediate). A call is left out for a reason, not for want of
+code: called from a stub it leaves a return address into the stub on
+the stack of a thread that may sleep, and made of a `push` and a `jmp`
+it leaves the address of an instruction that no `call` stands before
+any more (the jump to the stub has overwritten it), which the reading
+of a stack would not take for a return address.
+
+The rule is in two places as before, `livepatch_md_movable()` and
+`x86.movable()`; besides the test of the suite, 800000 random byte
+strings gave the same answer from both (the kernel's function compiled
+on the host), 187763 of them a start that is taken.
+
+`tests/realkernel/perthread.vm` has a new part. The test module got
+three functions written by hand (`kpbmod_entry.c`): one starts with a
+test of a byte and a long jump, one with a short jump and a store of
+16 bits, one with a short jump and a locked count of a global, whose
+displacement the stub has to correct by the four bytes its jump is
+longer as well. `module-entry.patch` changes them and the function a
+writer of `debug.kpbmod.hold` sleeps in. On `LIVEPATCH-DEBUG`, 4 CPUs:
+
+| Step | Result |
+|---|---|
+| enabled, nobody inside | `test 101 102 word 103 -1 1234 0 count 104 0 1`: the new code |
+| a sleeper in the new code, then disabled | open, 1 thread to go, 4 entries lead to stubs |
+| `debug.kpbmod.entry` read 20 times meanwhile | `test 1 2 word 3 -1 1234 0 count 4 0 1` each time: the old code, its first instructions in the stubs, each function with its jump taken and not taken, the store made and the global counted once |
+| turned round, and back | the new answers, then the old ones again |
+| the sleeper woken | complete, disabled, nothing refused |
+
+`perthread.vm` alone: 102 checks, passed. The suite on
+`LIVEPATCH-DEBUG` (29 patch modules): 502 checks, passed.
+`nop.vm` on `LIVEPATCH-NOP` (all of `perthread.vm` with it; the
+functions written by hand have no `nop` at their entry there either):
+113 checks, passed.
+
+Not tested: a jump on a condition at the start of a function of the
+kernel itself in a stub (the three of the test module are the ones
+that ran; the tool and the kernel agree on the 644 more functions of
+`LIVEPATCH-DEBUG`, and the stub writer is checked on the host);
+`LIVEPATCH-GENERIC` was counted, not run; `fuzz.vm` was not run again
+(nothing that is read from a module changed).
+
+### 2026-12-15: return addresses left over: the calling code in any module
+
+The second rule of docs/DESIGN.md 4.12 calls a return address on a
+stack left over when the function of the frame below it was called
+from inside a function that makes its frame first. The calling code
+was looked up in the kernel, the patches and the modules they change;
+a thread asleep in any other module kept such a word, and the set
+out. `kernel/` now keeps a list of every module the linker has loaded
+(`livepatch_mods`, from `livepatch_link_finish()` to
+`livepatch_link_unload()`, with a malloc type of its own, so that
+`vmstat -m` still shows under `livepatch` only what the patches hold)
+and asks it in the two places that need it: `livepatch_func_of()`,
+which finds the function around an address, and
+`livepatch_code_ok()`, which says whether the start of that function
+may be read. The upstream branch does not read stacks this way.
+
+`tests/realkernel/stale.vm` has a new part: the sleeper of the test
+module calls `priv_check()` first, so that a return address into
+`priv_check_cred()` is left in the buffer it then sleeps over, next
+to words that look like a context an interrupt saved; the patch is
+`priv-check.patch`, for the kernel, and no patch for the test module
+is loaded. On `LIVEPATCH-DEBUG`, 4 CPUs:
+
+| Kernel side | `kern.patch.unwind=1` | `kern.patch.unwind=2` |
+|---|---|---|
+| as it was (control run) | refused, `is in priv_check_cred` | refused the same way after 20 tries: the script stops there, 28 checks passed |
+| with the list, the lookup only | refused | refused: the function was found, its first bytes were not read |
+| with the list in both places | refused | switched, `kern.patch.stale` one more; 31 checks, passed |
+
+The middle row is the first run of the change: the lookup found
+`kpbmod_stale_wait()`, and the check of its first instructions said
+no because it still knew only the patches' modules. A printout of
+what the rule saw (not kept in the code) showed the frame, the return
+address and the function found, with `push %rbp; mov %rsp,%rbp` at
+its start.
+
+The suite on `LIVEPATCH-DEBUG` (29 patch modules): 507
+checks, passed; the leak checks (`livepatch=0` after each script)
+hold with the list in a malloc type of its own.
+
+Not tested: a module loaded by the boot loader as the calling code
+(`link_elf_link_preload_finish()` calls the same hook; `preload.vm`
+loads patches that way, not the caller of a sleeper); `fuzz.vm` was
+not run again (the hooks read nothing new from a module: they note
+the file, and a file whose load fails is taken off the list by the
+unload that follows).
+
+### 2026-12-15: the table of the shadow variables grows
+
+The shadow variables of `kernel/` were in a hash table of 1024 chains
+whatever their number (Linux has a fixed table for its shadow
+variables too, of 4096 chains). With many variables every lookup
+walked a long chain under the spin mutex, and, worse, with an id
+followed nearly every `free(9)` in the kernel found a variable in the
+chain of its address and took the mutex to look. Now `alloc` makes a
+table with four times the chains when there are two variables a chain,
+up to 2^20 chains, and the calls that take the mutex anyway move the
+old table over, eight chains each; docs/DESIGN.md 4.7 has the three
+rules that keep the read without the mutex right meanwhile. The
+upstream branch has no shadow variables.
+
+The hash changed as well. It was the address shifted and folded;
+objects of one size from one zone differ in few bits of their
+addresses, and with 65536 chains they used a quarter of them. It is a
+multiplication with an odd constant now, the upper half of the
+product.
+
+On the host (`test_shadow_table_grows` of `tests/test_kernel_side.py`:
+the kernel's code over stand-ins for the mutex and malloc(9), one
+thread, so it tests the rules and not the timing):
+
+| Variables | Chains in the end | Tables allocated | Checked |
+|---|---|---|---|
+| 1500 | 1024 | 0 | as before |
+| 100000 | 65536 | 3 | after every `alloc`, eight variables made so far are found, and a free that read any of the tables there have been would take the mutex for them; 300 of the variables were made while a table was being filled |
+| 100000, no memory for a table without waiting | 1024 | 0 | the same, on long chains |
+| 700000 | 1048576 (the most) | 5 | the same |
+| 32769, then on while the fourth table is being filled | 65536 | 3 | the three ways out (with the object, `free`, `free_all`) with most chains still in the old table |
+
+What a free with nothing to find costs, with 334 variables left
+behind: of 100000 frees, 32671 took the mutex on 1024 chains, 494 on
+65536 (3224 with the old hash). Three mistakes put into the code on
+purpose (a moved chain left empty, the new table read before it is
+complete, the chain not looked up again under the mutex) were each
+noticed by this test.
+
+`free_all` has to see every chain and gives the mutex up between
+pieces of 4096. The stand-in for the mutex lets "another CPU" in at
+that moment, which makes variables until a table is begun and then 0,
+100 or 5000 more (the table just begun, partly filled, complete when
+the walk goes on): the walk starts again each time and frees all
+32760 variables of its id. A walk that went on in the old table
+instead was noticed as well. The other CPU also frees 64 objects of
+that id at that moment, most of them in chains the walk has not come
+to: their variables go with them there and then, because the id stays
+followed until the walk is over. (The first version of the change
+ended the following before the walk, as the code did when the walk
+was one hold of the mutex; such a variable then stayed behind its
+object until the walk came to it. Found by reading, then put into the
+test.)
+
+In the VM, `tests/realkernel/follow.vm` has a new part: three writers
+of a sysctl of the hooks file (`debug.kpbfollow.many`), let go
+together, each keep 40000 objects with a variable of an id of their
+own, find every one, free half with their objects (the ids are
+followed) and half with `livepatch_shadow_free_all()`. So the table is
+filled, moved and read by three CPUs at once, and a writer notices a
+variable of its own that a free did not find. On `LIVEPATCH-DEBUG`,
+4 CPUs:
+
+| Step | Result |
+|---|---|
+| 3 x 40000 variables made, found and freed | two seconds; `kern.patch.shadow_freed` +60000, the destructor saw 120000, none wrong, none left |
+| the most objects at a time | 120000: all three had all of theirs |
+| `kern.patch.shadow_chains` | 65536 |
+| `vmstat -m`, `livepatch_shtab` | 3 tables in use; `livepatch_shadow` 0 at the end of the script |
+| the jails' variables, made before the table grew | found afterwards: the rest of the script as before |
+
+`follow.vm` alone: 38 checks, passed; that run was made before the
+walk of `free_all` kept the following to its end. The suite on
+`LIVEPATCH-DEBUG` (29 patch modules) was run with the code as it is
+now: 512 checks, passed, with the same numbers in this table.
+
+Not tested: a table allocated with `M_NOWAIT` in the kernel (on the
+host only); more than 120000 variables in the VM; in the VM, a table
+begun in the middle of the walk of `free_all` (the host test makes
+that happen, the VM run does not show whether it did).
+
+### 2026-12-16: a build that is ended by a signal
+
+Found by a mistake of the test host, not by a test. A run of the
+suite was stopped while `kpatch-build build` was compiling the patch
+for `cc_dctcp.ko`: the tool was ended by a signal (which one was
+not recorded) with `module.patch` still in
+`sys/netinet/cc/cc_dctcp.c`. `build` promises
+the tree back however it ends, and kept that for an error and for the
+keyboard's signal only. The next run built the kernel first, so its
+make compiled `cc_dctcp.o` from the patched source, and stopped two
+minutes later at the dry run of the same patch ("command failed"),
+which is the only reason the left-over patch was seen at all: with
+another patch the run would have tested a module that already had the
+change.
+
+| Now | Checked by (`tests/test_units.py`) |
+|---|---|
+| `SIGTERM`, `SIGHUP` while the tree is patched: sources and timestamps back, then exit code 128 + the signal | a build on the command line held at its `make -n`; signal for the tool alone, and for its whole process group; `make -n` in the build directory has nothing to do afterwards |
+| no signal ends a `patch` halfway, or comes between a patch and the note that it is applied, or between the steps of the way back | `build.held()`: a signal sent inside comes when it is left |
+| an ignored signal stays ignored | the same build under an ignored `SIGHUP` ends with its module |
+| a patch that is in the tree already | said in those words, nothing touched |
+
+Without the handler both signal tests fail with "the tree was left
+patched". The suite on `LIVEPATCH-DEBUG` was started again on the
+tree with the patch taken out: 512 checks, passed (the entry above).
+
+Not covered: `SIGKILL`; a signal while the original sources are
+compiled (the tree is back by then, only the timestamps are still to
+restore: the same handler, not timed by a test); a tree that another
+program patched meanwhile.
+
+### 2026-12-16: first instructions of sixteen bytes, long nops, instructions without operands
+
+TODO.md said of the functions that could not be switched thread by
+thread that some "start with a loop, with sixteen bytes to move where
+fifteen are taken". Two things kept them out, and neither was the
+room of a stub, which holds sixteen bytes of first instructions:
+
+- `livepatch_md_entry()` was shown at most sixteen bytes and refused
+  instructions that used all it was shown, to be sure that the
+  function goes on behind them. It could not tell the end of a
+  function from the end of its own look. It is now given the
+  function's size (`x86.entry_len()`: the end of the code).
+- The nop that the compiler puts behind the frame to align the head
+  of a loop has twelve bytes there: `66 66 66 2e 0f 1f 84 00 00 00 00
+  00`. The rule took a nop after two `66` at most and no `2e`.
+
+While at it, the instructions without operands that the remaining
+functions start with were looked at one by one. Taken now: `push` of
+an immediate, `bswap`, `pause`, `rdtsc`, `rdtscp`, `lfence`, `mfence`,
+`sfence` (the same anywhere; they trap only on a processor that does
+not have them, where the function itself would). Left out on purpose:
+`sti`, `cli`, `pushf`, moves of control and debug registers, `fxsave`,
+`wbinvd`.
+
+Functions that can be switched thread by thread, of the patchable
+ones (`kernel-info --functions`):
+
+| Kernel | Before | Now |
+|---|---|---|
+| `LIVEPATCH-MINI` | 16972 of 17159, 98.9% | 17017, 99.2% |
+| `LIVEPATCH-DEBUG` | 17282 of 17471, 98.9% | 17324, 99.2% |
+| `LIVEPATCH-GENERIC` | 39219 of 39649, 98.9% | 39278, 99.1% |
+| `LIVEPATCH-NOP` | 17155 of 17165 | the same: every C function starts with one nop there |
+
+Of the 142 left in `LIVEPATCH-MINI`, 113 have a `call` in their first
+five bytes (docs/DESIGN.md 4.9: a stub cannot run one), 20 start with
+what was left out on purpose, and 9 with single instructions the rule
+does not list (`sbb`, `bt`, `bsr`, a rotation, `cdqe`, a locked `or`
+of a byte, a `jmp`).
+
+| Check | Result |
+|---|---|
+| the kernel's rule against the tool's (`tests/test_kernel_side.py`: the listed cases, 3000 random byte strings, 3000 sequences of instructions with the new forms among them) | the same answers |
+| `perthread.vm`: `kpbmod_entry_loop()` (frame, nop of twelve bytes, loop that comes back to byte 16), `kpbmod_entry_time()` (`rdtsc`, `lfence`), `kpbmod_entry_push()` (`push $7`, `pause`, `bswap`; the `pop` in place finds what the stub pushed) | `loop 15 time 6 push 8` through the stubs while a disable waits for a sleeper (20 reads, 7 stubs), `loop 315 time 106 push 108` with the patch |
+| the suite on `LIVEPATCH-DEBUG`, 4 CPUs | 512 checks, passed |
+| `fuzz.vm` on `LIVEPATCH-DEBUG` | 1500 damaged modules (47, 48, 30, 36 and 84 of each 300 meant to enable; 19, 5, 17, 18 and 2 to be refused): none bad, nothing left allocated |
+
+The fuzz run is also the one that the change of 2026-12-15 to the
+link hooks asked for (every loaded module is kept in a list for
+`livepatch_func_of()`), which was not run then.
+
+Not tested: `rdtscp`, `mfence` and `sfence` in a stub in the VM (the
+host compares the rule for them; whether the VM's processor has
+`rdtscp` was not looked at, so the test module does not use it); a
+function of the kernel itself that starts with a loop,
+switched in the VM (the test module's does); `LIVEPATCH-GENERIC` and
+`LIVEPATCH-NOP` were counted, not run (they were in the next entry).
+
+### 2026-12-16: the suites on `LIVEPATCH-NOP` and `LIVEPATCH-GENERIC`; left-over words below the innermost frame
+
+The suites on the two kernels that the entry above only counted, with
+its code (`c2ee053`):
+
+| Run | Result |
+|---|---|
+| `--suite` on `LIVEPATCH-GENERIC`, 4 CPUs | 501 checks passed; then the first boot of `preload.vm` (the patch for `cc_dctcp.ko` from the loader, without the module) did not reach the login prompt in 20 minutes |
+| `--suite` on `LIVEPATCH-NOP`, 2 CPUs | 488 checks passed; then `mce.vm` failed: not one of 500 attempts to disable `mca_quiet` went through |
+| `nop.vm` on `LIVEPATCH-NOP` | 113 checks, passed |
+
+**`mce.vm`: a word below the innermost frame.** Every attempt ended
+with `EBUSY` and the same line, `thread 100043 (pid 0, mca taskq) is
+in mca_quiet.ko (0xffffffff818180ba)`: a return address of the patch's
+`mca_scan()` (offset 0xba), on the stack of the taskqueue thread of
+`mca(4)`, which had scanned the banks with that code at the script's
+`hw.mca.force_scan` before and was asleep in `msleep_spin_sbt()` since.
+The thread was not in the code; the test of left-over words (4.12)
+did not take the word because it lay below the innermost frame, where
+neither of its two ways looks. The suite was run again with the
+script held there (the test of the disable passed that time, with
+`kern.patch.stale` at 9), and the thread's stack read through QEMU's
+gdb server: at the stack pointer that `cpu_switch()` saved, its
+return address (`sched_ule_sswitch+0x935`, the program counter saved
+with it), then the 256 bytes of registers and variables of
+`sched_ule_sswitch()`, then its frame. By the frames of
+`taskqueue_run_locked()`, `mca_scan_cpus()` and the kernel's own
+`mca_scan()`, the return address of the first call in `mca_scan()`
+lies 16 bytes above that stack pointer, among those variables; the
+word there read `ffffffff00000000`, the same address with its lower
+half written over by a store of 32 bits, which the scheduler makes on
+some paths and not on others. Earlier runs of `mce.vm` had passed
+(the suite on `LIVEPATCH-DEBUG` twice today, `mce.vm` alone on all
+three kernels on 2026-12-15).
+
+The fix is a third way of 4.12 (`kern.patch.unwind=2`): for a thread
+that is switched out, the call of the switch is the link below the
+innermost frame. Its return address lies at the saved stack pointer
+(`livepatch_md_switch_ret()` takes it only where it equals the saved
+program counter); when it lies inside a function that makes its frame
+before anything else, the saved frame pointer is that function's
+frame, and every word between the two is the function's own storage,
+whose one call under way is the switch. `test_left_over_return_addresses`
+of `tests/test_kernel_side.py` runs `livepatch_stale()` as it is on a
+made-up stack on the host: the three ways (7 cases), and 16 that must
+refuse (a thread on a CPU, a switch that returns into assembly, a word
+with no call before it, the switch's own word, the frame itself, a
+saved context between two frames for the first way, the end of the
+chain). Taking the new test out of the code fails it, and so does
+taking out the check of the call before the return address.
+
+**`preload.vm` on `LIVEPATCH-GENERIC`.** The console stopped after
+"Dual Console: Serial Primary, Video Secondary": `init` had started
+and run `rc`, and `rcorder` waited for a read of the disk (`biord`,
+holding the buffer and the vnode, `show alllocks`; nothing of the
+live patch). CPU 0 ran the interrupt thread of the virtio disk
+(`irq28: virtio_pci1`) and was found twice, a minute apart, in
+`callout_process()` of the timer interrupt with interrupts off; the
+other three CPUs were idle in `acpi_cpu_c1()`. No code of the patch
+was on those stacks, and the same boot passed in the earlier runs of
+the suite on this kernel; the boots of this run were slow from the
+start (the second boot of `boot.vm` took four and a half minutes).
+`ddb` gave the backtrace of the thread the NMI stopped only, an idle
+one: `tools/vmtest/vm.py` now asks for the backtrace of every thread
+that is on a CPU and not its idle thread as well.
+
+With both changes (`82eae1a`):
+
+| Run | Result |
+|---|---|
+| host: `python3 -m unittest discover -s tests`, `-s tests/fuzz` | 360 and 40 tests, OK; CI green |
+| `--suite` on `LIVEPATCH-NOP`, 2 CPUs | 512 checks, passed |
+| `nop.vm` on `LIVEPATCH-NOP` | 113 checks, passed |
+| `--suite` on `LIVEPATCH-DEBUG`, 4 CPUs | 506 checks passed; then the second boot of `preload.vm` (the patch and `cc_dctcp.ko` both from the loader) did not reach the login prompt in 20 minutes |
+| `--suite` on `LIVEPATCH-GENERIC`, 4 CPUs | 122 checks passed; then `vm.py` read the status of a command in `replace-set.vm` as 12, where the guest had printed 124 |
+
+**The status of a command.** `vm.py` took the status as soon as a
+number followed `__KPB_RC=` on the console, and the console had
+handed over "12" a moment before the "4". It now takes the status
+with the end of its line only (`da0324d`; the guest's console ends a
+line with `\r\r\n`, which the first form of the pattern did not
+take: `5a82a90`). `tests/test_vmscripts.py` has both cases.
+
+**The second boot of `preload.vm` on `LIVEPATCH-DEBUG`.** The console
+stopped after "Mounting local filesystems:.", and the picture was that
+of `LIVEPATCH-GENERIC` above: QEMU's gdb server showed one CPU in the
+timer interrupt (`lapic_handle_timer()`, `callout_process()`) on top
+of an `sh`, the others idle, and nothing of the live patch on any
+stack; the registers that `vm.py` asked the monitor for later had a
+CPU at the spin lock of the callouts (`kern_timeout.c`). The NMI of
+`vm.py` did not bring `ddb` up this time. Both hangs came in a boot
+with the patch from the loader, though not in the same one of the two,
+and those boots had passed in every earlier run of the suite. Nine
+boots of `LIVEPATCH-DEBUG` without a patch (`nextboot -k
+kernel.kpatch`, `reboot`) did not hang, and the suites on
+`LIVEPATCH-GENERIC` and `LIVEPATCH-DEBUG` passed afterwards, both
+boots of `preload.vm` included: what keeps the timer interrupt busy is
+not known.
+
+With the status fixed (`5a82a90`):
+
+| Run | Result |
+|---|---|
+| host: `python3 -m unittest discover -s tests` | 361 tests, OK; CI green |
+| nine boots of `LIVEPATCH-DEBUG`, 4 CPUs, no patch | passed, one and a half to two minutes each |
+| `--suite` on `LIVEPATCH-GENERIC`, 4 CPUs | 512 checks, passed |
+| `--suite` on `LIVEPATCH-DEBUG`, 4 CPUs | 326 checks passed; then `perthread.vm` found a switch under way that was a moment from its end |
+
+**`perthread.vm`: a switch put off by a held process lock.** The script
+disabled `pt_back`, a set switched thread by thread whose function
+nobody was in, and read `kern.patch.pt_back.transition` as soon as the
+write had returned: 1, where it expected 0. The console had
+"disabling thread by thread, 0 thread(s) to go", then "disabled". With
+nobody in the way the switch ends in the write, unless the stop that
+moves the threads on the CPUs finds the lock of a process held: that
+stop reads no stack (4.3), the write returns with the switch left to
+its thread, and the thread's next scan, 200 ms later in this script,
+ends it. So the script was wrong, not the kernel: it now waits for the
+end, as it does after the other switches, here and in the check before
+it that nobody in the function makes a switch end at once; that one
+now counts only messages that name threads in the way (`6525185`;
+docs/DESIGN.md 4.9 says it).
+
+| Run | Result |
+|---|---|
+| `--suite` on `LIVEPATCH-DEBUG`, 4 CPUs, with the script waiting (`6525185`) | 512 checks, passed |
+| `--suite` on `LIVEPATCH-NOP`, 2 CPUs, the same | 512 checks, passed |
+
+Not tested: the third way of 4.12 in the VM on purpose. Whether a
+word is left there depends on the scheduler's paths, and no script can
+make it so on every kernel; the run that met it is the one on
+`LIVEPATCH-NOP` above. A thread on a CPU, whose innermost frames are
+those of the rendezvous, is left as it was. What held the timer
+interrupt in the two boots that hung (TODO.md).

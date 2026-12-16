@@ -1,0 +1,11 @@
+--- a/kpbext_b.c
++++ b/kpbext_b.c
+@@ -34,6 +34,8 @@
+ 	int v;
+ 
+ 	v = kpbext_add(2) + kpbext_scale(3);
++	/* kpatch-build test: a module built outside the kernel build. */
++	v += 7000 + kpbext_value;
+ 	return (sysctl_handle_int(oidp, &v, 0, req));
+ }
+ SYSCTL_PROC(_debug_kpbext, OID_AUTO, b,

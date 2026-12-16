@@ -59,6 +59,14 @@ here; the work on this repository's own kernel side has a section below.
 - [x] Detect `__LINE__`-only differences (kernels with `WITNESS` or
       `INVARIANTS`) and report them separately (`kpb/patchmap.py`; left
       out of the patch unless `--keep-line-only`).
+- [ ] Two boots of `preload.vm` (the patch from the loader) hung in
+      QEMU on 2026-12-16, one on `LIVEPATCH-GENERIC` and one on
+      `LIVEPATCH-DEBUG`: one CPU held in the timer interrupt
+      (`callout_process()`), nothing of the live patch on any stack.
+      Find what keeps the timer busy, or show that it is not the
+      kernel's doing. Nine boots without a patch and the next suites
+      on `LIVEPATCH-GENERIC` and `LIVEPATCH-DEBUG` passed
+      (docs/UPSTREAM.md, 2026-12-16).
 
 ## Later
 
@@ -81,22 +89,57 @@ here; the work on this repository's own kernel side has a section below.
       of its build directory, when the kernel was built in meta mode
       (2026-12-08; `build.discover_meta()`; checked on `LIVEPATCH-META`
       with its two modules; docs/UPSTREAM.md).
-- [ ] Module targets, what is left: modules built outside the kernel
-      build (ports); modules the kernel loads with `link_elf.c` (shared
-      objects: none on amd64).
-- [ ] Module targets, not yet tried in a real kernel: one patch that
-      changes two modules; a module of several source files with
-      statics of one name (both only in the tool's unit tests, the
-      first in pieces; docs/UPSTREAM.md).
+- [x] A patch for a module built outside the kernel build (a port, a
+      driver of one's own): `build --module-dir DIR`, with
+      `--module-src` and `--module-make-arg` (2026-12-10;
+      `tests/realkernel/extmod.vm` with the test module
+      `tests/realkernel/extmod`; docs/DESIGN.md 4.8). The module's make
+      is asked for the objects and the commands; the tool compares the
+      module's objects with what those commands give before it uses
+      them, and tells the files of static symbols from the objects
+      when there is no `foo.ko.full`.
+- [x] One patch for the kernel and a module built outside its build
+      (2026-12-15): `build --module-dir DIR --kernel-patch PATCH`, a
+      diff for each place and one patch module with one set; the new
+      code of the module may call what the kernel's diff adds
+      (`ext_both` in `tests/realkernel/extmod.vm`; docs/DESIGN.md 4.8).
+- [ ] Module targets, what is left: a module of
+      which only the binary is at hand (no objects, no sources: not a
+      target); a real port (the test module is built like one, with
+      `SYSDIR` only; none from the ports tree was tried); modules the
+      kernel loads with `link_elf.c` (shared objects: none on amd64).
+- [x] Module targets in a real kernel: one patch that changes two
+      modules; a module of several source files with statics of one
+      name (2026-12-08; `tests/realkernel/twomodules.vm` with the test
+      module `tests/realkernel/kpbmod`; docs/UPSTREAM.md).
 - [x] Cumulative patches that replace a previous set atomically: `build
       --replace`, `LIVEPATCH_SET_REPLACE` in `kernel/` (2026-12-07;
       `tests/realkernel/replace.vm`; docs/DESIGN.md 4.6). *(The upstream
       kernel side has no such flag and treats the module as a plain
       set.)*
 - [ ] arm64 *(upstream; for `kernel/` see below)*.
-- [ ] Integration with release builds: keep the kernel build directory of
-      every published kernel, publish patches as release assets next to it.
-- [ ] FreeBSD port (`sysutils/kpatch-build`).
+- [x] Integration with release builds: `kpatch-build snapshot` keeps of
+      the kernel build directory of a published kernel what later
+      patches need (one archive, with the sources the build read by
+      their SHA-256), and `kpatch-build index` lists the published
+      patches by the kernel's build-id (2026-12-10;
+      docs/PUBLISHING.md; `tests/test_publish.py`; on the real tree
+      `LIVEPATCH-META` 2026-12-15, docs/UPSTREAM.md).
+- [ ] Published kernels, what is left: a run in a real `make release`
+      on a FreeBSD host; a build of a real kernel's patch in a
+      directory FreeBSD's `tar` unpacked (its `tar` unpacks the
+      archive right, links included; the cloud host's makes no links
+      out of the directory, so the build ran in the build directory
+      with the rest moved away); a snapshot of a kernel that was not
+      built in meta mode; the compiler of the build (not in the
+      snapshot);
+      signatures for the list of patches (it is a description only).
+- [x] FreeBSD port (`sysutils/kpatch-build`): in the repository,
+      `port/sysutils/kpatch-build`, for the last release (2026-12-09;
+      `tools/vmtest/port-check.sh` stages it in the VM,
+      `tests/test_port.py`). Not submitted to the ports tree, by the
+      owner's decision (2026-12-09). Before it could be: `portlint`
+      and a build in poudriere, which this session cannot run.
 
 ## Kernel side (`kernel/`)
 
@@ -104,23 +147,147 @@ here; the work on this repository's own kernel side has a section below.
 are design changes to try out on a kernel side this project controls,
 not a plan to replace the author's subsystem.
 
-- [ ] `-fpatchable-function-entry` NOPs and the `int3`-first protocol:
-      patch without stopping every CPU.
-- [ ] Per-task consistency model with asynchronous transitions, for
-      functions that are always on some stack.
-- [ ] Text ownership shared with DTrace FBT and kinst (A3).
-- [ ] Scan NMI/IST stacks, or refuse functions reachable from them.
-- [ ] Unwind frame pointers where the chain is intact, so that a stale
-      return address left in an unused slot does not block a switch.
+- [x] `-fpatchable-function-entry` NOPs; a switch that does not stop
+      every CPU to read the stacks: a switch thread by thread scans the
+      threads that are off the CPUs under their locks and stops the
+      CPUs only for the few that were on one; on a kernel with a `nop`
+      at every entry its start reads no stack, and every C function
+      can be switched so (2026-12-10; `tests/realkernel/LIVEPATCH-NOP`,
+      `nop.vm`, `kern.patch.stops`; docs/DESIGN.md 4.9).
+- [ ] What is left of it: the writes of the text without a rendezvous
+      (the `int3`-first protocol of Linux; it needs a hook in the
+      breakpoint trap path, docs/DESIGN.md 4.9); a switch with all
+      threads at once, which still reads every stack with the CPUs
+      stopped. *(Looked at on 2026-12-15, and proposed to be dropped:
+      the stop of a switch thread by thread on a kernel with `nop`
+      entries only writes a few bytes, and the protocol would put
+      three rounds of interrupts to all CPUs and a hook in the trap
+      path, next to DTrace's, in its place; a switch with all
+      threads at once needs the stop by what it is. The owner
+      decides.)*
+- [x] Per-task consistency model with asynchronous transitions, for
+      functions that are always on some stack: `build --per-thread`,
+      `LIVEPATCH_SET_PERTHREAD`, stubs in the patch module that choose
+      the code by a bit of the thread, a kernel thread that moves the
+      threads one by one (2026-12-09; `tests/realkernel/perthread.vm`;
+      docs/DESIGN.md 4.9).
+- [x] Get a thread that sleeps in a patched function out of it:
+      `kern.patch.transition_wake=1` ends the sleeps a signal could
+      end, and a thread changes sides by itself on its way to user
+      mode (`TDA_LIVEPATCH`, `kern.patch.crossed`,
+      `kern.patch.woken`; 2026-12-15; `perthread.vm`; docs/DESIGN.md
+      4.9).
+- [ ] What is left of it: a thread of the kernel, or one in a sleep
+      that no signal ends, still keeps a switch open until it is
+      turned round; the first instructions that are still not taken
+      (0.8% of the functions: four in five of them have a `call` in
+      their first five bytes, which a stub cannot run, docs/DESIGN.md
+      4.9; most of the others change the interrupt flag or a control
+      register there and are left alone on purpose.
+      Memory addressed by registers, by `%gs` and by `%rip` is taken
+      since 2026-12-15, and so are a test with an immediate, 16-bit
+      operations, a `lock` prefix and a jump on a condition; since
+      2026-12-16 also first instructions of sixteen bytes, as a
+      function that starts with a loop has them, long nops, a `push`
+      of an immediate, `bswap`, `pause`, `rdtsc` and the fences: 99.2%
+      of the functions instead of 76%); more than one switch at a time
+      (one bit of a thread says which side it is on; Linux has one
+      transition at a time too: proposed to be left as a limit).
+      (The check that no jump of a function aims into the
+      instructions the stub runs is the kernel's too since
+      2026-12-15: `livepatch_md_entry_jumps()`.)
+- [x] Text ownership shared with DTrace fbt, kinst and sdt (A3): the
+      kernel side refuses a function with a probe in the bytes of its
+      jump, and the providers ask before they write and leave patched
+      entries alone (`sys/sys/textown.h`, `kern.text_claims`;
+      2026-12-10; `tests/realkernel/dtrace.vm`; docs/DESIGN.md 4.10).
+      Found on the way: the tool refused every changed function with
+      an SDT probe in it (its tracepoint records move with the code);
+      it now patches them.
+- [x] The SDT probes of a changed function fire in its new code: the
+      patch carries the records of its probe sites, sdt takes them at
+      the load, and `kernel/` writes the sites of a probe that was
+      enabled before that at the end of the next stop
+      (`kern.patch.probe_sites`). A probe enabled or disabled while
+      its function was patched is in that state when the patch goes:
+      the write that was kept out is noted and made then
+      (`text_claimed_write()`, `kern.text_deferred`; 2026-12-15;
+      `dtrace.vm`, `priv-check.patch`; docs/DESIGN.md 4.10).
+- [ ] What is left of it: fbt and kinst loaded while a function is
+      patched have no probes for it until they are loaded again; the
+      sites of a probe that a module defines itself are not carried
+      (the build warns); the carried records on the other kernel
+      sides with DTrace are not tested; arm64 and the other
+      providers' machine-dependent files.
+- [x] Scan NMI/IST stacks, or refuse functions reachable from them:
+      neither; the NMIs that come while the CPUs are stopped for a
+      switch are put off and sent again after it, so their stacks have
+      nothing to scan, and the four functions an NMI runs before that
+      question are refused by the tool and by the kernel (2026-12-10;
+      `patches/cpu_machdep.c.diff`, `kern.patch.nmi_held`;
+      `tests/realkernel/nmi.vm`; docs/DESIGN.md 4.11).
+- [x] Machine checks during a switch: put off like the NMIs when the
+      kernel can go on after them, and handled by a call of
+      `mca_intr()` on their CPU after the switch (2026-12-15;
+      `patches/mca.c.diff`, `kern.patch.mc_held`, `kern.patch.mc_again`;
+      `tests/realkernel/mce.vm`; docs/DESIGN.md 4.11).
+- [ ] What is left of it: a machine check that cannot be returned
+      from runs its handler during the switch (it panics either way);
+      a kernel without `options SMP` holds nothing back; arm64 has no
+      counterpart; the test's NMIs and machine checks come from QEMU:
+      hwpmc(4) sampling under a switch has not been run (TCG has no
+      PMU), nor a processor that reports an error of its own, nor a
+      machine check that leaves an error for the handler to record
+      (on QEMU's processor FreeBSD takes every such one for fatal;
+      docs/UPSTREAM.md, 2026-12-15).
+- [x] Unwind frame pointers where the chain is intact, so that a stale
+      return address left in an unused slot does not block a switch
+      (2026-12-10; `livepatch_stale()`, `kern.patch.stale`,
+      `kern.patch.unwind`; `tests/realkernel/stale.vm`;
+      docs/DESIGN.md 4.12).
+- [x] A word after a call through a pointer, and one next to a trap
+      frame that was left over itself (2026-12-15: the code that
+      called the function of the frame below decides,
+      `kern.patch.unwind=2`; docs/DESIGN.md 4.12).
+- [x] The code that called, in any module that is loaded and not only
+      in those a patch changes (2026-12-15: `livepatch_mods`;
+      `stale.vm`; docs/DESIGN.md 4.12).
+- [x] A word below the innermost frame of a thread that is switched
+      out, in the variables of the function that called the switch
+      (2026-12-16: `mce.vm` on `LIVEPATCH-NOP`;
+      `livepatch_md_switch_ret()`; docs/DESIGN.md 4.12).
+- [ ] What is left of it: a word in the frame of code that is not
+      known for a function with a frame (assembly); arm64.
 - [x] Atomic replace, shadow variables (see above).
-- [ ] Replace a chosen set instead of every enabled one; free shadow
-      variables with their object without a patched destructor; a VM
-      test of a replace that fails as busy (needs a patch whose new
-      code a thread can be kept in).
+- [x] Replace a chosen set instead of every enabled one: `build
+      --replace-set NAME`, `livepatch_replaces` in the module
+      (2026-12-08; `tests/realkernel/replace-set.vm`; docs/DESIGN.md
+      4.6).
+- [x] Free shadow variables with their object without a patched
+      destructor (2026-12-10; `livepatch_shadow_follow()`,
+      `patches/kern_malloc.c.diff`, `patches/uma_core.c.diff`;
+      `tests/realkernel/follow.vm`; docs/DESIGN.md 4.7).
+- [x] More chains for many variables: the table grows from 1024
+      chains to 2^20, four times at two variables a chain, a few
+      chains moved by every call (2026-12-15; `livepatch_shadow_step()`;
+      a host test of the table in `tests/test_kernel_side.py`, and
+      120000 variables of three threads in `follow.vm`; docs/DESIGN.md
+      4.7).
+- [ ] What is left of it: the table does not get smaller again, and
+      the tables it has outgrown are kept; an object that is not the
+      start of an allocation (a structure inside another, an item of
+      a per-CPU zone) is not followed; memory given back without
+      `free(9)` or `uma_zfree(9)` is not seen.
+- [x] A VM test of a replace that fails as busy: a thread kept in the
+      new code of the set that is replaced (2026-12-08;
+      `tests/realkernel/busy.vm`, `debug.kpbmod.hold` of the test
+      module; docs/UPSTREAM.md).
 - [x] Module targets (see above).
-- [ ] Hooks for a module that comes and goes: today the hooks belong
-      to the set, and a module that is loaded later is patched without
-      any of them running (docs/DESIGN.md 6).
+- [x] Hooks for a module that comes and goes: `build --obj-coming
+      MODULE.ko=FUNC`, `--obj-going MODULE.ko=FUNC`,
+      `livepatch_objhooks` in the module (2026-12-09;
+      `tests/realkernel/objhooks.vm`; docs/DESIGN.md 4.8). They
+      cannot refuse a module's load (docs/DESIGN.md 6).
 - [ ] arm64.
 
 ## Upstream items worth tracking

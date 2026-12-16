@@ -5,6 +5,8 @@ Subcommands:
   diff         compare two objects of one source file and print the result
   extract      diff + write patch objects, metadata and Makefile (no make)
   kernel-info  build-id, compiler and symbol lookups in a kernel image
+  snapshot     an archive of what later patches need of a build directory
+  index        a list of patch modules for publishing; those of one kernel
 
 Author: Vladyslav V. Prodan
 Contact: github.com/click0
@@ -19,8 +21,8 @@ import re
 import sys
 import tempfile
 
-from . import (__version__, build, diff, elf, extract, hooks, meta, module,
-               patchmap)
+from . import (__version__, build, diff, elf, extract, hooks, index, meta,
+               module, patchmap, snapshot)
 from .kernel import SIDES, KernelError, KernelImage, ModuleImage
 
 
@@ -51,10 +53,33 @@ def add_hook_args(p):
     for h in meta.HOOK_NAMES:
         p.add_argument("--" + h.replace("_", "-"), dest=h, metavar="FUNC",
                        help="name of the %s callback in --hooks" % h)
+    for h in module.OBJHOOK_NAMES:
+        p.add_argument("--obj-" + h, action="append", dest="obj_" + h,
+                       metavar="MODULE.ko=FUNC",
+                       help="function of --hooks to run when the patch's "
+                            "functions in that module %s (repeatable; "
+                            "kernel/ only)" % (
+                                "come into effect: the patch is enabled "
+                                "with the module loaded, or the module is "
+                                "loaded with the patch enabled"
+                                if h == "coming" else
+                                "go out of effect: the patch is disabled, "
+                                "or the module unloaded"))
     p.add_argument("--replace", action="store_true",
                    help="a cumulative patch: enabling it disables every "
                         "other enabled set in the same transition (kernel "
                         "with 'options LIVEPATCH' of kernel/ only)")
+    p.add_argument("--replace-set", action="append", metavar="SET",
+                   dest="replace_set",
+                   help="a cumulative patch that replaces only the set "
+                        "SET (repeatable); the other enabled sets stay")
+    p.add_argument("--per-thread", action="store_true", dest="per_thread",
+                   help="the kernel switches the set thread by thread, "
+                        "each one when it is outside the changed code, "
+                        "instead of all at once: for a function that "
+                        "some thread is always inside.  Old and new code "
+                        "then run side by side for a while (kernel with "
+                        "'options LIVEPATCH' of kernel/ only)")
 
 
 def add_patch_args(p):
@@ -124,6 +149,34 @@ def main(argv=None):
                         "be given more than once (default: the kernel "
                         "and every module built with it that the patch "
                         "changes; kernel/ only patches modules)")
+    b.add_argument("--module-dir", action="append", metavar="DIR",
+                   help="a module built outside the kernel build (a port, "
+                        "a driver of one's own): the directory of its "
+                        "Makefile, with the module built there.  The "
+                        "patches are then for its sources, not for "
+                        "SRCDIR; can be given more than once (kernel/ "
+                        "only)")
+    b.add_argument("--module-src", metavar="DIR",
+                   help="with several --module-dir: the directory the "
+                        "patches apply in (default: the one --module-dir)")
+    b.add_argument("--kernel-patch", action="append", metavar="PATCH",
+                   help="with --module-dir: a patch for SRCDIR that "
+                        "belongs to the same fix; the one patch module "
+                        "then changes the kernel (and the modules built "
+                        "with it) and the module of --module-dir; more "
+                        "than once")
+    b.add_argument("--kernel-strip", type=int, metavar="N",
+                   help="leading path components to strip from the "
+                        "names in --kernel-patch (default: as -p)")
+    b.add_argument("--module-make-arg", action="append", metavar="ARG",
+                   help="an argument of that module's make, as its build "
+                        "was given it (VAR=value); more than once "
+                        "(default: SYSDIR=SRCDIR/sys, which is also "
+                        "added when no SYSDIR is given)")
+    b.add_argument("--skip-build-check", action="store_true",
+                   help="with --module-dir: do not compare the module's "
+                        "objects with what its make compiles now (not "
+                        "recommended)")
     b.add_argument("--skip-compiler-check", action="store_true")
     b.add_argument("--no-module", action="store_true",
                    help="stop after generating the module sources")
@@ -186,6 +239,52 @@ def main(argv=None):
                    help="write to a new file instead of standard output")
     t.add_argument("--shadow", action="store_true",
                    help="also show a shadow variable (kernel/ only)")
+    t.add_argument("--module", action="append", default=[],
+                   metavar="MODULE.ko",
+                   help="also write the two hooks for a module the patch "
+                        "changes, for build --obj-coming and --obj-going "
+                        "(repeatable; kernel/ only)")
+
+    s = sub.add_parser(
+        "snapshot", help="save what later patches need of a kernel build "
+        "directory", description="Write an archive of the kernel build "
+        "directory without what a later 'build' does not read (the "
+        "kernel's objects, the split debug files), with a list of the "
+        "sources the build read.  For a kernel built in meta mode "
+        "(WITH_META_MODE).  Unpack it later where the directory was "
+        "(tar -xf ARCHIVE -C OBJDIR), with the source tree where it was.")
+    s.add_argument("-s", "--srcdir", default="/usr/src")
+    s.add_argument("-k", "--kernconf", default="GENERIC")
+    s.add_argument("-d", "--objdir", help="kernel build directory (default "
+                   "as for build)")
+    s.add_argument("--no-modules", action="store_true",
+                   help="leave the modules out: for patches of the kernel "
+                        "itself only")
+    s.add_argument("-o", "--output", required=True, metavar="ARCHIVE",
+                   help="NAME.tar, .tar.gz or .tar.xz")
+
+    n = sub.add_parser(
+        "index", help="describe patch modules for publishing; pick those "
+        "for a kernel", description="Write a list of patch modules (file, "
+        "size, SHA-256, the kernel's build-id, sets, modules), list the "
+        "entries for one kernel, or compare downloaded files with it.")
+    n.add_argument("files", nargs="+", metavar="FILE",
+                   help="patch modules; with --select and --verify, the "
+                        "index file")
+    n.add_argument("-o", "--output", metavar="INDEX.json")
+    n.add_argument("--update", action="store_true",
+                   help="keep the entries INDEX.json already has, but for "
+                        "files of the same names")
+    n.add_argument("--base-url", metavar="URL",
+                   help="where the files are published: each entry gets "
+                        "URL/FILE")
+    n.add_argument("--select", metavar="BUILD-ID",
+                   help="print the entries for the kernel with this "
+                        "build-id ('running': sysctl kern.build_id), one a "
+                        "line: file, SHA-256, sets, URL")
+    n.add_argument("--verify", metavar="DIR",
+                   help="compare the files in DIR with the index (with "
+                        "--select: those of that kernel)")
 
     k = sub.add_parser("kernel-info", help="inspect a kernel image")
     k.add_argument("kernel")
@@ -210,6 +309,11 @@ def main(argv=None):
             ValueError) as e:
         print("kpatch-build: error: %s" % e, file=sys.stderr)
         return 1
+    except build.Stopped as e:
+        # Raised only while the build can put the tree back, and it has.
+        print("kpatch-build: %s; the source tree is as it was" % e,
+              file=sys.stderr)
+        return 128 + e.signum
 
 
 def cmd_build(args):
@@ -276,7 +380,8 @@ def cmd_extract(args):
         build.write_module_sources(
             args.out, args.name, exs, kimg, hooks, None, args.srcdir, objdir,
             os.path.abspath(args.kernel), [args.hooks] if args.hooks else [],
-            args.buildpatch, args.replace)
+            args.buildpatch, args.replace or bool(args.replace_set),
+            args.replace_set, build.obj_hooks_of(args), args.per_thread)
     with open(os.path.join(args.out, "report.json"), "w") as fh:
         json.dump(build.report_json(diffs, exs, kimg), fh, indent=2)
     bad = [e for d in diffs for e in d.errors] + \
@@ -305,12 +410,39 @@ def cmd_inspect(args):
     pm = module.PatchModule(args.module)
     res = {"module": args.module, "version": pm.version,
            "build_id": pm.build_id.hex(), "sets": pm.sets,
-           "relocs": pm.relocs, "marked": pm.marked, "objs": pm.objs}
-    problems, notes = [], []
+           "relocs": pm.relocs, "marked": pm.marked, "objs": pm.objs,
+           "replaces": pm.replaces, "objhooks": pm.objhooks,
+           "stubs": pm.stubs}
+    problems, notes = module.stub_problems(pm), []
     recs = [("func", f["old_sym"], f["sympos"], f["old_obj"])
             for st in pm.sets for f in st["funcs"]] + \
            [("reloc", r["sym"], r["sympos"], r["obj"]) for r in pm.relocs]
     listed = {o["name"]: o for o in pm.objs}
+    for i, r in enumerate(pm.objhooks):
+        if r["set"] not in {st["name"] for st in pm.sets}:
+            problems.append("module hook record %d: %s is not a set of "
+                            "the patch" % (i, r["set"]))
+        if r["obj"] not in listed:
+            problems.append("module hook record %d: %s is not in the "
+                            "patch's list of modules" % (i, r["obj"]))
+        if not (r["coming"] or r["going"]):
+            problems.append("module hook record %d: no function" % i)
+    # The kernel side refuses a list of replaced sets like these.
+    cumulative = {st["name"] for st in pm.sets
+                  if st["flags"] & module.SET_REPLACE}
+    for i, r in enumerate(pm.replaces):
+        if r["set"] not in cumulative:
+            problems.append("replace record %d: %s is not a cumulative set "
+                            "of the patch" % (i, r["set"]))
+        if not r["old"] or not meta.SET_NAME_RE.match(r["old"]):
+            problems.append("replace record %d: bad name of the set to "
+                            "replace (%r)" % (i, r["old"]))
+        elif r["old"] == r["set"]:
+            problems.append("replace record %d: %s replaces itself" %
+                            (i, r["set"]))
+        elif r in pm.replaces[:i]:
+            problems.append("replace record %d: %s listed twice" %
+                            (i, r["old"]))
     # What stands for each object of the records: the kernel, a module.
     images = {}
     if args.kernel:
@@ -381,13 +513,22 @@ def cmd_inspect(args):
         print("changes:   %s (%d functions, id %08x)" % (
             o["name"], o["funcs"], o["id"]))
     for st in pm.sets:
-        print("set %s:%s%s" % (
+        olds = [r["old"] or "?" for r in pm.replaces
+                if r["set"] == st["name"]]
+        print("set %s:%s%s%s" % (
             st["name"],
-            " replace" if st["flags"] & module.SET_REPLACE else "",
+            (" replace" + ("=" + ",".join(olds) if olds else ""))
+            if st["flags"] & module.SET_REPLACE else "",
+            " per-thread" if st["flags"] & module.SET_PERTHREAD else "",
             "".join(" %s=%s" % kv for kv in sorted(st["hooks"].items()))))
         for f in st["funcs"]:
             print("  func  %s #%d (%s) -> %s" % (f["old_sym"], f["sympos"],
                                                  f["old_obj"], f["new_sym"]))
+        for r in pm.objhooks:
+            if r["set"] == st["name"]:
+                print("  hooks %s:%s" % (r["obj"], "".join(
+                    " %s=%s" % (h, r[h]) for h in module.OBJHOOK_NAMES
+                    if r[h])))
     for i, r in enumerate(pm.relocs):
         users = [n for n, v in pm.marked.items() if v == i]
         print("  reloc %d: %s #%d (%s) <- %s" % (i, r["sym"], r["sympos"],
@@ -407,8 +548,67 @@ def cmd_inspect(args):
     return 1 if problems else 0
 
 
+def cmd_snapshot(args):
+    if args.objdir is None:
+        args.objdir = default_objdir(args.srcdir, args.kernconf)
+    moddirs = [] if args.no_modules else build.module_dirs(args.objdir)
+    man, count, size, left = snapshot.save(
+        args.srcdir, args.objdir, args.output, moddirs,
+        not args.no_modules)
+    print("%s: kernel %s%s, %d file(s), %.1f MB (%.1f MB left out), "
+          "%d source file(s) listed" % (
+              args.output, man["build_id"],
+              " of revision %s" % man["revision"] if man["revision"]
+              else "", count, size / 1e6, left / 1e6, len(man["sources"])))
+    print("unpack: mkdir -p %s && tar -xf %s -C %s" % (
+        man["objdir"], os.path.basename(args.output), man["objdir"]))
+    return 0
+
+
+def cmd_index(args):
+    reading = args.select is not None or args.verify is not None
+    if reading:
+        if args.output or args.update or args.base_url:
+            raise ValueError("--select and --verify read an index; -o, "
+                             "--update and --base-url write one")
+        if len(args.files) != 1:
+            raise ValueError("--select and --verify take one index file")
+        entries = index.read(args.files[0])
+        if args.select is not None:
+            bid = args.select
+            if bid == "running":
+                bid = build.running_build_id()
+                if bid is None:
+                    raise ValueError("no kern.build_id here: name the "
+                                     "build-id")
+            entries = index.select(entries, bid)
+            if not entries:
+                print("kpatch-build: no patch for the kernel %s in %s" %
+                      (bid, args.files[0]), file=sys.stderr)
+        if args.verify is not None:
+            problems = index.verify(entries, args.verify)
+            for line in problems:
+                print("problem: " + line)
+            if problems:
+                return 1
+        for e in entries:
+            print("\t".join([e["file"], e["sha256"],
+                             ",".join(s["name"] for s in e["sets"]),
+                             e.get("url", "-")]))
+        return 0
+    if not args.output:
+        raise ValueError("index: -o INDEX.json, or --select, or --verify")
+    entries = index.write(
+        args.output, [index.entry(f, args.base_url) for f in args.files],
+        args.update)
+    kernels = {e["build_id"] for e in entries}
+    print("%s: %d patch(es) for %d kernel(s)" %
+          (args.output, len(entries), len(kernels)))
+    return 0
+
+
 def cmd_hooks_template(args):
-    text = hooks.render(args.name, args.shadow)
+    text = hooks.render(args.name, args.shadow, args.module)
     if args.output:
         with open(args.output, "x") as fh:
             fh.write(text)
@@ -459,6 +659,13 @@ def print_function_stats(st):
     print("  %-26s %7d (%d addresses)" % ("functions", n,
                                             st["addresses"]))
     print("  %-26s %7d (%.1f%%)" % ("patchable", st["patchable"], pct))
+    if "per_thread" in st:
+        print("  %-26s %7d (%.1f%%)" % (
+            "thread by thread", st["per_thread"],
+            100.0 * st["per_thread"] / n if n else 0.0))
+        print("  %-26s %7d (%.1f%%)" % (
+            "of them, one instruction", st["entry_single"],
+            100.0 * st["entry_single"] / n if n else 0.0))
     for code, label in PROBLEM_NAMES:
         if st["problems"].get(code):
             print("  %-26s %7d" % (label, st["problems"][code]))
@@ -472,4 +679,5 @@ def print_function_stats(st):
 COMMANDS = {"build": cmd_build, "diff": cmd_diff, "extract": cmd_extract,
             "finalize": cmd_finalize, "inspect": cmd_inspect,
             "hooks-template": cmd_hooks_template,
-            "kernel-info": cmd_kernel_info}
+            "kernel-info": cmd_kernel_info, "snapshot": cmd_snapshot,
+            "index": cmd_index}

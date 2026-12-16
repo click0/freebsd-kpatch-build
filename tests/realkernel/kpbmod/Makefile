@@ -1,0 +1,17 @@
+# Makefile — test module kpbmod, built with the kernel (kpatch-build)
+#
+# tools/vmtest/run-cycle.sh copies this directory to sys/modules/kpbmod
+# of a tree with kernel/; the LIVEPATCH-* configs name it in
+# MODULES_OVERRIDE.  For tests/realkernel/twomodules.vm, busy.vm,
+# nmi.vm, stale.vm and perthread.vm.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.2.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+
+KMOD=	kpbmod
+SRCS=	kpbmod_a.c kpbmod_b.c kpbmod_nmi.c kpbmod_stale.c kpbmod_back.c \
+	kpbmod_entry.c
+
+.include <bsd.kmod.mk>

@@ -1,0 +1,13 @@
+kpatch-build builds live-patch modules for the FreeBSD kernel from
+ordinary source diffs: the counterpart of kpatch-build and klp-build of
+Linux.  It applies the diff to the tree the kernel was built from,
+compiles the files it changes before and after, finds the functions
+that differ and packs their new code into a module that the kernel's
+live-patching code loads.
+
+The idea and the kernel live-patching subsystem are the work of
+Federico Angelilli (FreeBSD Google Summer of Code 2026, review D59491).
+This tool is an independent companion project and is experimental; it
+supports amd64 only.  The package also carries an experimental
+reference implementation of the kernel side for the same module
+format, for testing; the author's subsystem is the primary target.

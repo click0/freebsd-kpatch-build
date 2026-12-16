@@ -13,21 +13,28 @@ Version: 0.2.0
 Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 """
 
+import io
+import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 RK = os.path.join(HERE, "realkernel")
+sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "tools", "vmtest"))
 
 import relaxko  # noqa: E402
 import vm  # noqa: E402
+from kpb import elf, x86  # noqa: E402
 
 
 def scripts():
@@ -74,6 +81,19 @@ class VmScriptsTest(unittest.TestCase):
                                               "vm.py"), "--modules", p],
                 stdout=subprocess.PIPE, universal_newlines=True)
             self.assertEqual(res.stdout, " ".join(mods[0]) + "\n")
+            # The directory of a module built outside the kernel
+            # build, after its option only.
+            os.mkdir(os.path.join(tmp, "sub"))
+            with open(p, "w") as f:
+                f.write("@module d_ext a.patch --module-dir sub "
+                        "--only sub\n")
+            _items, mods = vm.parse_script(p)
+            self.assertEqual(mods, [(
+                "d_ext", os.path.join(tmp, "a.patch"), "--module-dir",
+                os.path.join(tmp, "sub"), "--only", "sub")])
+            with open(p, "w") as f:
+                f.write("@module c_all a.vm --replace "
+                        "--hooks boot.vm --pre-patch boot\necho c\n")
             # One name, one way to build it.
             with open(p, "a") as f:
                 f.write("@module c_all a.vm\n")
@@ -113,6 +133,9 @@ class VmScriptsTest(unittest.TestCase):
                 for flag, arg in zip(m[2:], m[3:]):
                     if flag == "--hooks":
                         self.assertTrue(os.path.isfile(arg), (name, arg))
+                    if flag == "--module-dir":
+                        self.assertTrue(os.path.isfile(
+                            os.path.join(arg, "Makefile")), (name, arg))
             loaded = set()
             for _, line in items:
                 loaded.update(re.findall(r"/mnt/(\w+)\.ko", line))
@@ -131,14 +154,22 @@ class VmScriptsTest(unittest.TestCase):
         fuzz = []
         items, mods = vm.parse_script(script(
             "@module a_tag a.patch\n@fuzz a_tag 50\n@fuzz a_tag 20 7\n"
-            "@timeout 900\nsh run.sh\necho done\n"), fuzz=fuzz)
+            "@timeout 900\n@nmi 200\nsh run.sh\n@mce 30\necho done\n"),
+            fuzz=fuzz)
         self.assertEqual(fuzz, [("a_tag", 50, 1), ("a_tag", 20, 7)])
         self.assertEqual(items, [("f.vm:4", "@timeout 900"),
-                                 ("f.vm:5", "sh run.sh"),
-                                 ("f.vm:6", "echo done")])
+                                 ("f.vm:5", "@nmi 200"),
+                                 ("f.vm:6", "sh run.sh"),
+                                 ("f.vm:7", "@mce 30"),
+                                 ("f.vm:8", "echo done")])
         for bad in ("@fuzz a_tag\n", "@fuzz a_tag many\n",
                     "@fuzz a_tag 5 6 7\n", "@fuzz a_tag 5 -1\n",
-                    "@timeout\n", "@timeout soon\n", "@timeout 5 6\n"):
+                    "@timeout\n", "@timeout soon\n", "@timeout 5 6\n",
+                    "@nmi\n", "@nmi 0\n", "@nmi often\n", "@nmi 5 6\n",
+                    "@mce\n", "@mce 0\n", "@mce often\n", "@mce 5 6\n",
+                    # one sender for a command
+                    "@nmi 5\n@mce 5\necho\n",
+                    "@mce 5\n@timeout 9\n@nmi 5\necho\n"):
             with self.assertRaises(SystemExit, msg=bad):
                 vm.parse_script(script(bad))
         # --fuzz and --modules list what run-cycle.sh has to prepare.
@@ -156,12 +187,877 @@ class VmScriptsTest(unittest.TestCase):
         _, mods = vm.parse_script(os.path.join(RK, "suite.vm"))
         self.assertEqual([m[0] for m in mods],
                          ["hostname_tag", "nanosleep_edom", "shadow_reads",
-                          "cumulative", "dctcp_shift", "cc_both"])
+                          "shadow_follow", "shadow_dtor",
+                          "cumulative", "only_shadow", "dctcp_shift",
+                          "cc_both",
+                          "mod_statics", "mod_two", "ext_fix", "ext_both",
+                          "mod_hold",
+                          "hold_all", "mod_stale", "priv_note",
+                          "mod_objhook", "pt_hold",
+                          "pt_all",
+                          "pt_two", "host_pt", "nano_pt", "pt_entry",
+                          "pt_back", "pt_forms",
+                          "purge_null",
+                          "nmi_step", "mca_quiet"])
         items, mods = vm.parse_script(os.path.join(RK, "suite-upstream.vm"))
         self.assertEqual([m[0] for m in mods], ["hostname_tag"])
         files = {label.split(":")[0] for label, _ in items}
         self.assertEqual(files, {"boot.vm", "hostname.vm",
                                  "stress-upstream.vm"})
+
+
+class FakeMonitor(threading.Thread):
+    """QEMU's QMP socket, as far as vm.Nmis talks to it: answers every
+    command, a human-monitor-command with what says() returns for it."""
+
+    def __init__(self, path, says=lambda line: ""):
+        threading.Thread.__init__(self, daemon=True)
+        self.says = says
+        self.got = []
+        self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.server.bind(path)
+        self.server.listen(1)
+
+    def run(self):
+        conn, _ = self.server.accept()
+        fh = conn.makefile("rw")
+        fh.write(json.dumps({"QMP": {"version": {}}}) + "\n")
+        fh.flush()
+        for line in fh:
+            msg = json.loads(line)
+            self.got.append(msg)
+            ret = {}
+            if msg["execute"] == "human-monitor-command":
+                ret = self.says(msg["arguments"]["command-line"])
+            # An event comes between; the sender skips it.
+            fh.write(json.dumps({"event": "NMI"}) + "\n" +
+                     json.dumps({"return": ret}) + "\n")
+            fh.flush()
+        conn.close()
+        self.server.close()
+
+
+class SenderTest(unittest.TestCase):
+    """@nmi and @mce: what vm.Nmis asks of QEMU's monitor."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="kpb-qmp.")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.path = os.path.join(self.tmp, "qmp")
+
+    def send(self, monitor, *args):
+        monitor.start()
+        sender = vm.Nmis(self.path, *args)
+        sender.start()
+        deadline = time.time() + 30
+        while sender.sent < 6 and sender.is_alive() and \
+                time.time() < deadline:
+            time.sleep(0.01)
+        sender.stop()
+        monitor.join(30)
+        return sender
+
+    def test_nmis(self):
+        monitor = FakeMonitor(self.path)
+        sender = self.send(monitor, 500)
+        self.assertIsNone(sender.error)
+        self.assertEqual(sender.what, "NMIs")
+        self.assertGreaterEqual(sender.sent, 6)
+        self.assertEqual(monitor.got[0], {"execute": "qmp_capabilities"})
+        self.assertEqual(len(monitor.got), sender.sent + 1)
+        self.assertEqual(monitor.got[1:],
+                         [{"execute": "inject-nmi"}] * sender.sent)
+
+    def test_machine_checks(self):
+        monitor = FakeMonitor(self.path)
+        sender = self.send(monitor, 500, 4)
+        self.assertIsNone(sender.error)
+        self.assertEqual(sender.what, "machine checks")
+        self.assertGreaterEqual(sender.sent, 6)
+        lines = [m["arguments"]["command-line"] for m in monitor.got[1:]]
+        self.assertEqual({m["execute"] for m in monitor.got[1:]},
+                         {"human-monitor-command"})
+        # One CPU after the other: bank 1, valid and uncorrected but
+        # not enabled, a machine check in progress that can be returned
+        # from.
+        self.assertEqual(lines[:6], [
+            "mce %d 1 0xa000000000000000 0x5 0 0" % (i % 4)
+            for i in range(6)])
+        self.assertEqual(vm.MCE_STATUS, 1 << 63 | 1 << 61)
+
+    JIT = ("Accelerator settings:\r\none-insn-per-tb: off\r\n\r\n"
+           "Translation buffer state:\r\n"
+           "gen code size       %d/1073577984\r\n"
+           "TB count            1542254\r\nTB flush count      9\r\n")
+
+    def test_translated_code(self):
+        # Before machine checks: while QEMU's buffer of translated code
+        # is more than half full the guest starts programs, which fills
+        # it, and QEMU empties it.
+        sizes = iter([925397507, 1070000000, 83180739])
+        monitor = FakeMonitor(self.path, lambda line: self.JIT % next(sizes))
+        monitor.start()
+        guest = vm.VM(None, None)
+        guest.qmp = self.path
+        ran, notes = [], []
+        guest.run = lambda cmd, timeout: ran.append(cmd) or (0, "")
+        guest.note = notes.append
+        guest.settle()
+        monitor.join(30)
+        self.assertEqual(ran, [vm.SETTLE_COMMAND] * 2)
+        self.assertEqual([m["arguments"]["command-line"]
+                          for m in monitor.got[1:]], ["info jit"] * 3)
+        self.assertEqual(len(notes), 1)
+        self.assertIn("86% full", notes[0])
+
+    def test_translated_code_unknown(self):
+        # With KVM nothing is translated and the monitor says so: the
+        # guest is left alone.  A buffer with room is, too.
+        for said in ("TCG disabled\r\n", self.JIT % 83180739, ""):
+            path = self.path + str(len(said))
+            monitor = FakeMonitor(path, lambda line: said)
+            monitor.start()
+            guest = vm.VM(None, None)
+            guest.qmp = path
+            ran = []
+            guest.run = lambda cmd, timeout: ran.append(cmd) or (0, "")
+            guest.note = ran.append
+            guest.settle()
+            monitor.join(30)
+            self.assertEqual(ran, [], said)
+
+    def test_translated_code_stays(self):
+        # A guest whose programs do not fill the buffer: the run goes on
+        # after some tries, and the log says so.
+        monitor = FakeMonitor(self.path, lambda line: self.JIT % 925397507)
+        monitor.start()
+        guest = vm.VM(None, None)
+        guest.qmp = self.path
+        ran, notes = [], []
+        guest.run = lambda cmd, timeout: ran.append(cmd) or (0, "")
+        guest.note = notes.append
+        guest.settle()
+        monitor.join(30)
+        self.assertEqual(len(ran), vm.SETTLE_ROUNDS)
+        self.assertIn("still 86% full", notes[-1])
+
+    def test_what_the_monitor_says(self):
+        # QEMU sends no machine check that the guest has not enabled,
+        # and says so: the script fails with that.
+        monitor = FakeMonitor(self.path, lambda line: (
+            "" if line.startswith("mce 0 ") else
+            "CPU 1: Uncorrected error reporting disabled for bank 1\r\n"))
+        sender = self.send(monitor, 500, 4)
+        self.assertEqual(sender.error, "mce: CPU 1: Uncorrected error "
+                                       "reporting disabled for bank 1")
+        self.assertEqual(sender.sent, 1)
+
+
+class FakeGuest:
+    """What vm.VM types into, in place of the QEMU process: answers the
+    patterns its test names and lets the others run out of time."""
+
+    def __init__(self, answers=()):
+        self.sent = []
+        self.answers = list(answers)
+        self.match = None
+        self.before = ""
+
+    def send(self, text):
+        self.sent.append(text)
+
+    def sendline(self, text=""):
+        self.sent.append(text + "\n")
+
+    def expect(self, patterns, timeout=None):
+        for i, pat in enumerate(patterns):
+            pat = getattr(pat, "pattern", pat)
+            if pat in self.answers:
+                return i
+        raise vm.pexpect.TIMEOUT("no answer")
+
+    def isalive(self):
+        return True
+
+
+class VmConsoleTest(unittest.TestCase):
+    """What vm.VM sends to the guest."""
+
+    def machine(self, answers=()):
+        self.log = io.StringIO()
+        m = vm.VM(None, self.log)
+        m.child = FakeGuest(answers)
+        return m
+
+    def setUp(self):
+        self.pause, vm.PAUSE = vm.PAUSE, 0
+        self.err, sys.stderr = sys.stderr, io.StringIO()
+
+    def tearDown(self):
+        vm.PAUSE = self.pause
+        sys.stderr = self.err
+
+    def test_a_line_goes_in_pieces(self):
+        # Less at a time than the guest's console keeps (384 characters).
+        self.assertLessEqual(vm.PIECE * 3, 384)
+        m = self.machine()
+        for n in (0, 1, vm.PIECE - 1, vm.PIECE, vm.PIECE + 1, 1000):
+            m.child.sent = []
+            line = "".join(chr(ord("a") + i % 26) for i in range(n))
+            m.sendline(line)
+            self.assertEqual("".join(m.child.sent), line + "\n")
+            self.assertTrue(all(0 < len(s) <= vm.PIECE
+                                for s in m.child.sent))
+        # The longest command of the scripts is one that needs it.
+        longest = max(len(line) for name in scripts()
+                      for _, line in vm.parse_script(
+                          os.path.join(RK, name))[0])
+        self.assertGreater(longest, 384 - len("; echo __KPB_RC=$?\n"))
+
+    @unittest.skipIf(vm.pexpect is None, "needs python3-pexpect")
+    def test_panic_pattern(self):
+        for line in ("panic: NMI", "Fatal trap 12: page fault", "db> "):
+            self.assertTrue(vm.PANIC.search(line), line)
+        # What savecore says at the boot after a panic is not one.
+        for line in ("savecore 1082 - - reboot after panic: NMI",
+                     "freebsd savecore[1082]: reboot after panic: x"):
+            self.assertIsNone(vm.PANIC.search(line), line)
+
+    def test_status_with_its_line_end(self):
+        # A status that has come in part is not read yet.
+        self.assertIsNone(vm.RC.search("echo __KPB_RC=$?\r\n__KPB_RC=12"))
+        m = vm.RC.search("echo __KPB_RC=$?\r\n__KPB_RC=124\r\nKPB> ")
+        self.assertEqual(m.group(1), "124")
+        self.assertEqual(vm.RC.search("__KPB_RC=0\n").group(1), "0")
+        # What the guest's console sends.
+        m = vm.RC.search("__KPB_RC=0\r\r\nKPB> ")
+        self.assertEqual(m.group(1), "0")
+
+    def test_hang_guest_answers(self):
+        m = self.machine([re.escape(vm.PROMPT), vm.RC.pattern])
+        m.hang()
+        sent = "".join(m.child.sent)
+        self.assertTrue(sent.startswith("\x03"))
+        for c in vm.HANG_COMMANDS:
+            self.assertIn(c + "; echo __KPB_RC=$?\n", sent)
+        self.assertNotIn("nmi", sent)
+        self.assertIn("the guest answers", self.log.getvalue())
+
+    @unittest.skipIf(vm.pexpect is None, "needs python3-pexpect")
+    def test_hang_guest_silent(self):
+        m = self.machine([r"\(qemu\) ", r"db> "])
+        m.hang()
+        sent = "".join(m.child.sent)
+        # The monitor is asked where the CPUs are before the NMI.
+        self.assertIn("\x01cinfo registers -a\nnmi\n\x01c", sent)
+        for c in vm.HANG_DDB:
+            self.assertIn(c + "\n", sent)
+        self.assertIn("does not answer", self.log.getvalue())
+        # Neither the shell nor ddb: it ends all the same.
+        m = self.machine()
+        m.hang()
+        self.assertIn("no ddb prompt either", self.log.getvalue())
+
+    @unittest.skipIf(vm.pexpect is None, "needs python3-pexpect")
+    def test_hang_running_threads(self):
+        m = self.machine([r"\(qemu\) ", r"db> "])
+        m.child.before = ALLPCPU
+        m.hang()
+        sent = "".join(m.child.sent)
+        self.assertTrue(sent.endswith("bt\nbt 100068\n"), sent[-40:])
+
+    def test_running_threads(self):
+        # What a guest that did not answer showed (a GENERIC kernel,
+        # CPU 0 in the interrupt thread of the disk, the others idle).
+        self.assertEqual(vm.running_threads(ALLPCPU), ["100068"])
+        two = ALLPCPU.replace('0xfffff80004c9d000: pid 11 tid 100006',
+                              '0xfffff8007c9e5000: pid 39 tid 100092')
+        self.assertEqual(vm.running_threads(two), ["100068", "100092"])
+        self.assertEqual(vm.running_threads(""), [])
+        self.assertEqual(vm.running_threads(None), [])
+
+
+ALLPCPU = "\r\n".join([
+    "show allpcpu",
+    "Current CPU: 2",
+    "",
+    "cpuid        = 0",
+    "dynamic pcpu = 0xa18300",
+    'curthread    = 0xfffff80004cd8780: pid 12 tid 100068 critnest 2 '
+    '"irq28: virtio_pci1"',
+    "curpcb       = 0xfffff80004cd8cd0",
+    "fpcurthread  = none",
+    'idlethread   = 0xfffff80004c9e780: tid 100003 "idle: cpu0"',
+    "spin locks held:",
+    "",
+    "cpuid        = 1",
+    'curthread    = 0xfffff80004c9e000: pid 11 tid 100004 critnest 1 '
+    '"idle: cpu1"',
+    'idlethread   = 0xfffff80004c9e000: tid 100004 "idle: cpu1"',
+    "spin locks held:",
+    "",
+    "cpuid        = 3",
+    'curthread    = 0xfffff80004c9d000: pid 11 tid 100006 critnest 1 '
+    '"idle: cpu3"',
+    'idlethread   = 0xfffff80004c9d000: tid 100006 "idle: cpu3"',
+    "spin locks held:",
+    ""])
+
+
+class TestModuleTest(unittest.TestCase):
+    """tests/realkernel/kpbmod, the module of twomodules.vm and busy.vm,
+    and the patches for it."""
+
+    MOD = os.path.join(RK, "kpbmod")
+    STATICS = ("kpbmod_value", "kpbmod_add", "kpbmod_show")
+
+    def read(self, name):
+        with open(os.path.join(self.MOD, name)) as f:
+            return f.read()
+
+    def test_same_static_names_in_both_files(self):
+        for name in ("kpbmod_a.c", "kpbmod_b.c"):
+            text = self.read(name)
+            self.assertIn("static int kpbmod_value = ", text)
+            for fn in ("kpbmod_add", "kpbmod_show"):
+                self.assertRegex(text, r"(?m)^static [^;]*\n%s\(" % fn,
+                                 (name, fn))
+        # A global of the objects, used across the files.
+        self.assertRegex(self.read("kpbmod_a.c"), r"(?m)^int\nkpbmod_scale\(")
+        self.assertIn("kpbmod_scale(3)", self.read("kpbmod_b.c"))
+        self.assertIn("kpbmod_a.c kpbmod_b.c", self.read("Makefile"))
+
+    def test_it_takes_nmis(self):
+        """nmi.vm: a handler of NMIs in a third file (the lines of the
+        other two stay where the patches for them expect them), which
+        counts in a function of its own that module-nmi.patch changes."""
+        self.assertIn("kpbmod_b.c kpbmod_nmi.c ", self.read("Makefile"))
+        text = self.read("kpbmod_nmi.c")
+        self.assertIn("nmi_register_handler(kpbmod_nmi);", text)
+        self.assertRegex(text, r"(?m)^static __noinline void\n"
+                               r"kpbmod_nmi_step\(void\)")
+        # The module does not go with its handler registered.
+        self.assertRegex(text, r"(?s)kpbmod_nmi_fini\(.*?nmi_remove_handler"
+                               r"\(kpbmod_nmi\);.*SYSUNINIT\(kpbmod_nmi,")
+        # No name of the other files, whose statics are found by position.
+        for name in self.STATICS:
+            self.assertNotRegex(text, r"\b%s\b" % name)
+        with open(os.path.join(RK, "module-nmi.patch")) as f:
+            self.assertIn("+\tatomic_add_long(&kpbmod_nmis, 1UL << 20);",
+                          f.read())
+        _, mods = vm.parse_script(os.path.join(RK, "nmi.vm"))
+        self.assertEqual([(m[0], os.path.basename(m[1])) for m in mods],
+                         [("hostname_tag", "hostname.patch"),
+                          ("nmi_step", "module-nmi.patch")])
+
+    def test_a_thread_can_be_kept_in_it(self):
+        """busy.vm: a thread sleeps in kpbmod_hold(), which both patches
+        of that script change, the second as a cumulative one."""
+        text = self.read("kpbmod_a.c")
+        self.assertRegex(text, r"(?m)^static int\nkpbmod_hold\(")
+        self.assertIn("tsleep(&kpbmod_gen, PCATCH,", text)
+        # The module does not go from under a sleeping thread.
+        self.assertRegex(text, r"case MOD_UNLOAD:\n[^\n]*kpbmod_held[^\n]*"
+                               r"EBUSY")
+        _, mods = vm.parse_script(os.path.join(RK, "busy.vm"))
+        self.assertEqual([(m[0], os.path.basename(m[1])) + tuple(m[2:])
+                          for m in mods],
+                         [("mod_hold", "module-hold.patch"),
+                          ("hold_all", "module-hold-all.patch",
+                           "--replace")])
+        for m in mods:
+            with open(m[1]) as f:
+                self.assertRegex(f.read(), r"(?m)^ \tv = atomic_load_int"
+                                           r"\(&kpbmod_held\);\n\+")
+
+    def test_it_leaves_an_address_behind(self):
+        """stale.vm: a sleeper with the return address of a call that is
+        over on its stack, under a buffer that the compiler must keep
+        whole and that nobody writes."""
+        self.assertIn("kpbmod_nmi.c kpbmod_stale.c ", self.read("Makefile"))
+        text = self.read("kpbmod_stale.c")
+        for fn in ("kpbmod_stale_leaf", "kpbmod_stale_work",
+                   "kpbmod_stale_wait"):
+            self.assertRegex(text, r"(?m)^static __noinline int\n%s\(" % fn)
+        self.assertEqual(text.count("KPBMOD_KEEP("), 5)    # and its define
+        self.assertRegex(text, r"char buf\[KPBMOD_STALE_BUF\];")
+        self.assertEqual(len(re.findall(r"\bbuf\[", text)), 3)
+        # What was on the stack before is cleared, deeper than the
+        # buffer reaches, before the call that leaves the address.
+        sizes = dict(re.findall(r"(?m)^#define\tKPBMOD_STALE_(\w+)\t(\d+)\t",
+                                text))
+        self.assertGreater(int(sizes["DEEP"]),
+                           int(sizes["BUF"]) + int(sizes["PAD"]) + 256)
+        self.assertRegex(text, r"\tkpbmod_stale_clear\(\);\n\tif \(.*\n"
+                         r"\t\tv = kpbmod_stale_kern\(v\);\n\telse\n"
+                         r"\t\tv = kpbmod_stale_work\(v\);\n")
+        # The two harder sleepers: the words of a saved context in the
+        # buffer, away from the address, and a call through a pointer.
+        self.assertEqual((sizes["SAVED"], sizes["PTR"]), ("1", "2"))
+        self.assertIn("\t\tsaved[1] = GSEL(GCODE_SEL, SEL_KPL);\n"
+                      "\t\tsaved[2] = PSL_KERNEL | PSL_I;\n", text)
+        self.assertIn("static int (*volatile kpbmod_stale_fn)(int) = "
+                      "kpbmod_stale_leaf;", text)
+        self.assertIn("\t\treturn (kpbmod_stale_fn(v) + v + pad[0]);\n", text)
+        # The call whose return address stays is not the last thing the
+        # function does (a jump would leave none).
+        self.assertIn("return (kpbmod_stale_leaf(v) + v + pad[0]);", text)
+        for name in self.STATICS:
+            self.assertNotRegex(text, r"\b%s\b" % name)
+        with open(os.path.join(RK, "module-stale.patch")) as f:
+            patch = f.read()
+        for call in ("\tkpbmod_stale_leaf", "\t\tkpbmod_stale_fn"):
+            call = call.replace("kpb", "return (kpb")
+            self.assertIn("+%s(v) + v + pad[0] + 1000);" % call, patch)
+        items, mods = vm.parse_script(os.path.join(RK, "stale.vm"))
+        self.assertEqual([(m[0], os.path.basename(m[1])) for m in mods],
+                         [("mod_stale", "module-stale.patch"),
+                          ("priv_note", "priv-check.patch")])
+        text = "\n".join(cmd for _, cmd in items if isinstance(cmd, str))
+        # Both ways, each first without the frame pointers.
+        self.assertEqual(text.count("kern.patch.unwind=0"), 2)
+        # Then the three the frames alone cannot tell: refused with
+        # them, switched with the symbols of the calling code as well.
+        self.assertEqual(text.count("kern.patch.unwind=1"), 5)
+        self.assertEqual(text.count("kern.patch.unwind=2"), 3)
+        lines = text.split("\n")
+        modes = [i for i, line in enumerate(lines)
+                 if "debug.kpbmod.stale_mode=" in line]
+        self.assertEqual([lines[i].split("stale_mode=")[1][0] for i in modes],
+                         ["2", "1", "0", "5", "0"])
+        # The last of them is about a function of the kernel, with no
+        # patch for the test module loaded.
+        self.assertEqual(sizes["KERN"], "4")
+        self.assertIn("\treturn (priv_check(curthread, PRIV_MSGBUF) + 3 * v "
+                      "+ pad[0]);\n", self.read("kpbmod_stale.c"))
+        self.assertIn("kldunload mod_stale && sysctl "
+                      "debug.kpbmod.stale_mode=0", lines[modes[2]])
+        self.assertIn("kldload /mnt/priv_note.ko && ", lines[modes[3]])
+        with open(os.path.join(RK, "priv-check.patch")) as f:
+            self.assertIn("--- a/sys/kern/kern_priv.c\n", f.read())
+        for a, b in zip(modes, modes[1:]):
+            part = lines[a:b]
+            if "stale_mode=0" in lines[a]:
+                continue
+            name = "priv_note" if "stale_mode=5" in lines[a] else "mod_stale"
+            alone = part.index("sysctl kern.patch.unwind=1 "
+                               "kern.patch.transition_tries=2")
+            both = [i for i, line in enumerate(part)
+                    if "kern.patch.unwind=2 " in line][0]
+            on = [i for i, line in enumerate(part)
+                  if line == "sysctl kern.patch.%s.enable=1" % name]
+            self.assertEqual(len(on), 2)
+            self.assertLess(alone, on[0])
+            self.assertLess(on[0], both)
+            self.assertLess(both, on[1])
+        # The default is the second: the sysctl of the kernel side.
+        with open(os.path.join(ROOT, "kernel", "sys", "kern",
+                               "kern_livepatch.c")) as f:
+            self.assertIn("static int livepatch_unwind = 2;", f.read())
+        with open(os.path.join(RK, "stale.vm")) as f:
+            self.assertIn("@expect (?s)^2\\s+20\\s*$", f.read())
+
+    def test_variables_that_go_with_their_object(self):
+        """follow.vm: the template's callbacks, then a destructor whose
+        module leaves without its callbacks."""
+        _, mods = vm.parse_script(os.path.join(RK, "follow.vm"))
+        got = {m[0]: [os.path.basename(a) for a in m[1:]] for m in mods}
+        self.assertEqual(got["shadow_follow"], [
+            "shadow.patch", "--hooks", "shadow-hooks.c", "--pre-patch",
+            "kpbtest_pre_patch", "--post-patch", "kpbtest_post_patch",
+            "--post-unpatch", "kpbtest_post_unpatch"])
+        # No callback that would end the following: the module's unload
+        # has to.
+        self.assertEqual(got["shadow_dtor"], [
+            "shadow.patch", "--hooks", "follow-hooks.c", "--pre-patch",
+            "kpbfollow_pre_patch"])
+        with open(os.path.join(RK, "follow-hooks.c")) as f:
+            text = f.read()
+        with open(os.path.join(RK, "shadow.patch")) as f:
+            patch = f.read()
+        sid = re.search(r"#define\tKPBFOLLOW_ID\t(0x[0-9a-f]+)\b",
+                        text).group(1)
+        self.assertIn("livepatch_shadow_get_or_alloc(pr, %s," % sid, patch)
+        self.assertIn("livepatch_shadow_follow(KPBFOLLOW_ID, kpbfollow_dtor)",
+                      text)
+        self.assertNotIn("unfollow(KPBFOLLOW_ID", text)
+        self.assertNotIn("free_all(KPBFOLLOW_ID", text)
+        # The objects the file makes itself have an id of their own,
+        # one object for every way memory is given back, and the
+        # script asks for the five counts.
+        oid = re.search(r"#define\tKPBFOLLOW_OBJ_ID (0x[0-9a-f]+)\b",
+                        text).group(1)
+        self.assertNotEqual(int(oid, 16), int(sid, 16))
+        for call in ("zfree(obj, M_TEMP)", "uma_zfree(zone, obj)",
+                     "uma_zfree_smr(zone, obj)",
+                     "realloc(obj, 8192, M_TEMP, M_WAITOK)",
+                     "livepatch_shadow_unfollow(KPBFOLLOW_OBJ_ID)"):
+            self.assertIn(call, text)
+        with open(os.path.join(RK, "follow.vm")) as f:
+            script = f.read()
+        self.assertIn("sysctl debug.kpbfollow.objects=25 ", script)
+        self.assertIn("sysctl -n debug.kpbfollow.zfree debug.kpbfollow.zone "
+                      "debug.kpbfollow.smr debug.kpbfollow.moved "
+                      "debug.kpbfollow.left debug.kpbfollow.wrong\n", script)
+        # Many at a time: more than the first table and the two after it
+        # take at two variables a chain, fewer than the fourth would.
+        with open(os.path.join(ROOT, "kernel", "sys", "kern",
+                               "kern_livepatch.c")) as f:
+            kern = f.read()
+        first, grow, load = [int(re.search(
+            r"(?m)^#define\tLIVEPATCH_SHADOW_%s\t(\d+)\t" % name,
+            kern).group(1)) for name in ("HASH", "GROW", "LOAD")]
+        writers, each = re.search(
+            r"for n in ([\d ]+); do sysctl debug\.kpbfollow\.many=(\d+) "
+            r"> /dev/null & done", script).groups()
+        writers, each = len(writers.split()), int(each)
+        many = writers * each
+        # Whether they overlap or not: one writer alone is past the
+        # third table, all together are short of a fifth.
+        for n in (each, many):
+            chains, tables = first, 0
+            while n > chains * load:
+                chains *= grow
+                tables += 1
+            self.assertEqual((first, chains, tables), (1024, 65536, 3))
+        self.assertIn('[ "$(sysctl -n debug.kpbfollow.many_ready)" = %d ]'
+                      % writers, script)
+        self.assertIn("@expect (?s)ready=%d\\b.*freed=%d count=0\\b\n"
+                      % (writers, many // 2), script)
+        self.assertIn("@expect (?m)^%d\\s+0\\s+%d\\s*$\n" % (many, chains),
+                      script)
+        # Two writers' worth or more at a time: they ran together.
+        peak = re.search(r"@expect peak=(\S+)\\b\n", script).group(1)
+        for n, fits in ((2 * each - 1, False), (2 * each, True),
+                        (many, True), (many + 10000, False)):
+            self.assertEqual(bool(re.match(peak + "$", "%d" % n)), fits, n)
+        self.assertIn("@expect tables=%d\\b\n" % tables, script)
+        self.assertLessEqual(each, int(re.search(
+            r"#define\tKPBFOLLOW_MANY_MAX (\d+)\b", text).group(1)))
+        mid = re.search(r"#define\tKPBFOLLOW_MANY_ID (0x[0-9a-f]+)\b",
+                        text).group(1)
+        self.assertEqual(len({int(x, 16) for x in (sid, oid, mid)}), 3)
+        self.assertIn("((uintptr_t)curthread->td_tid << 32) | "
+                      "KPBFOLLOW_MANY_ID", text)
+        self.assertIn("livepatch_shadow_free_all(id, kpbfollow_many_dtor)",
+                      text)
+        self.assertIn('MALLOC_DEFINE(M_LIVEPATCH_SHTAB, "livepatch_shtab"',
+                      kern)
+        # shadow.patch frees nothing itself.
+        self.assertNotIn("livepatch_shadow_free", patch)
+
+    def test_headers(self):
+        for name in os.listdir(self.MOD):
+            head = self.read(name)[:1600]
+            self.assertIn("(kpatch-build)", head, name)
+            for field in ("Author: Vladyslav V. Prodan",
+                          "Contact: github.com/click0", "Version: ",
+                          "Idea: Federico Angelilli"):
+                self.assertIn(field, head, name)
+
+    def test_configs_name_it(self):
+        for conf in ("LIVEPATCH-MINI", "LIVEPATCH-DEBUG",
+                     "LIVEPATCH-GENERIC", "LIVEPATCH-NOP"):
+            with open(os.path.join(RK, conf)) as f:
+                text = f.read()
+            m = re.search(r'(?m)^makeoptions\s+MODULES_OVERRIDE="([^"]*)"',
+                          text)
+            self.assertIn("kpbmod", m.group(1).split(), conf)
+            # dtrace.vm: DTrace and the providers that write kernel text.
+            for mod in ("opensolaris", "dtrace/dtrace", "dtrace/fbt",
+                        "dtrace/kinst", "dtrace/sdt"):
+                self.assertIn(mod, m.group(1).split(), conf)
+            # One of them has a nop at every function's entry.
+            self.assertEqual("-fpatchable-function-entry=5" in text,
+                             conf == "LIVEPATCH-NOP", conf)
+        with open(os.path.join(ROOT, "tools", "vmtest", "run-cycle.sh")) as f:
+            self.assertIn("tests/realkernel/kpbmod", f.read())
+
+    @unittest.skipUnless(shutil.which("clang"), "needs clang")
+    def test_a_jump_into_its_first_instructions(self):
+        """perthread.vm: a function written by hand, whose bytes the
+        module's sysctl and its comment count on, and what the tool says
+        of it with the jump either way."""
+        self.assertIn("kpbmod_stale.c kpbmod_back.c ", self.read("Makefile"))
+        text = self.read("kpbmod_back.c")
+        asm = re.search(r"(?s)\n(__asm__\(.*?\);)\n", text).group(1)
+        where = {k: int(v) for k, v in re.findall(
+            r"(?m)^#define\tKPBMOD_BACK_(\w+)\t+(\d+)", text)}
+        self.assertEqual(sorted(where), ["IN", "JS", "OUT"])
+        tmp = tempfile.mkdtemp(prefix="kpb-vm.")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        with open(os.path.join(tmp, "back.c"), "w") as f:
+            f.write(asm + "\n")
+        subprocess.check_call(["clang", "-c", "back.c"], cwd=tmp)
+        ef = elf.ElfFile(os.path.join(tmp, "back.o"))
+        sec = [s for s in ef.sections if s.name == ".text.kpbmod_back"][0]
+        sym = [s for s in ef.symbols if s.name == "kpbmod_back"][0]
+        self.assertEqual((sym.type, sym.value, sym.size),
+                         (elf.STT_FUNC, 0, sec.size))
+        code = bytes(sec.data)
+        ends = [i.end for i in x86.decode(code)]
+        self.assertEqual(ends, [1, 4, 6, 8, 10, 15, 16, 17])
+        js = where["JS"]
+        self.assertEqual(code[js], 0x78)
+        self.assertEqual(js + 2 + code[js + 1], where["OUT"])
+        self.assertEqual(code[where["OUT"]:].hex(), "5dc3")
+        # What a stub would run, and the jump away from it and into it.
+        self.assertEqual(x86.entry_len(code), 6)
+        self.assertIsNone(x86.per_thread_problem(code))
+        self.assertLess(0, where["IN"])
+        self.assertLess(where["IN"], 6)
+        back = bytearray(code)
+        back[js + 1] = (where["IN"] - (js + 2)) & 0xff
+        self.assertRegex(x86.per_thread_problem(bytes(back)),
+                         r"^a jump at \+0x8 aims at \+0x4, ")
+        with open(os.path.join(RK, "module-back.patch")) as f:
+            self.assertIn('+"\tmov\t$71, %eax\\n"', f.read())
+        items, mods = vm.parse_script(os.path.join(RK, "perthread.vm"))
+        self.assertIn(("pt_back", "module-back.patch", "--per-thread"),
+                      [(m[0], os.path.basename(m[1]), m[2]) for m in mods])
+
+    @unittest.skipUnless(shutil.which("clang"), "needs clang")
+    def test_entries_written_by_hand(self):
+        """perthread.vm: functions that start with a test of a byte,
+        jumps on a condition of both lengths, 16 bits and a locked
+        count of a global, with sixteen bytes before a loop, with
+        rdtsc, with a push of an immediate: as the module's comment
+        says they do."""
+        self.assertIn("kpbmod_back.c \\\n\tkpbmod_entry.c\n",
+                      self.read("Makefile"))
+        text = self.read("kpbmod_entry.c")
+        asm = re.findall(r"(?s)\n(__asm__\(.*?\);)\n", text)
+        self.assertEqual(len(asm), 6)
+        tmp = tempfile.mkdtemp(prefix="kpb-vm.")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        with open(os.path.join(tmp, "entry.c"), "w") as f:
+            f.write("unsigned kpbmod_entry_calls;\n" + "\n".join(asm) + "\n")
+        subprocess.check_call(["clang", "-c", "entry.c"], cwd=tmp)
+        ef = elf.ElfFile(os.path.join(tmp, "entry.o"))
+        want = {
+            # name: the ends of its instructions, what a stub runs of
+            # them, and where its jump aims
+            "test": ([3, 9, 14, 15, 20, 21], 9, (0x0f, 15)),
+            "word": ([2, 4, 9, 14, 15, 20, 21], 9, (0x78, 15)),
+            "count": ([2, 4, 11, 16, 17, 19, 20], 11, (0x74, 17)),
+            # A frame and a nop of twelve bytes: the head of the loop
+            # is the first byte that runs in place.
+            "loop": ([1, 4, 16, 19, 21, 23, 25, 26, 27], 16, None),
+            "time": ([2, 5, 10, 11], 5, None),
+            "push": ([2, 4, 6, 7, 9, 10], 6, None),
+        }
+        for name, (ends, entry, jump) in sorted(want.items()):
+            sec = [s for s in ef.sections
+                   if s.name == ".text.kpbmod_entry_" + name][0]
+            sym = [s for s in ef.symbols
+                   if s.name == "kpbmod_entry_" + name][0]
+            self.assertEqual((sym.type, sym.value, sym.size),
+                             (elf.STT_FUNC, 0, sec.size))
+            code = bytes(sec.data)
+            insns = x86.decode(code)
+            self.assertEqual([i.end for i in insns], ends, name)
+            self.assertEqual(x86.entry_len(code), entry, name)
+            self.assertFalse(x86.entry_single(code), name)
+            self.assertIsNone(x86.per_thread_problem(code), name)
+            # The offsets of the file's comment.
+            self.assertRegex(text, r"\tkpbmod_entry_%s\(.*\n \*\t\+0\t"
+                             % name)
+            if jump is None:
+                continue
+            op, to = jump
+            self.assertEqual(code[insns[1].start], op, name)
+            self.assertEqual(x86.jump_target(code, insns[1]), to, name)
+            self.assertIn(" *\t+%d\tj" % insns[1].start, text)
+        # The loop comes back to the byte behind what the stub runs, and
+        # one byte less far it could not be switched so.
+        code = bytes([s for s in ef.sections
+                      if s.name == ".text.kpbmod_entry_loop"][0].data)
+        jne = x86.decode(code)[5]
+        self.assertEqual((code[jne.start], x86.jump_target(code, jne)),
+                         (0x75, 16))
+        self.assertEqual(code[4:16].hex(), "6666662e0f1f840000000000")
+        back = bytearray(code)
+        back[jne.end - 1] -= 1
+        self.assertRegex(x86.per_thread_problem(bytes(back)),
+                         r"^a jump at \+0x15 aims at \+0xf, ")
+        with open(os.path.join(RK, "module-entry.patch")) as f:
+            patch = f.read()
+        for n in (101, 102, 103, 104, 106):
+            self.assertEqual(patch.count("mov\t$%d, %%eax" % n), 1, n)
+        self.assertIn('+"1:\tadd\t$105, %esi\\n"', patch)
+        self.assertIn('+"\tpush\t$107\\n"', patch)
+        self.assertIn("+\tv += 1000;\n", patch)
+        items, mods = vm.parse_script(os.path.join(RK, "perthread.vm"))
+        self.assertIn(("pt_forms", "module-entry.patch", "--per-thread"),
+                      [(m[0], os.path.basename(m[1]), m[2]) for m in mods])
+        text = "\n".join(str(i) for _l, i in items)
+        self.assertEqual(text.count(
+            "test 1 2 word 3 -1 1234 0 count 4 0 1 loop 15 time 6 push 8"),
+            4)
+        self.assertEqual(text.count(
+            "test 101 102 word 103 -1 1234 0 count 104 0 1 loop 315 "
+            "time 106 push 108"), 2)
+        # A stub for each of the six and for the handler of the patch.
+        self.assertIn("own=20 open=1 stubs=7", text)
+        self.assertIn('"loop %d time %d push %d"', self.read(
+            "kpbmod_entry.c"))
+
+    def test_machine_checks(self):
+        """mce.vm: a patch for the function that the handler of a machine
+        check scans the banks with, which is not one of those that
+        cannot be patched."""
+        from kpb import kernel
+        _, mods = vm.parse_script(os.path.join(RK, "mce.vm"))
+        self.assertEqual([(m[0], os.path.basename(m[1])) for m in mods],
+                         [("hostname_tag", "hostname.patch"),
+                          ("mca_quiet", "mca-scan.patch")])
+        with open(os.path.join(RK, "mca-scan.patch")) as f:
+            patch = f.read()
+        self.assertTrue(patch.startswith("--- a/sys/x86/x86/mca.c\n"))
+        self.assertIn("+\t\t\twrmsr(mca_msr_ops.status(bank), 0);\n", patch)
+        with open(os.path.join(RK, "mce.vm")) as f:
+            text = f.read()
+        self.assertIn("@expect mca_scan:0 ", text)
+        self.assertNotIn("mca_scan", kernel.NMI_PATH)
+        # A machine check and an NMI for one command would be two
+        # senders on one socket.
+        self.assertEqual(text.count("\n@mce "), 5)
+        self.assertNotIn("\n@nmi ", text)
+
+    @unittest.skipUnless(shutil.which("patch"), "needs patch")
+    def test_patches_apply(self):
+        """The parts of the patches for the module apply to its files,
+        where run-cycle.sh puts them."""
+        seen = set()
+        for name in ("module-statics.patch", "module-two.patch",
+                     "module-hold.patch", "module-hold-all.patch",
+                     "module-nmi.patch", "module-stale.patch",
+                     "module-back.patch", "module-entry.patch"):
+            with open(os.path.join(RK, name)) as f:
+                parts = re.split(r"(?m)^(?=--- a/)", f.read())
+            for part in parts:
+                m = re.match(r"--- a/(sys/modules/kpbmod/(\S+))", part)
+                if not m:
+                    continue
+                tmp = tempfile.mkdtemp(prefix="kpb-vm.")
+                self.addCleanup(shutil.rmtree, tmp, True)
+                shutil.copytree(self.MOD,
+                                os.path.join(tmp, "sys/modules/kpbmod"))
+                p = subprocess.Popen(["patch", "-p1", "-s", "-F0"], cwd=tmp,
+                                     stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE,
+                                     stderr=subprocess.STDOUT,
+                                     universal_newlines=True)
+                out, _ = p.communicate(part)
+                self.assertEqual(p.returncode, 0, (name, out))
+                with open(os.path.join(tmp, m.group(1))) as f:
+                    self.assertNotEqual(f.read(), self.read(m.group(2)))
+                seen.add(m.group(2))
+        self.assertEqual(seen, {"kpbmod_a.c", "kpbmod_b.c",
+                                "kpbmod_nmi.c", "kpbmod_stale.c",
+                                "kpbmod_back.c", "kpbmod_entry.c"})
+
+
+class ExternalTestModuleTest(unittest.TestCase):
+    """tests/realkernel/extmod, the module of extmod.vm that
+    run-cycle.sh builds outside the kernel build, and its patch."""
+
+    MOD = os.path.join(RK, "extmod")
+
+    def read(self, name):
+        with open(os.path.join(self.MOD, name)) as f:
+            return f.read()
+
+    def test_same_static_names_in_both_files(self):
+        for name in ("kpbext_a.c", "kpbext_b.c"):
+            text = self.read(name)
+            self.assertIn("static int kpbext_value = ", text)
+            for fn in ("kpbext_add", "kpbext_show"):
+                self.assertRegex(text, r"(?m)^static [^;]*\n%s\(" % fn,
+                                 (name, fn))
+        self.assertRegex(self.read("kpbext_a.c"), r"(?m)^int\nkpbext_scale\(")
+        self.assertIn("kpbext_scale(3)", self.read("kpbext_b.c"))
+
+    def test_it_is_built_like_a_port(self):
+        """No debug information (so no kpbext.ko.full), and nothing of
+        the kernel build's directories."""
+        text = self.read("Makefile")
+        self.assertIn("kpbext_a.c kpbext_b.c", text)
+        self.assertIn(".include <bsd.kmod.mk>", text)
+        self.assertNotIn("DEBUG_FLAGS", text)
+        self.assertNotIn("KERNBUILDDIR", text)
+        with open(os.path.join(ROOT, "tools", "vmtest", "run-cycle.sh")) as f:
+            sh = f.read()
+        self.assertIn('if ($i == "--module-dir")', sh)
+        self.assertRegex(sh, r"-C \S+ SYSDIR='\$SRC/sys'")
+        _items, mods = vm.parse_script(os.path.join(RK, "extmod.vm"))
+        self.assertEqual(mods, [
+            ("ext_fix", os.path.join(RK, "extmod.patch"),
+             "--module-dir", self.MOD),
+            ("ext_both", os.path.join(RK, "extmod-both.patch"),
+             "--module-dir", self.MOD, "--kernel-patch",
+             os.path.join(RK, "extmod-kernel.patch"))])
+        # The kernel configurations do not build it.
+        for conf in os.listdir(RK):
+            if conf.startswith(("LIVEPATCH", "KPATCH")):
+                with open(os.path.join(RK, conf)) as f:
+                    self.assertNotIn("kpbext", f.read(), conf)
+
+    def test_headers(self):
+        for name in os.listdir(self.MOD):
+            head = self.read(name)[:1600]
+            self.assertIn("(kpatch-build)", head, name)
+            for field in ("Author: Vladyslav V. Prodan",
+                          "Contact: github.com/click0", "Version: ",
+                          "Idea: Federico Angelilli"):
+                self.assertIn(field, head, name)
+
+    @unittest.skipUnless(shutil.which("patch"), "needs patch")
+    def test_patch_applies(self):
+        """The patch names its files from the module's directory."""
+        tmp = tempfile.mkdtemp(prefix="kpb-vm.")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        mod = os.path.join(tmp, "extmod")
+        shutil.copytree(self.MOD, mod)
+        with open(os.path.join(RK, "extmod.patch")) as f:
+            res = subprocess.run(["patch", "-p1", "-s", "-F0"], cwd=mod,
+                                 stdin=f, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT,
+                                 universal_newlines=True)
+        self.assertEqual(res.returncode, 0, res.stdout)
+        with open(os.path.join(mod, "kpbext_b.c")) as f:
+            self.assertIn("7000 + kpbext_value", f.read())
+        with open(os.path.join(mod, "kpbext_a.c")) as f:
+            self.assertEqual(f.read(), self.read("kpbext_a.c"))
+
+    @unittest.skipUnless(shutil.which("patch"), "needs patch")
+    def test_the_patch_with_the_kernel(self):
+        """ext_both: the module's half names its file from the module's
+        directory and calls what the kernel's half adds to the tree."""
+        tmp = tempfile.mkdtemp(prefix="kpb-vm.")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        mod = os.path.join(tmp, "extmod")
+        shutil.copytree(self.MOD, mod)
+        with open(os.path.join(RK, "extmod-both.patch")) as f:
+            res = subprocess.run(["patch", "-p1", "-s", "-F0"], cwd=mod,
+                                 stdin=f, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT,
+                                 universal_newlines=True)
+        self.assertEqual(res.returncode, 0, res.stdout)
+        with open(os.path.join(mod, "kpbext_b.c")) as f:
+            text = f.read()
+        self.assertIn("int\tkpb_ext_base(void);", text)
+        self.assertIn("7000 + kpbext_value + kpb_ext_base()", text)
+        with open(os.path.join(RK, "extmod-kernel.patch")) as f:
+            kernel = f.read()
+        self.assertTrue(kernel.startswith("--- a/sys/kern/kern_mib.c\n"))
+        self.assertRegex(kernel, r"(?m)^\+kpb_ext_base\(void\)$")
+        self.assertIn("+\treturn (300);", kernel)
+        self.assertIn('"kpatched " MACHINE_ARCH;', kernel)
+        with open(os.path.join(RK, "extmod.vm")) as f:
+            script = f.read()
+        # 2 + 20 + 30, and 7000 + 20 + 300 more.
+        self.assertIn("@expect (?m)^7372\\s*$", script)
 
 
 @unittest.skipUnless(shutil.which("clang"), "needs clang")

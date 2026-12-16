@@ -1,0 +1,11 @@
+--- a/sys/kern/vfs_cache.c
++++ b/sys/kern/vfs_cache.c
+@@ -3016,7 +3016,7 @@
+ {
+ 
+ 	SDT_PROBE1(vfs, namecache, purge, done, vp);
+-	if (!cache_has_entries(vp))
++	if (vp == NULL || !cache_has_entries(vp))
+ 		return;
+ 	cache_purge_impl(vp);
+ }

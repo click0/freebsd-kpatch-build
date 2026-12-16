@@ -20,7 +20,8 @@ Script format (one item per line):
                         to the script) with the further arguments for
                         'kpatch-build build' (one that names a file next
                         to the script, as in '--hooks hooks.c', is taken
-                        as that file); read by run-cycle.sh (--modules),
+                        as that file, and so is the directory after
+                        --module-dir); read by run-cycle.sh (--modules),
                         skipped when running
     @fuzz NAME COUNT [SEED]
                         the script wants COUNT damaged copies of NAME.ko
@@ -28,11 +29,28 @@ Script format (one item per line):
                         read by run-cycle.sh (--fuzz), skipped when running
     @timeout SECONDS    time limit of the next command (default
                         --cmd-timeout)
+    @nmi PER_SECOND     while the next command runs, QEMU sends the guest
+                        that many NMIs a second (inject-nmi over QMP, to
+                        every CPU); how many were sent goes to the log
+    @mce PER_SECOND     the same with machine checks (the monitor's mce
+                        command, one CPU after the other): an error that
+                        is uncorrected and not enabled (MCE_STATUS),
+                        which the handler of the guest returns from
+                        (a command takes @nmi or @mce, not both).  The
+                        command should start few programs: see
+                        VM.settle()
     # comment           ignored
 
 The run stops at the first failed @expect or @expect-rc (exit status 1).
 A kernel panic or a ddb prompt stops it as well: the driver runs 'bt'
 and 'show registers' in ddb, saves the output and exits with status 3.
+A command that does not end in its time stops the run too (status 2);
+the log then gets what can tell why: the command is interrupted and the
+state of the system read (HANG_COMMANDS), or, when the guest no longer
+answers, the QEMU monitor shows the registers of every CPU and an NMI
+from it takes the guest into ddb for the processes, the CPUs and the
+locks held (HANG_DDB), and a backtrace of every thread that is on a
+CPU and not its idle thread (running_threads()).
 
 Needs python3-pexpect (tools/cloud-setup.sh installs it).  This helper runs
 on the Linux test host only; the tool itself stays standard library only.
@@ -44,9 +62,12 @@ Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 """
 
 import argparse
+import json
 import os
 import re
+import socket
 import sys
+import threading
 import time
 
 try:
@@ -58,8 +79,30 @@ PROMPT = "KPB> "
 # The command that sets the prompt is typed as KPB''>, so its echo never
 # matches the prompt itself.
 SET_PROMPT = "PS1='KPB''> '; export PS1; stty -echoctl cols 300 2>/dev/null"
-PANIC = re.compile(r"(panic: .*|Fatal trap \d+.*|\bdb> )")
-RC = re.compile(r"__KPB_RC=(\d+)")
+# Not savecore's "reboot after panic: ..." at the boot after one.
+PANIC = re.compile(r"((?<!reboot after )panic: .*|Fatal trap \d+.*|\bdb> )")
+# The status with the end of its line: the console may hand over
+# "__KPB_RC=12" before the "4" of 124.  The guest's console ends a line
+# with "\r\r\n".
+RC = re.compile(r"__KPB_RC=(\d+)[\r\n]")
+# After a command that did not end: what the guest is asked, if it still
+# answers, and what ddb is asked when it does not.
+HANG_COMMANDS = (
+    "sysctl kern.patch",
+    "dmesg | tail -n 30",
+    "ps -axl | tail -n 40",
+    "procstat -kk -a | grep -v -e ' idle ' -e ' intr ' | tail -n 60",
+)
+HANG_DDB = ("ps", "show allpcpu", "show alllocks", "bt")
+PCPU_THREAD = re.compile(r"^(curthread|idlethread)\s*=\s*(0x[0-9a-f]+):"
+                         r".*?\btid (\d+)", re.M)
+# A line goes to the guest in pieces of this many characters, PAUSE
+# seconds apart.  The guest's uart(4) keeps 384 received characters for
+# its tty; QEMU hands it a whole line at once, and what is over is lost
+# with the newline: the command then never runs, which looks like a
+# guest that hangs.
+PIECE = 96
+PAUSE = 0.05
 
 
 class VMError(Exception):
@@ -70,11 +113,139 @@ class Panic(Exception):
     pass
 
 
+# A machine check for QEMU's mce command: bank 1, valid and uncorrected,
+# reporting not enabled (FreeBSD's handler takes that for a spurious one
+# and returns); in MCG_STATUS a machine check in progress whose
+# interrupted code can go on (MCIP, RIPV).  A processor shuts down at a
+# machine check that finds MCIP still set, and QEMU resets the guest when
+# it is asked to send such a one ("Previous MCE still in progress", which
+# the sender reports).  Without MCIP the second one would overwrite the
+# frame of the first on the handler's stack.
+MCE_STATUS = 0xa000000000000000
+MCE_COMMAND = "mce %%d 1 %#x 0x5 0 0" % MCE_STATUS
+
+# How full QEMU's buffer of translated code is, in what the monitor's
+# "info jit" says, and how full it may be when machine checks begin.
+CODE_BUFFER = re.compile(r"gen code size\s+(\d+)/(\d+)")
+SETTLE_BELOW = 0.5
+# A command for the guest that makes QEMU translate code: each program
+# that starts has addresses of its own, and its code is translated anew.
+SETTLE_COMMAND = ("i=0; while [ $i -lt 25 ]; do /bin/ls / > /dev/null; "
+                  "i=$((i + 1)); done")
+SETTLE_ROUNDS = 60
+
+
+class Qmp:
+    """A conversation with QEMU's QMP socket, which takes one at a time."""
+
+    def __init__(self, path, timeout=30):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.fh = None
+        try:
+            self.sock.settimeout(timeout)
+            self.sock.connect(path)
+            self.fh = self.sock.makefile("rw")
+            self.reply()
+            self.command("qmp_capabilities")
+        except (OSError, ValueError):
+            self.close()
+            raise
+
+    def reply(self):
+        """The greeting or the answer to a command; events are skipped."""
+        while True:
+            line = self.fh.readline()
+            if not line:
+                raise OSError("QMP connection closed")
+            msg = json.loads(line)
+            if "error" in msg:
+                raise OSError("QMP: %s" % msg["error"].get("desc"))
+            if "return" in msg or "QMP" in msg:
+                return msg.get("return")
+
+    def command(self, name, **arguments):
+        msg = {"execute": name}
+        if arguments:
+            msg["arguments"] = arguments
+        self.fh.write(json.dumps(msg) + "\n")
+        self.fh.flush()
+        return self.reply()
+
+    def human(self, line):
+        """A command of the human monitor; what the monitor says to it."""
+        said = self.command("human-monitor-command",
+                            **{"command-line": line})
+        return said if isinstance(said, str) else ""
+
+    def close(self):
+        if self.fh is not None:
+            self.fh.close()
+        self.sock.close()
+
+
+def code_buffer(qmp):
+    """How full QEMU's buffer of translated code is, 0 to 1; None when
+    the monitor does not say (QEMU does not translate: KVM)."""
+    m = CODE_BUFFER.search(qmp.human("info jit"))
+    if m is None or int(m.group(2)) == 0:
+        return None
+    return int(m.group(1)) / int(m.group(2))
+
+
+class Nmis(threading.Thread):
+    """Sends the guest NMIs over QEMU's QMP socket until stop(); with
+    cpus, machine checks to that many CPUs in turn instead."""
+
+    what = "NMIs"
+
+    def __init__(self, path, rate, cpus=0):
+        threading.Thread.__init__(self)
+        self.daemon = True
+        self.path = path
+        self.period = 1.0 / rate
+        self.cpus = cpus
+        if cpus:
+            self.what = "machine checks"
+        self.sent = 0
+        self.error = None
+        self.halt = threading.Event()
+
+    def inject(self, qmp):
+        if not self.cpus:
+            qmp.command("inject-nmi")
+            return
+        # The monitor says why it did not send one (reporting disabled
+        # in the guest), or that it reset the guest instead (the CPU had
+        # not finished with the one before).
+        said = qmp.human(MCE_COMMAND % (self.sent % self.cpus))
+        if said.strip():
+            raise OSError("mce: %s" % said.strip())
+
+    def run(self):
+        qmp = None
+        try:
+            qmp = Qmp(self.path)
+            while not self.halt.is_set():
+                self.inject(qmp)
+                self.sent += 1
+                self.halt.wait(self.period)
+        except (OSError, ValueError) as e:
+            self.error = str(e)
+        finally:
+            if qmp is not None:
+                qmp.close()
+
+    def stop(self):
+        self.halt.set()
+        self.join(60)
+
+
 class VM:
     def __init__(self, args, logfh):
         self.args = args
         self.log = logfh
         self.child = None
+        self.qmp = None             # QMP socket, once QEMU has one
 
     def qemu_argv(self):
         a = self.args
@@ -91,6 +262,12 @@ class VM:
             argv += ["-drive", "file=%s,format=raw,if=virtio" % x]
         argv += ["-netdev", "user,id=n0",
                  "-device", "virtio-net-pci,netdev=n0"]
+        # For @nmi; nobody is waited for.  With a QMP socket QEMU no
+        # longer puts its monitor on the console by itself, and hang()
+        # needs it there (and Ctrl-C must go to the guest, not to QEMU).
+        self.qmp = os.path.abspath(a.log) + ".qmp"
+        argv += ["-qmp", "unix:%s,server=on,wait=off" % self.qmp,
+                 "-serial", "mon:stdio"]
         return argv
 
     def start(self):
@@ -123,6 +300,14 @@ class VM:
             raise Panic(self.child.match.group(0))
         return i - 1
 
+    def sendline(self, text):
+        """Type a line into the guest, slowly enough for its console."""
+        text += "\n"
+        for i in range(0, len(text), PIECE):
+            if i:
+                time.sleep(PAUSE)
+            self.child.send(text[i:i + PIECE])
+
     def login(self):
         self.note("waiting for login prompt")
         self.expect([r"login: "], self.args.boot_timeout)
@@ -136,7 +321,7 @@ class VM:
         self.note("logged in")
 
     def run(self, cmd, timeout):
-        self.child.sendline("%s; echo __KPB_RC=$?" % cmd)
+        self.sendline("%s; echo __KPB_RC=$?" % cmd)
         self.expect([RC], timeout)
         rc = int(self.child.match.group(1))
         out = self.child.before
@@ -144,6 +329,38 @@ class VM:
         # Drop the echoed command line.
         lines = out.replace("\r", "").split("\n")
         return rc, "\n".join(lines[1:])
+
+    def settle(self):
+        """Before machine checks are sent: QEMU's buffer of translated
+        code must not fill up while they come.  When it is full QEMU
+        throws all translations away, and every CPU of the guest then
+        takes milliseconds over the first run of its handler; a machine
+        check sent at such a time finds the one before in progress on
+        its CPU, and QEMU resets the guest.  A guest that starts
+        programs one after the other fills the buffer in half a minute
+        (1 GB; seen with FreeBSD), so the guest is made to do that until
+        QEMU has emptied the buffer, and the command that the machine
+        checks are for should start few programs itself."""
+        try:
+            qmp = Qmp(self.qmp, 120)
+        except (OSError, ValueError):
+            return                  # the sender will say what is wrong
+        try:
+            for attempt in range(SETTLE_ROUNDS):
+                full = code_buffer(qmp)
+                if full is None or full < SETTLE_BELOW:
+                    return
+                if attempt == 0:
+                    self.note("QEMU's buffer of translated code is %d%% "
+                              "full: the guest starts programs until QEMU "
+                              "has emptied it" % (100 * full))
+                self.run(SETTLE_COMMAND, 300)
+            self.note("QEMU's buffer of translated code is still %d%% full"
+                      % (100 * full))
+        except (OSError, ValueError) as e:
+            self.note("QEMU's monitor about its translated code: %s" % e)
+        finally:
+            qmp.close()
 
     def ddb(self):
         """At a panic: collect a backtrace from ddb, if there is one."""
@@ -158,9 +375,70 @@ class VM:
             except (pexpect.TIMEOUT, pexpect.EOF):
                 return
 
+    def hang(self):
+        """After a command that did not end: put into the log what can
+        tell why.  Never raises: the run is over either way."""
+        try:
+            self.child.send("\x03")
+            try:
+                self.child.expect([re.escape(PROMPT)], timeout=30)
+            except pexpect.TIMEOUT:
+                self.child.sendline("")
+                self.child.expect([re.escape(PROMPT)], timeout=30)
+            self.note("the guest answers; its state:")
+            for c in HANG_COMMANDS:
+                self.sendline("%s; echo __KPB_RC=$?" % c)
+                self.child.expect([RC], timeout=60)
+                self.child.expect([re.escape(PROMPT)], timeout=30)
+            return
+        except (pexpect.TIMEOUT, pexpect.EOF):
+            pass
+        self.note("the guest does not answer; where its CPUs are, then "
+                  "an NMI from the monitor")
+        try:
+            # -nographic: Ctrl-A c goes to the monitor and back.
+            self.child.send("\x01c")
+            self.child.expect([r"\(qemu\) "], timeout=20)
+            self.child.sendline("info registers -a")
+            self.child.expect([r"\(qemu\) "], timeout=60)
+            self.child.sendline("nmi")
+            self.child.expect([r"\(qemu\) "], timeout=20)
+            self.child.send("\x01c")
+            self.child.expect([r"db> "], timeout=60)
+            running = []
+            for c in ("set $lines = 0",) + HANG_DDB:
+                self.child.sendline(c)
+                self.child.expect([r"db> "], timeout=120)
+                if c == "show allpcpu":
+                    running = running_threads(self.child.before)
+            for tid in running:
+                self.child.sendline("bt %s" % tid)
+                self.child.expect([r"db> "], timeout=120)
+        except (pexpect.TIMEOUT, pexpect.EOF):
+            self.note("no ddb prompt either")
+
     def stop(self):
         if self.child is not None and self.child.isalive():
             self.child.terminate(force=True)
+        if self.qmp is not None:
+            try:
+                os.unlink(self.qmp)
+            except OSError:
+                pass
+
+
+def running_threads(allpcpu):
+    """The thread ids of what ddb's 'show allpcpu' finds on the CPUs,
+    each CPU's idle thread left out: the threads whose backtraces tell
+    where a guest that does not answer is."""
+    tids = []
+    for block in re.split(r"^cpuid\s*=", allpcpu or "", flags=re.M)[1:]:
+        seen = dict((m.group(1), (m.group(2), m.group(3)))
+                    for m in PCPU_THREAD.finditer(block))
+        cur, idle = seen.get("curthread"), seen.get("idlethread")
+        if cur and (not idle or cur[0] != idle[0]) and cur[1] not in tids:
+            tids.append(cur[1])
+    return tids
 
 
 def parse_script(path, seen=None, modules=None, fuzz=None):
@@ -176,6 +454,7 @@ def parse_script(path, seen=None, modules=None, fuzz=None):
     seen.add(path)
     base, name = os.path.dirname(path), os.path.basename(path)
     items = []
+    sends = None                # @nmi or @mce, for the next command
     with open(path) as fh:
         for n, line in enumerate(fh, 1):
             line = line.rstrip("\n")
@@ -192,9 +471,14 @@ def parse_script(path, seen=None, modules=None, fuzz=None):
                 if len(parts) < 3:
                     sys.exit("vm.py: %s:%d: expected @module NAME PATCH "
                              "[ARG...]" % (name, n))
+                # A word that names a file next to the script is that
+                # file; so is a directory, as the source directory of
+                # a module.
                 more = [os.path.join(base, a)
-                        if os.path.isfile(os.path.join(base, a)) else a
-                        for a in parts[3:]]
+                        if os.path.isfile(os.path.join(base, a)) or
+                        (flag in ("--module-dir", "--module-src") and
+                         os.path.isdir(os.path.join(base, a))) else a
+                        for flag, a in zip(parts[2:], parts[3:])]
                 mod = (parts[1], os.path.join(base, parts[2])) + tuple(more)
                 same = [m for m in modules if m[0] == mod[0]]
                 if same and same[0] != mod:
@@ -215,6 +499,19 @@ def parse_script(path, seen=None, modules=None, fuzz=None):
             if s.startswith("@timeout") and not s[8:].strip().isdigit():
                 sys.exit("vm.py: %s:%d: expected @timeout SECONDS" %
                          (name, n))
+            for word in ("@nmi", "@mce"):
+                if not s.startswith(word):
+                    continue
+                if not (s[4:].strip().isdigit() and int(s[4:]) > 0):
+                    sys.exit("vm.py: %s:%d: expected %s PER_SECOND" %
+                             (name, n, word))
+                # The socket of the monitor takes one sender at a time.
+                if sends not in (None, word):
+                    sys.exit("vm.py: %s:%d: %s and %s for one command" %
+                             (name, n, sends, word))
+                sends = word
+            if not s.startswith("@"):
+                sends = None
             items.append(("%s:%d" % (name, n), line))
     return items, modules
 
@@ -263,6 +560,7 @@ def main(argv=None):
         status = 0
         last_rc, last_out = None, ""
         timeout = a.cmd_timeout
+        nmi_rate = mce_rate = 0
         try:
             vm.start()
             vm.login()
@@ -271,7 +569,7 @@ def main(argv=None):
                 if s.startswith("@reboot"):
                     cmd = s[len("@reboot"):].strip() or "reboot"
                     vm.note("%s: %s, then waiting for login" % (n, cmd))
-                    vm.child.sendline(cmd)
+                    vm.sendline(cmd)
                     vm.login()
                     continue
                 if s.startswith("@expect-rc"):
@@ -296,10 +594,34 @@ def main(argv=None):
                 if s.startswith("@timeout"):
                     timeout = int(s.split()[1])
                     continue
+                if s.startswith("@nmi"):
+                    nmi_rate = int(s.split()[1])
+                    continue
+                if s.startswith("@mce"):
+                    mce_rate = int(s.split()[1])
+                    continue
                 vm.note("%s: %s" % (n, s))
-                last_rc, last_out = vm.run(s, timeout)
+                senders = []
+                if nmi_rate:
+                    senders.append(Nmis(vm.qmp, nmi_rate))
+                if mce_rate:
+                    vm.settle()
+                    senders.append(Nmis(vm.qmp, mce_rate, a.smp))
+                nmi_rate = mce_rate = 0
+                for sender in senders:
+                    sender.start()
+                try:
+                    last_rc, last_out = vm.run(s, timeout)
+                finally:
+                    for sender in senders:
+                        sender.stop()
+                        vm.note("%s: %d %s sent" % (n, sender.sent,
+                                                    sender.what))
                 timeout = a.cmd_timeout
                 vm.note("%s: exit status %d" % (n, last_rc))
+                for sender in senders:
+                    if sender.error:
+                        raise VMError("%s: %s" % (sender.what, sender.error))
         except Panic as e:
             vm.note("KERNEL PANIC: %s" % e)
             vm.ddb()
@@ -307,6 +629,8 @@ def main(argv=None):
             status = 3
         except VMError as e:
             vm.note("ERROR: %s" % e)
+            if str(e).startswith("timeout") and vm.child.isalive():
+                vm.hang()
             status = 2
         finally:
             if status == 0:

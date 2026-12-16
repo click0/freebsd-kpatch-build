@@ -1,0 +1,108 @@
+# mce.vm — machine checks while a live patch is switched (kpatch-build)
+#
+# Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh on a tree
+# with kernel/ (also part of --suite).  A switch stops every CPU, and a
+# machine check does not wait for that any more than an NMI does
+# (nmi.vm).  The kernel side puts off the machine checks of that time
+# that the kernel can go on after, and each CPU runs their handler when
+# the switch is over (kern.patch.mc_seen, kern.patch.mc_held,
+# kern.patch.mc_again).
+#
+# The machine checks come from QEMU (@mce: the monitor's mce command, one
+# CPU after the other), some hundreds a second: an uncorrected error whose
+# reporting is not enabled, which the kernel's handler takes for a
+# spurious one and returns from, leaving the record for the next scan of
+# the banks (hw.mca.force_scan, hw.mca.count).  The patch of
+# mca-scan.patch (made for sys/x86/x86/mca.c with kernel/ applied) is for
+# mca_scan(), which the handler runs: its new code clears such a record,
+# so the count of the records found tells which code the handlers ran.
+# Tried with QEMU's own processor (TCG) only.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.2.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+
+# A machine check must not come to a CPU that has not finished with the
+# one before: a processor shuts down then, and QEMU resets the guest.
+# That happened when QEMU had to translate the handler again (vm.py,
+# VM.settle()), which it does about every 30 seconds while the guest
+# starts one program after the other.  So a set is switched here by one
+# sysctl(8) that is given all the values, not by one for each.
+
+@module hostname_tag hostname.patch
+@module mca_quiet mca-scan.patch
+@include boot.vm
+
+# What a scan of the banks finds, and the records so far.
+found() { sysctl hw.mca.force_scan=1 > /dev/null; sleep 2; sysctl -n hw.mca.count; }
+mc() { sysctl -n kern.patch.mc_$1; }
+c0=$(found); echo "records=$c0"
+@expect records=\d+
+
+# Machine checks outside a switch reach the handler, are not put off, and
+# leave their records.
+s0=$(mc seen); h0=$(mc held); a0=$(mc again); echo "seen=$s0 held=$h0 again=$a0"
+@expect seen=\d+ held=\d+ again=\d+
+@mce 50
+sleep 2
+@expect-rc 0
+s1=$(mc seen); c1=$(found); echo "seen=$((s1 - s0)) held=$(( $(mc held) - h0 )) records=$((c1 - c0)) some=$((s1 > s0 && c1 > c0))"
+@expect held=0 records=\d+ some=1\b
+
+# A set switched 2000 times under machine checks: some of them come
+# while the CPUs are stopped, are put off, and are handled after.
+kldload /mnt/hostname_tag.ko
+@expect-rc 0
+both() { w=""; i=0; while [ $i -lt $2 ]; do w="$w kern.patch.$1.enable=$3 kern.patch.$1.enable=$((1 - $3))"; i=$((i + 1)); done; }
+both hostname_tag 1000 1
+@mce 200
+@timeout 900
+echo "switched=$(sysctl $w | grep -c -e '->')"
+@expect switched=2000\b
+h=$(( $(mc held) - h0 )); a=$(( $(mc again) - a0 )); echo "held=$h again=$a seen=$(( $(mc seen) - s1 )) some=$((h > 0 && a > 0 && a <= h))"
+@expect some=1\b
+kldunload hostname_tag
+@expect-rc 0
+
+# The handler itself is refused by the tool already (tests/test_units.py);
+# a function that it runs can be patched.  Machine checks run the new code
+# while the set is enabled (no records are left), and the old code again
+# after.
+kldload /mnt/mca_quiet.ko && sysctl kern.patch.mca_quiet.enable=1
+@expect-rc 0
+sysctl kern.patch.trampolines
+@expect mca_scan:0 0x[0-9a-f]+ -> 0x[0-9a-f]+ \(mca_quiet\)
+c2=$(found); s2=$(mc seen)
+@mce 50
+sleep 2
+@expect-rc 0
+s3=$(mc seen); echo "seen=$((s3 - s2)) records=$(( $(found) - c2 )) some=$((s3 > s2))"
+@expect records=0 some=1\b
+# Switched under machine checks, 500 times each way: no machine check
+# finds the entry half written, and those put off run the code of the
+# time after the switch.
+h1=$(mc held)
+both mca_quiet 500 0
+@mce 200
+@timeout 900
+echo "switched=$(sysctl $w | grep -c -e '->')"
+@expect switched=1000\b
+echo "held=$(( $(mc held) - h1 )) seen=$(( $(mc seen) - s3 ))"
+@expect held=\d+ seen=\d+
+sysctl kern.patch.mca_quiet.enable=0
+@expect-rc 0
+c3=$(found)
+@mce 50
+sleep 2
+@expect-rc 0
+c4=$(found); echo "records=$((c4 - c3)) some=$((c4 > c3))"
+@expect some=1\b
+
+# Nothing is left in the banks for a later scan to report.
+kldunload mca_quiet
+@expect-rc 0
+c5=$(found); echo "records=$(( $(found) - c5 ))"
+@expect records=0\b
+vmstat -m | awk '$1 == "livepatch" { print "livepatch=" $2 }'
+@expect livepatch=0\b

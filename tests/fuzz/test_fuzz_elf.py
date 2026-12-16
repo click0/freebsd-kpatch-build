@@ -41,7 +41,8 @@ class ElfFuzzTest(fuzzlib.FuzzCase):
         tp.PipelineTest.setUpClass()
         cls.tmp = tp.PipelineTest.tmp
         helper = tp.PipelineTest("test_native_module")
-        ex, ko = helper.build_native_module("fuzz")
+        # A cumulative patch that names two sets: one more list to read.
+        ex, ko = helper.build_native_module("fuzz", ["fix_a", "fix_b"])
         cls.names = [r.local_name for r in module.reloc_order([ex])]
         module.finalize(ko, cls.names)
         cls.kernel = tp.PipelineTest.kernel
@@ -52,6 +53,33 @@ class ElfFuzzTest(fuzzlib.FuzzCase):
         helper2 = tp.PipelineTest("test_native_module")
         _ex, raw = helper2.build_native_module("fuzz_raw")   # not finalized
         shutil.copy(raw, cls.raw_ko)
+        helper3 = tp.PipelineTest("test_native_module")
+        ex3, cls.hooked_ko = helper3.build_native_module(
+            "fuzz_hooked", obj_hooks={
+                "demo.ko": {"coming": "demo_up", "going": "demo_down"}})
+        module.finalize(cls.hooked_ko,
+                        [r.local_name for r in module.reloc_order([ex3])])
+        # One whose set is switched thread by thread: room for stubs.
+        helper4 = tp.PipelineTest("test_native_module")
+        ex4, cls.stubs_ko = helper4.build_native_module("fuzz_stubs",
+                                                        per_thread=True)
+        module.finalize(cls.stubs_ko,
+                        [r.local_name for r in module.reloc_order([ex4])])
+        # Objects with a DTrace SDT probe site in the changed function:
+        # the patch carries its record.
+        cls.sdt = []
+        text = tp.SDT_SRC.replace("demo_first", "demo_handler").replace(
+            "demo_sink", "demo_switch").replace("sdt_demo_probe",
+                                                "demo_unchanged")
+        for tag, n in (("orig", 1), ("patched", 2)):
+            d = os.path.join(cls.tmp, "fuzz-sdt-" + tag)
+            os.makedirs(d)
+            src = os.path.join(d, "sdt.c")
+            with open(src, "w") as fh:
+                fh.write(text % (n, "DEMO_PROBE();"))
+            tp.sh([tp.CC, "-c"] + tp.KFLAGS + tp.SPLIT +
+                  [src, "-o", src[:-2] + ".o"])
+            cls.sdt.append(src[:-2] + ".o")
         cls.work = os.path.join(cls.tmp, "fuzz-work")
         os.makedirs(cls.work)
         cls.kimg = KernelImage(cls.kernel)
@@ -87,10 +115,18 @@ class ElfFuzzTest(fuzzlib.FuzzCase):
 
     def test_seeds_are_accepted(self):
         # The targets below must do real work on the unmodified files.
+        o, p = diff.ObjInfo(self.sdt[0]), diff.ObjInfo(self.sdt[1])
+        ex = extract.extract(diff.diff_objects(o, p), p, self.kimg, 0,
+                             os.path.join(self.work, "sdt.o"))
+        self.assertEqual((ex.errors, ex.probe_sites), ([], 1))
         self.walk_elf(self.orig)
         self.walk_elf(self.kernel)
         self.walk_elf(self.ko)
         self.assertEqual(len(module.PatchModule(self.ko).sets), 1)
+        pm = module.PatchModule(self.stubs_ko)
+        self.assertEqual(pm.stubs["size"],
+                         len(pm.sets[0]["funcs"]) * module.STUB_SIZE)
+        self.assertEqual(module.stub_problems(pm), [])
         self.walk_kernel(self.kernel)
         self.assertEqual(self.walk_module(self.module), 4)
         self.assertEqual(self.run_diff(self.orig, self.patched), 2)
@@ -223,15 +259,61 @@ class ElfFuzzTest(fuzzlib.FuzzCase):
                 with open(seed, "wb") as fh:
                     fh.write(data)
 
+    def test_module_image_without_the_unstripped_one(self):
+        """A module as a port builds it: no demo.ko.full, and no file
+        symbols in demo.ko.  The objects next to it tell the files of
+        its static symbols; each is damaged in its place."""
+        d = os.path.join(self.tmp, "fuzz-port")
+        shutil.rmtree(d, True)
+        shutil.copytree(self.moddir, d)
+        os.unlink(os.path.join(d, "demo.ko.full"))
+        ko = os.path.join(d, "demo.ko")
+        tp.sh([shutil.which("llvm-objcopy") or "objcopy", "--strip-debug",
+               ko])
+        m = ModuleImage(ko)
+        self.assertFalse([s for s in m.elf.symbols
+                          if s.type == elf.STT_FILE])
+        self.assertGreater(self.walk_module(ko), 0)
+        for name in sorted(n for n in os.listdir(d) if n.endswith(".o")):
+            seed = os.path.join(d, name)
+            with open(seed, "rb") as fh:
+                data = fh.read()
+            spans = fuzzlib.structure(seed)
+
+            def gen(rng, seed=seed, data=data, spans=spans):
+                m = fuzzlib.mutate(data, spans, rng)
+                with open(seed, "wb") as fh:
+                    fh.write(m)
+                return m
+            try:
+                self.campaign("module image by its objects, " + name, gen,
+                              lambda _m: self.walk_module(ko),
+                              (elf.ElfError, KernelError),
+                              n=max(1, fuzzlib.N // 2))
+            finally:
+                with open(seed, "wb") as fh:
+                    fh.write(data)
+
     def test_patch_module_reader(self):
         path, gen = self.mutants(self.ko)
 
         def run(_m):
             pm = module.PatchModule(path)
             repr((pm.version, pm.build_id, pm.sets, pm.relocs, pm.marked,
-                  pm.objs))
+                  pm.objs, pm.replaces, pm.objhooks, pm.stubs,
+                  module.stub_problems(pm)))
         self.campaign("patch module", gen, run,
                       (elf.ElfError, module.ModuleError))
+        # One with hooks for a module: two more lists to read.
+        path, gen = self.mutants(self.hooked_ko)
+        self.campaign("patch module with module hooks", gen, run,
+                      (elf.ElfError, module.ModuleError),
+                      n=max(1, fuzzlib.N // 2))
+        # And one with room for stubs behind a symbol.
+        path, gen = self.mutants(self.stubs_ko)
+        self.campaign("patch module with stubs", gen, run,
+                      (elf.ElfError, module.ModuleError),
+                      n=max(1, fuzzlib.N // 2))
 
     def test_finalize(self):
         path, gen = self.mutants(self.raw_ko)
@@ -253,6 +335,11 @@ class ElfFuzzTest(fuzzlib.FuzzCase):
         path, gen = self.mutants(self.patched)
         self.campaign("extract", gen,
                       lambda _m: self.run_extract(self.orig, path),
+                      (elf.ElfError, diff.DiffError, extract.ExtractError,
+                       KernelError))
+        path, gen = self.mutants(self.sdt[1])
+        self.campaign("extract with probe sites", gen,
+                      lambda _m: self.run_extract(self.sdt[0], path),
                       (elf.ElfError, diff.DiffError, extract.ExtractError,
                        KernelError))
 

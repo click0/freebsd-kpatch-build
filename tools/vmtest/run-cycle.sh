@@ -25,7 +25,11 @@
 # tests/fuzz/fuzz-guest.sh; KPB_FUZZ_N and KPB_FUZZ_SEED override the
 # count and the seed of the lines.  A kernel is built without modules,
 # unless its configuration names them (makeoptions MODULES_OVERRIDE);
-# those go to kmod/ of the transfer disk.  --suite runs every script
+# those go to kmod/ of the transfer disk, with the modules that a script
+# has built outside the kernel build (@module ... --module-dir DIR: a
+# copy of DIR in $WORK/ext).  When it names kpbmod, the
+# test module of tests/realkernel/kpbmod is copied to sys/modules/kpbmod
+# of SRC first.  --suite runs every script
 # that applies to the tree in one boot (tests/realkernel/suite.vm, or
 # suite-upstream.vm).  Defaults: LIVEPATCH-MINI for a tree with kernel/,
 # else KPATCH-MINI; tests/realkernel/hostname.vm.
@@ -111,6 +115,27 @@ else
 	[ -s "$WORK/modules.txt" ] ||
 	    fail "$(basename "$SCRIPT") declares no @module; use -p PATCH"
 fi
+# A module built outside the kernel build ('--module-dir DIR' of a
+# @module line): the tests build a copy of its directory, in place, as
+# a port does in its work directory.  A file that is there already
+# keeps its timestamp.
+EXT=()
+while read -r d; do
+	c=$WORK/ext/$(basename "$d")
+	mkdir -p "$c"
+	for f in "$d"/*; do
+		cmp -s "$f" "$c/$(basename "$f")" || cp "$f" "$c/" ||
+		    fail "copying $f"
+	done
+	awk -v d="$d" -v c="$c" '{ for (i = 3; i < NF; i++)
+		if ($i == "--module-dir" && $(i + 1) == d) $(i + 1) = c
+		print }' "$WORK/modules.txt" > "$WORK/modules.txt.new" &&
+	    mv "$WORK/modules.txt.new" "$WORK/modules.txt" ||
+	    fail "rewriting modules.txt"
+	EXT+=("$c")
+done < <(awk '{ for (i = 3; i < NF; i++)
+	if ($i == "--module-dir") print $(i + 1) }' "$WORK/modules.txt" |
+    sort -u)
 
 # With full paths for all binutils, Makefile.inc1 does not build LLVM's
 # binutils and libllvm from source in the cross-tools stage.
@@ -141,6 +166,18 @@ fi
 
 if [ -f "$KPB/tests/realkernel/$KERNCONF" ]; then
 	cp "$KPB/tests/realkernel/$KERNCONF" "$SRC/sys/amd64/conf/$KERNCONF"
+fi
+# The test module of twomodules.vm, for a configuration that names it.
+# A file that is there already keeps its timestamp: a newer source would
+# make every later 'make -n' ask for the module's objects.
+if grep -q '^makeoptions[[:space:]]*MODULES_OVERRIDE=.*kpbmod' \
+    "$SRC/sys/amd64/conf/$KERNCONF"; then
+	mkdir -p "$SRC/sys/modules/kpbmod"
+	for f in "$KPB"/tests/realkernel/kpbmod/*; do
+		cmp -s "$f" "$SRC/sys/modules/kpbmod/$(basename "$f")" ||
+		    cp "$f" "$SRC/sys/modules/kpbmod/" ||
+		    fail "copying $f"
+	done
 fi
 KOBJ=$MAKEOBJDIRPREFIX$SRC/amd64.amd64/sys/$KERNCONF
 # No modules, but for a configuration that names the ones it wants (the
@@ -185,6 +222,14 @@ set -eu
 PATH=\$PATH:/usr/local/bin:/usr/bin:/bin
 export PATH
 rm -rf '$WORK/kpb' '$WORK/out'
+for d in ${EXT[*]-}; do
+	echo "== module \$(basename "\$d")"
+	'$MAKEOBJDIRPREFIX/bmake-install/bin/bmake' -m '$SRC/share/mk' \\
+	    -C "\$d" SYSDIR='$SRC/sys' > "\$d.log" 2>&1 || {
+		cat "\$d.log"
+		exit 1
+	}
+done
 while read -r name patch more; do
 	echo "== \$name (\$(basename "\$patch")\${more:+ \$more})"
 	python3 '$KPB/kpatch-build' build \\
@@ -221,6 +266,14 @@ if [ -z "$MODARG" ] && [ -d "$KOBJ/modules" ]; then
 		    fail "relaxko.py $ko"
 	done
 fi
+for d in ${EXT[@]+"${EXT[@]}"}; do
+	mkdir -p "$WORK/xfer/kmod"
+	for ko in "$d"/*.ko; do
+		python3 "$KPB/tools/vmtest/relaxko.py" "$ko" \
+		    "$WORK/xfer/kmod/$(basename "$ko")" ||
+		    fail "relaxko.py $ko"
+	done
+done
 if [ -z "$PATCH" ]; then
 	python3 "$KPB/tools/vmtest/vm.py" --fuzz "$SCRIPT" |
 	    while read -r name count seed; do

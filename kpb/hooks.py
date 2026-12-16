@@ -7,8 +7,14 @@ with all four to start from; 'build --hooks FILE.c --pre-patch NAME ...'
 links it into the module.
 
 With shadow=True the template also shows a shadow variable: data that a
-fix keeps for an existing object without changing its structure.  That
-needs the kernel side of this repository (kernel/, <sys/livepatch.h>).
+fix keeps for an existing object without changing its structure, and
+that the kernel frees with the object.  That needs the kernel side of
+this repository (kernel/, <sys/livepatch.h>).
+
+With modules the template also has the two hooks of a set for each of
+those modules, which run as the module's part of the patch comes into
+effect and goes ('build --obj-coming MODULE.ko=NAME --obj-going ...',
+kernel/ only).
 
 Author: Vladyslav V. Prodan
 Contact: github.com/click0
@@ -66,8 +72,37 @@ _SHADOW_HEAD = """\
  * and where the object is destroyed:
  *
  *	livepatch_shadow_free(obj, %(upper)s_SHADOW_ID, NULL);
+ *
+ * A patch that does not change that place needs no such line when
+ * %(name)s_pre_patch() below is one of its callbacks: it has the kernel
+ * free the variable when the memory of its object is freed.
  */
 #define	%(upper)s_SHADOW_ID	%(shadow_id)s
+"""
+
+_FOLLOW = """\
+	/*
+	 * From now on a variable goes when the memory of its object is
+	 * freed with free(9) or uma_zfree(9).  In place of NULL a function
+	 * 'void f(void *obj, void *data)' sees it first: in the thread that
+	 * frees, which cannot sleep there.  Leave the call out when the
+	 * patched code frees the variables itself.
+	 */
+	livepatch_shadow_follow(%(upper)s_SHADOW_ID, NULL);
+"""
+
+_UNFOLLOW = """\
+		/*
+		 * The switch failed.  (Leave this call out of a cumulative
+		 * patch that takes the variables of a set over: that set
+		 * is still enabled and has them.)
+		 */
+		livepatch_shadow_unfollow(%(upper)s_SHADOW_ID);
+"""
+
+_FREE = """\
+	/* Every variable that is left; they are followed no longer. */
+	livepatch_shadow_free_all(%(upper)s_SHADOW_ID, NULL);
 """
 
 _BODY = """\
@@ -80,7 +115,7 @@ int
 %(name)s_pre_patch(void)
 {
 
-	return (0);
+%(follow)s	return (0);
 }
 
 /*
@@ -92,8 +127,7 @@ void
 {
 
 	if (error != 0) {
-		/* The switch failed. */
-	}
+%(failed)s	}
 }
 
 /*
@@ -119,6 +153,38 @@ void
 %(free)s}
 """
 
+_OBJ = """\
+
+/*
+ * Hooks for %(obj)s, a module the patch changes.  Build with
+ *
+ *	--obj-coming %(obj)s=%(name)s_%(stem)s_coming \\
+ *	--obj-going %(obj)s=%(name)s_%(stem)s_going
+ *
+ * The functions of the patch in %(obj)s have come into effect: the
+ * patch was enabled with the module loaded (this runs after
+ * %(name)s_post_patch()), or the module was loaded with the patch
+ * enabled; then none of the module's code has run yet.  It cannot
+ * refuse, may sleep, and must not load or unload a module or switch a
+ * patch.
+ */
+void
+%(name)s_%(stem)s_coming(void)
+{
+}
+
+/*
+ * They are out of effect: the patch was disabled with the module loaded
+ * (this runs before %(name)s_post_unpatch()), or the module is being
+ * unloaded with the patch enabled.  Free here what the new code keeps
+ * for the module.
+ */
+void
+%(name)s_%(stem)s_going(void)
+{
+}
+"""
+
 
 def shadow_id(name):
     """An id for the shadow variable of a patch: the same for the same
@@ -126,12 +192,27 @@ def shadow_id(name):
     return "0x%08x" % (zlib.crc32(name.encode()) or 1)
 
 
-def render(name, shadow=False):
-    """The text of the template; name prefixes the functions."""
+def render(name, shadow=False, modules=()):
+    """The text of the template; name prefixes the functions.  modules:
+    file names of modules ("foo.ko") to write hooks for."""
     if not NAME_RE.match(name):
         raise ValueError("%r cannot start the name of a C function" % name)
+    stems = []
+    for obj in modules:
+        stem = re.sub(r"[^A-Za-z0-9_]", "_", obj[:-3])
+        if not obj.endswith(".ko") or not stem or stem in stems:
+            raise ValueError("%r: a module by its file name (foo.ko), "
+                             "once" % obj)
+        stems.append(stem)
     v = {"name": name, "upper": name.upper(), "version": __version__,
          "shadow_id": shadow_id(name),
-         "free": "\tlivepatch_shadow_free_all(%s_SHADOW_ID, NULL);\n" %
-                 name.upper() if shadow else ""}
-    return (_HEAD + (_SHADOW_HEAD if shadow else "") + _BODY) % v
+         "follow": "", "failed": "\t\t/* The switch failed. */\n",
+         "free": ""}
+    if shadow:
+        v["follow"] = _FOLLOW % v
+        v["failed"] = _UNFOLLOW % v
+        v["free"] = _FREE % v
+    text = (_HEAD + (_SHADOW_HEAD if shadow else "") + _BODY) % v
+    for obj, stem in zip(modules, stems):
+        text += _OBJ % {"name": name, "obj": obj, "stem": stem}
+    return text

@@ -1,0 +1,463 @@
+# perthread.vm — a set that is switched thread by thread (kpatch-build)
+#
+# Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh on a tree
+# with kernel/ (also part of --suite).  The patches of busy.vm, built with
+# --per-thread: a thread asleep in kpbmod_hold() of the test module no
+# longer makes a switch fail.  The switch starts and returns; the sleeping
+# thread stays in the code it is in, every other thread runs the other
+# code at once, and the switch is complete when the sleeper has left.
+# Until then it can be turned round, no other set is switched, and the
+# modules it concerns neither go nor come.
+#
+#	debug.kpbmod.hold	threads asleep		+1000 pt_hold,
+#							+2000 pt_all,
+#							+5000 pt_two
+#	debug.kpbmod.a		101			3101 pt_all
+#	net.inet.tcp.cc.dctcp.shift_g	4		4004 pt_two
+#
+# Then a patch for a function of the kernel that many threads run all the
+# time, enabled and disabled in a loop; and the patch of nanosleep.vm for
+# kern_clock_nanosleep(), which every sleep(1) sleeps in: switched while
+# one sleeps (the next sleep(1) runs the new code, the sleeper finishes
+# in the old, or is woken on request and sleeps on in the new), and in a
+# loop with four loops of short sleeps around it.  Last, patches for
+# functions whose first instructions read memory, test, jump or count.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.2.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+
+@module pt_hold module-hold.patch --per-thread
+@module pt_all module-hold-all.patch --replace --per-thread
+@module pt_two module-hold-two.patch --per-thread
+@module host_pt hostname.patch --per-thread
+@module nano_pt nanosleep.patch --per-thread
+@module pt_entry entry-forms.patch --per-thread
+@module pt_back module-back.patch --per-thread
+@module pt_forms module-entry.patch --per-thread
+@include boot.vm
+kldstat -q -n kpbmod.ko
+@expect-rc 1
+kldstat -q -n cc_dctcp.ko
+@expect-rc 1
+kldload kpbmod && kldload /mnt/pt_hold.ko && kldload /mnt/pt_all.ko
+@expect-rc 0
+sysctl -n kern.patch.pt_hold.per_thread kern.patch.pt_all.per_thread kern.patch.pt_hold.transition kern.patch.transition_period
+@expect (?s)^1\s+1\s+0\s+1000\s*$
+sysctl -n kern.patch.transition | wc -w
+@expect (?m)^\s*0\s*$
+sysctl kern.patch.transition_period=200
+@expect-rc 0
+
+# Nobody in the function: the switch is complete when the write returns,
+# or a moment later when a stop of it found a process lock held: then
+# the thread of the switch stops the CPUs again, with no thread to go.
+sysctl kern.patch.pt_hold.enable=1
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n kern.patch.pt_hold.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n kern.patch.pt_hold.enable kern.patch.pt_hold.transition debug.kpbmod.hold'
+@expect (?s)^1\s+0\s+1000\s*$
+sysctl kern.patch.pt_hold.enable=0
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n kern.patch.pt_hold.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n kern.patch.pt_hold.enable kern.patch.pt_hold.transition debug.kpbmod.hold'
+@expect (?s)^0\s+0\s+0\s*$
+dmesg | grep 'pt_hold: .*thread by thread' | grep -c -v ', 0 thread(s) to go'
+@expect (?m)^0\s*$
+
+# The kernel reads a function for jumps into the instructions that a stub
+# would run in its place, and switches the set with all threads at once
+# when it finds one.  kpbmod_back() of the test module has a jump that is
+# never taken; debug.kpbmod.back_jump points it at the function's second
+# instruction and back.  The patch was built for a switch thread by
+# thread, of the function as the builder saw it.
+kldload /mnt/pt_back.ko
+@expect-rc 0
+sysctl -n kern.patch.pt_back.per_thread debug.kpbmod.back debug.kpbmod.back_jump
+@expect (?s)^1\s+17\s+0\s*$
+sysctl debug.kpbmod.back_jump=1
+@expect-rc 0
+sysctl kern.patch.pt_back.enable=1
+@expect-rc 0
+sysctl -n kern.patch.pt_back.enable kern.patch.pt_back.transition debug.kpbmod.back debug.kpbmod.back_jump
+@expect (?s)^1\s+0\s+71\s+1\s*$
+dmesg | grep 'pt_back: ' | tail -2
+@expect livepatch: pt_back: not switched thread by thread \(kpbmod_back: a jump in it aims into its first instructions, which run in a stub\); all threads at once instead
+@expect livepatch: pt_back: enabled
+# The way back is a switch of the same kind.
+sysctl kern.patch.pt_back.enable=0
+@expect-rc 0
+sh -c 'echo "$(sysctl -n kern.patch.pt_back.enable) $(sysctl -n debug.kpbmod.back) $(dmesg | grep -c "pt_back: not switched thread by thread (kpbmod_back: a jump")"'
+@expect (?m)^0 17 2\s*$
+# With the jump where the compiler would put it: thread by thread, and
+# with nobody in the function that is over at once (or a moment later,
+# as above).
+sysctl debug.kpbmod.back_jump=0
+@expect-rc 0
+sh -c 'w() { n=0; until [ "$(sysctl -n kern.patch.pt_back.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; }; sysctl kern.patch.pt_back.enable=1 > /dev/null && w && echo "$(sysctl -n kern.patch.pt_back.enable) $(sysctl -n kern.patch.pt_back.transition) $(sysctl -n debug.kpbmod.back)" && sysctl kern.patch.pt_back.enable=0 > /dev/null && w && echo "$(sysctl -n kern.patch.pt_back.enable) $(sysctl -n kern.patch.pt_back.transition) $(sysctl -n debug.kpbmod.back) $(dmesg | grep -c "pt_back: not switched")"'
+@expect-rc 0
+@expect (?m)^1 0 71\s*$
+@expect (?m)^0 0 17 2\s*$
+kldunload pt_back
+@expect-rc 0
+
+# A thread in the old function: the switch starts and goes on without it.
+daemon -f -p /tmp/hold.pid sysctl debug.kpbmod.hold=1
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.hold)" = 1 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n debug.kpbmod.hold'
+@expect (?m)^1\s*$
+sysctl kern.patch.pt_hold.enable=1
+@expect-rc 0
+dmesg | grep 'thread by thread' | tail -1
+@expect livepatch: pt_hold: enabling thread by thread, 1 thread\(s\) to go
+sysctl -n kern.patch.pt_hold.enable kern.patch.pt_hold.transition
+@expect (?s)^1\s+1\s*$
+sysctl -n kern.patch.transition
+@expect ^pt_hold: enabling, scan \d+, 1 thread\(s\) to go: \d+ \(pid \d+, sysctl\) in kpbmod_hold\s*$
+# Every other thread runs the new code already.
+sysctl -n debug.kpbmod.hold
+@expect (?m)^1001\s*$
+# The entry leads to a stub: DTrace is kept out of it meanwhile.
+sysctl -n kern.text_claims
+@expect (?m)^1\s*$
+procstat -kk $(cat /tmp/hold.pid)
+sysctl -n kern.patch.trampolines | grep -c kpbmod
+@expect (?m)^0\s*$
+# No other set is switched meanwhile, and nothing the switch concerns goes.
+sysctl kern.patch.pt_all.enable=1
+@expect-rc 1
+@expect Device busy
+dmesg | tail -1
+@expect livepatch: pt_all: set pt_hold is being switched; try again later
+kldunload pt_hold
+@expect-rc 1
+dmesg | tail -1
+@expect livepatch: pt_hold\.ko: set pt_hold is being switched
+kldunload kpbmod
+@expect-rc 1
+dmesg | tail -1
+@expect livepatch: kpbmod\.ko stays while set pt_hold, which changes it, is being switched
+# The same value once more scans once more.
+sysctl kern.patch.pt_hold.enable=1
+@expect-rc 0
+sysctl -n kern.patch.pt_hold.enable kern.patch.pt_hold.transition
+@expect (?s)^1\s+1\s*$
+# The thread leaves: the switch completes by itself.
+sysctl debug.kpbmod.hold=0
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n kern.patch.pt_hold.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n kern.patch.pt_hold.transition kern.patch.pt_hold.enable debug.kpbmod.hold'
+@expect (?s)(^|\n)0\s+1\s+1000\s*$
+dmesg | grep 'pt_hold: ' | tail -1
+@expect livepatch: pt_hold: enabled
+sysctl -n kern.patch.trampolines
+@expect kpbmod_hold:0 0x[0-9a-f]+ -> 0x[0-9a-f]+ \(pt_hold\)
+sysctl -n kern.patch.transition | wc -w
+@expect (?m)^\s*0\s*$
+procstat -t 0 | grep -c 'livepatch '
+@expect (?m)^0\s*$
+
+# A thread in the new code and a disable; then the disable is turned
+# round, which takes no waiting: nobody else is in the function.
+daemon -f -p /tmp/hold.pid sysctl debug.kpbmod.hold=1
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.hold)" = 1001 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n debug.kpbmod.hold'
+@expect (?m)^1001\s*$
+sysctl kern.patch.pt_hold.enable=0
+@expect-rc 0
+dmesg | grep 'thread by thread' | tail -1
+@expect livepatch: pt_hold: disabling thread by thread, 1 thread\(s\) to go
+sysctl -n kern.patch.pt_hold.enable kern.patch.pt_hold.transition
+@expect (?s)^0\s+1\s*$
+sysctl -n kern.patch.transition
+@expect ^pt_hold: disabling, scan \d+, 1 thread\(s\) to go: \d+ \(pid \d+, sysctl\) in pt_hold\.ko\s*$
+sysctl -n debug.kpbmod.hold
+@expect (?m)^1\s*$
+kldunload pt_hold
+@expect-rc 1
+sysctl kern.patch.pt_hold.enable=1
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n kern.patch.pt_hold.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n kern.patch.pt_hold.transition kern.patch.pt_hold.enable debug.kpbmod.hold'
+@expect (?s)(^|\n)0\s+1\s+1001\s*$
+dmesg | grep 'pt_hold: turned' | tail -2
+@expect livepatch: pt_hold: turned round, enabling
+@expect livepatch: pt_hold: turned back, still enabled
+
+# A cumulative set replaces it thread by thread; the sleeper is in the
+# code of the set that is replaced.
+sysctl kern.patch.pt_all.enable=1
+@expect-rc 0
+dmesg | grep 'thread by thread' | tail -1
+@expect livepatch: pt_all: enabling thread by thread, 1 thread\(s\) to go
+sysctl -n kern.patch.transition
+@expect ^pt_all: enabling, scan \d+, 1 thread\(s\) to go: \d+ \(pid \d+, sysctl\) in pt_hold\.ko\s*$
+sysctl -n kern.patch.pt_hold.enable kern.patch.pt_all.enable kern.patch.pt_all.transition kern.patch.pt_hold.transition
+@expect (?s)^1\s+1\s+1\s+0\s*$
+# The other threads: the new code of both functions of the new set.
+sysctl -n debug.kpbmod.hold debug.kpbmod.a
+@expect (?s)^2001\s+3101\s*$
+sysctl kern.patch.pt_hold.enable=0
+@expect-rc 1
+@expect Device busy
+sysctl debug.kpbmod.hold=0
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n kern.patch.pt_all.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n kern.patch.pt_all.transition kern.patch.pt_hold.enable kern.patch.pt_all.enable debug.kpbmod.hold debug.kpbmod.a'
+@expect (?s)(^|\n)0\s+0\s+1\s+2000\s+3101\s*$
+dmesg | grep -e 'replaced by' -e 'pt_all: enabled' | tail -2
+@expect livepatch: pt_hold: replaced by pt_all
+@expect livepatch: pt_all: enabled
+sysctl kern.patch.trampolines
+@expect kpbmod_hold:0 0x[0-9a-f]+ -> 0x[0-9a-f]+ \(pt_all\)
+@expect kpbmod_show:0 0x[0-9a-f]+ -> 0x[0-9a-f]+ \(pt_all\)
+kldunload pt_hold
+@expect-rc 0
+sysctl kern.patch.pt_all.enable=0
+@expect-rc 0
+sysctl -n kern.patch.pt_all.enable kern.patch.pt_all.transition debug.kpbmod.hold debug.kpbmod.a
+@expect (?s)^0\s+0\s+0\s+101\s*$
+
+# An enable that is turned round: the set stays disabled.
+daemon -f -p /tmp/hold.pid sysctl debug.kpbmod.hold=1
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.hold)" = 1 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n debug.kpbmod.hold'
+@expect (?m)^1\s*$
+sysctl kern.patch.pt_all.enable=1
+@expect-rc 0
+sysctl -n kern.patch.pt_all.transition debug.kpbmod.hold debug.kpbmod.a
+@expect (?s)^1\s+2001\s+3101\s*$
+sysctl kern.patch.pt_all.enable=0
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n kern.patch.pt_all.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n kern.patch.pt_all.transition kern.patch.pt_all.enable debug.kpbmod.hold debug.kpbmod.a'
+@expect (?s)(^|\n)0\s+0\s+1\s+101\s*$
+dmesg | grep 'pt_all: turned' | tail -2
+@expect livepatch: pt_all: turned round, disabling
+@expect livepatch: pt_all: turned back, not enabled
+sysctl -n kern.patch.trampolines | grep -c kpbmod
+@expect (?m)^0\s*$
+kldunload pt_all
+@expect-rc 0
+
+# A patch for two modules, one of them not loaded: it cannot come while
+# the set is being switched, and is patched when it comes afterwards.
+kldload /mnt/pt_two.ko
+@expect-rc 0
+sysctl -n kern.patch.pt_two.pending
+@expect (?m)^1\s*$
+sysctl kern.patch.pt_two.enable=1
+@expect-rc 0
+sysctl -n kern.patch.pt_two.transition debug.kpbmod.hold
+@expect (?s)^1\s+5001\s*$
+kldload cc_dctcp
+@expect-rc 1
+dmesg | grep 'is not loaded while' | tail -1
+@expect livepatch: cc_dctcp\.ko is not loaded while a set of the patch pt_two\.ko is being switched
+kldstat -q -n cc_dctcp.ko
+@expect-rc 1
+sysctl debug.kpbmod.hold=0
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n kern.patch.pt_two.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n kern.patch.pt_two.transition kern.patch.pt_two.enable debug.kpbmod.hold'
+@expect (?s)(^|\n)0\s+1\s+5000\s*$
+kldload cc_dctcp
+@expect-rc 0
+sysctl -n net.inet.tcp.cc.dctcp.shift_g kern.patch.pt_two.pending
+@expect (?s)^4004\s+0\s*$
+sysctl kern.patch.pt_two.enable=0
+@expect-rc 0
+sysctl -n net.inet.tcp.cc.dctcp.shift_g debug.kpbmod.hold
+@expect (?s)^4\s+0\s*$
+kldunload pt_two && kldunload cc_dctcp && kldunload kpbmod
+@expect-rc 0
+
+# A function of the kernel that several processes call all the time,
+# switched to and fro: every read sees the old code or the new.
+kldload /mnt/host_pt.ko
+@expect-rc 0
+sysctl kern.patch.transition_period=20
+@expect-rc 0
+rm -f /tmp/pt.stop /tmp/pt.out.*
+sh -c 'for i in 1 2 3 4; do daemon -f sh -c "while [ ! -e /tmp/pt.stop ]; do sysctl -n kern.hostname kern.hostname kern.hostname kern.hostname; done > /tmp/pt.out.$i 2>&1"; done'
+@expect-rc 0
+@timeout 300
+sh -c 'i=0; w=0; while [ $i -lt 60 ]; do for v in 1 0; do sysctl kern.patch.host_pt.enable=$v > /dev/null || exit 1; n=0; until [ "$(sysctl -n kern.patch.host_pt.transition)" = 0 ]; do n=$((n+1)); w=$((w+1)); [ $n -lt 400 ] || exit 2; sleep 0.05; done; [ "$(sysctl -n kern.patch.host_pt.enable)" = $v ] || exit 3; done; i=$((i+1)); done; echo "cycles=$i waits=$w"'
+@expect-rc 0
+@expect cycles=60 waits=\d+
+touch /tmp/pt.stop; sleep 2; cat /tmp/pt.out.* | sort | uniq -c
+@expect (?m)^\s*\d+ freebsd\s*$
+@expect (?m)^\s*\d+ kpatched-freebsd\s*$
+cat /tmp/pt.out.* | grep -c -v -x -e freebsd -e kpatched-freebsd
+@expect (?m)^0\s*$
+dmesg | grep -c 'host_pt: .*thread by thread'
+sysctl -n kern.patch.host_pt.enable kern.patch.host_pt.transition kern.hostname
+@expect (?s)^0\s+0\s+freebsd\s*$
+kldunload host_pt
+@expect-rc 0
+
+# A function that threads sleep in.  cron sleeps in nanosleep(2) between
+# its minutes: the switch would wait for it.
+service cron onestop
+pkill -x sleep; true
+kldload /mnt/nano_pt.ko
+@expect-rc 0
+daemon -f sleep 300
+@expect-rc 0
+sleep 1
+sysctl kern.patch.nano_pt.enable=1
+@expect-rc 0
+sysctl -n kern.patch.transition
+@expect ^nano_pt: enabling, scan \d+, \d+ thread\(s\) to go: .*\(pid \d+, sleep\) in kern_clock_nanosleep
+# A new sleep(1) runs the new code already; the old one sleeps on.
+sleep 4242
+@expect-rc 1
+@expect Numerical argument out of domain
+pgrep -x sleep | wc -l
+@expect (?m)^\s*1\s*$
+sysctl -n kern.patch.nano_pt.transition
+@expect (?m)^1\s*$
+# While it sleeps there, the scans go on and stop nothing: the threads
+# that are off the CPUs are read one by one, each under its lock.
+sh -c 'scan() { sysctl -n kern.patch.transition | sed "s/.* scan \([0-9]*\),.*/\1/"; }; a=$(sysctl -n kern.patch.stops); s=$(scan); sleep 2; b=$(sysctl -n kern.patch.stops); t=$(scan); echo "stops=$((b - a)) scans=$((t - s))"'
+@expect (?m)^stops=0 scans=\d\d+\s*$
+pkill -x sleep
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n kern.patch.nano_pt.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n kern.patch.nano_pt.transition kern.patch.nano_pt.enable'
+@expect (?s)(^|\n)0\s+1\s*$
+sysctl kern.patch.nano_pt.enable=0
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n kern.patch.nano_pt.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n kern.patch.nano_pt.transition kern.patch.nano_pt.enable'
+@expect (?s)(^|\n)0\s+0\s*$
+# A sleeper is sent to the edge of the kernel on request.  Its sleep ends
+# as for a signal whose handler does nothing: sleep(1) asks again for the
+# rest of its time, which is in the new code, and the switch is complete
+# with the sleeper still there.  Without a switch there is nobody to wake.
+sysctl kern.patch.transition_wake=1
+@expect-rc 1
+@expect No such process
+sysctl -n kern.patch.transition_wake kern.patch.woken
+@expect (?s)^0\s+0\s*$
+daemon -f sleep 300
+@expect-rc 0
+sleep 1
+sysctl kern.patch.nano_pt.enable=1
+@expect-rc 0
+sysctl -n kern.patch.transition
+@expect ^nano_pt: enabling, scan \d+, \d+ thread\(s\) to go: .*\(pid \d+, sleep\) in kern_clock_nanosleep
+sysctl kern.patch.transition_wake=2
+@expect-rc 1
+sh -c 'a=$(sysctl -n kern.patch.woken); sysctl kern.patch.transition_wake=1 > /dev/null || exit 1; n=0; until [ "$(sysctl -n kern.patch.nano_pt.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; b=$(sysctl -n kern.patch.woken); echo "open=$(sysctl -n kern.patch.nano_pt.transition) enabled=$(sysctl -n kern.patch.nano_pt.enable) woken=$((b - a)) sleepers=$(pgrep -x sleep | wc -l | tr -d " ")"'
+@expect-rc 0
+@expect open=0 enabled=1 woken=[1-9]\d* sleepers=1\s
+# It now sleeps in the new code, and is in the way of the switch back.
+sysctl kern.patch.nano_pt.enable=0
+@expect-rc 0
+sysctl -n kern.patch.transition
+@expect ^nano_pt: disabling, scan \d+, \d+ thread\(s\) to go: .*\(pid \d+, sleep\) in
+sh -c 'a=$(sysctl -n kern.patch.woken); sysctl kern.patch.transition_wake=1 > /dev/null || exit 1; n=0; until [ "$(sysctl -n kern.patch.nano_pt.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; b=$(sysctl -n kern.patch.woken); echo "open=$(sysctl -n kern.patch.nano_pt.transition) enabled=$(sysctl -n kern.patch.nano_pt.enable) woken=$((b - a)) sleepers=$(pgrep -x sleep | wc -l | tr -d " ")"'
+@expect-rc 0
+@expect open=0 enabled=0 woken=[1-9]\d* sleepers=1\s
+# The threads that went by themselves on their way to user mode.
+sh -c 'echo "crossed=$(sysctl -n kern.patch.crossed)"'
+@expect (?m)^crossed=[1-9]\d*\s*$
+pkill -x sleep
+@expect-rc 0
+# To and fro with sleepers all the time: most switches find some, and
+# every one completes when they have woken.
+rm -f /tmp/pt.stop
+sh -c 'for i in 1 2 3 4; do daemon -f sh -c "while [ ! -e /tmp/pt.stop ]; do sleep 0.0$i; done"; done'
+@expect-rc 0
+@timeout 300
+sh -c 'i=0; w=0; while [ $i -lt 40 ]; do for v in 1 0; do sysctl kern.patch.nano_pt.enable=$v > /dev/null || exit 1; n=0; until [ "$(sysctl -n kern.patch.nano_pt.transition)" = 0 ]; do n=$((n+1)); w=$((w+1)); [ $n -lt 400 ] || exit 2; sleep 0.05; done; [ "$(sysctl -n kern.patch.nano_pt.enable)" = $v ] || exit 3; if [ $v = 1 ]; then sleep 4242 2> /dev/null && exit 4; fi; done; i=$((i+1)); done; echo "cycles=$i waits=$w"'
+@expect-rc 0
+@expect cycles=40 waits=\d+
+touch /tmp/pt.stop; sleep 1; pgrep -x sleep | wc -l
+@expect (?m)^\s*0\s*$
+dmesg | grep -c 'nano_pt: .*thread by thread'
+@expect (?m)^\d\d+\s*$
+sysctl -n kern.patch.nano_pt.enable kern.patch.nano_pt.transition
+@expect (?s)^0\s+0\s*$
+kldunload nano_pt
+@expect-rc 0
+# Functions whose first instructions read memory: the running thread
+# through %gs (sysctl_kern_stackprot()), a field of an argument
+# (sysctl_osreldate()) and a global variable through %rip
+# (sysctl_intrnames(): the length of what it gives out, which the stub
+# must find from where it is).  A stub runs them in the function's place
+# for a thread that is to run the function's own code: every thread but
+# the sleeper, while a disable waits for it.  The fourth function of the
+# patch is the one sleep(1) sleeps in.
+kldload /mnt/pt_entry.ko
+@expect-rc 0
+sysctl -n kern.patch.pt_entry.per_thread
+@expect (?m)^1\s*$
+sh -c 'echo "$(sysctl -n kern.stackprot) $(sysctl -n kern.osreldate) $(($(sysctl -b hw.intrnames | wc -c)))" > /tmp/pt.entry; cat /tmp/pt.entry'
+@expect (?m)^\d+ \d+ \d{2,}\s*$
+daemon -f sleep 300
+@expect-rc 0
+sleep 1
+sysctl kern.patch.pt_entry.enable=1
+@expect-rc 0
+sh -c 'read p o l < /tmp/pt.entry; echo "prot=$(($(sysctl -n kern.stackprot) - p)) osrel=$(($(sysctl -n kern.osreldate) - o)) names=$(($(sysctl -b hw.intrnames | wc -c))) open=$(sysctl -n kern.patch.pt_entry.transition)"'
+@expect prot=64 osrel=4000000 names=8 open=1\s
+sh -c 'sysctl kern.patch.transition_wake=1 > /dev/null || exit 1; n=0; until [ "$(sysctl -n kern.patch.pt_entry.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; read p o l < /tmp/pt.entry; echo "open=$(sysctl -n kern.patch.pt_entry.transition) enabled=$(sysctl -n kern.patch.pt_entry.enable) prot=$(($(sysctl -n kern.stackprot) - p)) osrel=$(($(sysctl -n kern.osreldate) - o)) names=$(($(($(sysctl -b hw.intrnames | wc -c))) - l))"'
+@expect-rc 0
+@expect open=0 enabled=1 prot=64 osrel=4000000 names=-\d+\s
+sysctl kern.patch.pt_entry.enable=0
+@expect-rc 0
+sysctl -n kern.patch.transition
+@expect ^pt_entry: disabling, scan \d+, \d+ thread\(s\) to go: .*\(pid \d+, sleep\) in
+sh -c 'read p o l < /tmp/pt.entry; i=0; while [ $i -lt 20 ]; do [ "$(sysctl -n kern.stackprot) $(sysctl -n kern.osreldate) $(($(sysctl -b hw.intrnames | wc -c)))" = "$p $o $l" ] || exit 1; i=$((i+1)); done; echo "own=$i open=$(sysctl -n kern.patch.pt_entry.transition)"'
+@expect-rc 0
+@expect own=20 open=1\s
+sh -c 'sysctl kern.patch.transition_wake=1 > /dev/null || exit 1; n=0; until [ "$(sysctl -n kern.patch.pt_entry.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; read p o l < /tmp/pt.entry; echo "open=$(sysctl -n kern.patch.pt_entry.transition) enabled=$(sysctl -n kern.patch.pt_entry.enable) prot=$(($(sysctl -n kern.stackprot) - p)) osrel=$(($(sysctl -n kern.osreldate) - o)) names=$(($(($(sysctl -b hw.intrnames | wc -c))) - l))"'
+@expect-rc 0
+@expect open=0 enabled=0 prot=0 osrel=0 names=0\s
+pkill -x sleep
+@expect-rc 0
+kldunload pt_entry
+@expect-rc 0
+rm -f /tmp/pt.entry
+# Functions that start with a test of a byte, a jump on a condition, a
+# store of 16 bits and a locked count of a global, with a frame and a
+# nop of twelve bytes before a loop (sixteen bytes, all a stub has room
+# for), with rdtsc and lfence, with a push of an immediate, pause and
+# bswap: the six of kpbmod_entry.c, written by hand.  A stub runs those
+# instructions, with a jump of its own to where each of theirs aimed,
+# for every thread but the one that sleeps in the new code while a
+# disable waits for it; debug.kpbmod.entry takes the first three both
+# ways.
+kldload kpbmod && kldload /mnt/pt_forms.ko
+@expect-rc 0
+sysctl -n kern.patch.pt_forms.per_thread debug.kpbmod.entry
+@expect (?s)^1\s+test 1 2 word 3 -1 1234 0 count 4 0 1 loop 15 time 6 push 8\s*$
+sysctl kern.patch.pt_forms.enable=1
+@expect-rc 0
+sysctl -n kern.patch.pt_forms.transition debug.kpbmod.entry
+@expect (?s)^0\s+test 101 102 word 103 -1 1234 0 count 104 0 1 loop 315 time 106 push 108\s*$
+daemon -f -p /tmp/hold.pid sysctl debug.kpbmod.hold=1
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.hold)" = 1001 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n debug.kpbmod.hold'
+@expect (?m)^1001\s*$
+sysctl kern.patch.pt_forms.enable=0
+@expect-rc 0
+sysctl -n kern.patch.transition
+@expect ^pt_forms: disabling, scan \d+, 1 thread\(s\) to go: \d+ \(pid \d+, sysctl\) in pt_forms\.ko\s*$
+sh -c 'i=0; while [ $i -lt 20 ]; do [ "$(sysctl -n debug.kpbmod.entry)" = "test 1 2 word 3 -1 1234 0 count 4 0 1 loop 15 time 6 push 8" ] || exit 1; i=$((i+1)); done; echo "own=$i open=$(sysctl -n kern.patch.pt_forms.transition) stubs=$(sysctl -n kern.text_claims)"'
+@expect-rc 0
+@expect own=20 open=1 stubs=7\s
+# Turned round, they are the new code for everybody again; and back.
+sh -c 'sysctl kern.patch.pt_forms.enable=1 > /dev/null || exit 1; n=0; until [ "$(sysctl -n kern.patch.pt_forms.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; echo "open=$(sysctl -n kern.patch.pt_forms.transition) $(sysctl -n debug.kpbmod.entry)"; sysctl kern.patch.pt_forms.enable=0 > /dev/null || exit 1; echo "open=$(sysctl -n kern.patch.pt_forms.transition) $(sysctl -n debug.kpbmod.entry)"'
+@expect-rc 0
+@expect (?m)^open=0 test 101 102 word 103 -1 1234 0 count 104 0 1 loop 315 time 106 push 108\s*$
+@expect (?m)^open=1 test 1 2 word 3 -1 1234 0 count 4 0 1 loop 15 time 6 push 8\s*$
+sysctl debug.kpbmod.hold=0
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n kern.patch.pt_forms.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; echo "open=$(sysctl -n kern.patch.pt_forms.transition) enabled=$(sysctl -n kern.patch.pt_forms.enable) $(sysctl -n debug.kpbmod.entry) refused=$(dmesg | grep -c "pt_forms: not switched thread by thread")"'
+@expect (?m)^open=0 enabled=0 test 1 2 word 3 -1 1234 0 count 4 0 1 loop 15 time 6 push 8 refused=0\s*$
+kldunload pt_forms && kldunload kpbmod
+@expect-rc 0
+service cron onestart
+sysctl kern.patch.transition_period=1000
+@expect-rc 0
+vmstat -m | awk '$1 == "livepatch" { print $1 "=" $2 }'
+@expect (?m)^livepatch=0\s*$
+procstat -t 0 | grep -c 'livepatch '
+@expect (?m)^0\s*$
+dmesg | grep -c -e 'livepatch_' -e 'kern_livepatch'
+@expect (?m)^0\s*$

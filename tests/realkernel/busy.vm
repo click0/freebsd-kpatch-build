@@ -1,0 +1,152 @@
+# busy.vm — a switch that finds a thread in the code it changes (kpatch-build)
+#
+# Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh on a tree
+# with kernel/ (also part of --suite).  kpbmod.ko, the test module of
+# tests/realkernel/kpbmod, keeps a thread asleep in its kpbmod_hold() for
+# as long as the test wants: a write of 1 to debug.kpbmod.hold sleeps
+# there until 0 is written or a signal comes, and a read gives the number
+# of threads asleep.  module-hold.patch changes that function, so a thread
+# that enters it afterwards sleeps in the new code, in the patch module;
+# module-hold-all.patch is a cumulative patch (--replace) for the same
+# function and one more.  Every switch that would pull code from under
+# the sleeping thread must fail with EBUSY, name the thread and change
+# nothing: enabling a set over a thread in the old function, replacing or
+# disabling a set over a thread in its new code.  A switch that is given
+# more attempts waits for the thread to leave.
+#
+#	debug.kpbmod.hold	threads asleep		+1000 mod_hold,
+#							+2000 hold_all
+#	debug.kpbmod.a		101			3101 hold_all
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.2.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+
+@module mod_hold module-hold.patch
+@module hold_all module-hold-all.patch --replace
+@include boot.vm
+kldstat -q -n kpbmod.ko
+@expect-rc 1
+kldload kpbmod && kldload /mnt/mod_hold.ko && kldload /mnt/hold_all.ko
+@expect-rc 0
+sysctl -n debug.kpbmod.hold debug.kpbmod.a kern.patch.transition_tries
+@expect (?s)^0\s+101\s+20\s*$
+sysctl -n kern.patch.mod_hold.replace kern.patch.hold_all.replace
+@expect (?s)^0\s+1\s*$
+
+# A thread in the old function: the set is not enabled.
+daemon -f -p /tmp/hold.pid sysctl debug.kpbmod.hold=1
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.hold)" = 1 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n debug.kpbmod.hold'
+@expect (?m)^1\s*$
+procstat -kk $(cat /tmp/hold.pid)
+sysctl kern.patch.mod_hold.enable=1
+@expect-rc 1
+@expect Device busy
+dmesg | grep 'try again later' | tail -1
+@expect livepatch: mod_hold: thread \d+ \(pid \d+, sysctl\) is in kpbmod_hold \(0x[0-9a-f]+\); try again later
+sysctl -n kern.patch.mod_hold.enable
+@expect (?m)^0\s*$
+sysctl -n kern.patch.trampolines | grep -c kpbmod
+@expect (?m)^0\s*$
+# The module itself stays while a thread sleeps in it.
+kldunload kpbmod
+@expect-rc 1
+sysctl debug.kpbmod.hold=0
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.hold)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n debug.kpbmod.hold'
+@expect (?m)^0\s*$
+sysctl kern.patch.mod_hold.enable=1
+@expect-rc 0
+sysctl -n debug.kpbmod.hold
+@expect (?m)^1000\s*$
+
+# A thread in the new code of the set, which is code of the patch module.
+daemon -f -p /tmp/hold.pid sysctl debug.kpbmod.hold=1
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.hold)" = 1001 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n debug.kpbmod.hold'
+@expect (?m)^1001\s*$
+procstat -kk $(cat /tmp/hold.pid)
+# The cumulative patch does not replace the set ...
+sysctl kern.patch.hold_all.enable=1
+@expect-rc 1
+@expect Device busy
+dmesg | grep 'try again later' | tail -1
+@expect livepatch: hold_all: thread \d+ \(pid \d+, sysctl\) is in mod_hold\.ko \(0x[0-9a-f]+\); try again later
+# ... and has changed nothing: neither the function of both sets nor the
+# one that only the cumulative patch has.
+sysctl -n kern.patch.mod_hold.enable kern.patch.hold_all.enable
+@expect (?s)^1\s+0\s*$
+sysctl -n kern.patch.trampolines | grep kpbmod
+@expect kpbmod_hold:0 0x[0-9a-f]+ -> 0x[0-9a-f]+ \(mod_hold\)
+sysctl -n kern.patch.trampolines | grep -c -e hold_all -e kpbmod_show
+@expect (?m)^0\s*$
+sysctl -n debug.kpbmod.hold debug.kpbmod.a
+@expect (?s)^1001\s+101\s*$
+dmesg | grep -c 'replaced by hold_all'
+@expect (?m)^0\s*$
+# The set is not disabled either, and its module stays.
+sysctl kern.patch.mod_hold.enable=0
+@expect-rc 1
+@expect Device busy
+dmesg | grep 'try again later' | tail -1
+@expect livepatch: mod_hold: thread \d+ \(pid \d+, sysctl\) is in mod_hold\.ko \(0x[0-9a-f]+\); try again later
+kldunload mod_hold
+@expect-rc 1
+sysctl -n kern.patch.mod_hold.enable debug.kpbmod.hold
+@expect (?s)^1\s+1001\s*$
+
+# With more attempts the switch waits for the thread: it is let go only
+# when the switching thread is seen asleep between two of them (if it
+# never is, the thread stays and the switch fails).
+sysctl kern.patch.transition_tries=600
+@expect-rc 0
+daemon -f sh -c 'n=0; until ps -ax -o mwchan | grep -qw lpatch; do n=$((n+1)); [ $n -lt 3000 ] || exit 1; done; sysctl debug.kpbmod.hold=0'
+@expect-rc 0
+@timeout 180
+sysctl kern.patch.hold_all.enable=1
+@expect-rc 0
+dmesg | grep 'replaced by' | tail -1
+@expect livepatch: mod_hold: replaced by hold_all
+# The wait has not added a message of its own.
+dmesg | grep -c 'hold_all: thread'
+@expect (?m)^1\s*$
+sysctl kern.patch.transition_tries=20
+@expect-rc 0
+sysctl -n kern.patch.mod_hold.enable kern.patch.hold_all.enable
+@expect (?s)^0\s+1\s*$
+sysctl -n debug.kpbmod.hold debug.kpbmod.a
+@expect (?s)^2000\s+3101\s*$
+sysctl kern.patch.trampolines
+@expect kpbmod_hold:0 0x[0-9a-f]+ -> 0x[0-9a-f]+ \(hold_all\)
+@expect kpbmod_show:0 0x[0-9a-f]+ -> 0x[0-9a-f]+ \(hold_all\)
+kldunload mod_hold
+@expect-rc 0
+
+# A thread in the code of the cumulative patch; a signal ends its sleep.
+daemon -f -p /tmp/hold.pid sysctl debug.kpbmod.hold=1
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.hold)" = 2001 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n debug.kpbmod.hold'
+@expect (?m)^2001\s*$
+sysctl kern.patch.hold_all.enable=0
+@expect-rc 1
+@expect Device busy
+dmesg | grep 'try again later' | tail -1
+@expect livepatch: hold_all: thread \d+ \(pid \d+, sysctl\) is in hold_all\.ko \(0x[0-9a-f]+\); try again later
+sysctl -n kern.patch.hold_all.enable debug.kpbmod.a
+@expect (?s)^1\s+3101\s*$
+pkill -F /tmp/hold.pid
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.hold)" = 2000 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n debug.kpbmod.hold'
+@expect (?m)^2000\s*$
+sysctl kern.patch.hold_all.enable=0
+@expect-rc 0
+sysctl -n debug.kpbmod.hold debug.kpbmod.a
+@expect (?s)^0\s+101\s*$
+kldunload hold_all && kldunload kpbmod
+@expect-rc 0
+vmstat -m | awk '$1 == "livepatch" { print $1 "=" $2 }'
+@expect (?m)^livepatch=0\s*$
+dmesg | grep -c -e 'livepatch_' -e 'kern_livepatch'
+@expect (?m)^0\s*$

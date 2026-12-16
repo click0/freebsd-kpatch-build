@@ -1,0 +1,16 @@
+--- a/sys/x86/x86/mca.c
++++ b/sys/x86/x86/mca.c
+@@ -840,8 +840,12 @@
+ 
+ 	recover = *recoverablep;
+ 	mce = mca_is_mce(mcg_cap, status, &recover);
+-	if (mce != (mode == MCE))
++	if (mce != (mode == MCE)) {
++		/* kpatch-build test: a spurious one leaves nothing behind. */
++		if (mode == MCE && (status & MC_STATUS_EN) == 0)
++			wrmsr(mca_msr_ops.status(bank), 0);
+ 		return (0);
++	}
+ 	*recoverablep = recover;
+ 
+ 	/* Save exception information. */

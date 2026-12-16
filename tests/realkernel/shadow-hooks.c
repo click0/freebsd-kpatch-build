@@ -1,11 +1,13 @@
 /*
  * shadow-hooks.c — callbacks of the shadow-variable test patches (kpatch-build)
  *
- * For shadow.patch and cumulative.patch (shadow.vm, replace.vm): what
- * 'kpatch-build hooks-template --shadow -n kpbtest' writes, unchanged
- * below this comment (tests/test_units.py checks that), so the template
- * is compiled and run on a real kernel.  Only kpbtest_post_unpatch() is
- * named to the build.
+ * For shadow.patch and cumulative.patch: what 'kpatch-build
+ * hooks-template --shadow -n kpbtest' writes, unchanged below this
+ * comment (tests/test_units.py checks that), so the template is compiled
+ * and run on a real kernel.  shadow.vm and replace.vm name only
+ * kpbtest_post_unpatch() to the build; follow.vm also names
+ * kpbtest_pre_patch() and kpbtest_post_patch(), which have the variables
+ * freed with their objects.
  *
  * Author: Vladyslav V. Prodan
  * Contact: github.com/click0
@@ -52,6 +54,10 @@
  * and where the object is destroyed:
  *
  *	livepatch_shadow_free(obj, KPBTEST_SHADOW_ID, NULL);
+ *
+ * A patch that does not change that place needs no such line when
+ * kpbtest_pre_patch() below is one of its callbacks: it has the kernel
+ * free the variable when the memory of its object is freed.
  */
 #define	KPBTEST_SHADOW_ID	0x05364f9d
 
@@ -63,6 +69,14 @@ int
 kpbtest_pre_patch(void)
 {
 
+	/*
+	 * From now on a variable goes when the memory of its object is
+	 * freed with free(9) or uma_zfree(9).  In place of NULL a function
+	 * 'void f(void *obj, void *data)' sees it first: in the thread that
+	 * frees, which cannot sleep there.  Leave the call out when the
+	 * patched code frees the variables itself.
+	 */
+	livepatch_shadow_follow(KPBTEST_SHADOW_ID, NULL);
 	return (0);
 }
 
@@ -75,7 +89,12 @@ kpbtest_post_patch(int error)
 {
 
 	if (error != 0) {
-		/* The switch failed. */
+		/*
+		 * The switch failed.  (Leave this call out of a cumulative
+		 * patch that takes the variables of a set over: that set
+		 * is still enabled and has them.)
+		 */
+		livepatch_shadow_unfollow(KPBTEST_SHADOW_ID);
 	}
 }
 
@@ -99,5 +118,6 @@ kpbtest_post_unpatch(int error)
 
 	if (error != 0)
 		return;
+	/* Every variable that is left; they are followed no longer. */
 	livepatch_shadow_free_all(KPBTEST_SHADOW_ID, NULL);
 }

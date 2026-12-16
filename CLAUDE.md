@@ -40,7 +40,8 @@ README.uk.md is the Ukrainian README.
 ```
 kpatch-build          launcher script (python3)
 kpb/elf.py            ELF64 reader/writer, stdlib only
-kpb/x86.py            x86-64 instruction length decoder (PC-relative bias)
+kpb/x86.py            x86-64 instruction length decoder (PC-relative bias;
+                      the entry rule of a switch thread by thread)
 kpb/kernel.py         kernel.full: build-id, compiler, sympos (kernel rules);
                       ModuleImage: a foo.ko as the target of a patch
 kpb/diff.py           per-function object comparison, normalized relocations
@@ -51,42 +52,131 @@ kpb/module.py         module records (kpatch_info), Makefile, finalize, reader
 kpb/meta.py           kpb_meta.c + Makefile for buildpatch.mk (--buildpatch)
 kpb/bmeta.py          bmake meta files (META_MODE): commands, files read
 kpb/hooks.py          template of a hooks file (callbacks, shadow variable)
+kpb/snapshot.py       what later patches need of a kernel build directory:
+                      an archive with a manifest (the sources the build
+                      read); build checks a directory unpacked from one
+kpb/index.py          a list of published patch modules by the kernel's
+                      build-id
 kpb/build.py          FreeBSD pipeline: patch, meta files or make -n
                       (the modules' objects: the meta files of their
                       directories, or make -n modules-all),
                       compile x2, revert
 kpb/cli.py            subcommands: build, diff, extract, finalize, inspect,
-                      kernel-info, hooks-template
+                      kernel-info, hooks-template, snapshot, index
 kernel/               kernel side: sys/ overlay, link_elf_obj.c.diff, apply.sh
+                      (sys/kern/subr_textown.c, sys/sys/textown.h: the
+                      patched entries, which other writers of kernel
+                      text ask about; patches/sdt_machdep.c.diff puts
+                      the question into sdt, and apply.sh inserts it
+                      into fbt and kinst; patches/cpu_machdep.c.diff:
+                      the handler of an NMI asks whether a switch is
+                      being made, and patches/mca.c.diff: the handler
+                      of a machine check does; patches/kern_malloc.c.diff and
+                      uma_core.c.diff: free(9) and uma_zfree(9) report
+                      what they free while a shadow variable is
+                      followed)
 tests/                unittest suite, fixtures (filemon/: meta files
                       from a FreeBSD host), stubs, fetch_upstream.sh
                       (test_pipeline: the good path; test_units: error
                       paths one by one; test_bmeta: builds from meta
-                      files; test_modules: a patch for a module;
+                      files; test_modules: a patch for a module,
+                      also one built outside the kernel build;
                       test_docs: the three forms of HOW-IT-WORKS;
-                      test_release: the release script)
+                      test_release: the release script; test_port:
+                      the port, and the tool where it installs it;
+                      test_publish: snapshots of build directories,
+                      lists of patches)
 tests/fuzz/           fuzz tests (README.md there): test_fuzz_*.py, one
                       per reader, with fuzzlib.py; and the VM run
                       against kernel/: fuzz.vm, fuzzmod.py (damaged
                       copies of a module), fuzz-guest.sh (loads them)
 tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
-                      LIVEPATCH-DEBUG, LIVEPATCH-GENERIC configs; patches
+                      LIVEPATCH-DEBUG, LIVEPATCH-GENERIC, LIVEPATCH-NOP
+                      (a nop at every function's entry,
+                      -fpatchable-function-entry=5) configs; patches
                       (hostname, nanosleep, shadow, cumulative, module,
-                      module-kernel)
+                      module-kernel, module-two, module-statics,
+                      module-hold, module-hold-all, module-hold-two,
+                      cache-purge: a function with SDT probes;
+                      priv-check: one with four probe sites;
+                      entry-forms: functions whose first
+                      instructions read memory; module-back;
+                      module-entry: functions written by hand that
+                      start with a test, a jump, 16 bits, a lock);
+                      obj-hooks.c: hooks for a module that count
+                      their calls;
+                      kpbmod/: a test module of two files with the
+                      same static names and a sysctl that keeps its
+                      writer asleep in the module, a third with
+                      a handler of NMIs (module-nmi: a patch for
+                      it) and a fourth whose sleeper keeps the
+                      return address of a call that is over
+                      (module-stale) and a fifth with a function
+                      written by hand whose jump a sysctl points
+                      into its first instructions (module-back),
+                      and a sixth with six such functions
+                      (kpbmod_entry.c, module-entry), which run-cycle.sh
+                      copies to sys/modules/kpbmod of the tree
                       + .vm scripts (shadow.vm: shadow variables and a
-                      callback, shadow-hooks.c; replace.vm: a cumulative
-                      patch; module.vm: patches for cc_dctcp.ko, a
+                      callback, shadow-hooks.c; follow.vm: variables
+                      that go with their objects, follow-hooks.c: a
+                      destructor for them; replace.vm: a cumulative
+                      patch; replace-set.vm: one that names the set
+                      it replaces; module.vm: patches for cc_dctcp.ko, a
                       module the LIVEPATCH-* configs are built with,
                       which comes and goes, one of them also for a
-                      function of the kernel; preload.vm: the patch
-                      loaded by the boot loader;
+                      function of the kernel; twomodules.vm: one
+                      patch for cc_dctcp.ko and kpbmod.ko, one for the
+                      second of two statics of a name; extmod.vm: a
+                      patch for kpbext.ko of extmod/, a module that
+                      run-cycle.sh builds outside the kernel build,
+                      as a port would, and one for it and the kernel
+                      (extmod-both.patch with extmod-kernel.patch);
+                      busy.vm: switches
+                      that find a thread in the code they change;
+                      stale.vm: switches past a sleeper that has only
+                      a left-over return address into that code;
+                      objhooks.vm: the hooks of a set for a module
+                      that comes and goes;
+                      perthread.vm: sets switched thread by thread,
+                      over sleeping threads and turned round;
+                      nop.vm: the same on LIVEPATCH-NOP, with the
+                      stacks read while the CPUs were stopped
+                      (-k LIVEPATCH-NOP -s tests/realkernel/nop.vm;
+                      not in the suite);
+                      dtrace.vm: probes of fbt, kinst and sdt on a
+                      function before and after its patch, and sdt
+                      probes in the new code of one, with the
+                      DTrace modules the LIVEPATCH-* configs build;
+                      nmi.vm: sets switched under NMIs that QEMU
+                      sends, one a patch for the function the test
+                      module's NMI handler counts in;
+                      mce.vm: sets switched under machine checks
+                      that QEMU sends, one a patch for mca_scan()
+                      (mca-scan.patch, made for mca.c with kernel/
+                      applied);
+                      preload.vm: the
+                      patch loaded by the boot loader;
                       stress.vm: switching and load cycles under load;
                       stress-upstream.vm: the same for the upstream branch;
                       boot.vm, included by all; suite*.vm: all in one boot)
 tools/vmtest/vm.py    drives a FreeBSD VM in QEMU over the serial console
+                      (`@nmi N`: NMIs from QEMU while a command runs;
+                      `@mce N`: machine checks)
 tools/vmtest/run-cycle.sh  kernel + live patch + VM test in one command
 tools/vmtest/relaxko.py  copies a module for the transfer disk without
                       the GOT references of the host's clang 18
+tools/vmtest/port-check.sh  the port: the release file against
+                      distinfo, then make stage and check-plist in the
+                      VM (tests/port/stage.vm) with the framework of a
+                      ports tree
+port/sysutils/kpatch-build  FreeBSD port of the last release (not in
+                      the ports tree, see the rules below): Makefile,
+                      distinfo, pkg-descr, files/kpatch-build.in (the
+                      command, which starts the tool in
+                      share/kpatch-build without bytecode files)
+tools/port-distinfo.sh  points the port at a release: DISTVERSION and
+                      distinfo
 tools/cloud-setup.sh  setup script for cloud sessions (Ubuntu 24.04)
 tools/b10-workaround.sh  boot panic B10 of the upstream branch: check a
                       kern_kpatch.c, or work around it in a local checkout
@@ -104,6 +194,8 @@ docs/HOW-IT-WORKS.md  what the tool and kernel/ do, in pictures (Mermaid);
                       both languages, which loads nothing from the
                       network: change the three together
                       (tests/test_docs.py compares their shape)
+docs/PUBLISHING.md    live patches for published kernels: snapshot and
+                      index, step by step
 docs/UPSTREAM.md      tracked upstream state and log
 docs/drafts/          texts for the owner to send upstream (Status line)
 ```
@@ -183,6 +275,12 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   a Status line: keep their facts current (e.g. when check-upstream
   reports a finding gone), never send them, and leave the status to the
   owner.
+- The port (`port/sysutils/kpatch-build`) stays in this repository: the
+  owner decided (2026-12-09) not to file the request for a new port.
+  Never file it (FreeBSD Bugzilla, Phabricator, a pull request to the
+  ports tree) on the owner's behalf. `MAINTAINER` is the address the
+  owner gave for it; it is the only address of a person in the
+  repository, and belongs in the port's Makefile only.
 - A weekly scheduled task (Mondays) checks upstream. It never pushes to
   `main`: all its changes, docs and code, go to a branch
   `upstream-sync-<date>` with a PR into `main` (one open PR at a time; it
@@ -193,7 +291,8 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
 - Symbol positions (`sympos`) must follow the kernel's rule: count every
   symbol with the same name and `st_value != 0`, any type, in symbol table
   order. Upstream `buildpatch` counts only `STT_FUNC` (C1); we always pass
-  `PATCH_USING_SYMPOS`.
+  `PATCH_USING_SYMPOS`. Positions count from 0 (`kpbmod_show:1` in
+  `kern.patch.trampolines` is the second symbol of that name).
 - Target rules depend on the kernel side (`KernelImage.live_patch_side`,
   `kpb/kernel.py` `SIDES`): `livepatch` (`kernel/`) takes any `STT_FUNC`
   of 5+ bytes; `kpatch-jmp` (D59491, branch `kpatch-backup`, no
@@ -207,26 +306,219 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   return addresses (call-preceded) and trap-frame PCs in the affected
   code; disable checks the module's functions. Test changes there with
   `run-cycle.sh --overlay -k LIVEPATCH-DEBUG --suite` (`SMP=4`): hostname,
-  nanosleep, shadow, replace, module and stress in one boot, then
-  preload with two more. After a
+  nanosleep, shadow, follow, replace, replace-set, module, twomodules,
+  extmod, busy,
+  stale, objhooks, perthread, dtrace, nmi, mce and stress in one boot,
+  then preload with two more. After a
   change to what it reads from a module (`livepatch_read()`, the link
   hooks), also run
-  `-s tests/fuzz/fuzz.vm`: 900 damaged modules (those of the module
-  patch twice, the module loaded before and after them), none may panic,
+  `-s tests/fuzz/fuzz.vm`: 1500 damaged modules (those of the module
+  patch twice, the module loaded before and after them; those of a
+  patch built with `--per-thread`, enabled through stubs), none may panic,
   stay loaded or leak, and one whose replacement or hook is not the
-  start of a function must be refused. Its checks guard against
+  start of a function must be refused (kind `r` of `fuzzmod.py`; kind
+  `k`, a hook that takes its address from the module the patch
+  changes, is refused when that module is loaded and keeps it out
+  when it comes later: `livepatch_pointers_ok()` runs at the load of
+  the patch and again whenever its relocations are applied again).
+  Its checks guard against
   malformed records, not against a hostile module (a module is kernel
   code anyway). Keep its sysctl names compatible with the upstream
   branch (`kern.patch.<set>.enable`, `kern.patch.trampolines`).
 - Extensions of `kernel/` that the upstream branch does not have: a
   cumulative set (`build --replace`, `LIVEPATCH_SET_REPLACE` =
   `module.SET_REPLACE`, bit 0 of the set flags, which upstream ignores;
-  the tool refuses it for another kernel side and with `--buildpatch`)
+  the tool refuses it for another kernel side and with `--buildpatch`;
+  `build --replace-set NAME` makes one that replaces only the sets it
+  names: `livepatch_replaces`, `struct livepatch_md_replace`,
+  `kern.patch.<set>.replaces`), hooks of a set for a module
+  (`build --obj-coming MODULE.ko=FUNC`, `--obj-going`:
+  `livepatch_objhooks`, `struct livepatch_md_objhook`; they run when
+  the set's functions in that module come into effect and go, by a
+  switch or by the module's load and unload, cannot refuse, and
+  `hooks-template --module MODULE.ko` writes them),
+  a set switched thread by thread (`build --per-thread`,
+  `LIVEPATCH_SET_PERTHREAD` = `module.SET_PERTHREAD`, bit 1 of the set
+  flags; docs/DESIGN.md 4.9: the patch brings 48 bytes of executable
+  room for each function record behind `livepatch_stubs`, the kernel
+  writes stubs there that choose the code by `TDF_LIVEPATCH` of the
+  thread, a scan in a kernel thread moves the threads one by one, and
+  `kern.patch.transition` shows the switch; one at a time, and it can
+  be turned round by writing the other value to `enable`; the scans
+  read the threads that are off the CPUs under their thread locks and
+  stop the CPUs only for the others, `kern.patch.stops` and
+  `kern.patch.stop_stacks` count that, and a switch ends only when
+  every thread was seen outside the stubs; a thread a scan cannot
+  move is asked to look for itself on its way to user mode,
+  `livepatch_ast()` for `TDA_LIVEPATCH` = `TDA_MOD4`, and
+  `kern.patch.transition_wake=1` ends the interruptible sleeps of the
+  threads in the way with `sleepq_abort(td, ERESTART)`: a program can
+  see that as `EINTR`, so never make it automatic)
   and shadow variables (`livepatch_shadow_*()`; a patch that uses them
   includes `<sys/livepatch.h>` and loads on `kernel/` only). The hooks
   of a replaced set do not run. `tests/realkernel/shadow-hooks.c` is
   the text of `hooks-template --shadow -n kpbtest` (a unit test
   compares them): change `kpb/hooks.py` and the file together.
+- The first instructions of a function that a stub may run in its
+  place are decided twice, by `livepatch_md_entry()` in
+  `kernel/sys/amd64/amd64/livepatch_machdep.c` and by `x86.entry_len()`:
+  change the two together (`tests/test_kernel_side.py` compiles the
+  kernel's function on the host and compares them on random code).
+  That no jump of the function aims into those instructions both
+  check too (`x86.per_thread_problem()`; `livepatch_md_entry_jumps()`
+  with `livepatch_md_insn()`, a decoder of instruction lengths whose
+  tables are those of `kpb/x86.py`: a change to one is a change to
+  the other, and `test_instruction_lengths_are_the_tool_s` compares
+  them; a function the kernel cannot read so is switched with all
+  threads at once). An instruction may have
+  a memory operand; for one relative to `%rip` `livepatch_md_stub()`
+  corrects the displacement, because the stub is elsewhere (the
+  tool only has to know the length). A jump on a condition is one of
+  them too: the stub's copy has 32 bits of distance and aims at the
+  same place, which must not be one of the instructions the stub
+  runs, and a short jump is four bytes longer there, which both
+  sides count against the sixteen bytes (`room` in
+  `livepatch_md_entry()` and `x86.entry_len()`). Never a `call` (a
+  return address into a stub, or one that no call stands before:
+  docs/DESIGN.md 4.9), nothing that can trap but by its memory
+  operand (no `div`), a `lock` only where memory is written, and
+  nothing that changes the interrupt flag or a control register. The
+  instructions may take all sixteen bytes when the function goes on
+  behind them (`livepatch_md_entry()` is given the function's size).
+  `kpbmod_entry.c` of the test module has such functions, written by
+  hand; `perthread.vm` runs them through their stubs. `nop` is one of them: a
+  kernel built with `-fpatchable-function-entry=5` starts every C
+  function with one of five bytes (`livepatch_md_entry_single()`,
+  `x86.entry_single()`: no thread can be stopped inside what the jump
+  replaces, and the start of a switch reads no stack).
+- `kernel/` and DTrace share the entries of functions by a list of
+  claims (docs/DESIGN.md 4.10): `text_claimed()` of
+  `sys/kern/subr_textown.c`, which is in every kernel, answers whether
+  an address is in the bytes of an enabled patch's jump or of a switch
+  in flight; the list is worked out from the text at the end of every
+  stop (`livepatch_claims()`), so a module that comes or goes under an
+  enabled patch does so in a stop too. fbt, kinst and sdt ask before
+  they write (`text_claimed_write()`, which notes the last write kept
+  out of a place, 64 places at most) and write nothing there; the
+  stop after which the place is no longer claimed makes the noted
+  write (`text_deferred_run()`; `kern.text_deferred`), and the notes
+  of a file that is unloaded are forgotten. The other way round
+  `livepatch_md_check()` refuses a function with a breakpoint where an
+  instruction starts in the bytes of the jump (at bind in the whole
+  16-byte window, at the write in what is replaced), and
+  `livepatch_tracepoint_on()` one with an enabled sdt tracepoint
+  there. fbt and kinst are under the CDDL: no file or diff of them
+  belongs in this repository, `kernel/apply.sh` inserts its own lines
+  by their anchors and stops before it changes anything when the
+  anchors are not there (`ApplyTest` in `tests/test_kernel_side.py`
+  runs it on a made-up tree). On LIVEPATCH-NOP the jump replaces the
+  nop only and the probes behind it stay usable: `dtrace.vm` expects
+  that by `kern.ident`.
+- An NMI does not wait for stopped CPUs (docs/DESIGN.md 4.11).
+  `nmi_handle_intr()` calls `livepatch_md_nmi_enter()` first
+  (`kernel/patches/cpu_machdep.c.diff`): while the CPUs are stopped
+  for a switch (`livepatch_md_nmi_hold()` in `livepatch_rv_action()`,
+  which also waits for the handlers that had begun) an NMI is put off,
+  and its CPU sends itself one after the release
+  (`livepatch_md_nmi_resend()`; `kern.patch.nmi_held`,
+  `kern.patch.nmi_resent`). What runs before that question cannot be
+  patched: the names are listed twice, `livepatch_md_untouchable()` in
+  the kernel (refused at the load) and `kernel.NMI_PATH` in the tool
+  (`problems()`, side `livepatch` only); a test compares the lists.
+  In `nmi.vm` the test module takes
+  the NMIs (`debug.kpbmod.nmi`): unclaimed ones at that rate hung the
+  guest in QEMU with no patch loaded. `kpbmod_nmi.c` is a file of its own because
+  the patches for the other two files name their lines.
+- A machine check is held back by the same state
+  (`kernel/patches/mca.c.diff`: `mca_intr()` asks
+  `livepatch_md_mc_enter()`), but nothing can send it again: after the
+  stop the thread that made it binds itself to each CPU that has put
+  one off and calls `mca_intr()` there (`livepatch_mc_again()`,
+  `livepatch_md_mc_again()`; `kern.patch.mc_seen`, `mc_held`,
+  `mc_again`), never from the action of the rendezvous: the handler
+  may wake a thread, which an action must not. Only one with `RIPV` in `MCG_STATUS` is put off, and
+  `MCIP` is cleared for it (a second machine check under `MCIP` shuts
+  the processor down); one without runs its handler at once, which
+  panics. `mca_intr` is in both lists of names. `mce.vm` uses QEMU's
+  `mce` monitor command (`@mce` of `vm.py`) with a status that is
+  uncorrected and not enabled, which FreeBSD's handler returns from
+  and leaves in the bank: the script ends with a scan
+  (`hw.mca.force_scan`) so that no later one writes to the console.
+  A command takes `@nmi` or `@mce`, not both (one QMP client).
+  QEMU resets the guest when a machine check comes to a CPU that has
+  not finished the one before ("Previous MCE still in progress"),
+  which happens when QEMU has thrown its translated code away: it
+  does when its buffer is full, every half minute while the guest
+  starts program after program. So `VM.settle()` has the guest fill
+  the buffer before machine checks begin, and a command under `@mce`
+  must start few programs (`mce.vm` gives one `sysctl` all the
+  values). Do not take `MCIP` out of what `@mce` sends to get rid of
+  the reset: the second machine check then overwrites the frame of
+  the first and its CPU hangs in `iretq`.
+- The scan of a stack takes a return address into the code that is
+  left for a thread inside it, unless `livepatch_stale()` shows that a
+  call long over left it (docs/DESIGN.md 4.12): the frame pointers
+  reach past the word, it is not the return address of a frame, no
+  trap frame lies between the two frames around it, and the call
+  before it names a function that starts with `push %rbp; mov
+  %rsp,%rbp` (`livepatch_md_call_target()`, `livepatch_md_framed()`;
+  the host harness of `tests/test_kernel_side.py` tests both); or,
+  whatever lies between the two frames and whatever the call before
+  the word is, the function of the lower frame was called from inside
+  a function that makes its frame first (`livepatch_func_of()`: the
+  symbols of the kernel and of every loaded module, which the link
+  hooks keep in `livepatch_mods`, with a malloc type of its own so
+  that `vmstat -m` still shows what the patches hold;
+  `kern.patch.unwind=2`, the default); or, below the innermost frame
+  of a thread that is switched out, the function that its call of
+  `cpu_switch()` returns to makes its frame first
+  (`livepatch_md_switch_ret()`: the saved stack pointer and program
+  counter must agree). `test_left_over_return_addresses` runs
+  `livepatch_stale()` on a made-up stack on the host. Every
+  doubt counts as a thread inside: a new way to call a word left over
+  needs an argument like the three of 4.12.
+  `kern.patch.unwind=0` turns it off, `kern.patch.stale` counts.
+  The test module clears the stack below its handler before it makes
+  the sleeper (`kpbmod_stale_clear()`): an unfilled buffer otherwise
+  keeps what an interrupt left there, and `unwind=1` then refuses.
+  `busy.vm` (a live address must still refuse) and `stale.vm` (a
+  left-over one must not) belong together.
+- A shadow variable goes with its object when its id is followed
+  (docs/DESIGN.md 4.7): `livepatch_shadow_follow(id, dtor)`, and
+  `free(9)`, `zfree(9)`, `uma_zfree(9)`, `uma_zfree_smr(9)` report the
+  address they free (`LIVEPATCH_OBJECT_FREED()`; the two allocator
+  diffs) while `livepatch_shadow_followed` is not 0.
+  `livepatch_shadow_object_freed()` reads the head of the hash chain
+  without the mutex first: keep the path of a free that finds nothing
+  that short. The table gets more chains (`livepatch_shadow_step()`,
+  a few chains moved by every call that takes the mutex), and that
+  read stays right by three rules, which
+  `test_shadow_table_grows` of `tests/test_kernel_side.py` holds the
+  code to on the host: the old table is the one a free reads until
+  its last chain is moved, a moved chain's head is
+  `LIVEPATCH_SHADOW_MOVED` from one store on and never empty, and a
+  new variable goes into the old chain while that is not moved. A
+  table that was outgrown is never freed (a free may read it at any
+  time later). A destructor is code of a module: `unfollow`, a second
+  `follow`, `free_all` and the unload of that module
+  (`livepatch_shadow_unload()`, for a replaced set, whose hooks do not
+  run) wait for the calls under way (`running`). The template's
+  `pre_patch` follows its id; `follow.vm` runs it.
+- A changed function's SDT probe sites are records of
+  `set_sdt_tracepoint_set` (32 bytes, the site's address at offset 8)
+  that move with its code. `diff.diff_tracepoints()` compares that set
+  function by function, and `extract` carries the records of the
+  functions the patch defines (`carry_sites()`) when the probe is a
+  global symbol of the kernel; for another probe `build` warns that
+  it is silent in the new code. sdt reads the set of every file at
+  its load and trusts it. It does not write the sites of a probe that
+  is enabled already: `livepatch_sites()` does at the end of every
+  stop, only in the code of a patch, and only where the one
+  instruction the compiler made still is
+  (`livepatch_md_tracepoint_made()`; a test compares those bytes with
+  what the assembler makes of sys/sdt.h's `nopw`). `fuzz.vm` damages
+  these records without sdt in the kernel, and never the probe a
+  record names.
 - Patches must be compiled with the same compiler as the kernel (checked
   against `.comment`); run `build` inside `make buildenv` of the same tree.
 - Targets: the `kernel` object on every side; on `kernel/` also a
@@ -250,9 +542,27 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   the module's build directory (`foo.ko`, `foo.ko.full`, the objects)
   and refuses such a patch with `--buildpatch` or another kernel side;
   `build --only kernel` leaves modules out.
+- A module built outside the kernel build is named, not found: `build
+  --module-dir DIR` (`--module-src`, `--module-make-arg`). The patches
+  apply in that directory and the kernel's make is not asked
+  (`build.external_modules()`, `discover_external()`); `SYSDIR` is
+  the tree's unless an argument gives it. With `--kernel-patch`
+  (`--kernel-strip`) the same patch module also takes a diff for the
+  kernel's tree: two `SourcePatch`es, each build asked for itself (the
+  kernel's about its own files, the module's make about the files of
+  both), and `extract.settle_externals()` drops the warning about an
+  external that another object of the patch defines. `check_same_build()`
+  compiles the affected objects as the build did and compares them
+  with the module's (`same_code()`), because the tool cannot see the
+  arguments of that build. Without `foo.ko.full`
+  `ModuleImage._files_from_objects()` fits the objects next to the
+  module to its local symbols; what they cannot tell stays unknown
+  and `find()` reports such a symbol as ambiguous: never guess there.
 - The cloud host's clang 18 reads `__stack_chk_guard` through the GOT;
   the kernel's module loader refuses that relocation in a stock module
-  (not in a patch module: `extract.relax_gotpcrel`). `run-cycle.sh`
+  (not in a patch module: `extract.relax_gotpcrel` for the code of
+  the patch, `extract.relax_file` after the module's make for what a
+  hooks file brought). `run-cycle.sh`
   puts copies without it on the transfer disk (`relaxko.py`).
 - STT_FILE scoping applies to local symbols only; globals ignore the file.
 - Everything the tool reads comes from outside. A damaged file must end
@@ -273,9 +583,29 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   filemon: its records are tested on the meta files a FreeBSD bmake
   wrote for the test trees (`tests/fixtures/filemon`, `regen.sh` there
   writes them again in the VM after a change to those trees or flags).
+- Published kernels (docs/PUBLISHING.md): `snapshot` is for a kernel
+  built in meta mode only, because nothing else lets a later build do
+  without the objects and the timestamps; it refuses sources changed
+  after the target that read them was made. A build directory with
+  `kpb-snapshot.json` in it is one unpacked from a snapshot:
+  `snapshot.check()` compares the place, the build-id, the listed
+  links (`machine`, `x86`: absolute, into the source tree; not every
+  unpacker makes them) and every listed source before the tree is
+  touched, and the commands come
+  from the meta files only. The manifest and the index are read from
+  outside (`SnapshotError`, `IndexFileError`, both `ValueError`;
+  `tests/fuzz/test_fuzz_publish.py`). Neither command uploads
+  anything.
 - `build` leaves the source tree as it found it, timestamps included,
   however it ends (`tests/test_units.py` checks sources, objects and
-  `make -n` after every build).
+  `make -n` after every build), a `SIGTERM` or `SIGHUP` included
+  (`build.Stops`: they raise `Stopped`, a `BaseException`, while the
+  tree is patched; `build.held()` keeps every signal away from a
+  `patch` that runs and from the way back). Not `SIGKILL`: a VM run
+  that is stopped in the middle of its builds can leave a test patch
+  in the tree, and the kernel is then built from it. The next `build`
+  with that patch says "is in the sources ... already"; look at
+  `git status` of the tree after stopping a run.
 
 ## Next step (see TODO.md)
 
@@ -315,6 +645,13 @@ releases are refused there; starting a workflow is not). The workflow
    (`tools/release-notes.py`), then creates the tag `vX.Y.Z` on that
    commit and the release.
 3. Wait for the run and look at the release.
+4. Then point the port at it, in a PR of its own:
+   `sh tools/port-distinfo.sh X.Y.Z` (the release file must exist, so
+   this cannot be part of step 1), and check it with
+   `tools/vmtest/port-check.sh` where the VM is set up. The port
+   installs `kpb/*.py`, `kernel/` and the documents of `KPB_DOCS` in
+   its Makefile: a release that adds a subdirectory to `kpb/` or
+   renames one of those documents changes the port too.
 
 Only when the owner asks for a release.
 
