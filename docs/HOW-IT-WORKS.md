@@ -295,7 +295,10 @@ handful, and only when no other thread is in the way: while the switch
 waits for a sleeper, nothing is stopped at all. On a kernel built with
 `-fpatchable-function-entry=5` every function starts with one `nop`
 that makes room for the jump; there every function can be switched
-this way, and the switch starts without reading a stack.
+this way, and the switch starts without reading a stack or stopping
+the CPUs: the jump goes in while they run, a breakpoint first, and a
+CPU that meets the breakpoint goes where the jump leads (a disable
+starts so on any kernel).
 
 ## 8. The life of a set
 

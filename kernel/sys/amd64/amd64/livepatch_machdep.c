@@ -20,6 +20,9 @@
  * so no CPU can execute them half written; each CPU then executes a
  * serializing instruction before it returns to other code.  No frame
  * layout is assumed: any function of at least 5 bytes qualifies.
+ * Jumps that no thread can be stopped inside the bytes of may be written
+ * while the other CPUs run instead, as Linux does: a breakpoint first,
+ * whose handler goes where the jump leads (livepatch_md_poke()).
  *
  * While a set is switched thread by thread, the jump leads to a stub:
  *

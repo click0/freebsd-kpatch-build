@@ -28,6 +28,8 @@ leave any idea from it.
 | `patches/cpu_machdep.c.diff` | `sys/x86/x86/cpu_machdep.c` | the handler of an NMI asks first whether a switch is being made |
 | `patches/mca.c.diff` | `sys/x86/x86/mca.c` | the handler of a machine check asks the same |
 | `patches/kern_malloc.c.diff`, `patches/uma_core.c.diff` | `sys/kern/kern_malloc.c`, `sys/vm/uma_core.c` | `free(9)` and `uma_zfree(9)` report what they are given while a patch has asked for its shadow variables to go with their objects |
+| `patches/exception.S.diff`, `patches/trap.c.diff` | `sys/amd64/amd64/exception.S`, `sys/amd64/amd64/trap.c` | a breakpoint in kernel mode goes to the live-patching code first while it writes jumps with the other CPUs running (`trap.c`: with FRED) |
+| `patches/kern_thread.c.diff`, `patches/kern_fork.c.diff` | `sys/kern/kern_thread.c`, `sys/kern/kern_fork.c` | a thread that is made while a switch marks the threads marks itself |
 | `apply.sh` | | puts all of the above in place |
 
 `apply.sh` also declares `options LIVEPATCH` (`sys/conf/options`,
@@ -176,7 +178,12 @@ only be turned round.
 The scans read the stacks of the threads that are off the CPUs one by
 one, with nothing stopped; the CPUs are stopped to write the text and
 for the few threads that were on one (`kern.patch.stops`,
-`kern.patch.stop_stacks`). On a kernel built with
+`kern.patch.stop_stacks`). A start that reads no stack does without
+the stop: it writes its jumps while the other CPUs run, a breakpoint
+first, as Linux does (`kern.patch.pokes`; `kern.patch.poke_traps`
+counts the CPUs that met such a breakpoint and went where the jump
+leads; `kern.patch.transition_poke=0` stops the CPUs for it instead).
+That is every disable, and every enable on a kernel built with
 
 ```
 makeoptions	CONF_CFLAGS="-fpatchable-function-entry=5"
@@ -185,8 +192,8 @@ makeoptions	CONF_CFLAGS="-fpatchable-function-entry=5"
 every C function starts with one `nop` that makes room for the jump:
 there every such function can be switched thread by thread (otherwise
 about three of four, those that start with instructions which can run
-elsewhere), and the start of a switch reads no stack at all. See
-`../docs/DESIGN.md`, 4.9.
+elsewhere), and the start of a switch reads no stack and stops
+nothing. See `../docs/DESIGN.md`, 4.4 and 4.9.
 
 ### DTrace
 
@@ -323,10 +330,13 @@ Each file starts with the FreeBSD template for new files (copyright line
 and `SPDX-License-Identifier: BSD-2-Clause`), followed by the repository's
 own header, which can be dropped for a submission. The changes in
 `patches/link_elf_obj.c.diff`, `patches/sdt_machdep.c.diff`,
-`patches/mca.c.diff` and `patches/uma_core.c.diff` are contributed
-under those files' BSD-2-Clause terms, the ones in `patches/cpu_machdep.c.diff` and
-`patches/kern_malloc.c.diff` under those files' (the 4-clause and the
-3-clause BSD license of the University of California). The lines that
+`patches/mca.c.diff`, `patches/uma_core.c.diff` and
+`patches/kern_thread.c.diff` are contributed under those files'
+BSD-2-Clause terms, the ones in `patches/cpu_machdep.c.diff`,
+`patches/trap.c.diff`, `patches/kern_malloc.c.diff`,
+`patches/exception.S.diff` and `patches/kern_fork.c.diff` under those
+files' (the 4-clause BSD license of the University of California for
+the first two, its 3-clause license for the other three). The lines that
 `apply.sh` inserts into the two DTrace providers under the CDDL are
 this project's own; the files they go into stay under their license.
 

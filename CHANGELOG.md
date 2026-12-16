@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- The start of a switch thread by thread no longer stops the CPUs
+  when it has no stack to read (`kernel/`): every disable, and every
+  enable on a kernel with a `nop` at the entries. Its jumps are
+  written while the other CPUs run, as Linux writes its text: a
+  breakpoint over the first byte, the rest of the jump, the first
+  byte, and a round of interrupts to every CPU between the steps; a
+  CPU that meets such a breakpoint meanwhile goes where the jump
+  leads. The trap code asks about a breakpoint before DTrace does,
+  and only while such a write is made (`kernel/patches/exception.S.diff`,
+  `trap.c.diff` for FRED); the threads are marked one by one, and a
+  thread that is made meanwhile marks itself (`kern_thread.c.diff`,
+  `kern_fork.c.diff`). `kern.patch.pokes` and `kern.patch.poke_traps`
+  count; `kern.patch.transition_poke=0` stops the CPUs for the start
+  as before. docs/DESIGN.md 4.4, 4.9.
 - A few more functions can be switched thread by thread: 99.2% of
   the patchable functions of the test kernels instead of 98.9%. A
   function that starts with a loop was refused because of one byte:

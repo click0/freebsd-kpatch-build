@@ -155,9 +155,12 @@ kernel without `options LIVEPATCH` refuses such symbols instead of using
 their index as an address.
 
 Nothing else in the linker or the scheduler changes: no fields in
-`struct linker_file` or `struct thread`, no change to `kern_linker.c` or
-the trap path. (The other writers of kernel text get a question to ask
-before they write, 4.10: a few lines in three DTrace providers.) The rest
+`struct linker_file` or `struct thread`, no change to `kern_linker.c`.
+(The other writers of kernel text get a question to ask before they
+write, 4.10: a few lines in three DTrace providers. The trap path asks
+about a breakpoint only while entries are written with the other CPUs
+running, 4.4, and a new thread asks whether the threads are being
+marked, 4.9: a few lines each.) The rest
 uses existing interfaces: the `kld_load` event (sysctls appear once the
 module is fully loaded), the `kld_unload_try` event (veto while a set is
 enabled), a SYSINIT for
@@ -187,13 +190,17 @@ kern.patch.woken              threads that were woken so
 kern.patch.crossed            threads that changed sides on their way to user mode
 kern.patch.stops              times that every CPU was stopped (4.9)
 kern.patch.stop_stacks        stacks that were read meanwhile
+kern.patch.transition_poke    0: such a start stops the CPUs even when it reads no stack (default 1)
+kern.patch.pokes              starts whose entries were written with the CPUs running (4.4)
+kern.patch.poke_traps         breakpoints of those writes that a CPU met
+kern.patch.poke_wait          milliseconds those breakpoints stand (tests; default 0)
 kern.text_claims              entries DTrace is kept out of now (4.10)
 kern.text_refusals            times it was
 ```
 
 The names follow the upstream branch, so its tests and habits carry
-over; `replace`, `replaces`, `shadow_count`, the four of 4.9 and the
-two of 4.10 are additions. A function
+over; `replace`, `replaces`, `shadow_count`, the ones of 4.9 and 4.4
+and the two of 4.10 are additions. A function
 can be patched by one enabled set at a time; enabling a second one fails
 with `EBUSY` and names the first, unless the second is a cumulative set
 (4.6) that takes the place of the first.
@@ -267,6 +274,35 @@ nothing can run the bytes half written. When the five bytes fit in one
 aligned quadword they are written with one store. The jump needs 5 bytes
 and nothing else: no `push %rbp` at the entry, no compiler options
 (finding B3 does not apply), any function of at least 5 bytes qualifies.
+
+**Without a stop.** One write is made while the other CPUs run: the
+start of a switch thread by thread that reads no stack (4.9). It is
+made as Linux makes its writes (`text_poke_bp()`), by
+`livepatch_md_poke()`: an `int3` over the first byte of each entry,
+then the rest of the jump, then its first byte, and between the steps
+a round in which every CPU takes an interrupt and executes a
+serializing instruction (`smp_rendezvous()` with no barrier but the
+one that gathers the CPUs: a moment of each CPU, not a stop for a
+piece of work). A CPU that meets one of those breakpoints meanwhile
+goes on where the jump leads (`livepatch_md_bpt()`), as it would
+after the write. The trap code asks that before any other handler of
+breakpoints, which could itself run a function being written (DTrace's
+does), and only while such a write is made: otherwise it costs one
+compare of a pointer with 0 (`kernel/patches/exception.S.diff`, and
+`trap.c.diff` for a CPU with FRED). A breakpoint is handled with
+interrupts disabled, so after the round that follows the removal of
+the table no CPU reads it any more, and it can be freed. NMIs and
+machine checks are put off meanwhile as in a stop (4.11): the handler
+of an NMI that met such a breakpoint would return with `iretq`, which
+lets the next NMI in before the first one is over.
+`kern.patch.pokes` counts these writes and `kern.patch.poke_traps`
+the breakpoints that were met; `kern.patch.poke_wait` (milliseconds,
+for tests) leaves the breakpoints in place that long, so that a test
+sees them met. The other writes stay in a stop that is made anyway: a
+switch with all threads at once has to see every thread outside the
+code at one moment (4.3), which only stopped threads can show, and the
+other writes of a switch thread by thread are made by the stops that
+read the stacks of the threads on the CPUs.
 
 ### 4.5 Checks that keep it safe
 
@@ -646,13 +682,18 @@ livepatch, in the form that fits here:
 
 - **A bit for each thread.** `TDF_LIVEPATCH` (the unused bit
   `TDF_UNUSED12` of `td_flags`) marks a thread that still runs the code
-  the switch leaves. It is changed in two places only: with every CPU
-  stopped in the rendezvous (`td_flags` is otherwise changed under spin
-  locks, with interrupts off, so no CPU is stopped half-way through an
-  update of the word), and under the thread lock of a thread that is
-  off the CPUs, which is the lock the word is changed under anyway. A
-  new thread starts without the bit: it runs the code the switch goes
-  to.
+  the switch leaves. It is changed with every CPU stopped in the
+  rendezvous (`td_flags` is otherwise changed under spin locks, with
+  interrupts off, so no CPU is stopped half-way through an update of
+  the word), or under the thread lock, which is the lock the word is
+  changed under anyway: of a thread that is off the CPUs, when a scan
+  moves it, and of every thread, when a start without a stop marks
+  them all. A new thread starts without the bit: it runs the code the
+  switch goes to. One that is made while such a start marks the
+  threads gets the bit too (`LIVEPATCH_THREAD_NEW()`: in
+  `thread_link()`, and for the first thread of a new process where
+  `fork()` makes the process one that the marking sees;
+  `kernel/patches/kern_thread.c.diff`, `kern_fork.c.diff`).
 - **A stub for each function.** While the switch is under way, the
   entry of each function holds a `jmp` to a stub, 48 bytes of the room
   the patch module brings (`livepatch_stubs`, one for each function
@@ -734,14 +775,25 @@ livepatch, in the form that fits here:
   `LIVEPATCH-GENERIC`) and every one can be read: compilers do not
   jump into a prologue, so the check guards against a patch built by
   something else.
-- **The start**, one rendezvous: nothing may be stopped inside the
-  first instructions of a function whose own code is one of the two
-  (it would resume in the middle of the jump); the text is checked as
-  in 4.3; every thread is marked, the stubs are written, the entries
-  get their jumps to the stubs. The stacks are read for the first of
-  these only, and only when some entry has more than one instruction
-  under the jump: a thread cannot be stopped inside one instruction.
-  The first scan follows at once.
+- **The start**: nothing may be stopped inside the first instructions
+  of a function whose own code is one of the two (it would resume in
+  the middle of the jump); the text is checked as in 4.3; every thread
+  is marked, the stubs are written, the entries get their jumps to the
+  stubs. The stacks are read for the first of these only, and only
+  when some entry has more than one instruction under the jump: a
+  thread cannot be stopped inside one instruction. Then it takes one
+  rendezvous. Without that, nothing is stopped
+  (`livepatch_tr_poke()`): the claims on the entries are published
+  first (4.10) and every CPU takes an interrupt, after which DTrace
+  writes nothing there and the text that is checked stays as it is;
+  the threads are marked one by one under their locks, the stubs are
+  written (no thread runs them: the switch before ended only when all
+  had been seen outside), and the entries are written a breakpoint
+  first (4.4). A thread that runs an entry meanwhile goes to its stub,
+  as it does afterwards. This is every start of a disable (each entry
+  holds one jump then) and of an enable on a kernel built for it (see
+  below); `kern.patch.transition_poke=0` has them stop the CPUs as
+  before. The first scan follows at once.
 - **A scan** stops the CPUs only for what cannot be done otherwise.
   It first goes through the threads with nothing stopped. A thread
   that is off the CPUs stays off them while its thread lock is held,
@@ -801,14 +853,15 @@ eight bytes for each in a table of the entries
 upstream branch cannot use such a kernel as it is: its rule wants
 `push %rbp` as the first byte (finding A1).
 
-What is left in a rendezvous is the writing of the text. Linux writes
-it with no CPU stopped: a breakpoint over the first byte, the rest of
-the instruction, the first byte, and between the steps a round of
-interrupts to all CPUs, while the breakpoint handler does the
-instruction's work for whoever runs into it. That is not done here:
-the write is a few bytes for each function with nothing to read, three
-rounds to all CPUs would stand in for one, and the handler is a hook
-in the trap path, which this kernel side does without (section 5).
+So the start of such a switch stops nothing: its entries are written
+a breakpoint first while the other CPUs run, as Linux writes its text
+(4.4). That costs four rounds of an interrupt to every CPU where the
+stop was one, and a hook in the trap path, a compare while no such
+write is made; what it saves is the moment in which every CPU waits
+for the slowest to arrive, whatever it was doing (an NMI, a long
+section with interrupts disabled). The end is written in a stop all
+the same: it is the stop that reads the stacks of the threads on the
+CPUs, which a switch needs anyway.
 
 If the first scan already ends it, the write to `enable` returns with
 the switch complete, exactly as before. If not, it returns 0 all the
@@ -943,7 +996,13 @@ went, and replaced as a whole. That is what makes the question safe to
 ask without a lock: the list changes only while every CPU is stopped,
 which cannot happen while the asker has interrupts disabled, so the
 answer holds until its write is done. The old list is freed after the
-stop. A module that comes with an enabled patch for it has its entries
+stop. One start adds claims with nothing stopped (4.9): its list is
+published by one store, ends with an empty claim instead of a count,
+and only adds to the one before, and its owner waits until every CPU
+has taken an interrupt before it reads the text; from then on no CPU
+is still on its way to write there, and the old list can be freed.
+Such a start makes the writes that were left out, and those of probe
+sites in new code, at the next stop. A module that comes with an enabled patch for it has its entries
 written in such a stop for that reason (4.8; the stop reads no stack,
 nobody runs the module yet), and one that goes is followed by one, so
 that no claim is left on addresses that another module may get.
@@ -1036,6 +1095,15 @@ a second, so "during the stop" is not a rare moment.
 
 So the NMI stacks need no scan: while stacks are read and text is
 written, no CPU is in a handler on one.
+
+A start without a stop (4.4, 4.9) holds them back in the same way,
+from the first breakpoint at an entry until the round after the last
+byte of the jumps is written: the thread that writes declares the
+hold and waits for the handlers that began before, and the last round
+sends the NMIs that were put off. Here it is for another reason: a
+handler that met one of those breakpoints would return from it with
+`iretq`, and the processor takes that as the end of the NMI, so the
+next one could come in on the same stack.
 
 What an NMI runs before that question is answered cannot be held back:
 `trap()`, `trap_fred_k()`, `trap_fred_u()` and `nmi_handle_intr()`
@@ -1211,7 +1279,7 @@ assembly checked by objtool at build time, which FreeBSD has not.
 
 | Branch / D59491 | Here | Reason |
 |---|---|---|
-| `int3` at the entry, a trap handler and an RB tree per call (per-task model, WIP) | direct `jmp`, one stop-the-world switch; for a set that asks for it, a `jmp` to a stub that tests a bit of the thread (4.9) | no trap path to keep consistent (B1, B2, B6); a finished, testable state |
+| `int3` at the entry, a trap handler and an RB tree per call (per-task model, WIP) | direct `jmp`, one stop-the-world switch; for a set that asks for it, a `jmp` to a stub that tests a bit of the thread (4.9), whose start writes the entries a breakpoint first with nothing stopped (4.4) | no trap handler on the way of every call (B1, B2, B6): a breakpoint stands only while a jump is written, and its handler only goes where the jump leads; a finished, testable state |
 | entry must be `push %rbp` (branch); needs `-enable-shrink-wrap=false`, without which 7.5% of the functions of `GENERIC-NODEBUG` are refused | any function of 5+ bytes | B3 |
 | stack check by frame-pointer walk (`stack_save_td()`) | scan of the whole live stack for return addresses and trap-frame PCs | sees interrupted PCs (A1) |
 | disable checks old functions only | disable checks the module's code | A2 |
@@ -1328,11 +1396,12 @@ open; the branch's form has neither.
    from the frame below it.
 3. `-fpatchable-function-entry` NOPs (done: 4.9, `LIVEPATCH-NOP`) and
    scans that do not stop every CPU (done for a switch thread by
-   thread). Not planned: the `int3`-first protocol (`text_poke_bp` in
-   Linux) for the writes (4.9 says why: three rounds to all CPUs for
-   one short stop, and a hook in the trap path); a switch with all
-   threads at once without the stop, which is what that model is (no
-   thread may be in the code, and only stopped threads can be asked).
+   thread), and the `int3`-first protocol (`text_poke_bp` in Linux)
+   for the writes (done for the start of a switch thread by thread
+   that reads no stack, 4.4; the owner's decision, 2026-12-16). Not
+   planned: a switch with all threads at once without the stop, which
+   is what that model is (no thread may be in the code, and only
+   stopped threads can be asked).
 4. Per-task consistency model, asynchronous transitions (done: 4.9,
    `build --per-thread`; threads change sides at the edge of the
    kernel and sleepers are woken on request; the first instructions
@@ -1500,7 +1569,10 @@ open; the branch's form has neither.
     at once, both ways, and thread by thread with the jump back
     where it was. Then the hostname patch is
     switched 120 times under four reading loops (every read is the old
-    or the new name), and the patch of `nanosleep.vm` is enabled while
+    or the new name; a disable, and on `LIVEPATCH-NOP` the enable
+    too, leaves the breakpoints of its write without a stop at the
+    entry for half a second, and the loops meet them), and the patch
+    of `nanosleep.vm` is enabled while
     a `sleep 300` sleeps in the function (a new `sleep` runs the new
     code at once, and two seconds of scans stop no CPU) and switched
     80 times among four loops of short sleeps; last, a patch for
@@ -1519,9 +1591,12 @@ open; the branch's form has neither.
     and no thread is left;
   - `tests/realkernel/nop.vm`, for `LIVEPATCH-NOP` (a kernel built
     with `-fpatchable-function-entry=5`; not part of the suite): a
-    whole switch of a function nobody is in, and the start of one over
-    a sleeper, read fewer stacks with the CPUs stopped than a quarter
-    of the threads (4 of 83 in the first run); then all of
+    whole switch of a function nobody is in reads fewer stacks with
+    the CPUs stopped than a quarter of the threads (4 of 83 in the
+    first run), and its start, both ways, stops no CPU and writes the
+    entries a breakpoint first (`kern.patch.pokes`), unless
+    `kern.patch.transition_poke` is 0; the start of one over a sleeper
+    and two seconds of its scans stop nothing; then all of
     `perthread.vm`;
   - `tests/realkernel/dtrace.vm` (4.10), with the guest's `dtrace` and
     the DTrace modules the `LIVEPATCH-*` configs build: a patch is

@@ -74,7 +74,12 @@ kernel/               kernel side: sys/ overlay, link_elf_obj.c.diff, apply.sh
                       of a machine check does; patches/kern_malloc.c.diff and
                       uma_core.c.diff: free(9) and uma_zfree(9) report
                       what they free while a shadow variable is
-                      followed)
+                      followed; patches/exception.S.diff and
+                      trap.c.diff: a breakpoint in kernel mode asks
+                      the live-patching code first while it writes
+                      jumps with the CPUs running, and
+                      kern_thread.c.diff, kern_fork.c.diff: a thread
+                      made meanwhile marks itself)
 tests/                unittest suite, fixtures (filemon/: meta files
                       from a FreeBSD host), stubs, fetch_upstream.sh
                       (test_pipeline: the good path; test_units: error
@@ -413,6 +418,27 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   runs it on a made-up tree). On LIVEPATCH-NOP the jump replaces the
   nop only and the probes behind it stay usable: `dtrace.vm` expects
   that by `kern.ident`.
+- The start of a switch thread by thread that reads no stack
+  (`tr->ngate == tr->nstubs`: every disable, every enable on
+  LIVEPATCH-NOP) stops nothing (`livepatch_tr_poke()`, docs/DESIGN.md
+  4.4, 4.9): the claims are added and published with a terminator
+  (`text_claims_set()`, a round of interrupts before the text is
+  read), the threads are marked one by one (`livepatch_marking`;
+  `LIVEPATCH_THREAD_NEW()` in `thread_link()` and where `do_fork()`
+  sets `PRS_NORMAL`, because a pass over allproc skips `PRS_NEW`),
+  and `livepatch_md_poke()` writes the jumps as Linux's
+  `text_poke_bp()` does: `int3`, the rest, the first byte, a round
+  (`smp_rendezvous()` with no barriers) after each step, NMIs and
+  machine checks held from the first breakpoint to the round after
+  the last byte. The trap code calls `livepatch_md_bpt()` for a
+  kernel-mode `#BP` before DTrace's invop hook, only while
+  `livepatch_md_pokes` is not NULL; `#BP` keeps interrupts disabled
+  (`TRAP_NOEN`), which is why a round after the table is unpublished
+  lets it be freed. `livepatch_md_bpt` is protected from patching by
+  its `livepatch_` prefix. `kern.patch.pokes`, `poke_traps`,
+  `poke_wait` (ms, tests), `transition_poke=0` (start in a stop as
+  before). The final write and the moves stay in the stops that read
+  the threads on the CPUs. `perthread.vm` and `nop.vm` check it.
 - An NMI does not wait for stopped CPUs (docs/DESIGN.md 4.11).
   `nmi_handle_intr()` calls `livepatch_md_nmi_enter()` first
   (`kernel/patches/cpu_machdep.c.diff`): while the CPUs are stopped
