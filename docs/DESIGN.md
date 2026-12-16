@@ -804,7 +804,9 @@ livepatch, in the form that fits here:
   written (no thread runs them: the switch before ended only when all
   had been seen outside), and the entries are written a breakpoint
   first (4.4). A thread that runs an entry meanwhile goes to its stub,
-  as it does afterwards. This is every start of a disable (each entry
+  as it does afterwards. Then the claims are worked out once more, as
+  the end of a stop would (the entries no longer hold the jumps to the
+  replacements), and a round lets the old list be freed. This is every start of a disable (each entry
   holds one jump then) and of an enable on a kernel built for it (see
   below); `kern.patch.transition_poke=0` has them stop the CPUs as
   before. The first scan follows at once.

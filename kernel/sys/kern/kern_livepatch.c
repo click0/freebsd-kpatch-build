@@ -3351,6 +3351,22 @@ livepatch_round(void)
 }
 
 /*
+ * The claims as the text has them, with the CPUs running: after a round
+ * no CPU is still on its way to write where the old ones kept it out (it
+ * asks and writes with interrupts disabled), and they can be freed.
+ */
+static void
+livepatch_claims_now(struct livepatch_rv *rv)
+{
+	livepatch_claims_alloc(rv);
+	(void)livepatch_claims_set(rv);
+	livepatch_round();
+	free(__DECONST(void *, rv->claims_old), M_LIVEPATCH);
+	if (!rv->claims_kept)
+		free(rv->claims, M_LIVEPATCH);
+}
+
+/*
  * The start where no stack has to be read (livepatch_tr_start()), without
  * a stop.  First the claims on the entries: DTrace keeps out of them, and
  * after a round no CPU is still on its way to write there (it asks and
@@ -3358,8 +3374,10 @@ livepatch_round(void)
  * stays.  Then every thread is marked, the stubs are written (no thread
  * runs them: the switch before ended when all had been seen outside), and
  * the entries, a breakpoint first (livepatch_md_poke()).  A thread that
- * runs an entry meanwhile goes to the stub as it does after.  0, or EIO
- * and nothing changed: a stop gives the claims back.
+ * runs an entry meanwhile goes to the stub as it does after.  Then the
+ * claims once more, as a stop would leave them: those of the jumps to the
+ * replacements are gone.  0, or EIO and nothing changed: a stop gives the
+ * claims back.
  */
 static int
 livepatch_tr_poke(struct livepatch_rv *rv)
@@ -3371,13 +3389,8 @@ livepatch_tr_poke(struct livepatch_rv *rv)
 	int error;
 
 	tr = rv->tr;
-	livepatch_claims_alloc(rv);
 	tr->poking = true;
-	(void)livepatch_claims_set(rv);
-	livepatch_round();
-	free(__DECONST(void *, rv->claims_old), M_LIVEPATCH);
-	if (!rv->claims_kept)
-		free(rv->claims, M_LIVEPATCH);
+	livepatch_claims_now(rv);
 	error = livepatch_tr_text(rv);
 	v = NULL;
 	if (error == 0) {
@@ -3400,13 +3413,16 @@ livepatch_tr_poke(struct livepatch_rv *rv)
 		free(v, M_LIVEPATCH);
 		livepatch_mc_again();
 	}
+	if (error == 0)
+		tr->started = true;
 	tr->poking = false;
 	if (error != 0) {
 		(void)livepatch_rv_simple(livepatch_rv_sync, NULL, NULL, NULL,
 		    NULL);
 		return (error);
 	}
-	tr->started = true;
+	/* The entries lead to the stubs now, no longer to replacements. */
+	livepatch_claims_now(rv);
 	return (0);
 }
 

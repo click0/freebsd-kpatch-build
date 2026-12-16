@@ -426,7 +426,7 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   read), the threads are marked one by one (`livepatch_marking`;
   `LIVEPATCH_THREAD_NEW()` in `thread_link()` and where `do_fork()`
   sets `PRS_NORMAL`, because a pass over allproc skips `PRS_NEW`),
-  and `livepatch_md_poke()` writes the jumps as Linux's
+  `livepatch_md_poke()` writes the jumps as Linux's
   `text_poke_bp()` does: `int3`, the rest, the first byte, a round
   (`smp_rendezvous()` with no barriers) after each step, NMIs and
   machine checks held from the first breakpoint to the round after
@@ -435,6 +435,8 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   a no-op on hardware, but QEMU's TCG can keep a translation of the
   entry made while the byte was written, and a CPU met the breakpoint
   after the write (DEBUG suite); a write to the page discards it.
+  Then the claims are set again from the text
+  (`livepatch_claims_now()`), as a stop would leave them.
   The trap code calls `livepatch_md_bpt()` for a
   kernel-mode `#BP` before DTrace's invop hook, only while
   `livepatch_md_pokes` is not NULL; `#BP` keeps interrupts disabled
