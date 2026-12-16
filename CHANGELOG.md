@@ -23,6 +23,18 @@
   of the way back. A signal that is ignored (`nohup`) stays ignored.
   After `SIGKILL`, which nothing can handle, the next build with that
   patch says that it is in the sources already.
+- A return address left over in the variables of the scheduler no
+  longer keeps a switch waiting (`kernel/`). A thread that sleeps has
+  the variables of the function that called `cpu_switch()` below its
+  innermost frame, where the test of left-over words did not look,
+  and they are written on some paths and not on others: in a run of
+  the suite on `LIVEPATCH-NOP` the taskqueue thread of `mca(4)` kept
+  an address of the patch's `mca_scan()` there, and a disable failed
+  500 times with `EBUSY`. When that function makes its frame first,
+  those words are its own storage, and they count as left over
+  (`kern.patch.unwind=2`). `tests/test_kernel_side.py` runs
+  `livepatch_stale()` on a made-up stack on the host. docs/DESIGN.md
+  4.12.
 - `tools/vmtest/vm.py`: when a guest does not answer, ddb also gives
   the backtrace of every thread that is on a CPU and not its idle
   thread, not only of the one where the NMI stopped. A guest whose

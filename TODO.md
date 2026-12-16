@@ -244,6 +244,10 @@ not a plan to replace the author's subsystem.
 - [x] The code that called, in any module that is loaded and not only
       in those a patch changes (2026-12-15: `livepatch_mods`;
       `stale.vm`; docs/DESIGN.md 4.12).
+- [x] A word below the innermost frame of a thread that is switched
+      out, in the variables of the function that called the switch
+      (2026-12-16: `mce.vm` on `LIVEPATCH-NOP`;
+      `livepatch_md_switch_ret()`; docs/DESIGN.md 4.12).
 - [ ] What is left of it: a word in the frame of code that is not
       known for a function with a frame (assembly); arm64.
 - [x] Atomic replace, shadow variables (see above).

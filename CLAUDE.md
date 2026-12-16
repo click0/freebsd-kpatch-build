@@ -468,9 +468,14 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   symbols of the kernel and of every loaded module, which the link
   hooks keep in `livepatch_mods`, with a malloc type of its own so
   that `vmstat -m` still shows what the patches hold;
-  `kern.patch.unwind=2`, the default). Every
+  `kern.patch.unwind=2`, the default); or, below the innermost frame
+  of a thread that is switched out, the function that its call of
+  `cpu_switch()` returns to makes its frame first
+  (`livepatch_md_switch_ret()`: the saved stack pointer and program
+  counter must agree). `test_left_over_return_addresses` runs
+  `livepatch_stale()` on a made-up stack on the host. Every
   doubt counts as a thread inside: a new way to call a word left over
-  needs an argument like the two of 4.12.
+  needs an argument like the three of 4.12.
   `kern.patch.unwind=0` turns it off, `kern.patch.stale` counts.
   The test module clears the stack below its handler before it makes
   the sleeper (`kpbmod_stale_clear()`): an unfilled buffer otherwise

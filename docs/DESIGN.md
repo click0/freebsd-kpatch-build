@@ -1127,8 +1127,8 @@ called would have a frame, the frame would be a link of the chain, and
 `w` the word above it. Everything else counts as before: a call
 through a pointer, a call of a function without a frame (assembly: it
 may call on, and the chain shows only what it called), the innermost
-function of a stack, a stack without a chain (a thread that never ran),
-a program counter in a trap frame. So does a function with a probe of
+function of a stack (but see below), a stack without a chain (a thread
+that never ran), a program counter in a trap frame. So does a function with a probe of
 fbt or kinst at its entry, whose first byte is a breakpoint then.
 
 **The code that called** (`kern.patch.unwind=2`, the default). Items 2
@@ -1158,6 +1158,33 @@ and the modules they change were asked, so a thread that slept in a
 driver nobody patched kept its left-over words. Where the calling code
 is not known (assembly, or a symbol table without the function),
 items 2 and 3 decide as before.
+
+**Below the innermost frame** (`kern.patch.unwind=2`). The words
+between the lowest word of a stack and its first link belong to the
+innermost function, which neither test looked at. On a thread that is
+switched out that is the function that called `cpu_switch()`, on
+amd64 the scheduler's `sched_ule_sswitch()`, whose frame is large
+(256 bytes on `LIVEPATCH-NOP`) and whose variables are written on some
+paths and not on others. `mce.vm` met it in a run of the suite on
+`LIVEPATCH-NOP` (`UPSTREAM.md`, 2026-12-16): the taskqueue thread of
+`mca(4)` had scanned the banks with the patch's `mca_scan()`, whose
+call through `mca_msr_ops` left its return address where, asleep in
+`msleep_spin_sbt()`, the thread had the variables of
+`sched_ule_sswitch()`; all 500 attempts to disable the patch failed.
+The argument above covers it, with the call of the switch as the
+lower link. `cpu_switch()` saves the stack pointer it was called
+with, at which its return address lies, and that address as the
+program counter (`pcb_rsp`, `pcb_rip`; `livepatch_md_switch_ret()`
+takes the word only where the two agree, which they do not for a
+thread that has never run). When the address lies inside a function
+that makes its frame before anything else, the frame pointer that
+`cpu_switch()` saved is that function's frame, the words between the
+return address and that frame are the function's own storage, and its
+one call under way is the switch. A context that an interrupt saved
+lies above the frames of its handler, so above that frame. A thread on
+a CPU has no such word: its innermost frames are those of the
+rendezvous or of its way to user mode, and the words below the frame
+its CPU noted count as before.
 
 What is taken on trust: a function with a frame does not end in a jump
 to a function without one that calls further (a tail call to assembly
