@@ -430,7 +430,12 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   `text_poke_bp()` does: `int3`, the rest, the first byte, a round
   (`smp_rendezvous()` with no barriers) after each step, NMIs and
   machine checks held from the first breakpoint to the round after
-  the last byte. The trap code calls `livepatch_md_bpt()` for a
+  the last byte. A step that changes the first byte is made again
+  after its round with the same byte (`livepatch_md_poke_first()`):
+  a no-op on hardware, but QEMU's TCG can keep a translation of the
+  entry made while the byte was written, and a CPU met the breakpoint
+  after the write (DEBUG suite); a write to the page discards it.
+  The trap code calls `livepatch_md_bpt()` for a
   kernel-mode `#BP` before DTrace's invop hook, only while
   `livepatch_md_pokes` is not NULL; `#BP` keeps interrupts disabled
   (`TRAP_NOEN`), which is why a round after the table is unpublished

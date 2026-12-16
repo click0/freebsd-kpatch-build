@@ -299,7 +299,16 @@ machine checks are put off meanwhile as in a stop (4.11): the handler
 of an NMI that met such a breakpoint would return with `iretq`, which
 lets the next NMI in before the first one is over. The thread that
 writes is not preempted meanwhile (a critical section), so that they
-never wait for another thread.
+never wait for another thread. Each step that changes the first byte
+is made twice, the second time after its round and with the same
+byte. That changes nothing on hardware; it is for QEMU's TCG, which
+translates the text into code of its own and may finish, after the
+byte was written, a translation of the entry that it began before,
+and keep it: in the DEBUG suite (4 CPUs) a CPU met the breakpoint of
+an entry once the write was over, when no table was left to find it
+in (ddb could stop the other CPUs, which it cannot while their NMIs
+are held). The round waits for such a translation to be finished, and
+a write to its page makes QEMU throw it away.
 `kern.patch.pokes` counts these writes and `kern.patch.poke_traps`
 the breakpoints that were met; `kern.patch.poke_wait` (milliseconds,
 for tests) leaves the breakpoints in place that long, so that a test

@@ -9,7 +9,9 @@
   breakpoint over the first byte, the rest of the jump, the first
   byte, and a round of interrupts to every CPU between the steps; a
   CPU that meets such a breakpoint meanwhile goes where the jump
-  leads. The trap code asks about a breakpoint before DTrace does,
+  leads. The first byte is written a second time after its round,
+  for QEMU, which can keep code it translated while the byte was
+  written. The trap code asks about a breakpoint before DTrace does,
   and only while such a write is made (`kernel/patches/exception.S.diff`,
   `trap.c.diff` for FRED); the threads are marked one by one, and a
   thread that is made meanwhile marks itself (`kern_thread.c.diff`,

@@ -400,6 +400,28 @@ livepatch_md_poke_write(uintptr_t addr, const uint8_t *bytes, size_t len)
 }
 
 /*
+ * The first byte of every entry: the breakpoint, or that of the jump.
+ * Each such step is made twice, the second time after the round that
+ * follows the first, with the same byte.  On hardware the second write
+ * changes nothing.  QEMU's TCG translates text into code of its own, and
+ * may finish, after the byte is written, a translation of the entry that
+ * it began before, and keep it: a CPU then meets the breakpoint after the
+ * table is gone (seen in the DEBUG suite, 4 CPUs).  The round has waited
+ * for such a translation to be finished, and a write to its page makes
+ * QEMU throw it away.
+ */
+static void
+livepatch_md_poke_first(const struct livepatch_md_poke *v, size_t n,
+    bool bpt)
+{
+	static const uint8_t int3 = LIVEPATCH_INT3;
+	size_t i;
+
+	for (i = 0; i < n; i++)
+		livepatch_md_poke_write(v[i].addr, bpt ? &int3 : v[i].bytes, 1);
+}
+
+/*
  * The action of a round: every CPU, this one included, executes a
  * serializing instruction after the text it may run was written, and none
  * is any longer in a handler of a breakpoint that began before (they run
@@ -426,7 +448,6 @@ livepatch_md_poke_round(bool last)
 int
 livepatch_md_poke(struct livepatch_md_poke *v, size_t n)
 {
-	static const uint8_t bpt = LIVEPATCH_INT3;
 	size_t i;
 	u_int ms;
 
@@ -451,9 +472,9 @@ livepatch_md_poke(struct livepatch_md_poke *v, size_t n)
 	/* Where the jumps lead is written already: no CPU has an old view. */
 	livepatch_md_poke_round(false);
 	livepatch_md_nmi_hold();
-	for (i = 0; i < n; i++)
-		livepatch_md_poke_write(v[i].addr, &bpt, 1);
+	livepatch_md_poke_first(v, n, true);
 	livepatch_md_poke_round(false);
+	livepatch_md_poke_first(v, n, true);
 	ms = atomic_load_int(&livepatch_md_poke_wait);
 	if (ms != 0)
 		DELAY(MIN(ms, 1000) * 1000);
@@ -461,8 +482,9 @@ livepatch_md_poke(struct livepatch_md_poke *v, size_t n)
 		livepatch_md_poke_write(v[i].addr + 1, v[i].bytes + 1,
 		    v[i].len - 1);
 	livepatch_md_poke_round(false);
-	for (i = 0; i < n; i++)
-		livepatch_md_poke_write(v[i].addr, v[i].bytes, 1);
+	livepatch_md_poke_first(v, n, false);
+	livepatch_md_poke_round(false);
+	livepatch_md_poke_first(v, n, false);
 	livepatch_md_poke_round(false);
 	/* No CPU can run a breakpoint of these any more. */
 	atomic_store_rel_ptr((volatile uintptr_t *)&livepatch_md_pokes, 0);

@@ -349,7 +349,8 @@ void	livepatch_md_sync(void);
  * Linux's text_poke_bp() does: a breakpoint over the first byte of each
  * entry, then the rest of each jump, then its first byte, each step
  * followed by an interrupt that every CPU takes, so that it sees the text
- * as it is now (the call waits for all of them).  A CPU that meets one
+ * as it is now (the call waits for all of them; a first byte is written
+ * once more after that, for QEMU: livepatch_md_poke_first()).  A CPU that meets one
  * of the breakpoints meanwhile goes on where the jump leads
  * (livepatch_md_bpt()).  NMIs and machine checks are held back from the
  * first breakpoint to the last step, as in a stop: their handlers could

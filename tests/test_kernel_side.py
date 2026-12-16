@@ -1520,7 +1520,7 @@ struct trapframe { uintptr_t tf_rip; };
 #define DELAY(us) ((void)(us))
 static uint32_t le32dec(const void *p) { uint32_t v; memcpy(&v, p, 4); return (v); }
 static uint8_t text[256];
-static int intr_off, held, pinned;
+static int intr_off, held, pinned, writes, again;
 static register_t intr_disable(void) { return (intr_off++); }
 static void intr_restore(register_t was) { intr_off = was; }
 static void critical_enter(void) { pinned++; }
@@ -1533,6 +1533,9 @@ static void livepatch_md_write(uintptr_t addr, const uint8_t *bytes, size_t len)
 {
 	if (intr_off == 0 || pinned == 0)
 		printf("write with interrupts on, or not in a critical section\\n");
+	writes++;
+	if (memcmp((void *)addr, bytes, len) == 0)
+		again++;
 	memcpy((void *)addr, bytes, len);
 }
 static void smp_no_rendezvous_barrier(void *arg) { (void)arg; }
@@ -1613,11 +1616,12 @@ int main(void)
 	printf("%%d\\n", livepatch_md_poke(v, 3) == EINVAL);
 	new[2][0] = LIVEPATCH_JMP;
 	printf("%%d\\n", livepatch_md_poke(v, 3));
-	printf("%%d %%d %%d %%lu %%d\\n", livepatch_md_pokes == NULL,
+	printf("%%d %%d %%d %%lu %%d %%d %%d\\n", livepatch_md_pokes == NULL,
 	    memcmp(text + 16, new[0], 5) == 0 &&
 	    memcmp(text + 48, new[1], 5) == 0 &&
 	    memcmp(text + 80, new[2], 6) == 0, intr_off + pinned + held,
-	    livepatch_md_poke_traps, (int)livepatch_md_pokes_made);
+	    livepatch_md_poke_traps, (int)livepatch_md_pokes_made, writes,
+	    again);
 	return (0);
 }
 """ % (struct, "\n".join(defines), body))
@@ -1632,8 +1636,10 @@ int main(void)
         self.assertEqual(q.returncode, 0)
         # The old places are 21 (after the nop), 112, 85; the new 160,
         # 176, 192.  The table is set before the first round and taken
-        # away after the fourth; the NMIs are held from the first
-        # breakpoint to the end of the fourth round.
+        # away after the fifth; the NMIs are held from the first
+        # breakpoint to the end of the fifth round.  Each first byte is
+        # written twice, a round between (QEMU's translations): 15
+        # writes, 6 of a byte that is there already.
         self.assertEqual(q.stdout.split("\n"), [
             "1",
             "round 21 112 85 0",
@@ -1641,11 +1647,12 @@ int main(void)
             "round held 160 176 192 0",
             "round held 160 176 192 0",
             "round held 160 176 192 0",
+            "round held 160 176 192 0",
             "release",
             "round 160 176 192 0",
             "resend",
             "0",
-            "1 1 0 6 1",
+            "1 1 0 6 1 15 6",
             ""])
         self.assertNotIn("interrupts on", q.stdout)
 
