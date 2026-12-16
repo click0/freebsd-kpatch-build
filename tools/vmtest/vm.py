@@ -49,7 +49,8 @@ the log then gets what can tell why: the command is interrupted and the
 state of the system read (HANG_COMMANDS), or, when the guest no longer
 answers, the QEMU monitor shows the registers of every CPU and an NMI
 from it takes the guest into ddb for the processes, the CPUs and the
-locks held (HANG_DDB).
+locks held (HANG_DDB), and a backtrace of every thread that is on a
+CPU and not its idle thread (running_threads()).
 
 Needs python3-pexpect (tools/cloud-setup.sh installs it).  This helper runs
 on the Linux test host only; the tool itself stays standard library only.
@@ -90,6 +91,8 @@ HANG_COMMANDS = (
     "procstat -kk -a | grep -v -e ' idle ' -e ' intr ' | tail -n 60",
 )
 HANG_DDB = ("ps", "show allpcpu", "show alllocks", "bt")
+PCPU_THREAD = re.compile(r"^(curthread|idlethread)\s*=\s*(0x[0-9a-f]+):"
+                         r".*?\btid (\d+)", re.M)
 # A line goes to the guest in pieces of this many characters, PAUSE
 # seconds apart.  The guest's uart(4) keeps 384 received characters for
 # its tty; QEMU hands it a whole line at once, and what is over is lost
@@ -399,8 +402,14 @@ class VM:
             self.child.expect([r"\(qemu\) "], timeout=20)
             self.child.send("\x01c")
             self.child.expect([r"db> "], timeout=60)
+            running = []
             for c in ("set $lines = 0",) + HANG_DDB:
                 self.child.sendline(c)
+                self.child.expect([r"db> "], timeout=120)
+                if c == "show allpcpu":
+                    running = running_threads(self.child.before)
+            for tid in running:
+                self.child.sendline("bt %s" % tid)
                 self.child.expect([r"db> "], timeout=120)
         except (pexpect.TIMEOUT, pexpect.EOF):
             self.note("no ddb prompt either")
@@ -413,6 +422,20 @@ class VM:
                 os.unlink(self.qmp)
             except OSError:
                 pass
+
+
+def running_threads(allpcpu):
+    """The thread ids of what ddb's 'show allpcpu' finds on the CPUs,
+    each CPU's idle thread left out: the threads whose backtraces tell
+    where a guest that does not answer is."""
+    tids = []
+    for block in re.split(r"^cpuid\s*=", allpcpu or "", flags=re.M)[1:]:
+        seen = dict((m.group(1), (m.group(2), m.group(3)))
+                    for m in PCPU_THREAD.finditer(block))
+        cur, idle = seen.get("curthread"), seen.get("idlethread")
+        if cur and (not idle or cur[0] != idle[0]) and cur[1] not in tids:
+            tids.append(cur[1])
+    return tids
 
 
 def parse_script(path, seen=None, modules=None, fuzz=None):

@@ -23,6 +23,11 @@
   of the way back. A signal that is ignored (`nohup`) stays ignored.
   After `SIGKILL`, which nothing can handle, the next build with that
   patch says that it is in the sources already.
+- `tools/vmtest/vm.py`: when a guest does not answer, ddb also gives
+  the backtrace of every thread that is on a CPU and not its idle
+  thread, not only of the one where the NMI stopped. A guest whose
+  disk interrupt thread kept a CPU was left with only that CPU's
+  registers to tell why.
 - The table of the shadow variables grows with them (`kernel/`). It
   had 1024 chains for any number of variables, so with many of them
   every lookup walked a long chain under the spin mutex, and with an

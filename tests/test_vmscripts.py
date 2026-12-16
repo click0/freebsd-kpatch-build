@@ -448,6 +448,51 @@ class VmConsoleTest(unittest.TestCase):
         m.hang()
         self.assertIn("no ddb prompt either", self.log.getvalue())
 
+    @unittest.skipIf(vm.pexpect is None, "needs python3-pexpect")
+    def test_hang_running_threads(self):
+        m = self.machine([r"\(qemu\) ", r"db> "])
+        m.child.before = ALLPCPU
+        m.hang()
+        sent = "".join(m.child.sent)
+        self.assertTrue(sent.endswith("bt\nbt 100068\n"), sent[-40:])
+
+    def test_running_threads(self):
+        # What a guest that did not answer showed (a GENERIC kernel,
+        # CPU 0 in the interrupt thread of the disk, the others idle).
+        self.assertEqual(vm.running_threads(ALLPCPU), ["100068"])
+        two = ALLPCPU.replace('0xfffff80004c9d000: pid 11 tid 100006',
+                              '0xfffff8007c9e5000: pid 39 tid 100092')
+        self.assertEqual(vm.running_threads(two), ["100068", "100092"])
+        self.assertEqual(vm.running_threads(""), [])
+        self.assertEqual(vm.running_threads(None), [])
+
+
+ALLPCPU = "\r\n".join([
+    "show allpcpu",
+    "Current CPU: 2",
+    "",
+    "cpuid        = 0",
+    "dynamic pcpu = 0xa18300",
+    'curthread    = 0xfffff80004cd8780: pid 12 tid 100068 critnest 2 '
+    '"irq28: virtio_pci1"',
+    "curpcb       = 0xfffff80004cd8cd0",
+    "fpcurthread  = none",
+    'idlethread   = 0xfffff80004c9e780: tid 100003 "idle: cpu0"',
+    "spin locks held:",
+    "",
+    "cpuid        = 1",
+    'curthread    = 0xfffff80004c9e000: pid 11 tid 100004 critnest 1 '
+    '"idle: cpu1"',
+    'idlethread   = 0xfffff80004c9e000: tid 100004 "idle: cpu1"',
+    "spin locks held:",
+    "",
+    "cpuid        = 3",
+    'curthread    = 0xfffff80004c9d000: pid 11 tid 100006 critnest 1 '
+    '"idle: cpu3"',
+    'idlethread   = 0xfffff80004c9d000: tid 100006 "idle: cpu3"',
+    "spin locks held:",
+    ""])
+
 
 class TestModuleTest(unittest.TestCase):
     """tests/realkernel/kpbmod, the module of twomodules.vm and busy.vm,
