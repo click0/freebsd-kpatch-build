@@ -87,6 +87,10 @@ fix.patch ──► which objects do its files go into, and how are they
 
 The source tree is reverted and file timestamps restored afterwards, so the
 next `make buildkernel` does not rebuild anything because of the patch.
+That holds for a build that is ended from the keyboard or by `SIGTERM`
+or `SIGHUP` too (exit code 128 + the signal). `SIGKILL` leaves the patch
+in the sources: the next build says so, and what a make built from them
+meanwhile has to be built again once the patch is taken out.
 
 A kernel built with `WITH_META_MODE` has a `.meta` file next to every
 object: the compile command as bmake ran it and, with filemon(4), every

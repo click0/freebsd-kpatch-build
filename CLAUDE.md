@@ -589,7 +589,14 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   anything.
 - `build` leaves the source tree as it found it, timestamps included,
   however it ends (`tests/test_units.py` checks sources, objects and
-  `make -n` after every build).
+  `make -n` after every build), a `SIGTERM` or `SIGHUP` included
+  (`build.Stops`: they raise `Stopped`, a `BaseException`, while the
+  tree is patched; `build.held()` keeps every signal away from a
+  `patch` that runs and from the way back). Not `SIGKILL`: a VM run
+  that is stopped in the middle of its builds can leave a test patch
+  in the tree, and the kernel is then built from it. The next `build`
+  with that patch says "is in the sources ... already"; look at
+  `git status` of the tree after stopping a run.
 
 ## Next step (see TODO.md)
 

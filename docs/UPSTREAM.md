@@ -1710,3 +1710,34 @@ Not tested: a table allocated with `M_NOWAIT` in the kernel (on the
 host only); more than 120000 variables in the VM; in the VM, a table
 begun in the middle of the walk of `free_all` (the host test makes
 that happen, the VM run does not show whether it did).
+
+### 2026-12-16: a build that is ended by a signal
+
+Found by a mistake of the test host, not by a test. A run of the
+suite was stopped while `kpatch-build build` was compiling the patch
+for `cc_dctcp.ko`: the tool was ended by a signal (which one was
+not recorded) with `module.patch` still in
+`sys/netinet/cc/cc_dctcp.c`. `build` promises
+the tree back however it ends, and kept that for an error and for the
+keyboard's signal only. The next run built the kernel first, so its
+make compiled `cc_dctcp.o` from the patched source, and stopped two
+minutes later at the dry run of the same patch ("command failed"),
+which is the only reason the left-over patch was seen at all: with
+another patch the run would have tested a module that already had the
+change.
+
+| Now | Checked by (`tests/test_units.py`) |
+|---|---|
+| `SIGTERM`, `SIGHUP` while the tree is patched: sources and timestamps back, then exit code 128 + the signal | a build on the command line held at its `make -n`; signal for the tool alone, and for its whole process group; `make -n` in the build directory has nothing to do afterwards |
+| no signal ends a `patch` halfway, or comes between a patch and the note that it is applied, or between the steps of the way back | `build.held()`: a signal sent inside comes when it is left |
+| an ignored signal stays ignored | the same build under an ignored `SIGHUP` ends with its module |
+| a patch that is in the tree already | said in those words, nothing touched |
+
+Without the handler both signal tests fail with "the tree was left
+patched". The suite on `LIVEPATCH-DEBUG` was started again on the
+tree with the patch taken out: 512 checks, passed (the entry above).
+
+Not covered: `SIGKILL`; a signal while the original sources are
+compiled (the tree is back by then, only the timestamps are still to
+restore: the same handler, not timed by a test); a tree that another
+program patched meanwhile.

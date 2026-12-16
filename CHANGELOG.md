@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- `build` puts the source tree back when a signal ends it. `SIGTERM`
+  and `SIGHUP` used to end the tool where it stood, with the patch
+  still in the sources, and the next make there built from them
+  without a word. They now end the build as an error does, sources
+  and timestamps first (exit code 128 + the signal), and no signal,
+  Ctrl-C included, ends a `patch` halfway or comes between the steps
+  of the way back. A signal that is ignored (`nohup`) stays ignored.
+  After `SIGKILL`, which nothing can handle, the next build with that
+  patch says that it is in the sources already.
 - The table of the shadow variables grows with them (`kernel/`). It
   had 1024 chains for any number of variables, so with many of them
   every lookup walked a long chain under the spin mutex, and with an
