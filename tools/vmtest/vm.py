@@ -81,7 +81,9 @@ PROMPT = "KPB> "
 SET_PROMPT = "PS1='KPB''> '; export PS1; stty -echoctl cols 300 2>/dev/null"
 # Not savecore's "reboot after panic: ..." at the boot after one.
 PANIC = re.compile(r"((?<!reboot after )panic: .*|Fatal trap \d+.*|\bdb> )")
-RC = re.compile(r"__KPB_RC=(\d+)")
+# The status with the end of its line: the console may hand over
+# "__KPB_RC=12" before the "4" of 124.
+RC = re.compile(r"__KPB_RC=(\d+)\r?\n")
 # After a command that did not end: what the guest is asked, if it still
 # answers, and what ddb is asked when it does not.
 HANG_COMMANDS = (

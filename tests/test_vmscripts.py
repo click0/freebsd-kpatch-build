@@ -423,6 +423,13 @@ class VmConsoleTest(unittest.TestCase):
                      "freebsd savecore[1082]: reboot after panic: x"):
             self.assertIsNone(vm.PANIC.search(line), line)
 
+    def test_status_with_its_line_end(self):
+        # A status that has come in part is not read yet.
+        self.assertIsNone(vm.RC.search("echo __KPB_RC=$?\r\n__KPB_RC=12"))
+        m = vm.RC.search("echo __KPB_RC=$?\r\n__KPB_RC=124\r\nKPB> ")
+        self.assertEqual(m.group(1), "124")
+        self.assertEqual(vm.RC.search("__KPB_RC=0\n").group(1), "0")
+
     def test_hang_guest_answers(self):
         m = self.machine([re.escape(vm.PROMPT), vm.RC.pattern])
         m.hang()
