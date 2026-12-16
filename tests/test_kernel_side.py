@@ -988,6 +988,176 @@ int main(void)
         finally:
             shutil.rmtree(tmp)
 
+    STALE_HARNESS = r"""
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+/* Made-up code: three functions of the kernel, a leaf and a patch. */
+#define	KERNBASE	0x10000UL
+#define	F_SCHED		0x10000UL	/* makes its frame first */
+#define	F_MI		0x10100UL	/* the same */
+#define	F_ASM		0x10200UL	/* has no frame */
+#define	LEAF		0x30000UL	/* makes its frame first */
+#define	SWITCH_RET	(F_SCHED + 0x40)
+#define	SWITCH_RET_ASM	(F_ASM + 0x40)
+#define	NOT_A_RET	(F_SCHED + 0x50)
+#define	RET_MI		(F_MI + 0x30)
+#define	RET_ASM		(F_ASM + 0x30)
+#define	V_DIRECT	0x20015UL	/* after a call of LEAF */
+#define	V_PTR		0x20025UL	/* after a call through a pointer */
+#define	TRAP		0x7777UL	/* where a saved context lies */
+
+struct livepatch_range {
+	uintptr_t lo, hi;
+};
+static int livepatch_unwind;
+
+static bool
+livepatch_md_trappc(const uintptr_t *w, uintptr_t top)
+{
+	(void)top;
+	return (*w == TRAP);
+}
+
+static uintptr_t
+livepatch_md_call_target(uintptr_t v, uintptr_t lo)
+{
+	(void)lo;
+	return (v == V_DIRECT ? LEAF : 0);
+}
+
+static bool
+livepatch_md_retaddr(uintptr_t v, uintptr_t lo)
+{
+	return (v > lo && (v == SWITCH_RET || v == SWITCH_RET_ASM ||
+	    v == RET_MI || v == RET_ASM || v == V_DIRECT || v == V_PTR));
+}
+
+static uintptr_t
+livepatch_func_of(uintptr_t a)
+{
+	return (a >= KERNBASE && a < F_ASM + 0x100 ? a & ~0xffUL : 0);
+}
+
+static bool
+livepatch_entry_framed(uintptr_t t)
+{
+	return (t == F_SCHED || t == F_MI || t == LEAF);
+}
+
+uintptr_t livepatch_md_frame_up(uintptr_t fp, uintptr_t top);
+%(frame_up)s
+%(stale)s
+
+/*
+ * A thread that is switched out, its stack from the lowest word: the
+ * return address of the switch (0), the storage of F_SCHED (1-9), its
+ * frame (10), what F_MI keeps (12-15), the frame of F_MI (16), what the
+ * code without a frame keeps (18-23), the last frame (24), and a word
+ * above the chain (26).  Each line: the word, kern.patch.unwind, where
+ * the return address of the switch lies (-1: not known), what it is,
+ * and whether saved contexts lie between the frames.
+ */
+int
+main(void)
+{
+	struct livepatch_range r = { 0x20000, 0x20100 };
+	uintptr_t st[32];
+	char line[200], first[16];
+	int w, unwind, inner, trap;
+
+	while (fgets(line, sizeof(line), stdin) != NULL) {
+		if (sscanf(line, "%%d %%d %%d %%15s %%d", &w, &unwind, &inner,
+		    first, &trap) != 5)
+			return (2);
+		memset(st, 0, sizeof(st));
+		st[0] = strcmp(first, "asm") == 0 ? SWITCH_RET_ASM :
+		    strcmp(first, "none") == 0 ? NOT_A_RET : SWITCH_RET;
+		st[4] = V_PTR;
+		st[6] = V_DIRECT;
+		st[10] = (uintptr_t)&st[16];
+		st[11] = RET_MI;
+		st[13] = V_PTR;
+		st[14] = V_DIRECT;
+		st[16] = (uintptr_t)&st[24];
+		st[17] = RET_ASM;
+		st[20] = V_PTR;
+		st[21] = V_DIRECT;
+		st[25] = RET_MI;
+		st[26] = V_PTR;
+		if (trap) {
+			st[12] = TRAP;
+			st[18] = TRAP;
+		}
+		livepatch_unwind = unwind;
+		printf("%%d\n", (int)livepatch_stale(&r, (uintptr_t)&st[w],
+		    st[w], (uintptr_t)&st[10],
+		    inner < 0 ? 0 : (uintptr_t)&st[inner], (uintptr_t)&st[0],
+		    (uintptr_t)&st[32]));
+	}
+	return (0);
+}
+"""
+
+    @unittest.skipUnless(shutil.which(CC), "needs clang")
+    def test_left_over_return_addresses(self):
+        # livepatch_stale() as it is in the kernel, with the frames of
+        # livepatch_md_frame_up(), on a made-up stack of a thread that is
+        # switched out (STALE_HARNESS).  The three ways of docs/DESIGN.md
+        # 4.12, and what each of them must not take.
+        def body(path, start):
+            code = read(path)
+            i = code.index(start)
+            return code[i:code.index("\n}\n", i) + 3]
+
+        tmp = tempfile.mkdtemp(prefix="kpb-stale.")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        src = os.path.join(tmp, "stale.c")
+        with open(src, "w") as f:
+            f.write(self.STALE_HARNESS % {
+                "frame_up": body(MD, "uintptr_t\nlivepatch_md_frame_up("),
+                "stale": body(MI, "static bool\nlivepatch_stale(")})
+        exe = os.path.join(tmp, "stale")
+        p = subprocess.run([CC, "-std=gnu11", "-O1", "-Wall", "-Werror",
+                            "-o", exe, src], stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, universal_newlines=True)
+        self.assertEqual(p.returncode, 0, p.stdout)
+        cases = (
+            # Below the innermost frame: the storage of the function the
+            # switch returns to, when it makes its frame first.
+            ((4, 2, 0, "ok", 0), 1), ((6, 2, 0, "ok", 0), 1),
+            ((4, 2, 0, "ok", 1), 1),
+            ((4, 1, 0, "ok", 0), 0), ((6, 1, 0, "ok", 0), 0),
+            ((4, 0, 0, "ok", 0), 0),
+            ((4, 2, -1, "ok", 0), 0),           # a thread on a CPU
+            ((4, 2, 0, "asm", 0), 0),           # returns into assembly
+            ((4, 2, 0, "none", 0), 0),          # no call before it
+            ((4, 2, 12, "ok", 0), 0),           # not below the frame
+            ((0, 2, 0, "ok", 0), 0),            # the switch's own
+            # The innermost frame itself.
+            ((10, 2, 0, "ok", 0), 0), ((11, 2, 0, "ok", 0), 0),
+            # Between two frames: a call that names a function with a
+            # frame (1), or the frame below called from inside one (2).
+            ((14, 1, 0, "ok", 0), 1), ((14, 1, 0, "ok", 1), 0),
+            ((14, 2, 0, "ok", 1), 1), ((14, 0, 0, "ok", 0), 0),
+            ((13, 2, 0, "ok", 0), 1), ((13, 1, 0, "ok", 0), 0),
+            # Above a frame that code without a frame called.
+            ((20, 2, 0, "ok", 0), 0), ((21, 1, 0, "ok", 0), 1),
+            ((21, 2, 0, "ok", 1), 0),
+            # Above the end of the chain.
+            ((26, 2, 0, "ok", 0), 0),
+        )
+        q = subprocess.run([exe], input="".join(
+            "%d %d %d %s %d\n" % c for c, _ in cases),
+            stdout=subprocess.PIPE, universal_newlines=True, timeout=60)
+        self.assertEqual(q.returncode, 0)
+        got = [int(x) for x in q.stdout.split()]
+        self.assertEqual(len(got), len(cases))
+        for (c, want), g in zip(cases, got):
+            self.assertEqual(g, want, c)
+
     @unittest.skipUnless(shutil.which(CC), "needs clang")
     def test_nmi_path_is_the_tool_s(self):
         # The functions an NMI or a machine check runs before it can be

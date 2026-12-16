@@ -382,8 +382,13 @@ bool	livepatch_md_trappc(const uintptr_t *w, uintptr_t top);
  * livepatch_md_framed(): whether a function with these first bytes makes
  * its frame before it does anything else.  livepatch_md_text(): whether
  * len bytes at addr are text of the kernel itself.
+ * livepatch_md_switch_ret(): where, on the stack [lo, hi) of a thread
+ * that is switched out, the address lies that its call of the switch
+ * returns to; 0 when that word is not there.
  */
 uintptr_t livepatch_md_frame(struct thread *td);
+uintptr_t livepatch_md_switch_ret(struct thread *td, uintptr_t lo,
+	    uintptr_t hi);
 uintptr_t livepatch_md_frame_up(uintptr_t fp, uintptr_t top);
 uintptr_t livepatch_md_call_target(uintptr_t v, uintptr_t lo);
 bool	livepatch_md_framed(const uint8_t *p, size_t n);

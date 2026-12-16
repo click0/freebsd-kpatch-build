@@ -1953,7 +1953,8 @@ livepatch_func_of(uintptr_t a)
  * whose innermost frame is at fp, was left over when the chain of frames
  * from fp reaches past w and w is not the place of a return address in
  * it (so the function that was called from v has no frame in the chain),
- * and one of two things shows that it would have one:
+ * and one of two things shows that it would have one; or when w is below
+ * fp, by the third:
  *
  * - The call before v names its function, and that function makes its
  *   frame before anything else; and no context that an interrupt or a
@@ -1967,24 +1968,43 @@ livepatch_func_of(uintptr_t a)
  *   storage: no call of it is under way there.  A context saved between
  *   the two frames would have had its handler called by entry code, which
  *   is no such function; so what looks like one was left over as well.
+ * - The same below the innermost frame of a thread that is switched out
+ *   (kern.patch.unwind=2), where the call of the switch is the link
+ *   below: its return address lies at inner, the lowest word of the
+ *   stack, and has no frame of its own.  When the function it returns to
+ *   made its frame before anything else, fp is that frame, and the words
+ *   between inner and fp are the function's own storage, whose one call
+ *   under way returns at inner.  A context that an interrupt saved lies
+ *   above the frames of its handler, so above fp.
  *
  * Everything else counts as before: a call through a pointer or of a
  * function without a frame (assembly: it may call on, and what it calls
  * is all the chain shows) when the code that called the frame below is
- * not known to be such a function, the innermost function, a stack
- * without a chain.  The one thing taken on trust is that a function with
- * a frame does not end in a jump to one without that calls on.
+ * not known to be such a function, the innermost function of a thread
+ * on a CPU, a stack without a chain.  The one thing taken on trust is
+ * that a function with a frame does not end in a jump to one without
+ * that calls on.
  */
 static bool
 livepatch_stale(const struct livepatch_range *r, uintptr_t w, uintptr_t v,
-    uintptr_t fp, uintptr_t lo, uintptr_t hi)
+    uintptr_t fp, uintptr_t inner, uintptr_t lo, uintptr_t hi)
 {
-	uintptr_t a, below, t, up;
+	uintptr_t a, below, ret, t, up;
 	bool trap;
 
 	if (livepatch_unwind == 0 || fp < lo || fp >= hi ||
-	    (fp & (sizeof(uintptr_t) - 1)) != 0 ||
-	    w <= fp + sizeof(uintptr_t))
+	    (fp & (sizeof(uintptr_t) - 1)) != 0)
+		return (false);
+	if (w < fp) {
+		if (livepatch_unwind < 2 || inner == 0 || w <= inner ||
+		    inner >= fp)
+			return (false);
+		ret = *(const uintptr_t *)inner;
+		t = livepatch_func_of(ret - 1);
+		return (t != 0 && livepatch_md_retaddr(ret, t) &&
+		    livepatch_entry_framed(t));
+	}
+	if (w <= fp + sizeof(uintptr_t))
 		return (false);
 	for (below = fp;; below = up) {
 		up = livepatch_md_frame_up(below, hi);
@@ -2026,27 +2046,35 @@ livepatch_scan(struct livepatch_rv *rv, struct thread *td, uintptr_t sp,
     uintptr_t own_below)
 {
 	const struct livepatch_range *r;
-	uintptr_t fp, lo, hi, w, v;
+	uintptr_t fp, inner, lo, hi, w, v;
 	bool ret;
 
 	if (!rv->live)
 		livepatch_stop_stacks++;
 	livepatch_md_stack(td, sp, &lo, &hi);
-	/* A thread on a CPU: the frame its CPU noted when it was stopped. */
-	if (sp == 0)
+	lo = roundup2(lo, sizeof(uintptr_t));
+	/*
+	 * A thread that is switched out: the frame and the return address
+	 * that its switch saved.  A thread on a CPU: the frame its CPU noted
+	 * when it was stopped.
+	 */
+	inner = 0;
+	if (sp == 0) {
 		fp = livepatch_md_frame(td);
-	else if (livepatch_on_cpu(rv, td))
+		inner = livepatch_md_switch_ret(td, lo, hi);
+		if (inner != lo)
+			inner = 0;
+	} else if (livepatch_on_cpu(rv, td))
 		fp = rv->cpu_fp[td->td_oncpu];
 	else
 		fp = 0;
-	lo = roundup2(lo, sizeof(uintptr_t));
 	for (w = lo; w + sizeof(uintptr_t) <= hi; w += sizeof(uintptr_t)) {
 		v = *(const uintptr_t *)w;
 		r = livepatch_hit(rv, (const uintptr_t *)w, hi, w < own_below,
 		    &ret);
 		if (r == NULL)
 			continue;
-		if (ret && livepatch_stale(r, w, v, fp, lo, hi)) {
+		if (ret && livepatch_stale(r, w, v, fp, inner, lo, hi)) {
 			livepatch_stale_seen++;
 			continue;
 		}

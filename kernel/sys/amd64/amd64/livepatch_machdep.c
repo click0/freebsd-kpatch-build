@@ -380,6 +380,24 @@ livepatch_md_frame(struct thread *td)
 	return (td->td_pcb->pcb_rbp);
 }
 
+/*
+ * cpu_switch() saves the stack pointer it was called with, at which the
+ * address it returns to lies, and that address as the program counter.
+ * A thread that has never run has other values there.
+ */
+uintptr_t
+livepatch_md_switch_ret(struct thread *td, uintptr_t lo, uintptr_t hi)
+{
+	uintptr_t at;
+
+	at = td->td_pcb->pcb_rsp;
+	if (at < lo || at >= hi || hi - at < sizeof(uintptr_t) ||
+	    (at & (sizeof(uintptr_t) - 1)) != 0 ||
+	    *(const uintptr_t *)at != td->td_pcb->pcb_rip)
+		return (0);
+	return (at);
+}
+
 uintptr_t
 livepatch_md_frame_up(uintptr_t fp, uintptr_t top)
 {
