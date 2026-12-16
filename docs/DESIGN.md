@@ -175,6 +175,7 @@ kern.patch.<set>.file         module that holds the set
 kern.patch.<set>.replace      1: a cumulative set (4.6), read-only
 kern.patch.<set>.replaces     the sets it replaces: their names, or "*"
 kern.patch.shadow_count       shadow variables in use (4.7)
+kern.patch.shadow_chains      chains of their hash table
 kern.patch.shadow_followed    ids whose variables are freed with their objects
 kern.patch.shadow_freed       variables that were
 kern.patch.<set>.per_thread   1: the set is switched thread by thread (4.9)
@@ -357,10 +358,27 @@ void  livepatch_shadow_free_all(uintptr_t id, livepatch_shadow_dtor_t *dtor);
 variable (or `M_NOWAIT` fails); `get_or_alloc` returns the one that is
 there, so that two threads that get there together end up with the
 same variable. The memory is aligned for any type. A hash of the
-object's address (1024 chains) finds it under a spin mutex, so a lookup
-works wherever the patched code runs; memory is allocated and freed
-outside the mutex (`alloc` with `M_WAITOK` may sleep, the others do
-not). The data itself is the patch's to lock, as a field would be.
+object's address finds it under a spin mutex, so a lookup works
+wherever the patched code runs; memory is allocated and freed outside
+the mutex (`alloc` with `M_WAITOK` may sleep, the others do not). The
+data itself is the patch's to lock, as a field would be.
+
+The hash table starts with 1024 chains and gets more when the
+variables are many (2026-12-15; before, the chains only got longer).
+With two variables a chain on average, `alloc` allocates a table with
+four times the chains, up to 2^20 of them (`kern.patch.shadow_chains`;
+with `M_NOWAIT` and no memory the old table goes on). Nobody holds the
+mutex while a whole table is moved: every call that takes it for one
+object anyway moves eight chains of the old table over first, and
+`free_all`, which has to see every chain, walks 4096 of them at a time
+and lets go of the mutex in between (the id stays followed until the
+walk is over, so an object freed meanwhile takes its variable along;
+a table that is begun meanwhile means another walk). A table that was outgrown is
+never freed, for the sake of the read without the mutex described
+below; all of them together are a third of the last one, in a malloc
+type of their own (`livepatch_shtab`), so that `livepatch_shadow`
+counts the variables and nothing else. The table does not get smaller
+again.
 
 A variable has to go when its object does: left behind, it is found
 again by whatever is allocated at that address next. The patch can
@@ -384,10 +402,24 @@ there is one, has seen it. What that costs every free in the kernel:
 - with no id followed, one read of a variable that hardly ever
   changes (`livepatch_shadow_followed`);
 - with one followed, a read of the head of the address's hash chain,
-  without a lock; the spin mutex is taken only when some variable
-  hashes there. An item of a malloc(9) zone is looked up twice, by
-  `free()` under the address its caller knows (a debugging allocator
-  may hand another one on) and by `uma_zfree()`.
+  without a lock (the pointer to the table, its size, the head); the
+  spin mutex is taken only when some variable hashes there, which the
+  growing table keeps rare: with 334 variables left in 65536 chains,
+  one free in 200 (the host test counts it). An item of a malloc(9)
+  zone is looked up twice, by `free()` under the address its caller
+  knows (a debugging allocator may hand another one on) and by
+  `uma_zfree()`.
+
+That read is of a table that may be on its way out, and three rules
+keep it right for a variable that is there for the whole of the free
+(one made for an object while it is freed is the patch's mistake
+either way). The table a free reads is the old one until its last
+chain is moved. A chain that was moved gets a head that says so, in
+one store, never an empty one: the free takes the mutex and is led to
+the new table. And a new variable goes into the old table's chain as
+long as that chain was not moved. A free that read the pointer to a
+table long ago finds only heads that say "moved" in it, which is why
+the tables stay.
 
 What "its object" means here is the address that is freed. A structure
 inside another is not freed by itself, an item of a per-CPU zone is
@@ -1315,7 +1347,10 @@ open; the branch's form has neither.
     it sees freed and the count in its variable, and whose module is
     unloaded after a cumulative patch took its set's place: the id is
     followed no longer, and a jail removed afterwards leaves its
-    variable to the new set;
+    variable to the new set; in between, three threads at once with
+    40000 objects each and a variable for every one, for which the
+    table gets its 65536 chains, half freed with their objects and
+    half with `free_all`;
   - `tests/realkernel/replace.vm`: a cumulative patch takes the place of
     two enabled sets (one function redirected anew with its shadow
     variable taken over, one given back its code), the replaced modules

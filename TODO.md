@@ -252,12 +252,17 @@ not a plan to replace the author's subsystem.
       destructor (2026-12-10; `livepatch_shadow_follow()`,
       `patches/kern_malloc.c.diff`, `patches/uma_core.c.diff`;
       `tests/realkernel/follow.vm`; docs/DESIGN.md 4.7).
-- [ ] What is left of it: the table has a fixed number of chains
-      (1024), and every free walks one while an id is followed; an
-      object that is not the start of an allocation (a structure
-      inside another, an item of a per-CPU zone) is not followed;
-      memory given back without `free(9)` or `uma_zfree(9)` is not
-      seen.
+- [x] More chains for many variables: the table grows from 1024
+      chains to 2^20, four times at two variables a chain, a few
+      chains moved by every call (2026-12-15; `livepatch_shadow_step()`;
+      a host test of the table in `tests/test_kernel_side.py`, and
+      120000 variables of three threads in `follow.vm`; docs/DESIGN.md
+      4.7).
+- [ ] What is left of it: the table does not get smaller again, and
+      the tables it has outgrown are kept; an object that is not the
+      start of an allocation (a structure inside another, an item of
+      a per-CPU zone) is not followed; memory given back without
+      `free(9)` or `uma_zfree(9)` is not seen.
 - [x] A VM test of a replace that fails as busy: a thread kept in the
       new code of the set that is replaced (2026-12-08;
       `tests/realkernel/busy.vm`, `debug.kpbmod.hold` of the test

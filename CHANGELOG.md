@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- The table of the shadow variables grows with them (`kernel/`). It
+  had 1024 chains for any number of variables, so with many of them
+  every lookup walked a long chain under the spin mutex, and with an
+  id followed nearly every `free(9)` in the kernel took that mutex.
+  Now a table with four times the chains is made at two variables a
+  chain, up to 2^20 chains, and the calls move the chains over a few
+  at a time; a free still reads one head without the mutex.
+  `kern.patch.shadow_chains` shows the size. The hash is a
+  multiplication now: addresses of objects of one size differ in few
+  bits. `tests/test_kernel_side.py` runs the table on the host,
+  `tests/realkernel/follow.vm` makes 120000 variables in three threads
+  at once. docs/DESIGN.md 4.7.
 - A return address left over on a stack is told from a live one in
   more cases (`kernel/`): the code that called the function a thread
   waits in is now looked up in every module that is loaded, not only

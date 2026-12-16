@@ -308,7 +308,9 @@ out.
 
 `kpatch-build hooks-template --shadow -n fix_foo` writes the hooks file
 with the id and these hooks; `sysctl kern.patch.shadow_count` and
-`vmstat -m | grep livepatch_shadow` show what is in use,
+`vmstat -m | grep livepatch_shadow` show what is in use
+(`kern.patch.shadow_chains`: the size of the hash table, which grows
+with the variables),
 `kern.patch.shadow_followed` and `kern.patch.shadow_freed` what is
 followed and what went that way. Details: ../docs/DESIGN.md, 4.6 and
 4.7.

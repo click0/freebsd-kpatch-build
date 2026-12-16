@@ -1629,3 +1629,84 @@ loads patches that way, not the caller of a sleeper); `fuzz.vm` was
 not run again (the hooks read nothing new from a module: they note
 the file, and a file whose load fails is taken off the list by the
 unload that follows).
+
+### 2026-12-15: the table of the shadow variables grows
+
+The shadow variables of `kernel/` were in a hash table of 1024 chains
+whatever their number (Linux has a fixed table for its shadow
+variables too, of 4096 chains). With many variables every lookup
+walked a long chain under the spin mutex, and, worse, with an id
+followed nearly every `free(9)` in the kernel found a variable in the
+chain of its address and took the mutex to look. Now `alloc` makes a
+table with four times the chains when there are two variables a chain,
+up to 2^20 chains, and the calls that take the mutex anyway move the
+old table over, eight chains each; docs/DESIGN.md 4.7 has the three
+rules that keep the read without the mutex right meanwhile. The
+upstream branch has no shadow variables.
+
+The hash changed as well. It was the address shifted and folded;
+objects of one size from one zone differ in few bits of their
+addresses, and with 65536 chains they used a quarter of them. It is a
+multiplication with an odd constant now, the upper half of the
+product.
+
+On the host (`test_shadow_table_grows` of `tests/test_kernel_side.py`:
+the kernel's code over stand-ins for the mutex and malloc(9), one
+thread, so it tests the rules and not the timing):
+
+| Variables | Chains in the end | Tables allocated | Checked |
+|---|---|---|---|
+| 1500 | 1024 | 0 | as before |
+| 100000 | 65536 | 3 | after every `alloc`, eight variables made so far are found, and a free that read any of the tables there have been would take the mutex for them; 300 of the variables were made while a table was being filled |
+| 100000, no memory for a table without waiting | 1024 | 0 | the same, on long chains |
+| 700000 | 1048576 (the most) | 5 | the same |
+| 32769, then on while the fourth table is being filled | 65536 | 3 | the three ways out (with the object, `free`, `free_all`) with most chains still in the old table |
+
+What a free with nothing to find costs, with 334 variables left
+behind: of 100000 frees, 32671 took the mutex on 1024 chains, 494 on
+65536 (3224 with the old hash). Three mistakes put into the code on
+purpose (a moved chain left empty, the new table read before it is
+complete, the chain not looked up again under the mutex) were each
+noticed by this test.
+
+`free_all` has to see every chain and gives the mutex up between
+pieces of 4096. The stand-in for the mutex lets "another CPU" in at
+that moment, which makes variables until a table is begun and then 0,
+100 or 5000 more (the table just begun, partly filled, complete when
+the walk goes on): the walk starts again each time and frees all
+32760 variables of its id. A walk that went on in the old table
+instead was noticed as well. The other CPU also frees 64 objects of
+that id at that moment, most of them in chains the walk has not come
+to: their variables go with them there and then, because the id stays
+followed until the walk is over. (The first version of the change
+ended the following before the walk, as the code did when the walk
+was one hold of the mutex; such a variable then stayed behind its
+object until the walk came to it. Found by reading, then put into the
+test.)
+
+In the VM, `tests/realkernel/follow.vm` has a new part: three writers
+of a sysctl of the hooks file (`debug.kpbfollow.many`), let go
+together, each keep 40000 objects with a variable of an id of their
+own, find every one, free half with their objects (the ids are
+followed) and half with `livepatch_shadow_free_all()`. So the table is
+filled, moved and read by three CPUs at once, and a writer notices a
+variable of its own that a free did not find. On `LIVEPATCH-DEBUG`,
+4 CPUs:
+
+| Step | Result |
+|---|---|
+| 3 x 40000 variables made, found and freed | two seconds; `kern.patch.shadow_freed` +60000, the destructor saw 120000, none wrong, none left |
+| the most objects at a time | 120000: all three had all of theirs |
+| `kern.patch.shadow_chains` | 65536 |
+| `vmstat -m`, `livepatch_shtab` | 3 tables in use; `livepatch_shadow` 0 at the end of the script |
+| the jails' variables, made before the table grew | found afterwards: the rest of the script as before |
+
+`follow.vm` alone: 38 checks, passed; that run was made before the
+walk of `free_all` kept the following to its end. The suite on
+`LIVEPATCH-DEBUG` (29 patch modules) was run with the code as it is
+now: 512 checks, passed, with the same numbers in this table.
+
+Not tested: a table allocated with `M_NOWAIT` in the kernel (on the
+host only); more than 120000 variables in the VM; in the VM, a table
+begun in the middle of the walk of `free_all` (the host test makes
+that happen, the VM run does not show whether it did).
