@@ -25,7 +25,7 @@ import re
 import struct
 import zlib
 
-from . import elf
+from . import elf, x86
 
 AMD64_JMP_LEN = 5
 AMD64_PUSH_RBP = 0x55
@@ -36,6 +36,12 @@ AMD64_PUSH_RBP = 0x55
 #               CPU waits, so more than 5 bytes;
 #   livepatch   kernel/ of this repository: at least 5 bytes.
 SIDES = ("kpatch", "kpatch-jmp", "livepatch")
+# Functions of the kernel that kernel/ refuses by name: an NMI or a
+# machine check runs them before it can be held back for a switch
+# (livepatch_md_untouchable() in kernel/sys/amd64/amd64/livepatch_machdep.c
+# has the same list).
+NMI_PATH = ("trap", "trap_fred_k", "trap_fred_u", "nmi_handle_intr",
+            "mca_intr")
 
 
 class KernelError(Exception):
@@ -190,6 +196,10 @@ class KernelImage:
             if sym.name.startswith("livepatch_"):
                 problems.append(("protected", "livepatch_* functions are "
                                  "protected by the kernel"))
+            if sym.name in NMI_PATH:
+                problems.append(("protected", "an NMI or a machine check "
+                                 "runs it before the kernel can hold them "
+                                 "back for a switch"))
             return problems
         if sym.size <= AMD64_JMP_LEN:
             problems.append(("small", "too small (%d bytes, need > %d)" %
@@ -207,6 +217,20 @@ class KernelImage:
                              "by the kernel"))
         return problems
 
+    def per_thread_problem(self, sym):
+        """Why kernel/ cannot switch the function thread by thread
+        (x86.per_thread_problem()), or None."""
+        code = self.elf.read_vaddr(sym.value, sym.size)
+        if code is None:
+            return "code bytes not found in image"
+        return x86.per_thread_problem(code)
+
+    def entry_single(self, sym):
+        """Whether one instruction makes room for the jump at the start
+        of the function (x86.entry_single())."""
+        code = self.elf.read_vaddr(sym.value, sym.size)
+        return code is not None and x86.entry_single(code)
+
     def functions(self):
         """STT_FUNC symbols with an address, in symbol table order."""
         return [s for s in self.elf.symbols
@@ -219,16 +243,27 @@ class KernelImage:
         'patchable', 'problems' ({code: count}; a function can have more
         than one) and 'first_bytes' ({byte: count} of the functions that
         fail only the 'push %rbp' rule: what the compiler put there
-        instead).
+        instead); for 'livepatch' also 'per_thread', those of the
+        patchable ones that it can switch thread by thread, and
+        'entry_single', those of them that start with one instruction
+        which makes room for the jump (-fpatchable-function-entry=5).
         """
         funcs = self.functions()
         stats = {"side": side, "functions": len(funcs),
                  "addresses": len({s.value for s in funcs}),
                  "patchable": 0, "problems": {}, "first_bytes": {}}
+        if side == "livepatch":
+            stats["per_thread"] = 0
+            stats["entry_single"] = 0
         for sym in funcs:
             probs = self.problems(sym, side)
             if not probs:
                 stats["patchable"] += 1
+                if side == "livepatch" and \
+                        self.per_thread_problem(sym) is None:
+                    stats["per_thread"] += 1
+                    if self.entry_single(sym):
+                        stats["entry_single"] += 1
             for code, _msg in probs:
                 stats["problems"][code] = stats["problems"].get(code, 0) + 1
             if [c for c, _m in probs] == ["push-rbp"]:
@@ -262,8 +297,8 @@ class ModuleImage:
         self._by_name = {}
         for sym in self._defined(self.elf):
             self._by_name.setdefault(sym.name, []).append(sym)
-        self._files = self._file_names()
         self._globals = None
+        self._files = self._file_names()
 
     @staticmethod
     def _defined(ef):
@@ -273,7 +308,8 @@ class ModuleImage:
 
     def _file_names(self):
         """{symbol index: source file} of the local symbols, from the
-        unstripped module when there is one; None when nothing tells."""
+        unstripped module when there is one, else from the objects next
+        to the module; None when nothing tells."""
         own = self._defined(self.elf)
         for path in (self.path + ".full", self.path):
             if not os.path.exists(path):
@@ -286,7 +322,65 @@ class ModuleImage:
                 raise KernelError("%s does not have the symbols of %s; "
                                   "rebuild the module" % (path, self.path))
             return {o.index: s.file for o, s in zip(own, syms)}
-        return None
+        return self._files_from_objects(own)
+
+    def _files_from_objects(self, own):
+        """The same for a module built without debug data, as a port
+        builds one: it has no file symbols and no foo.ko.full.  The
+        linker lays the local symbols of each object down together and
+        in the object's order, so the objects next to the module are
+        fitted to its local symbols, one run after the other; what is
+        left at the end are the global symbols the build made local.  A
+        symbol whose file comes out the same in every way of fitting
+        them has that file; None when they do not fit at all."""
+        def sig(s):
+            return (s.name, s.size, s.type)
+
+        runs = {}
+        pattern = os.path.join(glob.escape(os.path.dirname(
+            os.path.abspath(self.path))), "*.o")
+        for path in sorted(glob.glob(pattern)):
+            try:
+                loc = [s for s in self._defined(elf.ElfFile(path))
+                       if s.local]
+            except elf.ElfError:
+                continue
+            if loc:
+                runs.setdefault(tuple(sig(s) for s in loc), []).append(
+                    tuple(s.file or None for s in loc))
+        mine = [s for s in own if s.local]
+        sigs = [sig(s) for s in mine]
+        fits, left = [], dict(runs)
+        budget = [4096]
+
+        def fit(i, files):
+            budget[0] -= 1
+            if budget[0] < 0 or len(fits) > 16:
+                return
+            try:
+                rest_ok = all(s.name in self._object_globals()
+                              for s in mine[i:])
+            except KernelError:
+                rest_ok = False
+            if rest_ok:
+                fits.append(files + [None] * (len(mine) - i))
+            for run in sorted(left):
+                if not left[run] or tuple(sigs[i:i + len(run)]) != run:
+                    continue
+                names = left[run]
+                left[run] = names[1:]
+                # Objects with the same symbols: their file only when
+                # they agree on it.
+                fit(i + len(run), files + [
+                    f if all(n[k] == f for n in runs[run]) else None
+                    for k, f in enumerate(names[0])])
+                left[run] = names
+
+        fit(0, [])
+        if not fits or budget[0] < 0 or len(fits) > 16:
+            return None
+        return {s.index: fs[0] for s, fs in zip(mine, zip(*fits))
+                if fs[0] is not None and all(f == fs[0] for f in fs)}
 
     def _object_globals(self):
         """Names the module's objects define as global symbols: the
@@ -350,14 +444,16 @@ class ModuleImage:
             glob_, loc = loc[-1:], loc[:-1]
         if not want_local:
             picked = glob_
-        elif self._files is not None:
+        elif self._files is not None and (
+                len(loc) < 2 or all(s.index in self._files
+                                    for _p, s in loc)):
             picked = [(p, s) for p, s in loc
-                      if self._files.get(s.index) == srcfile][:1]
+                      if self._files.get(s.index, srcfile) == srcfile][:1]
         elif len(loc) > 1:
             raise KernelError(
-                "symbol '%s' is ambiguous in %s (%d static symbols, and "
-                "no %s.full to tell their files)" %
-                (name, self.path, len(loc), self.name))
+                "symbol '%s' is ambiguous in %s (%d static symbols; "
+                "neither %s.full nor the objects next to the module tell "
+                "their files)" % (name, self.path, len(loc), self.name))
         else:
             picked = loc
         if not picked:
@@ -366,10 +462,26 @@ class ModuleImage:
                                else "global", self.path))
         return picked[0]
 
+    def _was_global(self, sym):
+        """Whether a local symbol is one the build made local: the last
+        local symbol of a name that an object defines as global, when
+        the module has no global one (see find())."""
+        same = self.matches(sym.name)
+        if not sym.local or any(not s.local for s in same):
+            return False
+        try:
+            if sym.name not in self._object_globals():
+                return False
+        except KernelError:
+            return False            # no objects: nothing tells
+        return [s for s in same if s.local][-1].index == sym.index
+
     def file_of(self, sym):
-        """The source file of a symbol the build left local, when the
-        unstripped module tells; None otherwise."""
-        if not sym.local or self._files is None:
+        """The source file of a static symbol, when the unstripped
+        module tells; None otherwise, and for a symbol that was global
+        in its object (the build puts those after the symbols of the
+        last file, which is not where they are from)."""
+        if not sym.local or self._files is None or self._was_global(sym):
             return None
         return self._files.get(sym.index)
 
@@ -388,3 +500,14 @@ class ModuleImage:
 
     def check_patchable(self, sym, side=None):
         return [msg for _code, msg in self.problems(sym, side)]
+
+    def per_thread_problem(self, sym):
+        """Like KernelImage.per_thread_problem()."""
+        if not 0 < sym.shndx < len(self.elf.sections):
+            return "code bytes not found in image"
+        sec = self.elf.sec(sym.shndx)
+        if sec.type == elf.SHT_NOBITS or \
+                sym.value + sym.size > len(sec.data):
+            return "code bytes not found in image"
+        return x86.per_thread_problem(
+            bytes(sec.data[sym.value:sym.value + sym.size]))

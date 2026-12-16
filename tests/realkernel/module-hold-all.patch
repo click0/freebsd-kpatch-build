@@ -1,0 +1,20 @@
+--- a/sys/modules/kpbmod/kpbmod_a.c
++++ b/sys/modules/kpbmod/kpbmod_a.c
+@@ -58,6 +58,8 @@
+ 	int v;
+ 
+ 	v = kpbmod_add(1);
++	/* kpatch-build test: the cumulative patch brings this one too. */
++	v += 3000;
+ 	return (sysctl_handle_int(oidp, &v, 0, req));
+ }
+ SYSCTL_PROC(_debug_kpbmod, OID_AUTO, a,
+@@ -73,6 +75,8 @@
+ 	int error, gen, v;
+ 
+ 	v = atomic_load_int(&kpbmod_held);
++	/* kpatch-build test: the cumulative patch. */
++	v += 2000;
+ 	error = sysctl_handle_int(oidp, &v, 0, req);
+ 	if (error != 0 || req->newptr == NULL)
+ 		return (error);

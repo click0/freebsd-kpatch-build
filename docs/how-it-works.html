@@ -365,6 +365,42 @@ the old function at that moment. Press the button to see the step.</p>
   самий крок навпаки, і шукає потоки всередині будь-якої функції модуля, щоб після <code>kldunload</code> ніхто не
   повернувся у звільнену пам'ять.</span></figcaption>
 </figure>
+<h3><span lang="en">Thread by thread</span><span lang="uk">Потік за потоком</span></h3>
+<p lang="en">A function that some thread is always asleep in never has that moment. A patch built with
+<code>build --per-thread</code> does not wait for it: the entry of the function gets a jump to a small piece of
+code in the patch module, a <em>stub</em>, which asks one question of the thread that runs it: is it marked?
+The write to <code>enable</code> returns at once.</p>
+<p lang="uk">У функції, де якийсь потік завжди спить, такої миті немає. Патч, зібраний з
+<code>build --per-thread</code>, її не чекає: на початку функції з'являється перехід на невеликий шматок коду
+в модулі патча, <em>заглушку</em>, яка ставить потокові, що її виконує, одне запитання: чи його позначено?
+Запис у <code>enable</code> повертається одразу.</p>
+<figure>
+  <table>
+    <tr><th><span lang="en">thread</span><span lang="uk">потік</span></th><th><span lang="en">at <code>old_function</code></span><span lang="uk">у <code>old_function</code></span></th><th><span lang="en">runs</span><span lang="uk">виконує</span></th></tr>
+    <tr><td><span lang="en">was inside the function when the switch began</span><span lang="uk">був усередині функції, коли почалося перемикання</span><br><small><span lang="en">marked</span><span lang="uk">позначений</span></small></td><td>→ <code>jmp</code> → <span class="tag u"><span lang="en">stub</span><span lang="uk">заглушка</span></span></td><td>→ <span class="tag c"><span lang="en">the old code</span><span lang="uk">старий код</span></span></td></tr>
+    <tr><td><span lang="en">any other thread, and every new one</span><span lang="uk">будь-який інший потік і кожен новий</span><br><small><span lang="en">not marked</span><span lang="uk">не позначений</span></small></td><td>→ <code>jmp</code> → <span class="tag u"><span lang="en">stub</span><span lang="uk">заглушка</span></span></td><td>→ <span class="tag n">new_function</span></td></tr>
+    <tr><td><span lang="en">the marked one, once a scan finds it outside the old code</span><span lang="uk">позначений, щойно перегляд застав його поза старим кодом</span><br><small><span lang="en">mark cleared</span><span lang="uk">позначку знято</span></small></td><td>→ <code>jmp</code> → <span class="tag u"><span lang="en">stub</span><span lang="uk">заглушка</span></span></td><td>→ <span class="tag n">new_function</span></td></tr>
+    <tr><td><span lang="en">everyone, when nobody is marked any more</span><span lang="uk">усі, коли позначених не лишилося</span><br><small><span lang="en">the switch is complete</span><span lang="uk">перемикання завершено</span></small></td><td>→ <code>jmp new_function</code></td><td>→ <span class="tag n">new_function</span></td></tr>
+  </table>
+  <figcaption><span lang="en">A kernel thread scans the stacks once a second: those of the threads that
+  are off the CPUs with nothing stopped, and the CPUs stop only for the handful that were on one, when no other
+  thread is in the way. A thread that sleeps in the old function finishes it there and moves afterwards, so no thread sees old and new
+  functions of one patch mixed. <code>sysctl kern.patch.transition</code> shows who is left; writing the other
+  value to <code>enable</code> turns the switch round. The functions must start with instructions that do the same
+  wherever they run (three of four do): the stub runs them for the old code. On a kernel built with
+  <code>-fpatchable-function-entry=5</code> every function starts with one <code>nop</code> that makes room for
+  the jump: there every function can be switched this way, and the switch starts without reading a
+  stack.</span><span lang="uk">Потік ядра
+  переглядає стеки раз на секунду: стеки потоків, що не на процесорах, нічого не зупиняючи, а процесори
+  зупиняються лише заради жменьки тих, що були на процесорі, коли жоден інший потік не заважає. Потік, що спить у старій функції,
+  закінчує її там і переходить опісля, тож жоден потік не бачить старих і нових функцій одного патча впереміш.
+  <code>sysctl kern.patch.transition</code> показує, хто лишився; запис протилежного значення в
+  <code>enable</code> розвертає перемикання назад. Функції мають починатися з інструкцій, які роблять те саме,
+  хоч би де їх виконували (так починаються три з чотирьох): для старого коду їх виконує заглушка. На ядрі,
+  зібраному з <code>-fpatchable-function-entry=5</code>, кожна функція починається з одного <code>nop</code>,
+  який дає місце для переходу: там так можна перемикати кожну функцію, і перемикання починається, не читаючи
+  жодного стека.</span></figcaption>
+</figure>
 
 <h2 id="s8">8. <span lang="en">The life of a set</span><span lang="uk">Життя набору</span></h2>
 <figure>
@@ -385,10 +421,12 @@ the old function at that moment. Press the button to see the step.</p>
 <h3><span lang="en">Cumulative patches</span><span lang="uk">Кумулятивні патчі</span></h3>
 <p lang="en">Two fixes for the same function cannot both be enabled. A cumulative patch
 (<code>build --replace</code>) holds every fix the kernel should have. Enabling it takes the place of all
-enabled sets in one stop of the CPUs.</p>
+enabled sets in one stop of the CPUs. With <code>build --replace-set NAME</code> it takes the place
+of the sets it names only.</p>
 <p lang="uk">Два виправлення однієї функції не можуть бути ввімкнені разом. Кумулятивний патч
 (<code>build --replace</code>) містить усі виправлення, які має мати ядро. Його ввімкнення заступає всі
-ввімкнені набори за одну зупинку процесорів.</p>
+ввімкнені набори за одну зупинку процесорів. З <code>build --replace-set NAME</code> він заступає
+лише названі набори.</p>
 <figure>
   <table>
     <tr><th></th><th><span lang="en">before: <code>fix1</code> enabled</span><span lang="uk">до: увімкнено <code>fix1</code></span></th><th><span lang="en">after <code>fix2.enable=1</code> (cumulative)</span><span lang="uk">після <code>fix2.enable=1</code> (кумулятивний)</span></th></tr>
@@ -412,10 +450,10 @@ enabled sets in one stop of the CPUs.</p>
     <div class="box tool"><b><span lang="en">the new data</span><span lang="uk">нові дані</span></b><small><span lang="en">allocated by the patch</span><span lang="uk">виділив патч</span></small></div>
   </div>
   <figcaption><span lang="en">A fix cannot add a field to a structure of a running kernel; it keeps the data beside the
-  object. A set can also have four optional hooks: <code>pre_patch</code> and <code>pre_unpatch</code> may refuse a
+  object, and can ask the kernel to free them when the object's memory is freed. A set can also have four optional hooks: <code>pre_patch</code> and <code>pre_unpatch</code> may refuse a
   switch, <code>post_patch</code> and <code>post_unpatch</code> get its result. <code>kpatch-build hooks-template
   [--shadow]</code> writes the file to start from.</span><span lang="uk">Виправлення не може додати поле в структуру
-  працюючого ядра; воно тримає дані поруч з об'єктом. Набір також може мати чотири необов'язкові хуки:
+  працюючого ядра; воно тримає дані поруч з об'єктом і може доручити ядру звільняти їх, коли звільняється пам'ять об'єкта. Набір також може мати чотири необов'язкові хуки:
   <code>pre_patch</code> і <code>pre_unpatch</code> можуть заборонити перемикання, <code>post_patch</code> і
   <code>post_unpatch</code> отримують його результат. Початковий файл пише <code>kpatch-build hooks-template
   [--shadow]</code>.</span></figcaption>
@@ -440,9 +478,15 @@ alone or together with functions of the kernel. The module may come and go while
     <li><b><span lang="en">the module initializes</span><span lang="uk">модуль ініціалізується</span></b><small><span lang="en">its first call already runs the patched function</span><span lang="uk">уже перший виклик виконує виправлену функцію</span></small></li>
   </ol>
   <figcaption><span lang="en">While the module is absent its records have no addresses and nothing of it is redirected.
-  Of a module and a patch that do not fit, the one loaded second is refused.</span><span lang="uk">Поки модуля немає,
+  Of a module and a patch that do not fit, the one loaded second is refused. A patch can have two more
+  callbacks for each module (<code>build --obj-coming</code>, <code>--obj-going</code>): they run when its
+  functions in that module come into effect and when they go, whether it is the patch that is switched or the
+  module that is loaded or unloaded.</span><span lang="uk">Поки модуля немає,
   його записи не мають адрес і нічого з нього не перенаправлено. З модуля і патча, які не пасують один до одного,
-  відмову отримує той, кого завантажують другим.</span></figcaption>
+  відмову отримує той, кого завантажують другим. Патч може мати ще два зворотні виклики для кожного модуля
+  (<code>build --obj-coming</code>, <code>--obj-going</code>): вони виконуються, коли його функції в цьому
+  модулі набувають чинності і коли її втрачають, хай то перемикають патч чи завантажують або вивантажують
+  модуль.</span></figcaption>
 </figure>
 
 <h2 id="s11">11. <span lang="en">The commands</span><span lang="uk">Команди</span></h2>
@@ -466,7 +510,7 @@ kldunload fix_foo</pre>
     <div class="box tool"><b><span lang="en">Unit tests</span><span lang="uk">Юніт-тести</span></b><small><span lang="en">a synthetic kernel, the real compiler, the author's <code>buildpatch(8)</code> as reference; in CI on every push</span><span lang="uk">синтетичне ядро, справжній компілятор, <code>buildpatch(8)</code> автора як еталон; у CI на кожен push</span></small></div>
     <div class="box tool"><b><span lang="en">Fuzz tests</span><span lang="uk">Фуззі-тести</span></b><small><span lang="en">damaged objects, images, modules, diffs, meta files: the answer is one of the tool's own errors, never a traceback</span><span lang="uk">пошкоджені об'єкти, образи, модулі, diff-и, meta-файли: відповідь — власна помилка інструмента, а не трасування стека</span></small></div>
     <div class="box kern"><b><span lang="en">VM tests (QEMU)</span><span lang="uk">Тести у ВМ (QEMU)</span></b><small><span lang="en">real patches in real kernels (MINI, DEBUG, GENERIC): switching under load, a thread asleep inside the function, cumulative patches, shadow variables, modules that come and go, a patch loaded by the boot loader</span><span lang="uk">справжні патчі у справжніх ядрах (MINI, DEBUG, GENERIC): перемикання під навантаженням, потік, що спить у функції, кумулятивні патчі, тіньові змінні, модулі, що приходять і йдуть, патч від завантажувача системи</span></small></div>
-    <div class="box kern"><b><span lang="en">VM fuzz</span><span lang="uk">Фуззі у ВМ</span></b><small><span lang="en">900 damaged modules given to <code>kldload</code>: none may panic the kernel, stay loaded or leak memory</span><span lang="uk">900 пошкоджених модулів для <code>kldload</code>: жоден не може спричинити паніку, лишитися завантаженим чи залишити пам'ять</span></small></div>
+    <div class="box kern"><b><span lang="en">VM fuzz</span><span lang="uk">Фуззі у ВМ</span></b><small><span lang="en">1500 damaged modules given to <code>kldload</code>: none may panic the kernel, stay loaded or leak memory</span><span lang="uk">1500 пошкоджених модулів для <code>kldload</code>: жоден не може спричинити паніку, лишитися завантаженим чи залишити пам'ять</span></small></div>
   </div>
   <figcaption><span lang="en">The VM results are logged in <a href="UPSTREAM.md">UPSTREAM.md</a>.</span><span lang="uk">Результати з ВМ
   записано в <a href="UPSTREAM.md">UPSTREAM.md</a>.</span></figcaption>
@@ -476,13 +520,13 @@ kldunload fix_foo</pre>
 <ul lang="en">
   <li>Change data: static variables, initializers, structure layouts (shadow variables are the way around the last one).</li>
   <li>Patch assembly sources, or what the build generates other files from.</li>
-  <li>Patch a function that some thread never leaves: the switch gives <code>EBUSY</code> and names the thread.</li>
+  <li>Patch a function that some thread never leaves: the switch gives <code>EBUSY</code> and names the thread, or, thread by thread, stays open until it is turned round (a thread whose sleep a signal could end can be woken: <code>kern.patch.transition_wake</code>).</li>
   <li>Other architectures than amd64.</li>
 </ul>
 <ul lang="uk">
   <li>Змінювати дані: статичні змінні, ініціалізатори, розкладку структур (для останнього є тіньові змінні).</li>
   <li>Патчити асемблерні файли або те, з чого збирання генерує інші файли.</li>
-  <li>Патчити функцію, з якої якийсь потік ніколи не виходить: перемикання повертає <code>EBUSY</code> і називає потік.</li>
+  <li>Патчити функцію, з якої якийсь потік ніколи не виходить: перемикання повертає <code>EBUSY</code> і називає потік, а потік за потоком лишається відкритим, доки його не розвернуть назад (потік, сон якого міг би перервати сигнал, можна розбудити: <code>kern.patch.transition_wake</code>).</li>
   <li>Інші архітектури, крім amd64.</li>
 </ul>
 <p lang="en">The full list, with reasons, is in <a href="DESIGN.md">DESIGN.md</a>, section 6.</p>

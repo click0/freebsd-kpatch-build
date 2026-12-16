@@ -1,0 +1,18 @@
+[
+{ type: install
+  message: <<EOM
+kpatch-build is experimental and works on amd64 only.
+
+To build a live patch it needs the source tree the running kernel was
+built from and that kernel's build directory, e.g.
+
+	kpatch-build build -s /usr/src \
+	    -d /usr/obj/usr/src/amd64.amd64/sys/GENERIC fix.patch
+
+and a kernel with live-patching code to load the module: the subsystem
+of Federico Angelilli's FreeBSD GSoC 2026 project (review D59491), or
+the experimental reference implementation in %%DATADIR%%/kernel
+(see README.md there; "sh apply.sh /usr/src" adds it to a tree).
+EOM
+}
+]

@@ -26,6 +26,9 @@ kldload /mnt/shadow_reads.ko && kldload /mnt/nanosleep_edom.ko && kldload /mnt/c
 @expect-rc 0
 sysctl -n kern.patch.shadow_reads.replace kern.patch.cumulative.replace
 @expect (?s)0\s+1\s*$
+# Every other set: the patch names none.
+sysctl -n kern.patch.cumulative.replaces
+@expect (?m)^\*\s*$
 jail -c name=kpbrepl path=/ host.hostname=jailed persist
 @expect-rc 0
 sysctl kern.patch.shadow_reads.enable=1 kern.patch.nanosleep_edom.enable=1

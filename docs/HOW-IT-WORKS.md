@@ -263,6 +263,40 @@ Disabling is the same step in reverse: the saved bytes are written
 back. Here the scan looks for threads inside **any** function of the
 module, so that after `kldunload` nobody can return into freed memory.
 
+### Thread by thread
+
+A function that some thread is always asleep in never has that moment.
+A patch built with `build --per-thread` does not wait for it: the entry
+of the function gets a jump to a small piece of code in the patch
+module, a *stub*, which asks one question of the thread that runs it.
+
+```mermaid
+flowchart LR
+    C["caller"] --> E["old_function:<br/>jmp stub"]
+    E --> S{"stub in fix.ko:<br/>is this thread marked?"}
+    S -- "yes: it was inside<br/>when the switch began" --> O["the old code<br/>(its first instructions run in the stub)"]
+    S -- "no" --> N["new_function"]
+    K["kernel thread, once a second:<br/>scan the stacks of the threads<br/>that are off the CPUs"]
+    K -.->|"a marked thread is outside<br/>the old code: clear its mark"| S
+    K -.->|"nobody is marked:<br/>the entry becomes jmp new_function"| E
+```
+
+The write to `enable` returns at once. Every thread starts out marked,
+and loses the mark as soon as a scan finds it outside the old code, for
+most of them the first scan; a new thread is never marked. A thread
+that sleeps in the old function finishes it there and moves afterwards,
+so no thread sees old and new functions of one patch mixed.
+`sysctl kern.patch.transition` shows who is left; writing the other
+value to `enable` turns the switch round. The functions must start with
+instructions that do the same wherever they run (three of four do).
+
+The scans stop the CPUs only for the threads that were on one, a
+handful, and only when no other thread is in the way: while the switch
+waits for a sleeper, nothing is stopped at all. On a kernel built with
+`-fpatchable-function-entry=5` every function starts with one `nop`
+that makes room for the jump; there every function can be switched
+this way, and the switch starts without reading a stack.
+
 ## 8. The life of a set
 
 ```mermaid
@@ -289,7 +323,8 @@ Two fixes for the same function cannot both be enabled. A **cumulative**
 patch (`build --replace`) holds every fix the kernel should have, built
 against the original kernel. Enabling it takes the place of all enabled
 sets in one stop of the CPUs: there is no moment with neither fix, or
-with both.
+with both. With `build --replace-set NAME` it takes the place of the
+sets it names only.
 
 ```mermaid
 sequenceDiagram
@@ -320,8 +355,9 @@ flowchart LR
     OBJ --> KEY --> TAB --> DATA
 ```
 
-`livepatch_shadow_get()`, `_alloc()`, `_get_or_alloc()`, `_free()`.
-`kpatch-build hooks-template --shadow` writes an example.
+`livepatch_shadow_get()`, `_alloc()`, `_get_or_alloc()`, `_free()`;
+after `_follow()` the kernel frees the data when the object's memory
+is freed. `kpatch-build hooks-template --shadow` writes an example.
 
 ### Hooks
 
@@ -378,7 +414,11 @@ sequenceDiagram
 
 The patch names the module and what identifies its build (the number of
 its functions and a checksum of their names and sizes). Of a module and
-a patch that do not fit, the one loaded second is refused.
+a patch that do not fit, the one loaded second is refused. A patch can
+have two more callbacks for each module (`build --obj-coming`,
+`--obj-going`): they run when its functions in that module come into
+effect and when they go, whether it is the patch that is switched or
+the module that is loaded or unloaded.
 
 ## 11. The commands
 
@@ -407,7 +447,7 @@ flowchart TD
     U["unit tests<br/>synthetic kernel, real compiler,<br/>upstream buildpatch(8) as reference"]
     F["fuzz tests<br/>damaged objects, images, modules,<br/>diffs, meta files"]
     V["VM tests, QEMU<br/>real kernels: MINI, DEBUG, GENERIC"]
-    VF["VM fuzz<br/>900 damaged modules given to kldload"]
+    VF["VM fuzz<br/>1500 damaged modules given to kldload"]
     CI["CI on every push<br/>unit and fuzz tests"]
 
     U --> CI
@@ -430,7 +470,9 @@ flowchart TD
   (shadow variables are the way around the last one).
 - Patch assembly sources, or what the build generates other files from.
 - Patch a function that some thread never leaves: the switch gives
-  `EBUSY` and names the thread.
+  `EBUSY` and names the thread, or, thread by thread, stays open until
+  it is turned round (a thread whose sleep a signal could end can be
+  woken: `kern.patch.transition_wake`).
 - Other architectures than amd64.
 
 The full list, with reasons, is in [DESIGN.md](DESIGN.md), section 6.

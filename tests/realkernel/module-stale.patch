@@ -1,0 +1,14 @@
+--- a/sys/modules/kpbmod/kpbmod_stale.c
++++ b/sys/modules/kpbmod/kpbmod_stale.c
+@@ -74,8 +74,9 @@
+ 	pad[0] = 1;
+ 	KPBMOD_KEEP(pad);
+ 	if ((atomic_load_int(&kpbmod_stale_mode) & KPBMOD_STALE_PTR) != 0)
+-		return (kpbmod_stale_fn(v) + v + pad[0]);
+-	return (kpbmod_stale_leaf(v) + v + pad[0]);
++		return (kpbmod_stale_fn(v) + v + pad[0] + 1000);
++	/* kpatch-build test: the new code adds 1000. */
++	return (kpbmod_stale_leaf(v) + v + pad[0] + 1000);
+ }
+ 
+ /* What earlier calls and interrupts left where the next two will be. */

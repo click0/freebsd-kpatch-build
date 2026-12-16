@@ -44,8 +44,10 @@ Three kernel sides can load the modules this tool writes:
   review's findings: a `jmp` at the entry of any function of 5+ bytes, a
   stop-the-world switch that scans every kernel stack, unloading only when
   no thread can still run the module; cumulative patches that replace the
-  enabled ones in one switch, and shadow variables for new per-object
-  state ([docs/DESIGN.md](docs/DESIGN.md)).
+  enabled ones in one switch, shadow variables for new per-object
+  state, DTrace kept out of the entries it has patched, and NMIs and
+  machine checks held back while a switch is made
+  ([docs/DESIGN.md](docs/DESIGN.md)).
 
 `kernel/` is an **experimental reference implementation**. It exists to
 test the tool on a kernel side this project controls and to try out the
@@ -85,6 +87,10 @@ fix.patch ──► which objects do its files go into, and how are they
 
 The source tree is reverted and file timestamps restored afterwards, so the
 next `make buildkernel` does not rebuild anything because of the patch.
+That holds for a build that is ended from the keyboard or by `SIGTERM`
+or `SIGHUP` too (exit code 128 + the signal). `SIGKILL` leaves the patch
+in the sources: the next build says so, and what a make built from them
+meanwhile has to be built again once the patch is taken out.
 
 A kernel built with `WITH_META_MODE` has a `.meta` file next to every
 object: the compile command as bmake ran it and, with filemon(4), every
@@ -115,7 +121,10 @@ Checks before anything is built:
   [docs/ANALYSIS.md](docs/ANALYSIS.md));
 * changes that a live patch cannot express are refused: modified static data
   or initializers, linker sets (SYSINIT, SYSCTL, MODULE, DPCPU, VNET),
-  assembly sources. A changed SYSINIT callback gets a warning.
+  assembly sources. A changed SYSINIT callback gets a warning. The
+  DTrace SDT probe sites of a changed function go into the patch with
+  it, so its probes fire in the new code as well; those of a probe that
+  a module defines stay out, and the build says so.
 
 ## Requirements
 
@@ -144,6 +153,14 @@ makeoptions	CONF_CFLAGS="-mllvm -enable-shrink-wrap=false"
 Without it, clang moves the frame setup of functions with an early-exit
 fast path away from the entry point, and that kernel side refuses them.
 `kernel/` does not need it.
+
+The tool runs from a checkout (`./kpatch-build`). For a package there
+is a FreeBSD port of the last release in
+[port/sysutils/kpatch-build](port/sysutils/kpatch-build), not in the
+ports tree: copy the directory to `/usr/ports/sysutils/kpatch-build`,
+then `make install clean` there. It installs the command `kpatch-build`,
+the tool under `share/kpatch-build`, `kernel/` next to it and the
+documentation. The port has not been submitted to the ports tree.
 
 ## Usage
 
@@ -179,8 +196,17 @@ kldunload fix_foo
 | `-j, --jobs` | parallel compiles |
 | `--buildpatch PATH\|auto` | pack the module with `buildpatch(8)` of the author's branch (`auto`: from `$PATH` or built from the tree) instead of writing the records itself |
 | `--hooks FILE.c` + `--pre-patch/--post-patch/--pre-unpatch/--post-unpatch FUNC` | callbacks run around enabling and disabling (`hooks-template` writes a file to start from) |
+| `--obj-coming MODULE.ko=FUNC`, `--obj-going MODULE.ko=FUNC` | functions of `--hooks` to run when the patch's functions in that module come into effect and when they go out of it: around a switch with the module loaded, and when the module is loaded or unloaded under the enabled patch; can be repeated (`kernel/` only) |
 | `--replace` | a cumulative patch: enabling it disables every other enabled patch in the same switch (`kernel/` only) |
+| `--replace-set SET` | a cumulative patch that takes the place of the patch `SET` only and leaves the other enabled ones alone; can be repeated (`kernel/` only) |
+| `--per-thread` | a patch that is switched thread by thread: enabling and disabling do not fail while threads are in the functions, each thread moves to the other code when it has left them (`kernel/` only) |
 | `--only OBJECT` | patch only this object: `kernel`, or a module by its file name (`cc_dctcp.ko`); can be repeated (default: the kernel and every module built with it that the patch changes) |
+| `--module-dir DIR` | a module built outside the kernel build (a port, a driver of your own): the directory of its `Makefile`, with the module built there. The patches are then for its sources and apply in `DIR`, not in `SRCDIR`; can be repeated (`kernel/` only) |
+| `--module-src DIR` | with several `--module-dir`: the directory the patches apply in |
+| `--kernel-patch PATCH` | with `--module-dir`: a patch for `SRCDIR` that belongs to the same fix. The one patch module then changes the kernel (and the modules built with it) and the module of `--module-dir`; can be repeated |
+| `--kernel-strip N` | path components to strip from the names in `--kernel-patch` (default: as `-p`) |
+| `--module-make-arg ARG` | an argument that module's build gave its make (`VAR=value`); can be repeated. `SYSDIR=SRCDIR/sys` is added when none names `SYSDIR` |
+| `--skip-build-check` | with `--module-dir`: do not compare the module's objects with what its make compiles now (not recommended) |
 | `--check-running` | require the running kernel to have the same build-id |
 | `--skip-compiler-check` | do not compare compiler versions (not recommended) |
 | `--no-module` | stop after writing the module sources (debugging) |
@@ -193,15 +219,45 @@ comment on when it runs and what it may do; keep the ones the fix needs
 and name them with `--hooks` and `--pre-patch` etc. With `--shadow` the
 file also shows a *shadow variable*: data the fix keeps for an existing
 kernel object (found by the object's address and an id) instead of a new
-structure field, which a live patch cannot add; the `post_unpatch`
-callback frees them. Shadow variables need `kernel/`
+structure field, which a live patch cannot add. Its `pre_patch`
+callback has the kernel free each of them when the memory of its
+object is freed, so the fix needs no patched destructor, and the
+`post_unpatch` callback frees the rest. Shadow variables need `kernel/`
 ([kernel/README.md](kernel/README.md#shadow-variables)).
 
 A cumulative patch (`--replace`) is the diff of *all* fixes against the
 kernel as it was built. Enabling it takes the place of every patch that
 is enabled, without a moment in which a function runs unpatched; the
 older modules can then be unloaded. Functions the older patches changed
-and the new one does not get their original code back.
+and the new one does not get their original code back. With
+`--replace-set fix_foo` the patch is cumulative for the fixes it names:
+it takes the place of `fix_foo` (and of each other set named the same
+way) and leaves every other enabled patch as it is, so independent
+fixes can be updated one at a time.
+
+A patch for a function that some thread is always in. Enabling a
+patch waits for a moment at which no thread is in the functions it
+changes, and fails with `EBUSY` when there is none in a few seconds: a
+function that threads sleep in (`kern_clock_nanosleep()` while any
+`sleep` runs) may never have one. A patch built with `--per-thread` is
+switched thread by thread instead: `sysctl kern.patch.fix_foo.enable=1`
+returns at once, every thread that is outside the functions runs the
+new code from then on, and a thread that is in one finishes it in the
+old code and moves when it has left. `kern.patch.transition` shows who
+is left; writing the other value to `enable` turns the switch round.
+Until it is complete no other patch can be switched. The functions
+must start with instructions the kernel can run elsewhere (three of
+four do on a kernel with frame pointers; `build` names the ones that
+do not, `kernel-info --functions` counts the ones that do). On a
+kernel built with `makeoptions
+CONF_CFLAGS="-fpatchable-function-entry=5"` every C function starts
+with one `nop` that makes room for the jump: all of them can be
+switched this way, and the switch starts without reading a stack.
+While it waits for a thread, no CPU is stopped: the scans read the
+threads that are off the CPUs one by one (`kern.patch.stops` and
+`kern.patch.stop_stacks` count what the switches did stop and read).
+This needs `kernel/`
+([docs/DESIGN.md](docs/DESIGN.md#49-a-switch-thread-by-thread)).
 
 Kernel modules. When the modules were built with the kernel (their
 build directories are under `modules/` of the kernel's), `build` also
@@ -213,6 +269,69 @@ its code runs. Module and patch must be the same build; of two that do
 not fit, the one loaded second is refused. For a file that is compiled into the kernel and into modules,
 `--only kernel` (or `--only foo.ko`) picks what the patch is for
 ([docs/DESIGN.md](docs/DESIGN.md#48-modules-as-targets)).
+The four callbacks of a patch run when it is enabled or disabled, not
+when a module comes or goes. State that the new code keeps for a module
+gets hooks of its own: `--obj-coming foo.ko=FUNC` runs when the patch's
+functions in `foo.ko` come into effect (the patch is enabled with the
+module loaded, or the module is loaded under the enabled patch, before
+any of its code runs), `--obj-going foo.ko=FUNC` when they go (the
+patch is disabled, or the module is unloaded). `hooks-template --module
+foo.ko` writes both to start from.
+
+A module that was built on its own (a port, a driver outside the tree)
+is named by the directory of its `Makefile`, where it was built:
+
+```sh
+cd /usr/src && make buildenv
+kpatch-build build -s /usr/src -d /usr/obj/usr/src/amd64.amd64/sys/GENERIC \
+    --module-dir /path/to/driver -n driver_fix driver-fix.patch
+```
+
+The patch is then for the module's sources (`a/driver.c`, as `git
+diff` in that directory writes it). A fix that also changes the kernel
+comes as a second diff, for the kernel's tree, and both go into one
+patch module that is switched as a whole:
+
+```sh
+kpatch-build build -s /usr/src -d /usr/obj/usr/src/amd64.amd64/sys/GENERIC \
+    --module-dir /path/to/driver --kernel-patch kernel-half.patch \
+    -n driver_fix driver-half.patch
+```
+
+The new code of the module may call a function that the kernel's half
+adds: both halves are linked into the same module. The tool asks the module's own
+make where its objects are and how they are compiled, with
+`SYSDIR=SRCDIR/sys` and what `--module-make-arg` adds (give it what
+the module's build was given, `KERNBUILDDIR=...` for one). The kernel
+build directory is still needed, for the kernel the module was built
+for. Such a module usually has no `foo.ko.full`; the tool then tells
+the static symbols of one name apart by the objects next to the
+module, and says so when they cannot tell. Before it uses the
+commands of that make, it compiles the affected objects once as the
+build did and compares them with the module's: a module built with
+other arguments or from other sources stops the build
+(`--skip-build-check` leaves the comparison out).
+
+Published kernels. Whoever builds kernels for other machines keeps of
+each build what later patches need, and says which kernel each patch
+is for:
+
+```sh
+kpatch-build snapshot -o kernel-GENERIC.tar.xz        # after buildkernel
+kpatch-build index -o patches.json --update fix_2.ko  # the list of patches
+kpatch-build index --select running patches.json      # on a machine
+```
+
+`snapshot` writes an archive of the kernel build directory without the
+kernel's objects and debug files (the kernel has to be built in meta
+mode, `WITH_META_MODE=yes`), with a list of the sources the build read.
+A `build` in the directory unpacked from it gives the same patch
+module, and first checks that the directory, the kernel and every
+source file are those of the build. `index` writes a list of patch
+modules (file, size, SHA-256, the kernel's build-id, sets), prints the
+entries for one kernel and compares fetched files with the list
+(`--verify DIR`). The steps are in
+[docs/PUBLISHING.md](docs/PUBLISHING.md).
 
 Lower-level subcommands, useful for debugging and on non-FreeBSD hosts:
 
@@ -235,9 +354,42 @@ kpatch-build inspect --kernel kernel.full fix.ko             # records, checked
   supports only the kernel itself as a target (`kernel/` patches
   modules too, whenever they are loaded);
 * functions the kernel side refuses (see above), and functions that are
-  always on some thread's stack (the scheduler, sleep queues, idle loops),
-  until a per-task consistency model is finished; functions called from NMI
-  handlers ([docs/DESIGN.md](docs/DESIGN.md#6-limitations)).
+  always on some thread's stack (the scheduler, sleep queues, idle
+  loops): `--per-thread` on `kernel/` gets past the ones that every
+  thread leaves now and then, not past a loop that a kernel thread
+  never leaves; the few functions an NMI or a machine check runs
+  before `kernel/` can hold it back (`trap()`, `nmi_handle_intr()`,
+  `mca_intr()`; [docs/DESIGN.md](docs/DESIGN.md#6-limitations)).
+
+DTrace and a live patch can want the same bytes: fbt and kinst put a
+breakpoint over an instruction, sdt a jump over a tracepoint. `kernel/`
+keeps them apart: it does not patch over a probe, and a probe in the
+bytes of its jump is not written while the function is patched, so it
+does not fire (`kern.text_claims`, `kern.text_refusals`), and is
+written when the patch is disabled (`kern.text_deferred`;
+[docs/DESIGN.md](docs/DESIGN.md#410-other-writers-of-kernel-text)).
+The upstream kernel side has no such rule yet (finding A3): do not
+enable fbt or kinst probes on a function it has patched.
+
+An NMI does not wait for the stopped CPUs. `kernel/` puts off the ones
+that come while a switch is made and has each CPU send itself the NMI
+again afterwards, so a function that NMI handlers call (profiling with
+hwpmc, a watchdog) can be patched like any other
+(`kern.patch.nmi_held`, `kern.patch.nmi_resent`). A machine check
+that the kernel can go on after is put off in the same way, and its
+CPU runs the handler when the switch is over (`kern.patch.mc_held`,
+`kern.patch.mc_again`;
+[docs/DESIGN.md](docs/DESIGN.md#411-nmis-and-machine-checks-during-a-switch)).
+
+A switch is refused with `EBUSY` while a thread is in the code it
+changes, which `kernel/` reads from the kernel stacks. A return address
+that a call long over has left on the stack of a sleeping thread used
+to count as well, and kept a set out for as long as the thread slept;
+`kernel/` now follows the frame pointers and tells such an address from
+a live one where it can, also after a call through a pointer and next
+to what an interrupt left on the stack (`kern.patch.stale` counts them,
+`kern.patch.unwind=0` turns that off;
+[docs/DESIGN.md](docs/DESIGN.md#412-return-addresses-left-over-on-a-stack)).
 
 A change to an inline function shows up as changes to all its callers, and
 they are all patched, which is what you want. Kernels with `WITNESS` or
@@ -294,17 +446,54 @@ static at the right address; `tests/realkernel/stress.vm` switches a set
 200 times under load and loads and unloads it 30 times, best on the
 `LIVEPATCH-DEBUG` kernel (`WITNESS`, `INVARIANTS`) with `SMP=4`;
 `shadow.vm` keeps a counter in a shadow variable of each jail's prison
-and frees it from a callback; `replace.vm` lets a cumulative patch take
-the place of two enabled ones (and 60 times under load); `module.vm`
+and frees it from a callback; in `follow.vm` the variable of a jail
+goes with the jail, by itself and past a destructor; `replace.vm` lets a cumulative patch take
+the place of two enabled ones (and 60 times under load);
+`replace-set.vm` has one take the place of the set it names only;
+`module.vm`
 patches functions of a module (`cc_dctcp.ko`) that comes and goes while
 the patch is loaded, alone and together with a function of the kernel;
+`twomodules.vm` has one patch for two modules and one for a module of
+two files with statics of the same name (`tests/realkernel/kpbmod`);
+`busy.vm` keeps a thread asleep in the code a switch would change, old
+or new, and checks that enabling, replacing and disabling fail with
+`EBUSY` and change nothing; `stale.vm` is the other half: a sleeper
+that has left the function, with the return address of its call still
+on its stack, no longer keeps a set from being switched;
+`objhooks.vm` counts the calls of a
+patch's hooks for a module as the module comes and goes and the patch
+is switched; `perthread.vm` switches the same patches thread by thread
+(`--per-thread`): over a sleeping thread the switch starts, stays open
+until the thread has left, and can be turned round, and nothing is
+stopped while it waits; a sleeper in the way is woken on request
+(`kern.patch.transition_wake`) and sleeps on in the other code;
+`dtrace.vm` runs the guest's `dtrace` with fbt, kinst and sdt probes at
+patched functions, the probe first and the patch first: the one that
+comes second is refused or kept out, and neither breaks the other; a
+probe that was kept out is back when the patch goes, and sdt probes
+fire in the new code of a function, also one enabled before the patch;
+`nmi.vm` has QEMU send the guest hundreds of NMIs a second while sets
+are switched, one of them a patch for a function the NMI handler runs:
+the NMIs that fall into a switch are put off and come again;
+`mce.vm` does the same with machine checks, and patches a function
+their handler runs;
+`nop.vm`, for the kernel `LIVEPATCH-NOP` with a `nop` at every
+function's entry, checks that a switch there reads only a few stacks
+with the CPUs stopped, and then runs `perthread.vm`;
 `preload.vm` has the boot loader load the patch.
 `run-cycle.sh --suite` runs all of them in one run of the VM (one boot,
 and two more for `preload.vm`); they also
 pass on `LIVEPATCH-GENERIC` (`GENERIC` with `options LIVEPATCH`).
-`tests/fuzz/fuzz.vm` gives 900 damaged copies of the test modules
+`tests/fuzz/fuzz.vm` gives 1500 damaged copies of the test modules
 to `kldload` on the debug kernel: none may panic it, stay loaded or leak,
 and those that must be refused are.
+
+`tools/vmtest/port-check.sh` checks the port: the release file against
+`distinfo`, then `make stage` and `make check-plist` in the same VM with
+the framework of the ports tree (`tests/port/stage.vm`). The VM has no
+network and no Python, so the port's dependency is not installed there
+and the staged tool is not run; `tests/test_port.py` runs the tool from
+the directories of the port on the host.
 
 ## Author and license
 

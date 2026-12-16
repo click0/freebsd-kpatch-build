@@ -47,6 +47,28 @@
  * name, with one entry for each such object.  The module need not be
  * loaded when the patch is: the records that name it are resolved, and
  * the patch's references to it applied, each time it is loaded.
+ *
+ * A cumulative set (LIVEPATCH_SET_REPLACE) replaces every other enabled
+ * set, unless the patch says which: the global symbol
+ * LIVEPATCH_REPLACES_SYMBOL, another extension, points to an array of
+ * struct livepatch_md_replace that ends with an entry without a set.  A
+ * set with entries there replaces the sets they name and no other.
+ *
+ * The hooks of a set run when the set is switched.  A module that the
+ * patch changes may be loaded and unloaded while the set is enabled, with
+ * none of them running; for that the patch can have hooks for a module:
+ * the global symbol LIVEPATCH_OBJHOOKS_SYMBOL, an extension too, points to
+ * an array of struct livepatch_md_objhook that ends with an entry without
+ * a set.
+ *
+ * A set with LIVEPATCH_SET_PERTHREAD, the last extension, is switched
+ * thread by thread (sys/kern/kern_livepatch.c).  While it is, each of its
+ * functions enters through a stub that sends a thread to the old or the
+ * new code.  The kernel writes the stubs, but the patch brings the room
+ * for them, as its code has to be near the kernel's: the global symbol
+ * LIVEPATCH_STUBS_SYMBOL names executable bytes of the module, at least
+ * LIVEPATCH_STUB_SIZE for each function record of the patch (the size of
+ * the symbol says how many).
  */
 #define	LIVEPATCH_MD_SYMBOL	"kpatch_info"
 #define	LIVEPATCH_MD_VERSION	0
@@ -55,10 +77,24 @@
 /*
  * Set flag, an extension of this kernel side (the branch has no set flags
  * and ignores the field): a cumulative patch.  Enabling the set disables
- * every other enabled set in the same transition.
+ * every other enabled set, or the ones the patch names, in the same
+ * transition.
  */
 #define	LIVEPATCH_SET_REPLACE	0x1
+/*
+ * Set flag, also an extension: switch the set thread by thread instead of
+ * all threads at once.  A thread moves to the new state when it is found
+ * outside the code that the switch leaves; until every thread has, old and
+ * new code run side by side, each thread in one of them.  For a function
+ * that is always on some stack; the patch must be one that such a mix does
+ * not break.
+ */
+#define	LIVEPATCH_SET_PERTHREAD	0x2
+#define	LIVEPATCH_STUBS_SYMBOL	"livepatch_stubs"
+#define	LIVEPATCH_STUB_SIZE	48
 #define	LIVEPATCH_OBJS_SYMBOL	"livepatch_objs"
+#define	LIVEPATCH_REPLACES_SYMBOL "livepatch_replaces"
+#define	LIVEPATCH_OBJHOOKS_SYMBOL "livepatch_objhooks"
 
 struct livepatch_md_func {
 	void		*new_addr;	/* replacement, inside the module */
@@ -96,6 +132,35 @@ struct livepatch_md_obj {
 	const char	*name;		/* "foo.ko" */
 	uint32_t	funcs;
 	uint32_t	id;
+};
+
+/* A set that a cumulative set of the patch replaces. */
+struct livepatch_md_replace {
+	const char	*set;		/* a set of this patch */
+	const char	*old;		/* the set it replaces */
+};
+
+/*
+ * Hooks of a set for one of the modules it changes.  They run with the
+ * module loaded, under the lock of the subsystem (they may sleep; they
+ * must not load or unload a module or switch a set), and cannot refuse.
+ *
+ * coming(): the set's functions in the module have come into effect:
+ *	the set was enabled with the module loaded (after post_patch), or
+ *	the module was loaded with the set enabled; then its functions are
+ *	redirected already and none of its code has run.
+ * going(): they are out of effect, or about to be: the set was disabled
+ *	with the module loaded (before post_unpatch), or the module is
+ *	being unloaded with the set enabled; its code no longer runs then.
+ *
+ * Like the hooks of a set they do not run for a set that a cumulative
+ * set replaces.
+ */
+struct livepatch_md_objhook {
+	const char	*set;		/* a set of this patch */
+	const char	*obj;		/* "foo.ko", a module the patch lists */
+	void		(*coming)(void);
+	void		(*going)(void);
 };
 
 struct livepatch_md {
@@ -157,12 +222,34 @@ int	link_elf_obj_livepatch_relocate(linker_file_t lf);
  * livepatch_shadow_free(): forget the variable of one object; dtor, if
  *	not NULL, sees it first.  Call it where the object dies.
  * livepatch_shadow_free_all(): the same for every object's variable with
- *	this id, e.g. in a post_unpatch hook.
+ *	this id, e.g. in a post_unpatch hook.  The id is no longer followed
+ *	afterwards.
  *
  * The lookups take a spin mutex for a short time and can be called from
  * any context but an NMI; the allocating calls follow malloc(9).  The
  * data stays where it is until it is freed: freeing it while another
  * thread may still use it is the patch's business to prevent.
+ *
+ * A patch that cannot change the code where its object dies lets the
+ * allocators tell:
+ *
+ * livepatch_shadow_follow(): from now on a variable with this id is freed
+ *	when the memory of its object is given back with free(9), zfree(9),
+ *	uma_zfree(9) or uma_zfree_smr(9); dtor, if not NULL, sees it first.
+ *	Call it before the first variable is made, e.g. in a pre_patch
+ *	hook.  A second call for an id replaces the destructor.
+ * livepatch_shadow_unfollow(): no longer; the variables stay.
+ *
+ * The object is the address that is freed: not a structure inside
+ * another, not an item of a per-CPU zone, and a realloc(9) that moves the
+ * object frees its variables.  The destructor runs in the thread that
+ * frees, before the memory goes: it can read the object, cannot sleep,
+ * and may run with that thread's locks held.  It must not call
+ * livepatch_shadow_follow(), _unfollow() or _free_all() for its own id:
+ * these three sleep until the destructors under way have returned, which
+ * is what lets the module of a destructor be unloaded after them.  While
+ * any id is followed every free in the kernel looks for variables of its
+ * address (kern.patch.shadow_followed, kern.patch.shadow_freed).
  */
 typedef void livepatch_shadow_dtor_t(void *obj, void *data);
 
@@ -174,6 +261,40 @@ void	*livepatch_shadow_get_or_alloc(const void *obj, uintptr_t id,
 void	livepatch_shadow_free(const void *obj, uintptr_t id,
 	    livepatch_shadow_dtor_t *dtor);
 void	livepatch_shadow_free_all(uintptr_t id, livepatch_shadow_dtor_t *dtor);
+void	livepatch_shadow_follow(uintptr_t id, livepatch_shadow_dtor_t *dtor);
+void	livepatch_shadow_unfollow(uintptr_t id);
+
+/*
+ * For the allocators (kernel/patches/kern_malloc.c.diff, uma_core.c.diff):
+ * the memory at an address is given back.  One read of a variable that
+ * hardly ever changes while no id is followed.
+ */
+extern u_int	livepatch_shadow_followed;
+void	livepatch_shadow_object_freed(const void *obj);
+
+#define	LIVEPATCH_OBJECT_FREED(obj) do {				\
+	if (__predict_false(livepatch_shadow_followed != 0) &&		\
+	    (obj) != NULL)						\
+		livepatch_shadow_object_freed(obj);			\
+} while (0)
+
+/*
+ * A thread that still runs the code of the state that a switch thread by
+ * thread leaves; the stubs test it.  It changes when the thread cannot
+ * be in a stub or in the code that is left: with every CPU stopped, off
+ * the CPUs under the thread's lock, or by the thread itself on its way to
+ * user mode.  It is one of the bits of td_flags that <sys/proc.h> keeps
+ * free: should that bit be given a use, this no longer compiles.
+ */
+#define	TDF_LIVEPATCH		TDF_UNUSED12
+
+/*
+ * The thread looks at the switch under way before it returns to user
+ * mode, where it is outside all code of the kernel, and changes sides
+ * there.  One of the numbers <sys/proc.h> keeps for code outside the
+ * base system (the one handled after signals and suspension).
+ */
+#define	TDA_LIVEPATCH		TDA_MOD4
 
 /*
  * Machine-dependent part (e.g. sys/amd64/amd64/livepatch_machdep.c).
@@ -181,10 +302,19 @@ void	livepatch_shadow_free_all(uintptr_t id, livepatch_shadow_dtor_t *dtor);
 #define	LIVEPATCH_TEXT_MAX	16
 
 /*
- * Can the function at addr (size bytes) be redirected?  0, or an errno
- * and a reason.  Reads the function's first bytes.
+ * Can the first len bytes of the function at addr (size bytes) be
+ * replaced?  0, or an errno and a reason: a function too short, or a
+ * breakpoint of somebody else in those bytes.  With a len of 0, the
+ * question is about the first byte.  Reads the function's first bytes.
  */
-int	livepatch_md_check(uintptr_t addr, size_t size, const char **why);
+int	livepatch_md_check(uintptr_t addr, size_t size, size_t len,
+	    const char **why);
+/* Is the DTrace SDT tracepoint at addr a jump now, and not its nops? */
+bool	livepatch_md_tracepoint_on(uintptr_t addr);
+/* Is it still the one nop that sys/sdt.h compiled there? */
+bool	livepatch_md_tracepoint_made(uintptr_t addr);
+/* Is byte the first of the jump sdt writes at a tracepoint? */
+bool	livepatch_md_jump(int byte);
 /* Instruction that redirects from to to; returns its length or 0. */
 size_t	livepatch_md_redirect(uint8_t *insn, uintptr_t from, uintptr_t to);
 /* Write text; called with every CPU stopped and interrupts disabled. */
@@ -193,6 +323,38 @@ void	livepatch_md_write(uintptr_t addr, const uint8_t *bytes, size_t len);
 void	livepatch_md_sync(void);
 /* Current stack pointer of this CPU. */
 uintptr_t livepatch_md_sp(void);
+/*
+ * NMIs and a stop.  An NMI does not wait for the CPUs to be released: its
+ * handlers could run a function while its entry is written, or the old
+ * code of one function and the new code of another.  So the CPU that does
+ * the work has the NMIs held back first: livepatch_md_nmi_hold() returns
+ * when no other CPU is in an NMI handler, and from then on the handler of
+ * an NMI does nothing but note it (livepatch_md_nmi_enter() returns true
+ * to nmi_handle_intr(), which is all the machine-dependent trap code
+ * needs to know).  After livepatch_md_nmi_release() each CPU sends itself
+ * the NMI it has put off (livepatch_md_nmi_resend()), and the handlers
+ * find its source as they would have: they ask the sources.  The code an
+ * NMI runs before it gets to this question cannot be held back and is
+ * not to be patched: livepatch_md_untouchable() names it.
+ *
+ * The same holds for a machine check, with one difference: nothing can
+ * send it again.  Its handler asks livepatch_md_mc_enter(), and after the
+ * stop the thread that made it goes to each CPU that has put one off
+ * (livepatch_md_mc_late()) and calls the handler there
+ * (livepatch_md_mc_again()), which reads what the processor recorded.  A
+ * machine check that the interrupted code cannot be returned to after is
+ * not put off: the kernel stops for it at once.
+ */
+void	livepatch_md_nmi_hold(void);
+void	livepatch_md_nmi_release(void);
+void	livepatch_md_nmi_resend(void);
+bool	livepatch_md_nmi_enter(void);
+void	livepatch_md_nmi_exit(void);
+bool	livepatch_md_mc_enter(void);
+void	livepatch_md_mc_exit(void);
+bool	livepatch_md_mc_late(u_int cpu);
+void	livepatch_md_mc_again(void);
+bool	livepatch_md_untouchable(const char *name);
 /*
  * Live part of a thread's kernel stack, [*lo, *hi).  running_sp is the
  * stack pointer recorded for a thread on a CPU, or 0 for one that is
@@ -208,6 +370,71 @@ void	livepatch_md_stack(struct thread *td, uintptr_t running_sp,
  */
 bool	livepatch_md_retaddr(uintptr_t v, uintptr_t lo);
 bool	livepatch_md_trappc(const uintptr_t *w, uintptr_t top);
+/*
+ * Frame pointers, for telling a return address that a call has left on a
+ * stack from an older one that nothing was written over since.
+ * livepatch_md_frame(): the frame pointer of a thread that is switched
+ * out.  livepatch_md_frame_up(): the frame of the caller of the function
+ * with the frame fp, on a stack that ends at top; 0 where the chain ends
+ * or does not look like one.  livepatch_md_call_target(): the function
+ * called by the call that v returns from (it lies in [lo, v)); 0 when it
+ * calls through a pointer or the bytes can be read both ways.
+ * livepatch_md_framed(): whether a function with these first bytes makes
+ * its frame before it does anything else.  livepatch_md_text(): whether
+ * len bytes at addr are text of the kernel itself.
+ * livepatch_md_switch_ret(): where, on the stack [lo, hi) of a thread
+ * that is switched out, the address lies that its call of the switch
+ * returns to; 0 when that word is not there.
+ */
+uintptr_t livepatch_md_frame(struct thread *td);
+uintptr_t livepatch_md_switch_ret(struct thread *td, uintptr_t lo,
+	    uintptr_t hi);
+uintptr_t livepatch_md_frame_up(uintptr_t fp, uintptr_t top);
+uintptr_t livepatch_md_call_target(uintptr_t v, uintptr_t lo);
+bool	livepatch_md_framed(const uint8_t *p, size_t n);
+bool	livepatch_md_text(uintptr_t addr, size_t len);
+/*
+ * For a switch thread by thread.  How many of the bytes at text, the
+ * first of a function of size bytes (LIVEPATCH_TEXT_MAX of them are
+ * read, or all it has), a stub has to run in the function's place: whole
+ * instructions that cover the redirecting one and do the same wherever
+ * they are, or can be made to (livepatch_md_stub()).  0 when the function
+ * does not start with such instructions, when one of them is a jump at
+ * another of them after the first, or when the stub has no room for them
+ * as it writes them (a short jump on a condition is four bytes longer
+ * there).
+ * That no jump of the rest of the function aims at one of them after the
+ * first is another question (livepatch_md_entry_jumps()): this one reads
+ * no more than the entry.
+ */
+size_t	livepatch_md_entry(const uint8_t *text, size_t size);
+/*
+ * Whether the first of those instructions covers the redirecting one
+ * alone, as the nop of -fpatchable-function-entry=5 does: then no thread
+ * can be stopped inside what the redirecting instruction replaces.
+ */
+bool	livepatch_md_entry_single(const uint8_t *text, size_t n);
+/*
+ * Whether a jump of the function at text, size bytes long, aims at one of
+ * its first len bytes after the very first, where another thread may be
+ * running the copy in the stub: what is wrong with it, or NULL.  The
+ * function is read from its instruction len bytes in to its end; one that
+ * cannot be read so (a breakpoint in the middle of it, data among its
+ * code) is not switched thread by thread.
+ */
+const char *livepatch_md_entry_jumps(const uint8_t *text, size_t size,
+	    size_t len);
+/*
+ * The code of the stub at address at (LIVEPATCH_STUB_SIZE bytes): a thread
+ * with TDF_LIVEPATCH goes to on, any other to off.  One of the two may be
+ * 0, the function's own code: the len bytes at entry, then the rest of the
+ * function at resume.  An instruction among them that addresses memory by
+ * the program counter gets the displacement that reaches the same place
+ * from the stub, and a jump on a condition a distance of 32 bits to where
+ * it aimed.  0, or ERANGE for a target out of reach.
+ */
+int	livepatch_md_stub(uint8_t *code, uintptr_t at, uintptr_t on,
+	    uintptr_t off, const uint8_t *entry, size_t len, uintptr_t resume);
 
 #endif /* _KERNEL */
 

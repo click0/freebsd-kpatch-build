@@ -1,0 +1,181 @@
+/*
+ * kpbmod_stale.c — test module, a return address left over on a stack
+ * (kpatch-build)
+ *
+ * For tests/realkernel/stale.vm.  A write of a non-zero value to
+ * debug.kpbmod.stale calls kpbmod_stale_work(), which calls
+ * kpbmod_stale_leaf() from under a small buffer of its own, and then
+ * sleeps in kpbmod_stale_wait(), whose large buffer, never written, lies
+ * over the place of that call's return address.  So the sleeper has an
+ * address inside kpbmod_stale_work() on its stack and is not in that
+ * function.  A write of 0 wakes the sleepers; a read gives their number.
+ * debug.kpbmod.stale_last is what kpbmod_stale_work() returned last:
+ *
+ *	debug.kpbmod.stale=N	stale_last = 3 * N + 1
+ *
+ * What the stack held before is cleared first, so that the buffer keeps
+ * that one address and nothing an interrupt left there.  The next
+ * sleeper can be made harder to tell (debug.kpbmod.stale_mode): with 1
+ * its buffer holds what reads as a context saved by an interrupt, with 2
+ * the call was made through a pointer.  With 4 it calls
+ * kpbmod_stale_kern() instead, and that priv_check_cred() of the kernel:
+ * the address left over is one of the kernel then, and this module is
+ * one that the patch for it does not change.
+ *
+ * A file of its own, like kpbmod_nmi.c.
+ *
+ * Author: Vladyslav V. Prodan
+ * Contact: github.com/click0
+ * Version: 0.2.0
+ * Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+ */
+
+#include <sys/param.h>
+#include <sys/systm.h>
+#include <sys/kernel.h>
+#include <sys/priv.h>
+#include <sys/proc.h>
+#include <sys/sysctl.h>
+
+#include <machine/atomic.h>
+#include <machine/psl.h>
+#include <machine/segments.h>
+
+#include "kpbmod.h"
+
+#define	KPBMOD_STALE_PAD	64	/* above the call in _work() */
+#define	KPBMOD_STALE_BUF	512	/* over its place in _wait() */
+#define	KPBMOD_STALE_DEEP	1024	/* cleared below the handler */
+#define	KPBMOD_STALE_SAVED	1	/* stale_mode: a saved context */
+#define	KPBMOD_STALE_PTR	2	/* stale_mode: a call by pointer */
+#define	KPBMOD_STALE_KERN	4	/* stale_mode: of the kernel's code */
+/* The compiler keeps a buffer as large as it is declared, and unwritten. */
+#define	KPBMOD_KEEP(buf)	__asm __volatile("" : : "r" (buf) : "memory")
+
+static int kpbmod_stale_n;	/* threads asleep in kpbmod_stale_wait() */
+static int kpbmod_stale_gen;	/* a write of 0 moves it on */
+static int kpbmod_stale_last;
+static int kpbmod_stale_mode;
+SYSCTL_INT(_debug_kpbmod, OID_AUTO, stale_mode, CTLFLAG_RW,
+    &kpbmod_stale_mode, 0,
+    "the next sleeper: 1 with a saved context in its buffer, 2 after a "
+    "call through a pointer, 4 of a function of the kernel");
+SYSCTL_INT(_debug_kpbmod, OID_AUTO, stale_last, CTLFLAG_RD,
+    &kpbmod_stale_last, 0, "what kpbmod_stale_work() returned last");
+
+static __noinline int
+kpbmod_stale_leaf(int v)
+{
+
+	return (2 * v);
+}
+
+static int (*volatile kpbmod_stale_fn)(int) = kpbmod_stale_leaf;
+
+static __noinline int
+kpbmod_stale_work(int v)
+{
+	char pad[KPBMOD_STALE_PAD];
+
+	pad[0] = 1;
+	KPBMOD_KEEP(pad);
+	if ((atomic_load_int(&kpbmod_stale_mode) & KPBMOD_STALE_PTR) != 0)
+		return (kpbmod_stale_fn(v) + v + pad[0]);
+	return (kpbmod_stale_leaf(v) + v + pad[0]);
+}
+
+/* What earlier calls and interrupts left where the next two will be. */
+static __noinline void
+kpbmod_stale_clear(void)
+{
+	char deep[KPBMOD_STALE_DEEP];
+
+	explicit_bzero(deep, sizeof(deep));
+	KPBMOD_KEEP(deep);
+}
+
+static __noinline int
+kpbmod_stale_wait(void)
+{
+	char buf[KPBMOD_STALE_BUF];
+	uintptr_t *saved;
+	int error, gen;
+
+	buf[0] = 0;		/* and no other byte of it */
+	if ((atomic_load_int(&kpbmod_stale_mode) & KPBMOD_STALE_SAVED) != 0) {
+		/*
+		 * But for these, at its low end, far from the address:
+		 * the words an interrupt of kernel code pushes first
+		 * (%rip, %cs, %rflags).
+		 */
+		saved = (uintptr_t *)roundup2((uintptr_t)buf,
+		    sizeof(uintptr_t));
+		saved[0] = 0;
+		saved[1] = GSEL(GCODE_SEL, SEL_KPL);
+		saved[2] = PSL_KERNEL | PSL_I;
+	}
+	KPBMOD_KEEP(buf);
+	error = buf[0];
+	gen = atomic_load_int(&kpbmod_stale_gen);
+	atomic_add_int(&kpbmod_stale_n, 1);
+	while (error == 0 && atomic_load_int(&kpbmod_stale_gen) == gen) {
+		error = tsleep(&kpbmod_stale_gen, PCATCH, "kpbstl", hz / 10);
+		if (error == EWOULDBLOCK)
+			error = 0;
+	}
+	atomic_subtract_int(&kpbmod_stale_n, 1);
+	return (error);
+}
+
+/*
+ * In the place of kpbmod_stale_work(), with the same answer: a function
+ * of the kernel, which calls others from under this one's small buffer.
+ */
+static __noinline int
+kpbmod_stale_kern(int v)
+{
+	char pad[KPBMOD_STALE_PAD];
+
+	pad[0] = 1;
+	KPBMOD_KEEP(pad);
+	return (priv_check(curthread, PRIV_MSGBUF) + 3 * v + pad[0]);
+}
+
+static int
+kpbmod_stale(SYSCTL_HANDLER_ARGS)
+{
+	int error, v;
+
+	v = atomic_load_int(&kpbmod_stale_n);
+	error = sysctl_handle_int(oidp, &v, 0, req);
+	if (error != 0 || req->newptr == NULL)
+		return (error);
+	if (v == 0) {
+		atomic_add_int(&kpbmod_stale_gen, 1);
+		wakeup(&kpbmod_stale_gen);
+		return (0);
+	}
+	kpbmod_stale_clear();
+	if ((atomic_load_int(&kpbmod_stale_mode) & KPBMOD_STALE_KERN) != 0)
+		v = kpbmod_stale_kern(v);
+	else
+		v = kpbmod_stale_work(v);
+	atomic_store_int(&kpbmod_stale_last, v);
+	return (kpbmod_stale_wait());
+}
+SYSCTL_PROC(_debug_kpbmod, OID_AUTO, stale,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, NULL, 0, kpbmod_stale, "I",
+    "a write sleeps with an address of a function it has left on its stack");
+
+/* The module does not go from under its sleepers. */
+static void
+kpbmod_stale_fini(void *arg __unused)
+{
+
+	atomic_add_int(&kpbmod_stale_gen, 1);
+	wakeup(&kpbmod_stale_gen);
+	while (atomic_load_int(&kpbmod_stale_n) != 0)
+		pause("kpbstl", 1);
+}
+SYSUNINIT(kpbmod_stale, SI_SUB_DRIVERS, SI_ORDER_ANY, kpbmod_stale_fini,
+    NULL);

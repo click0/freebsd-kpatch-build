@@ -1,0 +1,115 @@
+# objhooks.vm — hooks of a set for a module that comes and goes (kpatch-build)
+#
+# Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh on a tree
+# with kernel/ (also part of --suite).  The hooks of a set run when the set
+# is switched; a module it changes can be loaded and unloaded under the
+# enabled set with none of them running.  module-two.patch (a function of
+# kpbmod.ko and one of cc_dctcp.ko) is built with two hooks for kpbmod.ko
+# (obj-hooks.c, which counts their calls): 'coming' runs when the set's
+# functions in that module come into effect, by an enable with the module
+# loaded or by the module's load under the enabled set, 'going' when they
+# go out of it, by a disable or by the module's unload.  Neither runs for
+# the other module, for a module that is not loaded, or for a set that a
+# cumulative patch replaces.
+#
+#	debug.kpbhook.coming, .going	calls of the two hooks
+#	debug.kpbmod.a			101, patched 3101
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.2.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+
+@module mod_objhook module-two.patch --hooks obj-hooks.c --obj-coming kpbmod.ko=kpbhook_coming --obj-going kpbmod.ko=kpbhook_going
+@module hold_all module-hold-all.patch --replace
+@include boot.vm
+kldstat -q -n kpbmod.ko
+@expect-rc 1
+kldstat -q -n cc_dctcp.ko
+@expect-rc 1
+kldload /mnt/mod_objhook.ko
+@expect-rc 0
+sysctl -n debug.kpbhook.coming debug.kpbhook.going
+@expect (?s)^0\s+0\s*$
+
+# Enabled with neither module loaded: there is nothing to run a hook for.
+sysctl kern.patch.mod_objhook.enable=1
+@expect-rc 0
+sysctl -n debug.kpbhook.coming debug.kpbhook.going
+@expect (?s)^0\s+0\s*$
+# The module comes under the enabled set: its functions are redirected,
+# then the hook runs.
+kldload kpbmod
+@expect-rc 0
+sysctl -n debug.kpbhook.coming debug.kpbhook.going debug.kpbmod.a
+@expect (?s)^1\s+0\s+3101\s*$
+dmesg | grep -e 'livepatch: mod_objhook' -e 'kpbhook:' | tail -2
+@expect (?s)livepatch: mod_objhook\.ko: kpbmod\.ko is loaded, 1 function\(s\) redirected\s+kpbhook: coming \(1\)
+# The other module of the set has no hooks.
+kldload cc_dctcp
+@expect-rc 0
+sysctl -n net.inet.tcp.cc.dctcp.shift_g
+@expect (?m)^4004\s*$
+kldunload cc_dctcp
+@expect-rc 0
+sysctl -n debug.kpbhook.coming debug.kpbhook.going
+@expect (?s)^1\s+0\s*$
+# The module goes, and comes again.
+kldunload kpbmod
+@expect-rc 0
+sysctl -n debug.kpbhook.coming debug.kpbhook.going
+@expect (?s)^1\s+1\s*$
+dmesg | grep -e 'livepatch: mod_objhook' -e 'kpbhook:' | tail -2
+@expect (?s)kpbhook: going \(1\)\s+livepatch: mod_objhook\.ko: kpbmod\.ko is unloaded
+kldload kpbmod
+@expect-rc 0
+sysctl -n debug.kpbhook.coming debug.kpbhook.going
+@expect (?s)^2\s+1\s*$
+
+# The set is disabled and enabled with the module loaded.
+sysctl kern.patch.mod_objhook.enable=0
+@expect-rc 0
+sysctl -n debug.kpbhook.coming debug.kpbhook.going debug.kpbmod.a
+@expect (?s)^2\s+2\s+101\s*$
+sysctl kern.patch.mod_objhook.enable=1
+@expect-rc 0
+sysctl -n debug.kpbhook.coming debug.kpbhook.going debug.kpbmod.a
+@expect (?s)^3\s+2\s+3101\s*$
+sysctl kern.patch.mod_objhook.enable=0
+@expect-rc 0
+sysctl -n debug.kpbhook.coming debug.kpbhook.going
+@expect (?s)^3\s+3\s*$
+# Under a disabled set the module comes and goes without them.
+kldunload kpbmod && kldload kpbmod
+@expect-rc 0
+sysctl -n debug.kpbhook.coming debug.kpbhook.going
+@expect (?s)^3\s+3\s*$
+
+# A cumulative patch takes the set's place: like the hooks of the set,
+# those for the module do not run.
+kldload /mnt/hold_all.ko
+@expect-rc 0
+sysctl kern.patch.mod_objhook.enable=1
+@expect-rc 0
+sysctl -n debug.kpbhook.coming debug.kpbhook.going
+@expect (?s)^4\s+3\s*$
+sysctl kern.patch.hold_all.enable=1
+@expect-rc 0
+dmesg | grep 'replaced by' | tail -1
+@expect livepatch: mod_objhook: replaced by hold_all
+sysctl -n debug.kpbhook.coming debug.kpbhook.going kern.patch.mod_objhook.enable
+@expect (?s)^4\s+3\s+0\s*$
+kldunload kpbmod
+@expect-rc 0
+sysctl -n debug.kpbhook.coming debug.kpbhook.going
+@expect (?s)^4\s+3\s*$
+sysctl kern.patch.hold_all.enable=0
+@expect-rc 0
+kldunload hold_all && kldunload mod_objhook
+@expect-rc 0
+kldstat -q -n kpbmod.ko
+@expect-rc 1
+vmstat -m | awk '$1 == "livepatch" { print $1 "=" $2 }'
+@expect (?m)^livepatch=0\s*$
+dmesg | grep -c -e 'livepatch_' -e 'kern_livepatch'
+@expect (?m)^0\s*$

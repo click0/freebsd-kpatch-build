@@ -178,6 +178,11 @@ class ModuleImageTest(ModuleCase):
                          [True, True])
         self.assertEqual(m.find("mod_scale", "mod_main.c", True)[0], 0)
         self.assertEqual(m.find("mod_scale", want_local=False)[0], 1)
+        # Only the static one has a file; the other one stands after
+        # the symbols of the last file and is not from it.
+        self.assertEqual([m.file_of(s) for s in m.matches("mod_scale")],
+                         ["mod_main.c", None])
+        self.assertIsNone(m.file_of(m.matches("mod_run")[0]))
         # It is not a static symbol of any file.
         for f in ("mod_util.c", "mod_third.c"):
             with self.assertRaisesRegex(KernelError, r"file %s, static\) "
@@ -233,15 +238,67 @@ class ModuleImageTest(ModuleCase):
         return os.path.join(d, "demo.ko")
 
     def test_without_the_unstripped_module(self):
+        # As a port leaves a module: no demo.ko.full, no file symbols.
+        # The objects next to it tell the files: their local symbols
+        # are runs of the module's.
         objs = [f[:-2] + ".o" for f in UNITS]
         m = ModuleImage(self.copy("demo.ko", *objs))
-        # No file names: a static symbol must be the only one.
-        self.assertEqual(m.find("mod_scale", "mod_main.c", True)[0], 0)
-        self.assertIsNone(m.file_of(m.matches("mod_helper")[0]))
-        with self.assertRaisesRegex(KernelError, "'mod_helper' is ambiguous "
-                                    r".*2 static symbols.*demo\.ko\.full"):
-            m.find("mod_helper", "mod_main.c", True)
+        full = ModuleImage(self.ko)
+        self.assertTrue(full._files)
+        self.assertEqual(m._files, {i: f for i, f in full._files.items()
+                                    if f and not full._was_global(
+                                        full.elf.symbols[i])})
+        for name in ("mod_helper", "mod_state"):
+            pos, sym = m.find(name, "mod_main.c", want_local=True)
+            self.assertEqual((pos, m.file_of(sym)), (0, "mod_main.c"))
+            pos, sym = m.find(name, "mod_util.c", want_local=True)
+            self.assertEqual((pos, m.file_of(sym)), (1, "mod_util.c"))
+        self.assertEqual([m.file_of(s) for s in m.matches("mod_scale")],
+                         ["mod_main.c", None])
         self.assertEqual(m.find("mod_util_sum", want_local=False)[0], 0)
+        # An object of something else in the directory changes nothing.
+        ko = self.copy("demo.ko", *objs)
+        shutil.copy(os.path.join(self.objdir, "kern_demo.o"),
+                    os.path.dirname(ko))
+        self.assertEqual(ModuleImage(ko)._files, m._files)
+
+    def test_objects_that_do_not_tell(self):
+        # One object is missing: the others no longer fit, and a static
+        # symbol must be the only one of its name.
+        m = ModuleImage(self.copy("demo.ko", "mod_main.o", "mod_third.o"))
+        self.assertIsNone(m._files)
+        self.assertIsNone(m.file_of(m.matches("mod_helper")[0]))
+        with self.assertRaisesRegex(
+                KernelError, "'mod_helper' is ambiguous .*2 static symbols; "
+                r"neither demo\.ko\.full nor the objects next to the "
+                "module tell their files"):
+            m.find("mod_helper", "mod_main.c", True)
+        # Two objects with the same static symbols (a file compiled
+        # twice): either could be first, and only what both ways agree
+        # on is known.
+        d = self.work()
+        os.makedirs(d)
+        srcs = []
+        for n, body in (("a.c", "static int same;\nint a(void) "
+                         "{ return same++; }\n"),
+                        ("b.c", "static int same;\nint b(void) "
+                         "{ return same++; }\n"),
+                        ("c.c", "static int other;\nint c(void) "
+                         "{ return other++; }\n")):
+            with open(os.path.join(d, n), "w") as fh:
+                fh.write(body)
+            tp.sh([tp.CC, "-c"] + tp.KFLAGS + [n], cwd=d)
+            srcs.append(n[:-2] + ".o")
+        ko = os.path.join(d, "twins.ko")
+        tp.sh([tp.LD, "-r", "-o", ko] + srcs, cwd=d)
+        tp.sh([OBJCOPY, "--strip-debug", ko])
+        m = ModuleImage(ko)
+        self.assertEqual([m.file_of(s) for s in m.matches("same")],
+                         [None, None])
+        self.assertEqual(m.file_of(m.matches("other")[0]), "c.c")
+        self.assertEqual(m.find("other", "c.c", True)[0], 0)
+        with self.assertRaisesRegex(KernelError, "'same' is ambiguous"):
+            m.find("same", "a.c", True)
 
     def test_without_objects(self):
         m = ModuleImage(self.copy("demo.ko", "demo.ko.full"))
@@ -470,6 +527,80 @@ class ModuleBuildTest(ModuleCase):
                           module.PatchModule(ko).sets[0]["funcs"]},
                          {"demo.ko"})
 
+    def test_module_hooks(self):
+        """--obj-coming and --obj-going: functions of the hooks file to
+        run when the module's part of the patch comes into effect and
+        when it goes."""
+        w = self.work()
+        os.makedirs(w)
+        hooks = os.path.join(w, "hooks.c")
+        with open(hooks, "w") as fh:
+            fh.write("static int n;\n"
+                     "void demo_coming(void) { n++; }\n"
+                     "void demo_going(void) { n--; }\n")
+        ko, _log = self.build(hooks=hooks, name="hooked_module",
+                              obj_coming=["demo.ko=demo_coming"],
+                              obj_going=["demo.ko=demo_going"])
+        pm = module.PatchModule(ko)
+        self.assertEqual(pm.objhooks, [{
+            "set": "hooked_module", "obj": "demo.ko",
+            "coming": "demo_coming", "going": "demo_going"}])
+        self.assertIn("objhook", {k for k, _s, _o in pm.spans})
+        with open(os.path.join(os.path.dirname(os.path.dirname(ko)), "work",
+                               "kmod", "Makefile")) as fh:
+            self.assertIn("EXPORT_SYMS=\tkpatch_info livepatch_objs "
+                          "livepatch_objhooks\n", fh.read())
+        rc, out, _err = main("inspect", "--kernel", self.kernel, ko)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("  hooks demo.ko: coming=demo_coming "
+                      "going=demo_going\n", out)
+        self.assertNotIn("problem:", out)
+        rc, out, _err = main("inspect", "--json", ko)
+        self.assertEqual(json.loads(out)["objhooks"], pm.objhooks)
+        self.assertEqual(json.loads(out)["problems"], [])
+
+        # One of the two is enough.
+        ko, _log = self.build(hooks=hooks, name="hooked_module",
+                              obj_going=["demo.ko=demo_going"])
+        self.assertEqual(module.PatchModule(ko).objhooks, [{
+            "set": "hooked_module", "obj": "demo.ko",
+            "coming": None, "going": "demo_going"}])
+        rc, out, _err = main("inspect", ko)
+        self.assertIn("  hooks demo.ko: going=demo_going\n", out)
+        # inspect names the records the kernel side would refuse.
+        bad = [{"set": "other", "obj": "demo.ko", "coming": "f",
+                "going": None},
+               {"set": "hooked_module", "obj": "gone.ko", "coming": None,
+                "going": None}]
+        with mock.patch.object(module.PatchModule, "_objhooks",
+                               return_value=bad):
+            rc, out, _err = main("inspect", ko)
+        self.assertEqual(rc, 1)
+        for line in ("module hook record 0: other is not a set of the patch",
+                     "module hook record 1: gone.ko is not in the patch's "
+                     "list of modules",
+                     "module hook record 1: no function"):
+            self.assertIn("problem: %s\n" % line, out)
+
+        for kw, exc, why in (
+                ({"obj_coming": ["other.ko=demo_coming"]}, module.ModuleError,
+                 "hooks for other.ko, which is not a module the patch "
+                 "changes"),
+                ({"obj_coming": ["demo.ko=demo-coming"]}, module.ModuleError,
+                 "invalid name of a hook function for demo.ko: "
+                 "'demo-coming'"),
+                ({"obj_going": ["demo.ko"]}, build.BuildError,
+                 "--obj-going 'demo.ko': MODULE.ko=FUNC expected"),
+                ({"obj_going": ["=demo_going"]}, build.BuildError,
+                 "MODULE.ko=FUNC expected"),
+                ({"obj_coming": ["demo.ko="]}, build.BuildError,
+                 "MODULE.ko=FUNC expected"),
+                ({"obj_coming": ["demo.ko=demo_coming",
+                                 "demo.ko=demo_going"]}, build.BuildError,
+                 "--obj-coming given twice for demo.ko")):
+            with self.assertRaisesRegex(exc, why):
+                self.build(hooks=hooks, **kw)
+
     def test_refusals(self):
         with self.assertRaisesRegex(build.BuildError, "a patch for a module "
                                     "cannot be built with --buildpatch"):
@@ -513,6 +644,27 @@ class ModuleBuildTest(ModuleCase):
                          r'\t\{ "demo\.ko", 8, 0x[0-9a-f]{8} \},\n'
                          r'\t\{ 0, 0, 0 \},')
         self.assertIn('"mod_run", "demo.ko", 0, 1 }', meta_c)
+        self.assertNotIn(module.OBJHOOKS_SYMBOL, meta_c)
+        # Hooks for the module, on the command line.
+        rc, text, err = main(
+            "extract", "--kernel", self.kernel, "--target", self.ko,
+            "-n", "fix_module", "-o", out, "--hooks", "hooks.c",
+            "--obj-coming", "demo.ko=demo_up", "--obj-going",
+            "demo.ko=demo_down",
+            "mod_main.c:%s:%s" % (objs["module"], objs["module_patched"]))
+        self.assertEqual(rc, 0, text + err)
+        with open(os.path.join(out, "kpb_meta.c")) as fh:
+            meta_c = fh.read()
+        self.assertIn('\t{ "fix_module", "demo.ko", demo_up, demo_down },\n'
+                      '\t{ 0, 0, 0, 0 },\n', meta_c)
+        with open(os.path.join(out, "Makefile")) as fh:
+            self.assertIn(" livepatch_objs livepatch_objhooks\n", fh.read())
+        rc, _text, err = main(
+            "extract", "--kernel", self.kernel, "--target", self.ko,
+            "-n", "fix_module", "-o", out, "--obj-coming", "demo.ko",
+            "mod_main.c:%s:%s" % (objs["module"], objs["module_patched"]))
+        self.assertEqual(rc, 1)
+        self.assertIn("--obj-coming 'demo.ko': MODULE.ko=FUNC expected", err)
         rc, _text, err = main(
             "extract", "--kernel", self.kernel, "--target", self.ko,
             "--buildpatch", "auto", "-n", "x", "-o", out,
@@ -573,6 +725,71 @@ class ModuleMetaBuildTest(ModuleBuildTest):
             with open(ko, "rb") as a, open(asked, "rb") as b:
                 self.assertEqual(a.read(), b.read())
 
+    def test_with_a_module_built_outside(self):
+        """--kernel-patch: two builds, each asked for itself.  The
+        kernel answers from its meta files and the module built outside
+        the kernel build by its make."""
+        ext = os.path.join(self.tmp, "port", "extdemo-1.0")
+        external_module(ext, "extdemo")
+        kw = dict(patches=[external_patch(os.path.join(self.tmp,
+                                                       "ext.patch"))],
+                  module_dir=[ext], module_make_arg=["SYSDIR=/kpb/sys"],
+                  module_src=None, name="fix_both",
+                  kernel_patch=[os.path.join(self.tree, "fix-demo.patch")])
+        ko, log = self.build(commands="auto", make=FAKEMAKE, **kw)
+        self.assertIn("compile commands from the meta files of %s\n" %
+                      self.objdir, log)
+        self.assertIn("meta files not used (the module in %s was not built "
+                      "in meta mode); asking make\n" % ext, log)
+        self.assertEqual({f["object"] for f in
+                          self.report(ko)["patched_functions"]},
+                         {"kernel", "extdemo.ko"})
+        asked, log = self.build(commands="make", make=FAKEMAKE, **kw)
+        self.assertNotIn("compile commands from the meta files", log)
+        with open(ko, "rb") as a, open(asked, "rb") as b:
+            self.assertEqual(a.read(), b.read())
+        with self.assertRaisesRegex(
+                build.BuildError, "--commands meta: the module in %s was "
+                "not built in meta mode" % ext):
+            self.build(make=FAKEMAKE, **kw)
+
+    def test_with_a_module_built_outside_in_meta_mode(self):
+        """Both builds answer from their meta files, and a file that
+        neither reads is reported once."""
+        ext = os.path.join(self.tmp, "port", "metamod-1.0")
+        external_module(ext, "metamod")
+        external_metas(ext, "metamod")
+        notes = os.path.join(self.srcdir, "sys", "kern", "NOTES")
+        readme = os.path.join(ext, "README")
+        patches = {}
+        for path, name in ((notes, "sys/kern/NOTES"), (readme, "README")):
+            with open(path, "w") as fh:
+                fh.write("one\n")
+            self.addCleanup(os.unlink, path)
+            patches[path] = os.path.join(
+                self.tmp, os.path.basename(path) + ".patch")
+            with open(patches[path], "w") as fh:
+                fh.write("--- a/%s\n+++ b/%s\n@@ -1 +1 @@\n-one\n+two\n" %
+                         (name, name))
+        ko, log = self.build(
+            patches=[external_patch(os.path.join(self.tmp, "ext.patch")),
+                     patches[readme]],
+            module_dir=[ext], module_make_arg=["SYSDIR=/kpb/sys"],
+            module_src=None, name="fix_both", make=FAKEMAKE,
+            kernel_patch=[os.path.join(self.tree, "fix-demo.patch"),
+                          patches[notes]])
+        for where in (self.objdir, ext):
+            self.assertIn("compile commands from the meta files of %s\n" %
+                          where, log)
+        self.assertIn("note: no object of the modules reads %s\n" % readme,
+                      log)
+        self.assertIn("note: no object of the kernel build or the modules "
+                      "reads %s\n" % notes, log)
+        self.assertEqual(log.count("note: no object of"), 2)
+        self.assertEqual({f["object"] for f in
+                          self.report(ko)["patched_functions"]},
+                         {"kernel", "metamod.ko"})
+
     def test_module_without_meta_files(self):
         metas = [os.path.join(self.moddir, n)
                  for n in os.listdir(self.moddir) if n.endswith(".meta")]
@@ -603,6 +820,535 @@ class ModuleMetaBuildTest(ModuleBuildTest):
             self.assertIn("compile commands from the meta files", log)
         finally:
             restore()
+
+
+def external_module(d, name, sub="", sysdir="/kpb/sys", header=None):
+    """A module built outside the kernel build, in place: the sources of
+    the test module in d/sub, a Makefile in d that wants the SYSDIR its
+    build was given, and NAME.ko as bsd.kmod.mk leaves it where nothing
+    asks for debug data (no NAME.ko.full, and NAME.ko without its file
+    symbols).  header: a file of SYSDIR that one more source file of
+    the module reads (KPB_SCALE), as its Makefile knows.  Returns the
+    module."""
+    src = os.path.join(d, sub)
+    os.makedirs(src, exist_ok=True)
+    for f in UNITS:
+        shutil.copy(os.path.join(FIX, "module", f), src)
+    units = list(UNITS)
+    if header:
+        units.append("mod_hdr.c")
+        with open(os.path.join(src, "mod_hdr.c"), "w") as fh:
+            fh.write("#include <%s>\n\nint mod_hdr(int);\n\nint\n"
+                     "mod_hdr(int v)\n{\n\n\tif (v < 0)\n"
+                     "\t\treturn (-v * KPB_SCALE);\n"
+                     "\treturn (v * KPB_SCALE + 7);\n}\n" % header)
+    objs = " ".join(f[:-2] + ".o" for f in units)
+    mk = ["ifeq ($(SYSDIR),)",
+          "$(error SYSDIR is not set)",
+          "endif",
+          "CC=\t%s" % tp.CC,
+          "CFLAGS=\t%s -DKPB_EXT_SYSDIR=$(SYSDIR) $(KPB_EXT_FLAGS)%s" %
+          (" ".join(tp.KFLAGS), " -I$(SYSDIR)" if header else ""),
+          "",
+          "all: %s.ko" % name,
+          "%s.ko: %s" % (name, objs),
+          "\t%s -r -o %s.ko %s" % (tp.LD, name, objs),
+          "\t%s %s %s.ko" % (OBJCOPY, " ".join(
+              "-L " + n for n in LOCALIZED), name),
+          "\t%s --strip-debug %s.ko" % (OBJCOPY, name)]
+    for f in units:
+        mk += ["", "%s.o: %s%s" % (f[:-2], os.path.join(sub, f),
+                                   " $(SYSDIR)/" + header
+                                   if f == "mod_hdr.c" else ""),
+               "\t$(CC) -c $(CFLAGS) -Werror %s" % os.path.join(sub, f)]
+    with open(os.path.join(d, "Makefile"), "w") as fh:
+        fh.write("\n".join(mk) + "\n")
+    tp.sh(["make", "SYSDIR=" + sysdir], cwd=d)
+    return os.path.join(d, name + ".ko")
+
+
+def external_metas(d, name):
+    """Meta files for the module of external_module(d, name), as bmake
+    writes them with filemon(4) for a module built in meta mode."""
+    link = []
+    for line in tp.sh(["make", "-n", "-B", "SYSDIR=/kpb/sys"],
+                      cwd=d).splitlines():
+        if " -c " not in line:
+            link.append(line)
+            continue
+        src = line.split()[-1]
+        target = src[:-2] + ".o"
+        tb.write(os.path.join(d, target + ".meta"), tb.meta_text(
+            d, target, [line, ""], oodate=src,
+            filemon=["E 300 /usr/bin/" + tp.CC,
+                     "R 300 " + os.path.join(d, src)]))
+    tb.write(os.path.join(d, name + ".ko.meta"), tb.meta_text(
+        d, name + ".ko", link, filemon=[]))
+
+
+def external_patch(path, prefix=""):
+    with open(os.path.join(FIX, "module", "mod_main.c")) as fh:
+        before = fh.read()
+    with open(os.path.join(FIX, "module_patched", "mod_main.c")) as fh:
+        after = fh.read()
+    with open(path, "w") as fh:
+        fh.writelines(difflib.unified_diff(
+            before.splitlines(True), after.splitlines(True),
+            "a/%smod_main.c" % prefix, "b/%smod_main.c" % prefix))
+    return path
+
+
+@unittest.skipUnless(NEEDS, "needs clang, ld.lld, objcopy, make and patch")
+class ExternalModuleTest(ModuleCase):
+    """'kpatch-build build --module-dir': a patch for a module that was
+    built outside the kernel build, in a directory of its own (a port)."""
+
+    build = ModuleBuildTest.build
+    report = ModuleBuildTest.report
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.env = mock.patch.dict(os.environ, {
+            "KPB_TEST_CFLAGS": " ".join(
+                tp.KFLAGS + ["-I", os.path.join(HERE, "stubs")])})
+        cls.env.start()
+        cls.side = mock.patch.object(KernelImage, "live_patch_side",
+                                     new_callable=mock.PropertyMock,
+                                     return_value="livepatch")
+        cls.side.start()
+        cls.ext = os.path.join(cls.tmp, "port", "work", "extdemo-1.0")
+        cls.extko = external_module(cls.ext, "extdemo")
+        cls.extpatch = external_patch(os.path.join(cls.tmp, "ext.patch"))
+        # Two modules of one distribution, each in its directory.
+        cls.root = os.path.join(cls.tmp, "port", "work", "two-1.0")
+        cls.kos = [external_module(os.path.join(cls.root, n), n, "src")
+                   for n in ("one", "two")]
+        cls.rootpatch = external_patch(os.path.join(cls.tmp, "one.patch"),
+                                       "one/src/")
+        cls.margs = ["SYSDIR=/kpb/sys"]
+        # For the kernel's tree: the patch of the test tree.
+        cls.kpatch = os.path.join(cls.tree, "fix-demo.patch")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.side.stop()
+        cls.env.stop()
+        super().tearDownClass()
+
+    def tree_state(self):
+        state = {}
+        dirs = [self.ext, self.objdir, self.moddir,
+                os.path.join(self.srcdir, "sys", "kern"),
+                os.path.dirname(self.src)]
+        for n in ("one", "two"):
+            dirs += [os.path.join(self.root, n),
+                     os.path.join(self.root, n, "src")]
+        for d in dirs:
+            for name in sorted(os.listdir(d)):
+                p = os.path.join(d, name)
+                if os.path.isfile(p):
+                    with open(p, "rb") as fh:
+                        state[p] = (os.stat(p).st_mtime_ns, fh.read())
+        return state
+
+    def ext_build(self, **kw):
+        kw.setdefault("module_dir", [self.ext])
+        kw.setdefault("patches", [self.extpatch])
+        kw.setdefault("module_make_arg", list(self.margs))
+        kw.setdefault("module_src", None)
+        kw.setdefault("name", "fix_ext")
+        return self.build(**kw)
+
+    def test_is_built_like_a_port(self):
+        self.assertEqual(sorted(n for n in os.listdir(self.ext)
+                                if not n.endswith(".c")),
+                         ["Makefile", "extdemo.ko", "mod_main.o",
+                          "mod_third.o", "mod_util.o"])
+        m = ModuleImage(self.extko)
+        # No extdemo.ko.full and no file symbols: the objects tell which
+        # of two static symbols of a name is which.
+        self.assertFalse(os.path.exists(self.extko + ".full"))
+        self.assertFalse([s for s in m.elf.symbols
+                          if s.type == elf.STT_FILE])
+        self.assertEqual(len(m.matches("mod_helper")), 2)
+        _pos, sym = m.find("mod_helper", "mod_main.c", True)
+        self.assertEqual(m.file_of(sym), "mod_main.c")
+
+    def test_where_the_objects_are(self):
+        env = dict(os.environ)
+        make = FAKEMAKE.split()
+        self.assertEqual(
+            build.external_modules([self.ext], env, make, self.margs),
+            [(self.ext, self.ext)])
+        # An object directory that make names, also relative to the
+        # sources.
+        obj = os.path.join(self.tmp, "elsewhere")
+        os.makedirs(obj, exist_ok=True)
+        for answer in (obj, os.path.relpath(obj, self.ext)):
+            with mock.patch.dict(os.environ, {"KPB_FAKE_OBJDIR": answer}):
+                self.assertEqual(build.external_modules(
+                    [self.ext], dict(os.environ), make, self.margs),
+                    [(self.ext, obj)])
+        with mock.patch.dict(os.environ, {"KPB_FAKE_OBJDIR": "/kpb/none"}):
+            with self.assertRaisesRegex(
+                    build.BuildError, r"--module-dir %s: make does not say "
+                    r"where its objects are \(make -V \.OBJDIR: "
+                    r"'/kpb/none'\)" % self.ext):
+                build.external_modules([self.ext], dict(os.environ), make,
+                                       self.margs)
+        with self.assertRaisesRegex(build.BuildError, "--module-dir /kpb/"
+                                    "none: no such directory"):
+            build.external_modules(["/kpb/none"], env, make, self.margs)
+        with self.assertRaisesRegex(build.BuildError, "the build directory "
+                                    "%s is that of another module" %
+                                    self.ext):
+            build.external_modules([self.ext, self.ext + "/"], env, make,
+                                   self.margs)
+
+    def test_discover(self):
+        env = dict(os.environ)
+        make = FAKEMAKE.split()
+        mods = [(self.ext, self.ext)]
+        self.assertEqual(build.discover_external(mods, self.objdir, env,
+                                                 make, self.margs), {})
+        src = os.path.join(self.ext, "mod_main.c")
+        st = os.stat(src)
+        os.utime(src)
+        try:
+            cmds = build.discover_external(
+                mods, self.objdir, env, make,
+                self.margs + ["KPB_EXT_FLAGS=-DKPB_EXT_SEEN"])
+            # The module's make needs what its build was given.
+            with self.assertRaisesRegex(build.BuildError,
+                                        "SYSDIR is not set"):
+                build.discover_external(mods, self.objdir, env, make, [])
+        finally:
+            os.utime(src, ns=(st.st_atime_ns, st.st_mtime_ns))
+        # Not under the kernel's build directory: named by its path.
+        key = os.path.join(self.ext, "mod_main.o")
+        self.assertEqual(list(cmds), [key])
+        c = cmds[key]
+        self.assertEqual((c.src, c.cwd, c.module, c.target),
+                         (src, self.ext, self.extko, "extdemo.ko"))
+        self.assertIn("-DKPB_EXT_SYSDIR=/kpb/sys", c.argv)
+        self.assertIn("-DKPB_EXT_SEEN", c.argv)
+
+    def test_build(self):
+        ko, log = self.ext_build()
+        ident = ModuleImage(self.extko).func_id()
+        self.assertIn("module %s: 8 function(s), id %08x" %
+                      (self.extko, ident[1]), log)
+        rep = self.report(ko)
+        self.assertEqual(rep["modules"], [{
+            "name": "extdemo.ko", "functions": 8, "id": "%08x" % ident[1]}])
+        self.assertEqual(
+            sorted((f["name"], f["sympos"], f["object"])
+                   for f in rep["patched_functions"]),
+            [("mod_helper", 0, "extdemo.ko"), ("mod_run", 0, "extdemo.ko")])
+        pm = module.PatchModule(ko)
+        self.assertEqual(pm.objs, [{"name": "extdemo.ko", "funcs": ident[0],
+                                    "id": ident[1]}])
+        self.assertEqual({f["old_obj"] for f in pm.sets[0]["funcs"]},
+                         {"extdemo.ko"})
+        self.assertEqual({r["obj"] for r in pm.relocs}, {"extdemo.ko"})
+        # The same functions as the patch for the module of the kernel
+        # build, which has these sources too.
+        rc, out, _err = main("inspect", "--kernel", self.kernel,
+                             "--target", self.extko, ko)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("changes:   extdemo.ko (8 functions, id %08x)" %
+                      ident[1], out)
+        self.assertRegex(out, r"func  mod_helper #0 = extdemo\.ko\+0x")
+
+    def test_sysdir_is_given(self):
+        # No argument for the module's make: it gets the tree's sys.
+        with mock.patch.object(build, "discover_external",
+                               wraps=build.discover_external) as d:
+            # The flags differ from those of its build (/kpb/sys), which
+            # this fake compiler does not mind.
+            self.ext_build(module_make_arg=None)
+        self.assertEqual(d.call_args[0][4],
+                         ["SYSDIR=" + os.path.join(self.srcdir, "sys")])
+        with mock.patch.object(build, "discover_external",
+                               wraps=build.discover_external) as d:
+            self.ext_build(module_make_arg=["X=1", "SYSDIR=/kpb/sys"])
+        self.assertEqual(d.call_args[0][4], ["X=1", "SYSDIR=/kpb/sys"])
+
+    def test_the_module_as_it_was_built(self):
+        """With other arguments than its build had, the module's make
+        compiles other code: the tool compares before it trusts it."""
+        other = self.margs + ["KPB_EXT_FLAGS=-fomit-frame-pointer"]
+        with self.assertRaisesRegex(
+                build.BuildError, r"mod_main\.o is not what its source "
+                r"gives with the commands of this make \(.*\.text.* "
+                r"differs?\): rebuild the module, or give the arguments "
+                r"its make was given \(--module-make-arg\)"):
+            self.ext_build(module_make_arg=other)
+        # Told not to look, it builds what it is given.
+        ko, log = self.ext_build(module_make_arg=other,
+                                 skip_build_check=True)
+        self.assertTrue(os.path.isfile(ko))
+        # The same arguments, the same code.
+        self.assertEqual(build.same_code(
+            os.path.join(self.ext, "mod_main.o"),
+            os.path.join(self.ext, "mod_main.o")), [])
+        self.assertTrue(build.same_code(
+            os.path.join(self.ext, "mod_main.o"),
+            os.path.join(self.ext, "mod_util.o")))
+
+    def test_two_directories(self):
+        dirs = [os.path.join(self.root, n) for n in ("one", "two")]
+        with self.assertRaisesRegex(build.BuildError, "several "
+                                    "--module-dir: say with --module-src"):
+            self.ext_build(module_dir=dirs, patches=[self.rootpatch])
+        ko, log = self.ext_build(module_dir=dirs, module_src=self.root,
+                                 patches=[self.rootpatch])
+        rep = self.report(ko)
+        # The patch is for the first; the second is asked and has
+        # nothing to say.
+        self.assertEqual([m["name"] for m in rep["modules"]], ["one.ko"])
+        self.assertEqual({f["object"] for f in rep["patched_functions"]},
+                         {"one.ko"})
+
+    def test_refusals(self):
+        for kw in ({"module_make_arg": ["A=b"]}, {"module_src": self.ext},
+                   {"kernel_patch": [self.kpatch]}):
+            with self.assertRaisesRegex(build.BuildError, "--module-make-arg, "
+                                        "--module-src and --kernel-patch go "
+                                        "with --module-dir"):
+                self.ext_build(module_dir=None, **dict(
+                    {"module_make_arg": None, "module_src": None}, **kw))
+        for kw in ({}, {"module_dir": None}):
+            with self.assertRaisesRegex(build.BuildError, "--kernel-strip "
+                                        "goes with --kernel-patch"):
+                self.ext_build(kernel_strip=1, **kw)
+        with self.assertRaisesRegex(build.BuildError, "a patch for a module "
+                                    "cannot be built with --buildpatch"):
+            self.ext_build(buildpatch="auto")
+        self.side.stop()
+        try:
+            with self.assertRaisesRegex(build.BuildError, "needs a kernel "
+                                        "with 'options LIVEPATCH'"):
+                self.ext_build()
+        finally:
+            self.side.start()
+        # A patch for the kernel's tree is not one for these sources.
+        with self.assertRaisesRegex(build.BuildError, "patch"):
+            self.ext_build(patches=[self.patch])
+        # Not built in meta mode; asked for it by name.
+        with self.assertRaisesRegex(
+                build.BuildError, "--commands meta: the module in %s was "
+                "not built in meta mode" % self.ext):
+            self.ext_build(commands="meta")
+        # A file of the directory that no object is made from.
+        other = os.path.join(self.ext, "README")
+        with open(other, "w") as fh:
+            fh.write("one\n")
+        patch = os.path.join(self.tmp, "readme.patch")
+        with open(patch, "w") as fh:
+            fh.write("--- a/README\n+++ b/README\n@@ -1 +1 @@\n-one\n"
+                     "+two\n")
+        try:
+            with self.assertRaisesRegex(
+                    build.BuildError, "make -n reports nothing to rebuild; "
+                    "is %s the build directory of these sources, and are "
+                    "the arguments of its make the same" % self.ext):
+                self.ext_build(patches=[patch])
+        finally:
+            os.unlink(other)
+
+    def functions(self, ko):
+        return sorted((f["name"], f["sympos"], f["object"])
+                      for f in self.report(ko)["patched_functions"])
+
+    def test_with_the_kernel(self):
+        """One patch module from a patch for the kernel's tree and one
+        for the sources of the module (--kernel-patch)."""
+        alone, _log = self.ext_build()
+        kernel, _log = self.build(patches=[self.kpatch], name="fix_kern")
+        ko, log = self.ext_build(kernel_patch=[self.kpatch])
+        self.assertIn("comparing the module's objects with what its make "
+                      "compiles now", log)
+        self.assertNotIn("change no object of", log)
+        want = sorted(self.functions(alone) + self.functions(kernel))
+        self.assertEqual(self.functions(ko), want)
+        self.assertEqual({o for _n, _p, o in want}, {"kernel", "extdemo.ko"})
+        self.assertEqual([m["name"] for m in self.report(ko)["modules"]],
+                         ["extdemo.ko"])
+        pm = module.PatchModule(ko)
+        self.assertEqual(len(pm.sets), 1)
+        self.assertEqual({f["old_obj"] for f in pm.sets[0]["funcs"]},
+                         {"kernel", "extdemo.ko"})
+        # The strip count of the kernel's patch is its own.
+        ko, _log = self.ext_build(kernel_patch=[self.kpatch],
+                                  kernel_strip=1, strip=1)
+        self.assertEqual(self.functions(ko), want)
+        with self.assertRaisesRegex(build.BuildError, "patch"):
+            self.ext_build(kernel_patch=[self.kpatch], kernel_strip=0)
+        # A patch for the module's sources is not one for the tree.
+        with self.assertRaisesRegex(build.BuildError, "patch"):
+            self.ext_build(kernel_patch=[self.extpatch])
+        # The patch for the tree may change a module built with the
+        # kernel too.
+        ko, _log = self.ext_build(kernel_patch=[self.kpatch, self.patch])
+        self.assertEqual([m["name"] for m in self.report(ko)["modules"]],
+                         ["demo.ko", "extdemo.ko"])
+        self.assertEqual({o for _n, _p, o in self.functions(ko)},
+                         {"kernel", "demo.ko", "extdemo.ko"})
+
+    def test_a_header_of_the_tree(self):
+        """The module's make is asked about the files of the patch for
+        the kernel's tree too: the module may read one of them."""
+        sysdir = os.path.join(self.srcdir, "sys")
+        hdr = os.path.join(sysdir, "kpb_scale.h")
+        with open(hdr, "w") as fh:
+            fh.write("#define KPB_SCALE 3\n")
+        self.addCleanup(os.unlink, hdr)
+        d = os.path.join(self.tmp, "port", "work", "hdrmod-1.0")
+        external_module(d, "hdrmod", sysdir=sysdir, header="kpb_scale.h")
+        patch = os.path.join(self.tmp, "scale.patch")
+        with open(patch, "w") as fh:
+            fh.write("--- a/sys/kpb_scale.h\n+++ b/sys/kpb_scale.h\n"
+                     "@@ -1 +1 @@\n-#define KPB_SCALE 3\n"
+                     "+#define KPB_SCALE 5\n")
+        st = os.stat(hdr)
+        ko, log = self.ext_build(module_dir=[d], module_make_arg=None,
+                                 kernel_patch=[patch, self.kpatch])
+        self.assertEqual(
+            [f for f in self.functions(ko) if f[2] != "kernel"],
+            [("mod_hdr", 0, "hdrmod.ko"), ("mod_helper", 0, "hdrmod.ko"),
+             ("mod_run", 0, "hdrmod.ko")])
+        self.assertIn(("demo_handler", 0, "kernel"), self.functions(ko))
+        # Nothing of the kernel reads the header: its side is empty, and
+        # the header is as it was.
+        ko, log = self.ext_build(module_dir=[d], module_make_arg=None,
+                                 kernel_patch=[patch])
+        self.assertIn("note: the patches change no object of the kernel "
+                      "build (%s)\n" % self.objdir, log)
+        self.assertEqual(self.functions(ko), [
+            ("mod_hdr", 0, "hdrmod.ko"), ("mod_helper", 0, "hdrmod.ko"),
+            ("mod_run", 0, "hdrmod.ko")])
+        with open(hdr) as fh:
+            self.assertEqual(fh.read(), "#define KPB_SCALE 3\n")
+        self.assertEqual(os.stat(hdr).st_mtime_ns, st.st_mtime_ns)
+
+    def test_with_the_kernel_one_side_only(self):
+        ko, log = self.ext_build(kernel_patch=[self.kpatch],
+                                 only=["kernel"])
+        self.assertIn("note: mod_main.o of extdemo.ko left out (--only)",
+                      log)
+        self.assertEqual({o for _n, _p, o in self.functions(ko)},
+                         {"kernel"})
+        self.assertNotIn("comparing the module's objects", log)
+        ko, log = self.ext_build(kernel_patch=[self.kpatch],
+                                 only=["extdemo.ko"])
+        self.assertEqual({o for _n, _p, o in self.functions(ko)},
+                         {"extdemo.ko"})
+        # A file of the tree that nothing is made from: the build says
+        # which side has nothing, and goes on with the other.
+        other = os.path.join(self.srcdir, "sys", "kern", "NOTES")
+        with open(other, "w") as fh:
+            fh.write("one\n")
+        patch = os.path.join(self.tmp, "notes.patch")
+        with open(patch, "w") as fh:
+            fh.write("--- a/sys/kern/NOTES\n+++ b/sys/kern/NOTES\n"
+                     "@@ -1 +1 @@\n-one\n+two\n")
+        try:
+            ko, log = self.ext_build(kernel_patch=[patch])
+            self.assertIn("note: the patches change no object of the "
+                          "kernel build (%s)\n" % self.objdir, log)
+            self.assertEqual({o for _n, _p, o in self.functions(ko)},
+                             {"extdemo.ko"})
+            readme = os.path.join(self.ext, "README")
+            with open(readme, "w") as fh:
+                fh.write("one\n")
+            mpatch = os.path.join(self.tmp, "readme2.patch")
+            with open(mpatch, "w") as fh:
+                fh.write("--- a/README\n+++ b/README\n@@ -1 +1 @@\n-one\n"
+                         "+two\n")
+            try:
+                ko, log = self.ext_build(patches=[mpatch],
+                                         kernel_patch=[self.kpatch])
+                self.assertIn("note: the patches change no object of the "
+                              "modules (%s)\n" % self.ext, log)
+                self.assertEqual({o for _n, _p, o in self.functions(ko)},
+                                 {"kernel"})
+                with self.assertRaisesRegex(
+                        build.BuildError, "make -n reports nothing to "
+                        "rebuild; are %s and %s the build directories of "
+                        "this tree and of the module's sources, and are "
+                        "the arguments of the module's make the same" %
+                        (self.objdir, self.ext)):
+                    self.ext_build(patches=[mpatch], kernel_patch=[patch])
+            finally:
+                os.unlink(readme)
+        finally:
+            os.unlink(other)
+
+    def test_meta_files(self):
+        # A module built in meta mode: its meta files give the commands,
+        # and its make is asked only where the objects are.
+        d = os.path.join(self.tmp, "port", "work", "metamod-1.0")
+        ko = external_module(d, "metamod")
+        external_metas(d, "metamod")
+        no_asking = os.path.join(self.tmp, "make-no-n")
+        with open(no_asking, "w") as fh:
+            fh.write(tb.NO_ASKING % FAKEMAKE)
+        os.chmod(no_asking, 0o755)
+        patch = external_patch(os.path.join(self.tmp, "meta.patch"))
+        got, log = self.ext_build(module_dir=[d], patches=[patch],
+                                  commands="meta", make=no_asking)
+        self.assertIn("compile commands from the meta files of %s\n" % d,
+                      log)
+        asked, log = self.ext_build(module_dir=[d], patches=[patch],
+                                    commands="make")
+        self.assertNotIn("meta files", log)
+        with open(got, "rb") as a, open(asked, "rb") as b:
+            self.assertEqual(a.read(), b.read())
+        self.assertEqual(self.report(got)["modules"][0]["name"],
+                         os.path.basename(ko))
+        # With a patch for the kernel's tree each build is asked for
+        # itself: this kernel was not built in meta mode.
+        both, log = self.ext_build(module_dir=[d], patches=[patch],
+                                   kernel_patch=[self.kpatch])
+        self.assertIn("compile commands from the meta files of %s\n" % d,
+                      log)
+        self.assertNotIn("meta files of %s\n" % self.objdir, log)
+        self.assertEqual({o for _n, _p, o in self.functions(both)},
+                         {"kernel", "metamod.ko"})
+        with self.assertRaisesRegex(
+                build.BuildError, "--commands meta: %s has no meta files" %
+                self.objdir):
+            self.ext_build(module_dir=[d], patches=[patch],
+                           kernel_patch=[self.kpatch], commands="meta")
+
+    def test_command_line(self):
+        w = self.work()
+        rc, _out, err = main(
+            "build", "-s", self.srcdir, "-d", self.objdir, "-n", "fix_cli",
+            "-w", os.path.join(w, "work"), "-O", os.path.join(w, "out"),
+            "--make", FAKEMAKE, "--module-dir", self.ext,
+            "--module-make-arg", "SYSDIR=/kpb/sys", self.extpatch)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("note:   extdemo.ko is patched while it is loaded",
+                      err)
+        self.assertTrue(os.path.exists(os.path.join(w, "out",
+                                                    "fix_cli.ko")))
+        # And with a patch for the kernel's tree in the same module.
+        rc, _out, err = main(
+            "build", "-s", self.srcdir, "-d", self.objdir, "-n", "fix_both",
+            "-w", os.path.join(w, "work2"), "-O", os.path.join(w, "out"),
+            "--make", FAKEMAKE, "--module-dir", self.ext,
+            "--module-make-arg", "SYSDIR=/kpb/sys", "--kernel-patch",
+            self.kpatch, "--kernel-strip", "1", self.extpatch)
+        self.assertEqual(rc, 0, err)
+        rc, out, _err = main("inspect", "--kernel", self.kernel, "--target",
+                             self.extko, os.path.join(w, "out",
+                                                      "fix_both.ko"))
+        self.assertEqual(rc, 0, out)
+        self.assertRegex(out, r"func  mod_helper #0 = extdemo\.ko\+0x")
+        self.assertRegex(out, r"func  demo_handler #\d+ = (kernel\+)?0x")
 
 
 class ModulePiecesTest(unittest.TestCase):
@@ -720,6 +1466,59 @@ class ModulePiecesTest(unittest.TestCase):
         self.assertIn("EXPORT_SYMS=\tkpatch_info livepatch_objs\n",
                       module.render_makefile("p", ["/w/o"], "/usr/src", "f",
                                              (), True))
+
+    def test_module_hook_records(self):
+        def ex_for(*names):
+            return [types.SimpleNamespace(
+                srcfile="x.c", out_path="/w/o%d" % i,
+                funcs=[extract.PatchedFunc("f", "__kpb_new_%d_f" % i, 0,
+                                           "x.c", True, name)],
+                relocs=[],
+                target=types.SimpleNamespace(name=name,
+                                             func_id=lambda: (1, 1)))
+                for i, name in enumerate(names)]
+
+        text = module.render_meta_c("p", ex_for("foo.ko", "bar.ko"),
+                                    bytes(20), obj_hooks={
+            "foo.ko": {"coming": "up", "going": "down"},
+            "bar.ko": {"going": "down"}})
+        # One declaration for a function used twice; the modules in
+        # the order of their names.
+        self.assertEqual(text.count("void down(void);"), 1)
+        self.assertIn("void up(void);", text)
+        self.assertRegex(text, r'struct kpb_objhook livepatch_objhooks\[\] '
+                               r'.*"\.kpatch\.objhooks".* = \{\n'
+                               r'\t\{ "p", "bar\.ko", 0, down \},\n'
+                               r'\t\{ "p", "foo\.ko", up, down \},\n'
+                               r'\t\{ 0, 0, 0, 0 \},\n\};\n')
+        self.assertIn("_Static_assert(sizeof(struct kpb_objhook) == 32",
+                      text)
+        self.assertNotIn(module.OBJHOOKS_SYMBOL,
+                         module.render_meta_c("p", ex_for("foo.ko"),
+                                              bytes(20)))
+        for hooks, why in (
+                ({"baz.ko": {"coming": "up"}},
+                 "hooks for baz.ko, which is not a module the patch "
+                 "changes"),
+                ({"kernel": {"coming": "up"}}, "hooks for kernel, which is "
+                 "not a module"),
+                ({"foo.ko": {"coming": "1up"}},
+                 "invalid name of a hook function for foo.ko: '1up'"),
+                ({"foo.ko": {"going": "a b"}}, "invalid name of a hook"),
+                ({"foo.ko": {}}, "no hook function for foo.ko"),
+                ({"foo.ko": {"coming": None, "going": ""}},
+                 "no hook function for foo.ko")):
+            with self.assertRaisesRegex(module.ModuleError, why):
+                module.render_meta_c("p", ex_for("foo.ko"), bytes(20),
+                                     obj_hooks=hooks)
+        self.assertIn("EXPORT_SYMS=\tkpatch_info livepatch_objs "
+                      "livepatch_objhooks\n",
+                      module.render_makefile("p", ["/w/o"], "/usr/src", "f",
+                                             (), True, obj_hooks=True))
+        self.assertIn("EXPORT_SYMS=\tkpatch_info livepatch_objs "
+                      "livepatch_replaces livepatch_objhooks\n",
+                      module.render_makefile("p", ["/w/o"], "/usr/src", "f",
+                                             (), True, True, True))
 
 
 if __name__ == "__main__":

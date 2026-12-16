@@ -1,0 +1,11 @@
+--- a/sys/kern/kern_priv.c
++++ b/sys/kern/kern_priv.c
+@@ -193,7 +193,7 @@
+ 		 * Allow an unprivileged user to read the kernel message
+ 		 * buffer.
+ 		 */
+-		if (priv == PRIV_MSGBUF) {
++		if (priv == PRIV_MSGBUF && cred != NULL) {
+ 			error = 0;
+ 			goto out;
+ 		}

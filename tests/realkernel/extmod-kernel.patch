@@ -1,0 +1,36 @@
+--- a/sys/kern/kern_mib.c
++++ b/sys/kern/kern_mib.c
+@@ -328,6 +328,19 @@
+ #include <compat/freebsd32/freebsd32_util.h>
+ #endif
+ 
++/*
++ * kpatch-build test: a function the patch adds, for the new code of the
++ * kernel and of a module built outside the kernel build.
++ */
++int	kpb_ext_base(void);
++
++int
++kpb_ext_base(void)
++{
++
++	return (300);
++}
++
+ static int
+ sysctl_kern_supported_archs(SYSCTL_HANDLER_ARGS)
+ {
+@@ -335,9 +348,11 @@
+ 
+ 	supported_archs =
+ #ifdef COMPAT_FREEBSD32
+-	    compat_freebsd_32bit ? MACHINE_ARCH " " MACHINE_ARCH32 :
++	    compat_freebsd_32bit ? "kpatched " MACHINE_ARCH " " MACHINE_ARCH32 :
+ #endif
+-	    MACHINE_ARCH;
++	    "kpatched " MACHINE_ARCH;
++	if (kpb_ext_base() != 300)
++		supported_archs = "";
+ 	return (SYSCTL_OUT(req, supported_archs, strlen(supported_archs) + 1));
+ }
+ SYSCTL_PROC(_kern, OID_AUTO, supported_archs, CTLFLAG_RD | CTLFLAG_MPSAFE |

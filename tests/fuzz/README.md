@@ -21,11 +21,12 @@ input in a directory it prints.
 
 | File | Target | Must hold |
 |---|---|---|
-| `test_fuzz_elf.py` | objects, kernel image and patch module, damaged: `ElfFile`, `KernelImage`, `ModuleImage`, `PatchModule`, `finalize`, `diff`, `extract`, the command line | ends in one of the tool's own errors, printed as one line |
+| `test_fuzz_elf.py` | objects, kernel image and patch module, damaged: `ElfFile`, `KernelImage`, `ModuleImage` (with `foo.ko.full`, and by the objects next to a module that has none), `PatchModule`, `finalize`, `diff`, `extract`, the command line | ends in one of the tool's own errors, printed as one line |
 | `test_fuzz_elfwriter.py` | `ElfWriter` on random objects | what is written reads back the same |
 | `test_fuzz_x86.py` | the instruction length decoder on random bytes and random encodings | contiguous instructions of 1 to 15 bytes or `DecodeError`; the lengths of llvm-objdump |
 | `test_fuzz_patchmap.py` | line maps of random edits; damaged diffs and sources | the map of `difflib`; nothing but `ValueError` |
 | `test_fuzz_bmeta.py` | damaged bmake meta files and `.depend` files | compile commands, or `MetaError` / `BuildError` |
+| `test_fuzz_publish.py` | damaged manifests of snapshots (`kpb/snapshot.py`) and lists of patches (`kpb/index.py`) | `SnapshotError` / `IndexFileError`; what is accepted can be checked, selected from and written again |
 | `test_fuzz_scripts.py` | random VM scripts for `tools/vmtest/vm.py`; damaged sources for `tools/b10-workaround.sh` | a message, no endless include, no half-done change |
 | `test_fuzz_vm.py` | the pieces of the VM run below, checked on the host | mutants are repeatable, stay loadable objects and are sorted into the right kinds; `fuzz-guest.sh` counts right |
 
@@ -35,14 +36,24 @@ new reader of the tool gets a target here.
 
 ## In a VM: the kernel side
 
-`fuzz.vm` gives damaged copies of three test modules to `kldload` on a
+`fuzz.vm` gives damaged copies of five test modules to `kldload` on a
 kernel with `kernel/` of this repository (best a debug kernel); one of
-the three patches a kernel module (`cc_dctcp.ko`), so the list of
-target objects and the records that name a module are damaged too.
+them is a cumulative patch that names the sets it replaces, so
+that list is damaged too; another patches a kernel module
+(`cc_dctcp.ko`) and has hooks for it, so the list of
+target objects, the records that name a module and the list of those
+hooks are damaged too.
 The copies of that one are tried twice: with the module loaded before
 them, and with the module loaded after each of them (`fuzz-guest.sh
 DIR SET CHECK MODULE`), which is when the kernel binds the records and
-applies the relocations of an already loaded patch:
+applies the relocations of an already loaded patch. The fourth is built
+with `--per-thread`: the symbol of its room for stubs is damaged too,
+and its copies that are enabled are switched through stubs. The fifth
+changes a function with DTrace SDT probes, so it carries the records of
+the probe sites of its new code, which the kernel side reads at the end
+of every stop: they are damaged too, and such a copy is enabled, which
+makes that stop (without sdt in the kernel: it reads the same records
+and trusts them, as the stock linker trusts a module):
 
 ```sh
 SRC=$WORK/src-lp SMP=4 tools/vmtest/run-cycle.sh --overlay \
@@ -55,23 +66,38 @@ transfer disk with `fuzz-guest.sh`, which loads them in the guest.
 
 `fuzzmod.py` keeps a copy a well-formed relocatable object and changes
 only what the kernel side itself reads (record fields, counters,
-build-id, the list of target objects, the relocations and symbols of the record sections, strings):
+build-id, the list of target objects, the list of replaced sets, the
+list of hooks for modules, the relocations and symbols of the record
+sections, strings, the records of probe sites but for the probe they
+name):
 the stock module linker trusts section headers and relocation offsets of
-any module. Each copy is of one of three kinds, the first letter of its
+any module. Each copy is of one of four kinds, the first letter of its
 file name:
 
-- `e`: differs only in fields the kernel side ignores (among them the
-  flags of the set: their one bit with a meaning, a cumulative set,
-  changes nothing while no other set is enabled). If it loads, the set
-  is enabled, checked and disabled.
+- `e`: differs only in the records of probe sites or in fields the
+  kernel side ignores (among them the
+  flags of the set: of their two bits with a meaning, a cumulative set
+  changes nothing while no other set is enabled, and a set switched
+  thread by thread ends up enabled like any other; a patch that names
+  the sets it replaces is refused without the first bit, one without
+  room for stubs with the second). If it loads, the set is enabled,
+  checked and disabled; a switch thread by thread is given ten seconds
+  to complete.
 - `r`: a replacement function or a hook no longer points to the start of
-  a function. It must be refused.
+  a function (a hook for a module only when its list is still read as
+  far as its record). It must be refused.
+- `k`: a hook takes its address from something of the module the patch
+  changes, and nothing else is changed. While that module is not loaded
+  the address is 0, which is no hook: the copy must be refused in the
+  first run, and in the second it may load but must then keep the
+  module out.
 - `l`: anything else. Loaded when the kernel takes it, its sysctls are
   read, and it is unloaded; never enabled.
 
 In the second run a copy may also keep the module out (the load of
 `cc_dctcp.ko` fails with the kernel's message), except one of kind
-`e`, whose target must load and work patched.
+`e`, whose target must load and work patched; one of kind `k` that was
+loaded must.
 
 No copy may panic the kernel, fail a check, stay loaded or leave memory
 behind, and the undamaged modules must still work afterwards. Results

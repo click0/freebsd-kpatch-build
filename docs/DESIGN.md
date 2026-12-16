@@ -51,6 +51,7 @@ fix.patch --kpatch-build--> fix.ko --kldload--> link_elf_obj.c hooks
 | build tool | `kpatch-build`, `kpb/` | diff, extraction, module writing (`kpb/module.py`), checks against `kernel.full` |
 | module format | `kernel/sys/sys/livepatch.h`, `kpb/module.py` | records the kernel reads; same layout as the upstream branch |
 | kernel side | `kernel/` | overlay for a stock source tree, `options LIVEPATCH` |
+| published kernels | `kpb/snapshot.py`, `kpb/index.py` | what later patches need of a build directory, as one archive with the list of sources the build read; a list of patch modules by the kernel's build-id ([PUBLISHING.md](PUBLISHING.md)) |
 
 Functions whose code differs only because the patch moved lines
 (`__LINE__` in lock and assertion macros of `WITNESS`/`INVARIANTS`
@@ -97,7 +98,10 @@ by the test suite).
 ## 3. Module format
 
 A live patch is an ordinary `.ko` with a global symbol `kpatch_info` and
-four sections (a fifth for a patch that changes a module):
+four sections (a fifth for a patch that changes a module, a sixth for a
+cumulative patch that names the sets it replaces, a seventh for hooks
+for a module; a patch whose set is switched thread by thread also
+brings room for code, 4.9):
 
 | Record | Section | Contents |
 |---|---|---|
@@ -106,6 +110,9 @@ four sections (a fifth for a patch that changes a module):
 | `struct livepatch_md_func` (32) | `.kpatch.funcs` | new function, old symbol name, object (`kernel`, or the file name of a module), sympos, flags |
 | `struct livepatch_md_reloc` (24) | `.kpatch.relocs` | symbol the patch uses by position: name, object, sympos, flags |
 | `struct livepatch_md_obj` (16) | `.kpatch.objs` | `kernel/` only, behind the global symbol `livepatch_objs`: a module the patch changes and what identifies its build (4.8) |
+| `struct livepatch_md_replace` (16) | `.kpatch.replaces` | `kernel/` only, behind the global symbol `livepatch_replaces`: a cumulative set of the patch and the name of a set it replaces (4.6) |
+| `struct livepatch_md_objhook` (32) | `.kpatch.objhooks` | `kernel/` only, behind the global symbol `livepatch_objhooks`: a set of the patch, a module it changes, and two optional hooks for that module's coming and going (4.8) |
+| 48 bytes for each function record, filled with `int3` | `.text.livepatch_stubs` | `kernel/` only, behind the global symbol `livepatch_stubs`: executable room in which the kernel writes the stubs of a switch thread by thread (4.9); the records are not changed |
 
 A new function usually refers to static functions and variables of the
 running kernel, which the module linker cannot find by name (they are
@@ -134,7 +141,7 @@ linker, and one function that the live-patching code calls, all under
 |---|---|---|
 | `livepatch_link_prepare()` | after the module's local relocations, before its dependencies and external relocations (load and preload paths) | finds `kpatch_info`; checks version, build-id, every pointer and string (must lie in the module; names are printable ASCII without spaces), set names (unique, `[A-Za-z0-9_]`), limits; finds the modules the patch names and checks that those that are loaded are the builds it was made for (4.8); resolves every reloc and old function; checks the old functions |
 | `livepatch_link_lookup()` | from `elf_obj_lookup()` for `SHN_FREEBSD_KPATCH` symbols | returns the address resolved in prepare |
-| `livepatch_link_finish()` | after all relocations, before constructors and SYSINITs | checks that every new function and hook is the start of a function of the module (a function symbol with that address), builds the `jmp` for each function (range check); for any other module: binds the records of the loaded patches that name it, and redirects what an enabled set patches, before the module's code runs (4.8) |
+| `livepatch_link_finish()` | after all relocations, before constructors and SYSINITs | checks that every new function and hook is the start of a function of the module (a function symbol with that address), builds the `jmp` for each function (range check); for any other module: binds the records of the loaded patches that name it, checks their new functions and hooks again (the relocations are applied again then, 4.8), and redirects what an enabled set patches, before the module's code runs (4.8) |
 | `livepatch_link_unload()` | start of `link_elf_unload_file()` | removes the sysctls and frees the state; for any other module: unbinds the records that name it |
 | `link_elf_obj_livepatch_relocate()` (called by this code) | when a module comes that a loaded patch names | applies once more the relocations of the patch against `SHN_FREEBSD_KPATCH` symbols, with the text made writable for it |
 
@@ -147,8 +154,10 @@ symbols, so a name lookup never returns a reloc index as an address. A
 kernel without `options LIVEPATCH` refuses such symbols instead of using
 their index as an address.
 
-Nothing else in the kernel changes: no fields in `struct linker_file` or
-`struct thread`, no change to `kern_linker.c` or the trap path. The rest
+Nothing else in the linker or the scheduler changes: no fields in
+`struct linker_file` or `struct thread`, no change to `kern_linker.c` or
+the trap path. (The other writers of kernel text get a question to ask
+before they write, 4.10: a few lines in three DTrace providers.) The rest
 uses existing interfaces: the `kld_load` event (sysctls appear once the
 module is fully loaded), the `kld_unload_try` event (veto while a set is
 enabled), a SYSINIT for
@@ -164,14 +173,30 @@ kern.patch.<set>.enable       0/1 (write needs root, securelevel <= 0)
 kern.patch.<set>.syms         functions of the set (name:sympos)
 kern.patch.<set>.file         module that holds the set
 kern.patch.<set>.replace      1: a cumulative set (4.6), read-only
+kern.patch.<set>.replaces     the sets it replaces: their names, or "*"
 kern.patch.shadow_count       shadow variables in use (4.7)
+kern.patch.shadow_chains      chains of their hash table
+kern.patch.shadow_followed    ids whose variables are freed with their objects
+kern.patch.shadow_freed       variables that were
+kern.patch.<set>.per_thread   1: the set is switched thread by thread (4.9)
+kern.patch.<set>.transition   1: such a switch of the set is under way
+kern.patch.transition         that switch: direction, scans, who is left
+kern.patch.transition_period  milliseconds between its scans (default 1000)
+kern.patch.transition_wake    write 1: wake the threads that sleep in its way
+kern.patch.woken              threads that were woken so
+kern.patch.crossed            threads that changed sides on their way to user mode
+kern.patch.stops              times that every CPU was stopped (4.9)
+kern.patch.stop_stacks        stacks that were read meanwhile
+kern.text_claims              entries DTrace is kept out of now (4.10)
+kern.text_refusals            times it was
 ```
 
 The names follow the upstream branch, so its tests and habits carry
-over; `replace` and `shadow_count` are additions. A function can be
-patched by one enabled set at a time; enabling a second one fails with
-`EBUSY` and names the first, unless the second is a cumulative set
-(4.6), which takes the place of the first.
+over; `replace`, `replaces`, `shadow_count`, the four of 4.9 and the
+two of 4.10 are additions. A function
+can be patched by one enabled set at a time; enabling a second one fails
+with `EBUSY` and names the first, unless the second is a cumulative set
+(4.6) that takes the place of the first.
 
 Hooks, all optional: `pre_patch()` and `pre_unpatch()` run before a
 transition and can refuse it (non-zero); `post_patch(error)` and
@@ -202,7 +227,9 @@ writes the sysctl:
    a thread stopped between the first and the fifth byte of a function is
    found too (finding A1); but stale data and function pointers, which an
    idle kernel thread can keep on its stack for good, do not block a
-   switch. When enabling, a thread interrupted exactly at an old entry
+   switch. A return address that a call long over has left is told from
+   a live one by the frame pointers, where they can tell (4.12). When
+   enabling, a thread interrupted exactly at an old entry
    does not count: it runs the jump when it resumes.
 4. If nothing is found, it checks the text (enabling: no `int3` at the
    entry, see 4.5; disabling: the entry still holds our `jmp`), saves the
@@ -219,9 +246,11 @@ Details that keep the scan honest without changing lock semantics
 
 - A process whose lock is held is not walked in that attempt (its thread
   list may be half updated on a stopped CPU); the attempt is retried.
-- New (`PRS_NEW`) and zombie processes and inactive threads are skipped;
-  a thread that is on a CPU is always scanned from its recorded stack
-  pointer, whatever its process state.
+- New (`PRS_NEW`) processes and inactive threads are skipped (a
+  process that has exited keeps its last thread, which may still be on
+  its way out, so zombies are walked); a thread that is on a CPU is
+  always scanned from its recorded stack pointer, whatever its process
+  state.
 - The requesting thread's own frames, below the frame of the sysctl
   handler, are not matched against the code of a module that is being
   left: they hold pointers to the hooks the transition ran and what
@@ -245,8 +274,10 @@ and nothing else: no `push %rbp` at the entry, no compiler options
 - Old functions are `STT_FUNC` (finding B9), at least 5 bytes long, not
   `livepatch_*`, not listed twice; new functions lie in the module and
   are within `jmp rel32` range.
-- No enable over an `int3` (an enabled DTrace FBT probe); no disable if
-  the entry no longer holds our `jmp` (`EIO`).
+- No enable over a probe of DTrace in the bytes the `jmp` replaces (a
+  breakpoint of fbt or kinst, the jump of an enabled sdt tracepoint),
+  and no probe written there afterwards (4.10); no disable if the entry
+  no longer holds our `jmp` (`EIO`).
 - `kldunload` is refused while any set of the module is enabled; once
   the unload goes ahead the sets cannot be enabled again.
 - A record never points outside its module; counts are bounded
@@ -288,6 +319,26 @@ With nothing else enabled, a cumulative set is enabled like any other.
 The conflict rule of 4.2 does not apply to it; it applies to a plain
 set enabled after it.
 
+**Chosen sets.** By default a cumulative set replaces every other
+enabled set: one line of fixes, each patch holding all before it. Fixes
+that have nothing to do with each other do not fit that: updating one
+would mean rebuilding it together with all the others. A patch can
+therefore name the sets it replaces (`build --replace-set NAME`,
+repeatable): the global symbol `livepatch_replaces` points to an array
+of `struct livepatch_md_replace` (a set of the patch, the name of a set
+it replaces), ended by an entry without a set. A cumulative set with
+entries replaces the enabled sets they name and no other; the
+transition is the same, over fewer sets. The conflict rule of 4.2 then
+holds between it and every set it does not replace: a function that
+both change stays with the one enabled first. A name that no loaded
+set has, or whose set is not enabled, is nothing to replace; the names
+are not checked against what is loaded, since the older patch may be
+loaded later or never. The list is an extension like the flag: the
+upstream side does not look for the symbol. The reader refuses a list
+without an end or with more than 64 entries, an entry whose set is not
+a cumulative set of the patch, a set that names itself, and a pair
+listed twice.
+
 ### 4.7 Shadow variables
 
 A fix that needs new per-object state cannot add a field to a structure
@@ -307,21 +358,103 @@ void  livepatch_shadow_free_all(uintptr_t id, livepatch_shadow_dtor_t *dtor);
 variable (or `M_NOWAIT` fails); `get_or_alloc` returns the one that is
 there, so that two threads that get there together end up with the
 same variable. The memory is aligned for any type. A hash of the
-object's address (256 chains) finds it under a spin mutex, so a lookup
-works wherever the patched code runs; memory is allocated and freed
-outside the mutex (`alloc` with `M_WAITOK` may sleep, the others do
-not). The data itself is the patch's to lock, as a field would be.
+object's address finds it under a spin mutex, so a lookup works
+wherever the patched code runs; memory is allocated and freed outside
+the mutex (`alloc` with `M_WAITOK` may sleep, the others do not). The
+data itself is the patch's to lock, as a field would be.
 
-The kernel does not know when an object dies: the patch frees the
-variable where the object is freed (a patched destructor), and frees
-all of them with `free_all` in its `post_unpatch` hook when the
-transition succeeded, where no thread runs the new code any more.
-`kpatch-build hooks-template --shadow` writes that hook, with an id
-made from the name (CRC-32). A cumulative set keeps the id of the set
-it replaces and so takes its variables over. `kern.patch.shadow_count`
-and the malloc type `livepatch_shadow` show what is in use; variables
-left behind by an unloaded patch stay allocated, and a later patch
-that uses the same id finds them.
+The hash table starts with 1024 chains and gets more when the
+variables are many (2026-12-15; before, the chains only got longer).
+With two variables a chain on average, `alloc` allocates a table with
+four times the chains, up to 2^20 of them (`kern.patch.shadow_chains`;
+with `M_NOWAIT` and no memory the old table goes on). Nobody holds the
+mutex while a whole table is moved: every call that takes it for one
+object anyway moves eight chains of the old table over first, and
+`free_all`, which has to see every chain, walks 4096 of them at a time
+and lets go of the mutex in between (the id stays followed until the
+walk is over, so an object freed meanwhile takes its variable along;
+a table that is begun meanwhile means another walk). A table that was outgrown is
+never freed, for the sake of the read without the mutex described
+below; all of them together are a third of the last one, in a malloc
+type of their own (`livepatch_shtab`), so that `livepatch_shadow`
+counts the variables and nothing else. The table does not get smaller
+again.
+
+A variable has to go when its object does: left behind, it is found
+again by whatever is allocated at that address next. The patch can
+free it where the object is freed (`livepatch_shadow_free()` in a
+patched destructor), but that place is often out of its reach: code
+the fix has no other reason to touch, or a `free()` in many callers.
+So the patch can have an id *followed* instead, and the allocators
+tell:
+
+```c
+void  livepatch_shadow_follow(uintptr_t id, livepatch_shadow_dtor_t *dtor);
+void  livepatch_shadow_unfollow(uintptr_t id);
+```
+
+`free(9)`, `zfree(9)`, `uma_zfree(9)` and `uma_zfree_smr(9)` report
+the address they are given (`LIVEPATCH_OBJECT_FREED()`, put there by
+`kernel/patches/kern_malloc.c.diff` and `uma_core.c.diff`), and a
+variable of a followed id at that address is freed, after `dtor`, if
+there is one, has seen it. What that costs every free in the kernel:
+
+- with no id followed, one read of a variable that hardly ever
+  changes (`livepatch_shadow_followed`);
+- with one followed, a read of the head of the address's hash chain,
+  without a lock (the pointer to the table, its size, the head); the
+  spin mutex is taken only when some variable hashes there, which the
+  growing table keeps rare: with 334 variables left in 65536 chains,
+  one free in 200 (the host test counts it). An item of a malloc(9)
+  zone is looked up twice, by `free()` under the address its caller
+  knows (a debugging allocator may hand another one on) and by
+  `uma_zfree()`.
+
+That read is of a table that may be on its way out, and three rules
+keep it right for a variable that is there for the whole of the free
+(one made for an object while it is freed is the patch's mistake
+either way). The table a free reads is the old one until its last
+chain is moved. A chain that was moved gets a head that says so, in
+one store, never an empty one: the free takes the mutex and is led to
+the new table. And a new variable goes into the old table's chain as
+long as that chain was not moved. A free that read the pointer to a
+table long ago finds only heads that say "moved" in it, which is why
+the tables stay.
+
+What "its object" means here is the address that is freed. A structure
+inside another is not freed by itself, an item of a per-CPU zone is
+known to its users by another address, and a `realloc(9)` that moves
+an object frees its variables: none of these is followed usefully.
+Memory that goes back another way (`kmem_free()`, pages, objects that
+a subsystem keeps and hands out again without freeing them) is not
+seen at all. In an SMR zone the variable goes when the item is handed
+to `uma_zfree_smr()`; a reader that still sees the item finds no
+variable and must not make one.
+
+The destructor runs in the thread that frees, before the memory goes,
+so it can read the object; it cannot sleep and may run with that
+thread's locks held. Its code is in a patch module, which must not be
+unloaded under it: every variable on its way out is counted in the
+record of its id, and `unfollow`, a second `follow` (which replaces
+the destructor with no gap) and `free_all` wait for that count to
+reach zero. A set that is replaced by a cumulative one leaves without
+its hooks; when its module is unloaded, the ids whose destructor lies
+in that module are followed no longer (a line in the log says so),
+and their variables are left to the set that took them over.
+
+Whatever is left the patch frees with `free_all` in its `post_unpatch`
+hook when the transition succeeded, where no thread runs the new code
+any more; that also ends the following of the id.
+`kpatch-build hooks-template --shadow` writes the hooks: `pre_patch`
+has the id followed, `post_patch` takes that back when the switch
+failed, `post_unpatch` frees; the id is made from the name (CRC-32).
+A cumulative set keeps the id of the set it replaces and so takes its
+variables over. `kern.patch.shadow_count` and the malloc type
+`livepatch_shadow` show what is in use, `kern.patch.shadow_followed`
+how many ids are followed and `kern.patch.shadow_freed` how many
+variables went with their objects; variables left behind by an
+unloaded patch stay allocated, and a later patch that uses the same
+id finds them.
 
 ### 4.8 Modules as targets
 
@@ -374,7 +507,18 @@ only `kernel`. What is different about a module:
   time they were computed with the address 0; only relocations with an
   addend, the kind amd64 has, can be applied twice, and a module is
   kept out by a patch with others), and the functions of
-  every enabled set are redirected at once. Nobody is in them yet, so
+  every enabled set are redirected at once. What the relocations
+  write a second time may also be a pointer of the records: a hook
+  that takes its address from a symbol of the module is NULL, no
+  hook, when the patch is loaded, and an address in the module once
+  the module is there. No tool makes such a record, a damaged file
+  can hold one. So the new functions and the hooks are checked again
+  after the relocations (`livepatch_pointers_ok()`: each still the
+  start of a function of the patch, the new functions the ones the
+  patch was loaded with); a patch that fails keeps the module out
+  (`hook for cc_dctcp.ko is not a function of the module`, then the
+  message above), and the relocations are applied once more without
+  the module, which makes the pointer NULL again. Nobody is in them yet, so
   no CPU is stopped and nothing can be busy; the module never runs
   them unpatched. When the module is unloaded, the hook at the start
   of `link_elf_unload_file()`, after its last code has run, unbinds
@@ -387,6 +531,29 @@ only `kernel`. What is different about a module:
   the set is enabled or disabled, not when a module comes or goes (a
   hooks file is ordinary module code and has no records of its own, so
   it does not refer to a module that may be absent).
+- For what must happen as a module comes and goes, a set can have
+  hooks for a module (`build --obj-coming foo.ko=FUNC`, `--obj-going
+  foo.ko=FUNC`; `livepatch_objhooks`, an array of `struct
+  livepatch_md_objhook`: set, module, two functions, at least one).
+  `coming()` runs when the set's functions in the module have come
+  into effect: after an enable with the module loaded (after
+  `post_patch`, which sees the result of the switch first), and after
+  the module's functions are redirected when it is loaded under the
+  enabled set, before any of its code. `going()` runs when they go:
+  after a disable with the module loaded (before `post_unpatch`, so
+  that the set's own hooks are the outer pair), and when the module
+  is unloaded under the enabled set, after its last code and before
+  its records are unbound. Neither runs for a failed switch, for a
+  module that is absent, or for a set that a cumulative set replaces
+  (4.6: the new set takes the state over). They take no argument and
+  cannot refuse: a module's load is not something a patch should
+  veto after its relocations are done, and the build of the module
+  was checked before. They run under the lock of the subsystem, as
+  the hooks of a set do. The list is read with the module's records:
+  a set that is not of the patch, a module the patch does not list, a
+  record without a function or a pair listed twice refuses the patch,
+  and so does a hook that is not the start of a function of the patch
+  module.
 - A live patch is not a target itself.
 
 The transition is the one of 4.3: the old functions are ranges of text
@@ -404,11 +571,647 @@ the records of a module with `--target foo.ko`, or finds the module in
 the build directory of `--kernel`. A patch with a module in it is
 refused with `--buildpatch` and for a kernel without `kernel/`.
 
+**A module built outside the kernel build** (a port, a driver of one's
+own) is given by the directory of its `Makefile`: `build --module-dir
+DIR`. Nothing of it is under the kernel's build directory, and the
+kernel's make knows nothing about it, so three things are different:
+
+- The patches are for the module's sources. They apply in that
+  directory (`--module-src` says in which, when there are several
+  `--module-dir`), and the kernel's sources are left alone: neither
+  the kernel's make nor its meta files are asked.
+- A fix for the module and the kernel is two diffs, because the
+  sources are in two places, and one patch module: `--kernel-patch
+  PATCH` names the diff for the kernel's tree (`--kernel-strip` when
+  its names are cut differently from `-p`). Each build is then asked
+  for itself. The kernel's build answers for the kernel and the
+  modules built with it, about the files of its own patches, from its
+  meta files or by its make as without `--module-dir`; the module's
+  make answers for the module, about the files of both, because a
+  module may read a header that the kernel's diff changes (its
+  `.depend` files or its meta files say so). One may answer from meta
+  files and the other by make: they are two builds, and the rule that
+  the kernel and its modules are asked the same way is about one. A
+  side that has nothing to rebuild is named (`the patches change no
+  object of ...`) and the build goes on with the other. The objects
+  of both are linked into one patch module with one set, so the
+  kernel's functions and the module's are switched together, and the
+  new code of the module may call a function that the kernel's diff
+  adds: the symbol is defined in the same module (the warning about
+  an external that the kernel does not have is dropped for it).
+- The module's own make says where the objects are (`make -V .OBJDIR`
+  in the directory) and how they are compiled (`make -n` there after
+  the patch is applied), with the arguments the module's build had:
+  `SYSDIR=SRCDIR/sys` unless `--module-make-arg` names another, and
+  whatever else that option gives (`KERNBUILDDIR=...`). The tool
+  cannot see what the build was given, and with other arguments the
+  new code would not be the module's code with the patch in it. So it
+  compiles each affected object once more as the build did, from the
+  unpatched source with the command of this make and no flag of its
+  own, and compares the result with the module's object section by
+  section, debug information aside: a difference stops the build
+  (`... is not what its source gives with the commands of this make`;
+  `--skip-build-check` leaves the comparison out). Sources changed
+  since the module was built are caught the same way. Meta files of
+  such a module are read like those of a module built with the
+  kernel, when its directory has them.
+- Such a module is usually built without debug information, and then
+  there is no `foo.ko.full` to tell the files of the static symbols:
+  `objcopy --strip-debug` took the file symbols out of `foo.ko`. The
+  linker keeps the local symbols of each object together and in the
+  object's order, so the tool fits the objects next to the module to
+  the module's local symbols as runs (name, size and type of each
+  symbol in a row). A symbol's file is known when every fit agrees on
+  it; two objects with the same run of symbols leave theirs unknown,
+  and a patch that needs one of those by position is refused
+  (`symbol ... is ambiguous`) instead of guessed. A module built with
+  `DEBUG_FLAGS` has its `foo.ko.full`, and nothing is fitted.
+
+The identity of the module (the count and CRC of its functions) and
+everything on the kernel side are the same: the kernel does not know
+how a module was built.
+
+### 4.9 A switch thread by thread
+
+The transition of 4.3 needs one moment at which no thread is in the
+code it changes. A function that some thread always sleeps in
+(`kern_clock_nanosleep()` on a system with a `sleep 300` somewhere, the
+main loop of a kernel thread) never has that moment, and the switch
+fails with `EBUSY` however often it is tried (finding A6). A set built
+with `build --per-thread` (`LIVEPATCH_SET_PERTHREAD`, bit 1 of the set
+flags) is switched differently: every thread moves to the other code at
+a moment that is safe for that thread, and the switch is complete when
+the last one has moved. This is the consistency model of Linux
+livepatch, in the form that fits here:
+
+- **A bit for each thread.** `TDF_LIVEPATCH` (the unused bit
+  `TDF_UNUSED12` of `td_flags`) marks a thread that still runs the code
+  the switch leaves. It is changed in two places only: with every CPU
+  stopped in the rendezvous (`td_flags` is otherwise changed under spin
+  locks, with interrupts off, so no CPU is stopped half-way through an
+  update of the word), and under the thread lock of a thread that is
+  off the CPUs, which is the lock the word is changed under anyway. A
+  new thread starts without the bit: it runs the code the switch goes
+  to.
+- **A stub for each function.** While the switch is under way, the
+  entry of each function holds a `jmp` to a stub, 48 bytes of the room
+  the patch module brings (`livepatch_stubs`, one for each function
+  record):
+
+  ```
+  mov  %gs:pc_curthread, %r11
+  testl $TDF_LIVEPATCH, td_flags(%r11)
+  jnz  <the code the switch leaves>     ; or jz to the one it goes to
+  <the function's first instructions>   ; when one of the two is the
+  jmp  <function + their length>        ; function's own code
+  ```
+
+  `%r11` is free at the entry of a function (the ABI gives it to
+  nobody), and the flags are dead there. When one of the two is the
+  function's own code, its first instructions, which the jump at the
+  entry has overwritten, run in the stub; so they must be instructions
+  that do the same anywhere, or can be made to (`endbr64`, `push`/`pop`
+  of a register, `mov`, `movzx`, `lea`, arithmetic and tests between
+  registers or a register and memory, the same with an immediate,
+  `sub $imm,%rsp`, `testb $1,4(%rdi)` and the like, on 16 bits too,
+  `inc`, `dec`, `not`, `neg`, shifts, `imul`, `xchg`, and with a
+  `lock` prefix where memory is written; a `push` of an immediate,
+  `bswap`, `pause`, `rdtsc`, `rdtscp` and the three fences, which
+  have no operand to get wrong; a `nop` of any length, the long ones
+  that align the head of a loop included; memory addressed by
+  registers, at a fixed offset in `%gs`, as the load of `curthread`
+  is, or by `%rip`, as a global variable is: the stub is elsewhere, so
+  `livepatch_md_stub()` gives such an instruction the displacement
+  that reaches the same place from there, and refuses the function
+  when 32 bits cannot hold it; and a jump on a condition, of which
+  the stub gets a copy with 32 bits of distance that aims at the same
+  place in the function, never at one of the instructions that the
+  stub runs),
+  whole instructions that cover the five bytes of the jump within
+  sixteen, also as the stub has them (a short jump is four bytes
+  longer there), with more of the function behind them, and no jump
+  of the function may aim into them. On
+  the test kernel (`LIVEPATCH-MINI`, frame pointers) 17017 of the
+  17159 patchable functions start so, 99.2% (13116, 76%, before
+  memory operands were taken, 15755, 92%, without those relative to
+  `%rip`, 16301, 95%, before the tests of a byte, the 16-bit
+  operations and the jumps, and 16972, 98.9%, before the long nops
+  and the instructions without operands; 2026-12-16);
+  `LIVEPATCH-DEBUG` 99.2% and `LIVEPATCH-GENERIC` 99.1%. Of the
+  others most start with a
+  `call` within the first five bytes (113 of the 142 in
+  `LIVEPATCH-MINI`). A stub cannot run a call: made from there it
+  leaves a return address into the stub on the stack of a thread that
+  may sleep for as long as it likes, and made of a `push` of the
+  address behind the call in the function and a `jmp`, it leaves one
+  that no `call` stands before any more, because the jump to the stub
+  has overwritten it, so the reading of a stack (4.3) would not take
+  it for a return address. Of the rest 20 start with what only the
+  kernel's own low code does (moves of control and debug registers,
+  `fxsave`, `wbinvd`, `sti`, `pushf`), which is left alone on
+  purpose: where the interrupt flag or a control register changes, a
+  thread must not be found in a stub in between. The last nine are
+  single instructions the rule does not list (`sbb`, `bt`, `bsr`, a
+  rotation, `cdqe`, a locked `or` of a byte, a `jmp`). A function that
+  starts with a loop used to be refused too: the compiler puts a
+  `nop` of twelve bytes behind the frame so that the head of the
+  loop is aligned, sixteen bytes with the frame, which is all a stub
+  has room for and one more than was taken.
+  `kpatch-build` checks both rules when
+  it builds the
+  patch (`kpb/x86.py`, held to the kernel's own decoder by a test that
+  compiles `livepatch_machdep.c` on the host) and refuses
+  `--per-thread` for a function that fails them. The kernel checks
+  both again: the first on the entry, the second by reading the
+  function from those instructions to its end with a decoder of
+  instruction lengths of its own (`livepatch_md_insn()`,
+  `livepatch_md_entry_jumps()`; the tables are those of `kpb/x86.py`,
+  and a test compares the two decoders on every pair of first bytes,
+  on random bytes and on compiled code). A function that fails
+  either, or whose code cannot be read so (a breakpoint of kinst in
+  the middle of it), is switched with all threads at once instead.
+  In the test kernels no function has such a jump (0 of 38053 in
+  `LIVEPATCH-GENERIC`) and every one can be read: compilers do not
+  jump into a prologue, so the check guards against a patch built by
+  something else.
+- **The start**, one rendezvous: nothing may be stopped inside the
+  first instructions of a function whose own code is one of the two
+  (it would resume in the middle of the jump); the text is checked as
+  in 4.3; every thread is marked, the stubs are written, the entries
+  get their jumps to the stubs. The stacks are read for the first of
+  these only, and only when some entry has more than one instruction
+  under the jump: a thread cannot be stopped inside one instruction.
+  The first scan follows at once.
+- **A scan** stops the CPUs only for what cannot be done otherwise.
+  It first goes through the threads with nothing stopped. A thread
+  that is off the CPUs stays off them while its thread lock is held,
+  and what it saved when it left its CPU is complete: its stack can be
+  read and its bit changed there and then. At any moment that is
+  almost every thread. A marked thread whose stack shows none of the
+  code the switch leaves (4.3: return addresses and the program
+  counters of trap frames; the stubs count as that code too) loses its
+  mark. From its next call of a patched function on, it runs the other
+  code; a thread cannot run old and new functions of one set mixed,
+  because it moves only while it is in none of them. When this pass
+  finds a thread in the code, the scan is over: the switch cannot end
+  now, and nothing was stopped. Only when it finds none are the CPUs
+  stopped, for the threads that were on a CPU when the pass came by
+  (the one that scans, the idle threads, whoever was running): a
+  handful of stacks, whatever the number of threads. A stop that finds
+  the lock of a process held reads no stack (4.3); the thread of the
+  switch stops the CPUs again at its next scan, so even a switch with
+  nobody in its code can end a moment after the write to `enable` has
+  returned (`kern.patch.<set>.transition` reads 1 until then).
+- **The end** has two parts. When no thread is marked, the entries get
+  their final contents in that rendezvous: the `jmp` to the new
+  function, or the original bytes. From then on no thread enters a
+  stub, but one may still be inside (it lost its CPU between two
+  instructions of the stub), on its way to the code the switch ended
+  on. The stubs are free when every thread has been seen outside them:
+  the scans go on in the same way, for the stubs alone, and the bit,
+  which no stub reads any more, now tells the threads that were seen
+  from the rest. The threads on the CPUs are looked at in the
+  rendezvous that writes the entries, so the pass that follows usually
+  finds all the others, and the switch is complete without another
+  stop. Because every switch ends so, the next one can write the stubs
+  without looking for threads inside them.
+
+What a switch costs the rest of the system can be read:
+`kern.patch.stops` counts the times that every CPU was stopped, and
+`kern.patch.stop_stacks` the stacks that were read meanwhile. A switch
+that waits for a sleeper stops nothing while it waits
+(`perthread.vm` checks that over two seconds of scans).
+
+**A kernel built for it.** `makeoptions
+CONF_CFLAGS="-fpatchable-function-entry=5"` makes the compiler start
+every C function with one `nop` of five bytes, and the rule for first
+instructions takes `nop` in all its forms. On such a kernel
+(`tests/realkernel/LIVEPATCH-NOP`) the jump replaces one instruction
+at every entry: the start of a switch reads no stack at all, and
+every function with such an entry can be switched thread by thread,
+whatever it goes on with: 17115 of the 17164 patchable functions of
+that kernel, where the same kernel without the option has 13116 (the
+49 that are left are routines written in assembly, which the option
+does not reach; `kernel-info --functions` counts both). There,
+enabling a patch for a function nobody is in read 4 stacks of 83
+threads with the CPUs stopped (`nop.vm`). The price is five bytes and
+one `nop` for each function, 1% more text on the test kernel, and
+eight bytes for each in a table of the entries
+(`__patchable_function_entries`), which nothing here reads. The
+upstream branch cannot use such a kernel as it is: its rule wants
+`push %rbp` as the first byte (finding A1).
+
+What is left in a rendezvous is the writing of the text. Linux writes
+it with no CPU stopped: a breakpoint over the first byte, the rest of
+the instruction, the first byte, and between the steps a round of
+interrupts to all CPUs, while the breakpoint handler does the
+instruction's work for whoever runs into it. That is not done here:
+the write is a few bytes for each function with nothing to read, three
+rounds to all CPUs would stand in for one, and the handler is a hook
+in the trap path, which this kernel side does without (section 5).
+
+If the first scan already ends it, the write to `enable` returns with
+the switch complete, exactly as before. If not, it returns 0 all the
+same; the console says `livepatch: <set>: enabling thread by thread, 2
+thread(s) to go`, and a kernel thread (`livepatch <set>`) scans again
+every `kern.patch.transition_period` milliseconds until the switch is
+complete (`livepatch: <set>: enabled`), then runs the `post_` hook and
+the hooks for modules, and exits. Meanwhile:
+
+```
+# sysctl kern.patch.transition
+kern.patch.transition: fix: enabling, scan 7, 1 thread(s) to go: 100097 (pid 1436, sleep) in kern_clock_nanosleep
+```
+
+- `kern.patch.<set>.enable` reads the state the switch is heading for
+  and `kern.patch.<set>.transition` reads 1. Writing the same value
+  scans once more at once; writing the other value **turns the switch
+  round**: the threads that have moved move back, one by one in the
+  same way, and the end is the state before the switch (`turned back,
+  not enabled`; the `post_` hook gets `ECANCELED`). That is the way
+  out when a thread never leaves.
+- One switch at a time: enabling or disabling any other set fails with
+  `EBUSY` (`set <name> is being switched; try again later`), the patch
+  module and the modules it changes cannot be unloaded, and a module
+  the patch changes cannot be loaded (its functions would have to join
+  a switch that is half done).
+- A cumulative set (4.6) that is switched thread by thread replaces
+  the sets it replaces in the same switch: a marked thread runs the
+  code of the replaced sets, an unmarked one the new set's, and a
+  function the new set no longer has, its original code. The stub of
+  such a function is one of the replaced set's patch: if that patch
+  was built without `--per-thread`, the replace is done as in 4.6, all
+  threads at once.
+
+When a function of the set cannot be done this way on the running
+kernel (its first instructions, a stub out of reach of a `jmp`, room
+that is not executable), the set is switched as in 4.3, all threads at
+once, and the console says why (`not switched thread by thread (...);
+all threads at once instead`).
+
+**The edge of the kernel.** A thread that returns to user mode is
+outside every function of the kernel, whatever the switch changes. A
+scan that cannot move a thread (it is in the way, or on a CPU) asks it
+to look for itself there: an AST (`TDA_LIVEPATCH`, one of the numbers
+`<sys/proc.h>` keeps for code outside the base system), in whose
+handler the thread reads its own stack, which holds only the frames
+that brought it there, and changes sides (`kern.patch.crossed`). So a
+thread that leaves the function and comes straight back, as one in a
+loop of short system calls does, is not missed by scans that come
+once a second; when as many threads have crossed as the last scan
+found in the way, the next scan is made at once (never more than a
+hundred a second). Threads of the kernel do not get there.
+
+**Sleepers.** A thread that sleeps in a function of the set for good
+keeps the switch open. `sysctl kern.patch.transition_wake=1` has the
+next scan wake the threads it finds in the way, when their sleep is
+one a signal may end (`PCATCH`) and they are not threads of the
+kernel: the sleep ends as for a signal whose handler does nothing
+(`sleepq_abort()` with `ERESTART`), the thread comes to the edge of
+the kernel, changes sides, and its system call starts again, in the
+code the switch leads to. This is what the fake signal of Linux does,
+and it has the same price: a program sees it where a system call does
+not start again by itself (`nanosleep(2)`, `select(2)`, `poll(2)`
+return `EINTR`), which is why it happens on request only and for the
+threads in the way only (`kern.patch.woken`). A sleep that no signal
+ends, a thread of the kernel, and a call that goes back to sleep in
+the same function without leaving the kernel (`sigsuspend(2)` waits
+for a real signal) stay; for those the way out is still to turn the
+switch round.
+
+The model protects a thread from seeing
+two versions of the set's functions in one call chain, not data: a
+patch that changes what a shared structure means must still be
+written so that old and new code can run side by side, here for as
+long as the switch takes.
+
+### 4.10 Other writers of kernel text
+
+A live patch is not the only code that changes the kernel's text while
+it runs. DTrace's fbt puts a breakpoint over the first byte of
+`push %rbp` at the entry of a function and over its `ret`; kinst puts
+one over any instruction; sdt writes a jump over the five nops of a
+tracepoint when a probe is enabled, and nops when it is disabled. Each
+remembers the bytes it replaced and puts them back later, and each
+takes for granted that nobody wrote there in between. Two writers at
+one place break that (finding A3): a breakpoint over the first byte of
+our jump, after which the provider does the work of the instruction it
+saved and goes on in the middle of the displacement; a saved byte
+written back over the jump; our saved bytes written back over a probe
+that its owner believes gone.
+
+Both orders are closed.
+
+- **A probe first.** With the CPUs stopped and before it writes, the
+  kernel side looks at the bytes a jump would replace: a breakpoint
+  where an instruction starts refuses the function (the instructions
+  are told apart with the rule of 4.9; from the first one that rule
+  does not know, a breakpoint byte anywhere refuses it), and so does an
+  sdt tracepoint in those bytes that is a jump at that moment (the
+  tracepoints of a function are noted when its record is bound, from
+  the linker set sdt itself reads). Nothing is saved that is not the
+  function's own code. A patch that is loaded while a probe sits on the
+  first byte of one of its functions does not load.
+- **The patch first.** `sys/kern/subr_textown.c` (in every kernel, with
+  or without `options LIVEPATCH`) keeps a list of claims: ranges of text that their owner has
+  changed and will restore itself. `text_claimed(addr, len)` asks. The
+  three providers ask before each write, with interrupts disabled as
+  they already are there, and leave a claimed place alone, for setting
+  a probe and for removing it alike. fbt and kinst also make no probes
+  for a function whose entry is claimed at that moment: its first bytes
+  are not instructions of its own, and the walk over them would end
+  anywhere.
+
+  They ask with `text_claimed_write()`, which says what they would have
+  written. The last such write for a place is noted (64 places of at
+  most 8 bytes, under a spin mutex; `kern.text_deferred`,
+  `kern.text_deferred_lost` for one that found no room), and made by
+  the owner of the claim at the end of the stop after which the place
+  is no longer claimed: the entry is the function's own code again, and
+  a probe that was enabled meanwhile belongs in it. One that was
+  enabled and disabled again left its own bytes as the last write,
+  which are there already. Then the order is the first one: with the
+  probe in the entry, the set is not enabled again until the probe is
+  off. What is noted for the text of a module is forgotten when the
+  module is unloaded.
+
+The claims are every entry that holds a jump of ours: of a function
+record whose set is enabled, and of a switch thread by thread while its
+entries lead to stubs. They are worked out from the text itself, at the
+end of every stop of the CPUs, whatever the stop was for and however it
+went, and replaced as a whole. That is what makes the question safe to
+ask without a lock: the list changes only while every CPU is stopped,
+which cannot happen while the asker has interrupts disabled, so the
+answer holds until its write is done. The old list is freed after the
+stop. A module that comes with an enabled patch for it has its entries
+written in such a stop for that reason (4.8; the stop reads no stack,
+nobody runs the module yet), and one that goes is followed by one, so
+that no claim is left on addresses that another module may get.
+
+What a user of DTrace sees: a probe in the first bytes of a patched
+function can be enabled and does not fire (`kern.text_refusals` counts
+the writes that were left out, `kern.text_claims` the entries claimed).
+That is what the probe would do anyway: the code there no longer runs.
+Probes further into the old function are written as before and are not
+reached either. When the patch is disabled, the probe is in the entry
+and fires. fbt loaded while a function was patched has no probes for it
+until fbt is loaded again. The replacement in the patch module has fbt
+and kinst probes of its own, under the module's name.
+
+**The sdt probes of the new code.** A probe site of `sys/sdt.h` is a
+nop in its function and a record of the linker set
+`sdt_tracepoint_set`: the probe, the nop, and the code that calls the
+probe. sdt reads that set of every file that is loaded, and from then
+on writes each site as its probe is enabled and disabled. The tool
+copies the records of the functions a patch replaces or adds into the
+patch object, bound to the new code (`extract.carry_sites()`), so the
+patch module has the set like any module with probes, on any kernel
+side. It carries a record whose probe is a global symbol of the
+kernel, which the linker binds by name at the load. A probe that a
+module defines would have to be found by position when that module
+comes, after sdt has read the record, and its list would hold the site
+of a patch that outlives the module: those sites stay out, and the
+build says so.
+
+sdt does not write the sites of a file that is loaded while their probe
+is enabled already. `kernel/` does it for the patch: at the end of
+every stop, a site in the code of a patch that still holds the nop it
+was compiled with (one instruction, so a thread in the new code is
+before it or after it) is made the jump sdt would have written when a
+site of the same probe in the kernel is a jump (`livepatch_sites()`,
+`kern.patch.probe_sites`), or when the last write noted for such a
+site in a claimed entry is one. sdt puts nops back itself when the
+probe is disabled: the record is in its list by then. A probe with no site in the kernel that could
+tell (all of them in modules) is written by sdt the next time it is
+enabled.
+
+On a kernel with a nop at every entry (4.9) the jump replaces that nop
+and nothing else. fbt's entry probe and a tracepoint at the start of a
+function come after it: they and a patch do not meet at all.
+
+`kernel/apply.sh` puts the question into the providers. fbt and kinst
+are under the CDDL, so no diff of them is kept here: it inserts its own
+lines next to lines it finds (the store, and the place where the
+function's range is known), and stops if a file is not as expected.
+For sdt (`sys/x86/x86/sdt_machdep.c`, BSD-2-Clause) there is
+`kernel/patches/sdt_machdep.c.diff`. The upstream branch has no
+counterpart; a registry like this one is what finding A3 suggests.
+
+### 4.11 NMIs and machine checks during a switch
+
+An NMI does not wait for the CPUs to be released. Its handlers run on a
+stack of their own (IST 2 on amd64) over whatever the CPU was doing:
+also over the loop a stopped CPU spins in, and over the CPU that writes
+the text. A function that a handler calls could be entered while its
+jump is half written, one handler could run the old code of one
+function and the new code of another, and the stack it runs on is not
+one the scan reads. Profiling with hwpmc(4) raises NMIs by the thousand
+a second, so "during the stop" is not a rare moment.
+
+`kernel/` holds the NMIs of that time back:
+
+- `nmi_handle_intr()`, which every NMI comes through (from `trap()`
+  and from the entry functions of FRED), first calls
+  `livepatch_md_nmi_enter()` (`kernel/patches/cpu_machdep.c.diff`). It
+  notes that a handler runs on this CPU, then asks whether NMIs are
+  being held back. If they are, it notes that one came and returns:
+  nothing else of the handler runs.
+- The CPU that does the work of a stop, once all others have arrived,
+  declares the hold and waits until no other CPU is in a handler that
+  began before (`livepatch_md_nmi_hold()`). Each side writes its note
+  and then reads the other's, with a full barrier in between, so one of
+  the two sees the other. The working CPU's own handlers still run
+  until that wait is over: one of them may be the request of a debugger
+  or of a panic to stop. From then until the text is written and every
+  CPU has dropped its old copy of it, no handler of an NMI runs
+  anywhere.
+- After the release each CPU that has put an NMI off sends itself one,
+  through its local APIC and by its own id
+  (`livepatch_md_nmi_resend()`). The handlers find the source as they
+  would have, because they ask the sources: a performance counter still
+  shows its overflow, a request to stop is still pending, and an NMI
+  that nobody claims is treated as it would have been. Several NMIs put
+  off on one CPU come back as one, which is what the processor does
+  with NMIs that come while one is handled.
+
+So the NMI stacks need no scan: while stacks are read and text is
+written, no CPU is in a handler on one.
+
+What an NMI runs before that question is answered cannot be held back:
+`trap()`, `trap_fred_k()`, `trap_fred_u()` and `nmi_handle_intr()`
+itself (the answer comes from `livepatch_*` functions, which are never
+patched, and the code before `trap()` is assembly, which this tool does
+not patch). The reader refuses a patch for one of them
+(`livepatch_md_untouchable()`), and the tool refuses to build one
+(`kernel.NMI_PATH`; a test holds the two lists together).
+
+A machine check (IST 3) is held back in the same way, by the same
+state, with two differences:
+
+- Nothing can send it again. `mca_intr()`, which every machine check
+  comes through, asks `livepatch_md_mc_enter()` first
+  (`kernel/patches/mca.c.diff`) and counts among the handlers that the
+  working CPU waits for. After the stop the thread that made it goes
+  to each CPU that has put a machine check off (`sched_bind()`) and
+  calls `mca_intr()` there (`livepatch_mc_again()`,
+  `livepatch_md_mc_again()`): the handler reads what the processor
+  recorded in its banks, which is still there, however many machine
+  checks it was. Not in the stop itself: the handler queues a task for
+  what it has recorded, and the action of a rendezvous must not make a
+  thread runnable. For one that is put off
+  the mark of a machine check in progress (`MCIP` of `MCG_STATUS`) is
+  cleared, as the handler does at its end: the processor shuts down at
+  a second machine check while the mark stands.
+- Not every machine check can wait. One after which the interrupted
+  code cannot go on (`MCG_STATUS` without `RIPV`) is not put off: its
+  handler stops the kernel, and does so at once, over whatever the
+  switch was doing. One that can be returned from but turns out to be
+  fatal when the banks are read is put off like the rest, and the
+  kernel stops for it after the switch, some milliseconds later than
+  it would have (the time of the stop and of one change of CPU). A
+  second error in the same bank meanwhile sets the
+  bank's overflow bit, as it does while a handler runs.
+
+`mca_intr()` runs before the question is answered and joins the names
+that cannot be patched; what it calls can be, like any other function.
+
+The other stacks of this kind: a double fault (IST 1) ends in a panic.
+A debug exception in the kernel (IST 4) is handled with interrupts off,
+so it is over before its CPU can be stopped, and a stopped CPU does
+nothing that raises one.
+
+`kern.patch.nmi_held` counts the NMIs that were put off and
+`kern.patch.nmi_resent` the times a CPU sent itself one;
+`kern.patch.mc_held` the machine checks that were put off,
+`kern.patch.mc_again` the times a CPU ran the handler for them, and
+`kern.patch.mc_seen` the times the handler asked (those calls
+included). `tests/realkernel/nmi.vm` has QEMU send the guest hundreds
+of NMIs a second while it switches sets, and `mce.vm` machine checks
+(8). The upstream branch has no counterpart; Linux does not need one,
+because its text is written with a breakpoint first, which any context
+can run into.
+
+### 4.12 Return addresses left over on a stack
+
+The scan of 4.3 takes a word for a thread inside the code when it is a
+return address into it. A function that has called and returned leaves
+such a word behind, and it stays until something is written over it. A
+later function whose frame covers the place and that has a buffer it
+never fills keeps it for as long as it sleeps there: the thread is not
+in the code, the scan says it is, and every attempt fails with `EBUSY`.
+(The first stress run met this with a pointer into data, the reason
+for the filter of 4.3; with a return address the filter does not help.)
+
+The kernel is compiled with frame pointers: a function pushes `%rbp`
+and points it at that word before anything else, so the frames of a
+stack form a chain, and the word above each link is the return address
+of a call that is under way. `livepatch_stale()` uses the chain to
+find words that cannot be that. A return address `v` into the code
+that is left, found at `w`, is taken for left over when all of this
+holds:
+
+1. The chain reaches past `w`, starting from the frame pointer of the
+   thread (`pcb_rbp` of one that is switched out; the frame of the
+   rendezvous action of one on a CPU), and `w` is not the place of a
+   return address in it. Each link must lie higher than the one before,
+   inside the stack, and return to kernel code.
+2. No context saved by an interrupt or a trap lies between the two
+   links around `w` (the same test as for an interrupted program
+   counter, 4.3). What was interrupted may be the first or the last
+   instructions of a function, where it has no frame of its own.
+3. The call before `v` names its function (`call rel32`, and the bytes
+   cannot be read as a call through a pointer as well), and that
+   function makes its frame before anything else: `push %rbp; mov
+   %rsp,%rbp` after `endbr64` and nops. Where an enabled patch has put
+   its jump there, the bytes it replaced and the code it leads to must
+   both start so.
+
+The argument: had the call before `v` not returned, the function it
+called would have a frame, the frame would be a link of the chain, and
+`w` the word above it. Everything else counts as before: a call
+through a pointer, a call of a function without a frame (assembly: it
+may call on, and the chain shows only what it called), the innermost
+function of a stack (but see below), a stack without a chain (a thread
+that never ran), a program counter in a trap frame. So does a function with a probe of
+fbt or kinst at its entry, whose first byte is a breakpoint then.
+
+**The code that called** (`kern.patch.unwind=2`, the default). Items 2
+and 3 give up more often than they must. The words of a context that
+an interrupt saved stay on a stack like any others once it is over,
+and a buffer that nobody fills keeps them as it keeps a return address
+(`stale.vm` met that in a run of the suite, `UPSTREAM.md`); and a call
+through a pointer names no function. A second test needs neither. The
+lower of the two links around `w` is the frame of a function that is
+running or waiting, and the word above that link is the return address
+of the call that entered it. When that address lies inside a function
+that makes its frame before anything else, the upper link is the frame
+of that function: it had its frame when it called, and what was called
+saved that very pointer. Every word between the two links is then that
+function's own storage, and no call from the code that is left is
+under way there. A context that is saved between two links and still
+live had its handler called by the entry code of interrupts and traps,
+which is assembly and inside no such function; so what reads as a
+saved context there was left over as well. The function is looked up
+in the symbol tables of the kernel and of every module that is loaded
+(a function symbol with a size around the address before the return
+address; the entry code has symbols without a size: looked at for the
+four test kernels). The kernel side hears of every module from the
+linker, which calls it when one is linked and when one goes, and keeps
+them in a list (`livepatch_mods`); until 2026-12-15 only the patches
+and the modules they change were asked, so a thread that slept in a
+driver nobody patched kept its left-over words. Where the calling code
+is not known (assembly, or a symbol table without the function),
+items 2 and 3 decide as before.
+
+**Below the innermost frame** (`kern.patch.unwind=2`). The words
+between the lowest word of a stack and its first link belong to the
+innermost function, which neither test looked at. On a thread that is
+switched out that is the function that called `cpu_switch()`, on
+amd64 the scheduler's `sched_ule_sswitch()`, whose frame is large
+(256 bytes on `LIVEPATCH-NOP`) and whose variables are written on some
+paths and not on others. `mce.vm` met it in a run of the suite on
+`LIVEPATCH-NOP` (`UPSTREAM.md`, 2026-12-16): the taskqueue thread of
+`mca(4)` had scanned the banks with the patch's `mca_scan()`, whose
+call through `mca_msr_ops` left its return address where, asleep in
+`msleep_spin_sbt()`, the thread had the variables of
+`sched_ule_sswitch()`; all 500 attempts to disable the patch failed.
+The argument above covers it, with the call of the switch as the
+lower link. `cpu_switch()` saves the stack pointer it was called
+with, at which its return address lies, and that address as the
+program counter (`pcb_rsp`, `pcb_rip`; `livepatch_md_switch_ret()`
+takes the word only where the two agree, which they do not for a
+thread that has never run). When the address lies inside a function
+that makes its frame before anything else, the frame pointer that
+`cpu_switch()` saved is that function's frame, the words between the
+return address and that frame are the function's own storage, and its
+one call under way is the switch. A context that an interrupt saved
+lies above the frames of its handler, so above that frame. A thread on
+a CPU has no such word: its innermost frames are those of the
+rendezvous or of its way to user mode, and the words below the frame
+its CPU noted count as before.
+
+What is taken on trust: a function with a frame does not end in a jump
+to a function without one that calls further (a tail call to assembly
+that calls C; in the amd64 kernel the assembly that calls C is entered
+from interrupts and traps or, like `cpu_switch()`, called by name:
+read in the sources, not proved by a tool),
+and code without a frame does not leave in `%rbp` a value that reads
+as a higher frame of the same stack with a kernel address above it.
+
+`kern.patch.stale` counts the words that were found to be left over;
+`kern.patch.unwind=0` turns the test off and `1` leaves it to the
+three items, which is how
+`tests/realkernel/stale.vm` shows the differences (8). The upstream
+branch walks the frame pointers only (`stack_save_td()`), which has no
+such words but misses what an interrupt cut short (A1); Linux asks the
+same question of its unwinder ("reliable" stack traces), with the
+assembly checked by objtool at build time, which FreeBSD has not.
+
 ## 5. Why not the upstream branch's approach
 
 | Branch / D59491 | Here | Reason |
 |---|---|---|
-| `int3` at the entry, a trap handler and an RB tree per call (per-task model, WIP) | direct `jmp`, one stop-the-world switch | no trap path to keep consistent (B1, B2, B6); a finished, testable state |
+| `int3` at the entry, a trap handler and an RB tree per call (per-task model, WIP) | direct `jmp`, one stop-the-world switch; for a set that asks for it, a `jmp` to a stub that tests a bit of the thread (4.9) | no trap path to keep consistent (B1, B2, B6); a finished, testable state |
 | entry must be `push %rbp` (branch); needs `-enable-shrink-wrap=false`, without which 7.5% of the functions of `GENERIC-NODEBUG` are refused | any function of 5+ bytes | B3 |
 | stack check by frame-pointer walk (`stack_save_td()`) | scan of the whole live stack for return addresses and trap-frame PCs | sees interrupted PCs (A1) |
 | disable checks old functions only | disable checks the module's code | A2 |
@@ -419,25 +1222,58 @@ refused with `--buildpatch` and for a kernel without `kernel/`.
 
 The per-task consistency model of the branch (each thread switches to the
 new code when it leaves the kernel) is the better model for functions
-that are always on some stack. It needs the `int3`-first text protocol and
-safe trap handling first (A1, B1, B2); see the roadmap.
+that are always on some stack. There it needs the `int3`-first text
+protocol and safe trap handling first (A1, B1, B2). 4.9 is an experiment
+with the same model in another form, for comparison: the choice between
+old and new code is made in a stub the entry jumps to, not in a trap
+handler, and a thread moves when a scan finds it outside the code, not
+on its way out of the kernel. That costs a rule about the first
+instructions of a function and a scan every second while a switch is
+open; the branch's form has neither.
 
 ## 6. Limitations
 
-- **NMI and other IST stacks are not scanned.** Do not patch functions
-  that NMI, machine-check or double-fault handlers call.
-- **DTrace FBT on a patched function.** Enabling an FBT entry probe on a
-  function after it was patched puts `int3` over the `jmp` opcode; the
-  probe then resumes inside the displacement. The kernel refuses to patch
-  over an enabled probe but cannot stop a later one (finding A3; needs a
-  shared "text owner" registry with FBT and kinst).
+- **What an NMI or a machine check runs before it can be held back**
+  (4.11): `trap()`, `trap_fred_k()`, `trap_fred_u()`,
+  `nmi_handle_intr()` and `mca_intr()` cannot be patched at all. A
+  machine check that the interrupted code cannot be returned to after
+  is not held back: its handler runs during the switch, and ends in a
+  panic. A kernel without `options SMP` does not hold NMIs back (it
+  has no way to send one again). Machine checks were tried with the
+  ones QEMU makes, not on a processor that reports a real error.
+- **DTrace on a patched function** (4.10). A probe in the bytes of the
+  jump does not fire while the function is patched. fbt and kinst
+  loaded while a function is patched have no probes for it. The sdt
+  sites of a probe that a module defines are not carried into a patch.
+  Only the three
+  providers of the base system ask before they write; anything else
+  that writes kernel text (a debugger's breakpoints, another module's
+  hot patching) is not kept out.
 - **Always-busy functions** (the scheduler, sleep queues, idle loops,
   long-lived kernel threads, the sysctl path) cannot be patched with a
-  stop-the-world check (A6).
-- **Conservative scan.** A stale return address (left by a call that has
-  returned, in a slot the current frames do not overwrite) still counts
-  and makes an attempt fail; the retries get past it unless an idle
-  thread keeps it. Before the filter of 4.3, a stale pointer into the
+  stop-the-world check (A6). A set built with `--per-thread` (4.9) is
+  switched without that moment, for the functions that start with
+  instructions a stub can run; but a function that a thread never
+  leaves (the main loop of a kernel thread, an idle loop) keeps such a
+  switch from ever completing, and nothing wakes a thread that sleeps
+  in one. What the stubs themselves run (`curthread`, a flag test)
+  cannot be patched in any way.
+- **One switch thread by thread at a time**, and while it is under way
+  no other set is switched and the modules it concerns neither come
+  nor go (4.9). One bit of a thread says which side it is on, and the
+  stubs of every function test that bit; two switches at once would
+  need a bit each and an order between sets that share a function.
+  Linux has one transition at a time too (a second patch gets
+  `EBUSY` until the first is through).
+- **Conservative scan.** A return address left by a call that has
+  returned, in a slot the current frames do not overwrite, still counts
+  where 4.12 cannot tell it: in the innermost frame of a stack; in the
+  frame of code that 4.12 does not know for a function with a frame
+  (assembly, a module that no loaded patch changes) after a call
+  through a pointer or of a function without a frame, or next to a
+  trap frame there; and as a program counter in a trap frame left over
+  as a whole. It makes an attempt fail; the retries get past it unless
+  a sleeping thread keeps it. Before the filter of 4.3, a stale pointer into the
   module's data on the stack of the idle `acpi_task_2` thread blocked
   every disable (stress run, `UPSTREAM.md`).
 - **Interrupts are off on every CPU during the scan.** The time grows
@@ -445,31 +1281,36 @@ safe trap handling first (A1, B1, B2); see the roadmap.
 - **One module, one set in practice.** Disabling a set checks all of the
   module's code, so with several sets in one module, disabling one waits
   for threads in the others.
-- **A cumulative set replaces everything enabled**, not a chosen set,
-  and waits for the threads in all of that code at once: the more it
-  replaces, the more attempts it can take. The hooks of the replaced
-  sets do not run (4.6), so state they own must be taken over by the
-  new set or is left behind.
+- **A cumulative set waits for the threads in all the code it
+  replaces at once**: the more it replaces (every enabled set, unless
+  the patch names the ones it means, 4.6), the more attempts it can
+  take. The code of a module is checked as a whole, so replacing one
+  set of a module with several waits for threads in the others too.
+  The hooks of the replaced sets do not run (4.6), so state they own
+  must be taken over by the new set or is left behind.
 - **Shadow variables are not freed with their object** unless the patch
   does it (4.7).
 - **A module of another build keeps the patch out, or is kept out by
   it** (4.8): there is no way to load both and leave that module
   unpatched. A patch for a file that is part of the kernel and of
   modules names all of them unless `build --only` limits it.
-- **No per-module callbacks.** Linux livepatch runs a patch's
-  callbacks for each object as it comes and goes; here the hooks belong
-  to the set, and a module that is loaded later is patched without any
-  of them running.
+- **The hooks for a module cannot refuse and get no argument.** Linux
+  livepatch runs four callbacks for each object, and its pre-patch one
+  can keep a module from loading; here the four hooks belong to the
+  set, and a module has the pair of 4.8, which run after the fact.
 - **Modules as relocatable objects only.** Coming and going is hooked
   in `link_elf_obj.c`, the linker of amd64 modules; a module the other
   linker class loads (`link_elf.c`) is never seen.
 - **The build of a module is told by the names and sizes of its
   functions**, not by its code: a rebuild that changes neither passes
   the check.
-- **Modules built with the kernel only.** The tool needs the module's
-  build directory as the kernel's make left it (`foo.ko`,
-  `foo.ko.full`, the objects, under `modules/` of the kernel's); a
-  module built on its own (a port) is not found.
+- **A module built on its own is not found, it is named** (`build
+  --module-dir`, 4.8), with the arguments its make was given; the
+  tool needs its build directory as that make left it (`foo.ko`, the
+  objects). One patch module for the kernel and such a module is
+  made from a diff for each (`--kernel-patch`); one diff cannot name
+  files of both, because they have no directory in common. A binary
+  module without its objects cannot be a target.
 - **A vetoed unload.** If an unload is refused after the `kld_unload_try`
   event (a module in the file vetoes it), the sets stay unusable until the
   file is unloaded.
@@ -480,17 +1321,38 @@ safe trap handling first (A1, B1, B2); see the roadmap.
 1. VM tests of the consistency check and of static data (done for the
    first cases: `tests/realkernel/nanosleep.vm`; under load on a debug
    kernel: `stress.vm`).
-2. Walk the frame-pointer chain where it is intact (from each trap frame
-   up), so that a stale return address in an unused slot no longer blocks
-   a switch; keep the filtered scan for the parts the walk cannot see.
-3. `-fpatchable-function-entry` NOPs and the `int3`-first protocol
-   (`text_poke_bp` in Linux): patch without stopping every CPU.
-4. Per-task consistency model, asynchronous transitions (kthread),
-   unloading by reference count instead of a stack check.
-5. Text ownership shared with DTrace FBT and kinst.
+2. Walk the frame-pointer chain where it is intact, so that a stale
+   return address in an unused slot no longer blocks a switch, and keep
+   the filtered scan for the parts the walk cannot see (done: 4.12);
+   what is left: the function behind a call through a pointer, found
+   from the frame below it.
+3. `-fpatchable-function-entry` NOPs (done: 4.9, `LIVEPATCH-NOP`) and
+   scans that do not stop every CPU (done for a switch thread by
+   thread). Not planned: the `int3`-first protocol (`text_poke_bp` in
+   Linux) for the writes (4.9 says why: three rounds to all CPUs for
+   one short stop, and a hook in the trap path); a switch with all
+   threads at once without the stop, which is what that model is (no
+   thread may be in the code, and only stopped threads can be asked).
+4. Per-task consistency model, asynchronous transitions (done: 4.9,
+   `build --per-thread`; threads change sides at the edge of the
+   kernel and sleepers are woken on request; the first instructions
+   may read memory, also by `%rip`, and jump on a condition); what is
+   left of it: unloading by
+   reference count instead of a stack check.
+5. Text ownership shared with DTrace fbt, kinst and sdt, the sdt probe
+   sites of a changed function in the patch module, and probes that
+   come back by themselves when a patch goes (done: 4.10); what is
+   left: probes of fbt and kinst for a function whose patch went after
+   the provider was loaded, the sites of a module's own probes.
 6. Atomic replace (a cumulative patch replaces all earlier ones), shadow
-   variables for new data (done: 4.6, 4.7).
+   variables for new data, freed with their objects when the patch
+   asks (done: 4.6, 4.7); what is left: a table that grows with the
+   number of variables, objects that are not the start of an
+   allocation.
 7. Functions of modules as targets (done: 4.8); arm64.
+8. NMIs and machine checks held back while a switch is made (done:
+   4.11); what is left: both on real hardware (hwpmc(4) sampling, a
+   processor's own machine checks).
 
 ## 8. How it is tested
 
@@ -522,12 +1384,28 @@ safe trap handling first (A1, B1, B2); see the roadmap.
     apart; a removed jail leaves its variable); the `post_unpatch` hook
     of `shadow-hooks.c` (the text of `hooks-template --shadow`) frees
     them, and nothing stays allocated;
+  - `tests/realkernel/follow.vm`: the same patch with the template's
+    `pre_patch` hook, which has the variables followed: the variable
+    of a jail goes when the jail does, 40 jails that come and go leave
+    none; then a destructor (`follow-hooks.c`) that names the prison
+    it sees freed and the count in its variable, and whose module is
+    unloaded after a cumulative patch took its set's place: the id is
+    followed no longer, and a jail removed afterwards leaves its
+    variable to the new set; in between, three threads at once with
+    40000 objects each and a variable for every one, for which the
+    table gets its 65536 chains, half freed with their objects and
+    half with `free_all`;
   - `tests/realkernel/replace.vm`: a cumulative patch takes the place of
     two enabled sets (one function redirected anew with its shadow
     variable taken over, one given back its code), the replaced modules
     unload, a plain set cannot take a function the cumulative set has;
     then 60 enable-replace-disable rounds while two processes read the
     patched sysctl;
+  - `tests/realkernel/replace-set.vm`: the same cumulative patch built
+    with `--replace-set`: it takes the place of the set it names and
+    leaves another enabled set alone; a set it does not name keeps a
+    function they both change (`EBUSY`); with the named set disabled
+    or unloaded it is enabled like a plain one;
   - `tests/realkernel/module.vm`: a patch for `cc_dctcp.ko`, a module
     the test kernels are built with (a static sysctl handler that
     reads and writes a per-vnet variable of the module): loaded and
@@ -539,21 +1417,182 @@ safe trap handling first (A1, B1, B2); see the roadmap.
     stays in effect without the module; another module under the
     name of the first (`cc_htcp.ko`) and the patch do not load
     together, in either order;
+  - `tests/realkernel/twomodules.vm`: `kpbmod.ko`, a test module of
+    two source files that `run-cycle.sh` puts into the tree
+    (`tests/realkernel/kpbmod`); each file has a static variable, a
+    static function and a static sysctl handler of the same names, and
+    the second calls a global of the first that the build made local.
+    A patch for the second file's handler is bound to the second
+    symbol of that name, and its new code reads and calls that file's
+    statics; a patch for the first file's handler and for a function
+    of `cc_dctcp.ko` is one set with records for two modules, loaded
+    and enabled before either: each half works when its module comes,
+    stays when the other goes, and one switch takes the set out of
+    both;
+  - `tests/realkernel/extmod.vm`: `kpbext.ko`, a test module of two
+    source files with the same static names
+    (`tests/realkernel/extmod`), which `run-cycle.sh` builds outside
+    the kernel build as a port would: a copy of the directory, its
+    own make with `SYSDIR`, no debug information and so no
+    `kpbext.ko.full`. The patch (`build --module-dir`) changes the
+    second file's handler: it is bound to the second symbol of that
+    name and reads and calls that file's statics, which only the
+    objects next to the module could tell; the module goes and comes
+    back patched, and the patch loaded first waits for it. A second
+    patch module is made from a diff for that file and one for
+    `kern_mib.c` of the tree (`--kernel-patch`), which adds a function
+    that the new code of both calls: the kernel's function is switched
+    at once and the module's when the module comes, one write to
+    `enable` takes both back, and the kernel's half stays when the
+    module goes;
+  - `tests/realkernel/busy.vm`: a write to a sysctl of `kpbmod.ko`
+    keeps its thread asleep in a function of the module until the
+    script lets it go.  With the thread in the old function the set
+    that changes it is not enabled; with a thread in the set's new
+    code (code of the patch module) a cumulative patch does not
+    replace the set and the set is not disabled: `EBUSY` each time,
+    the console names the thread and the function or the patch
+    module, and nothing has changed, a function that only the
+    cumulative patch has included.  With more attempts
+    (`kern.patch.transition_tries`) the same replace waits and goes
+    through once the thread has left;
+  - `tests/realkernel/stale.vm` (4.12): the other half. A write to a
+    sysctl of `kpbmod.ko` calls a function of the module and then
+    sleeps in another one whose buffer, never written, lies over the
+    return address that the first one's call left. `procstat -kk` does
+    not show the first function; with `kern.patch.unwind=0` the set
+    that changes it is refused as busy all the same, and with the
+    frame pointers followed it is enabled and `kern.patch.stale`
+    counts the word. The same for the way back, with a second sleeper
+    that has run the new code: an address of the patch module on its
+    stack no longer keeps the set from being disabled or the module
+    from being unloaded. Then two sleepers that the frames alone
+    (`kern.patch.unwind=1`) do not get past: one whose call was made
+    through a pointer, one with the words of a saved context in its
+    buffer (the module writes them); with the code that called looked
+    up as well (`2`) the set is switched past both. Last a sleeper
+    of that second kind that has called a function of the kernel
+    (`priv_check_cred()`), with a patch for the kernel and none for
+    the test module loaded: the calling code is in a module that no
+    patch changes, and the set is switched past it as well;
+  - `tests/realkernel/objhooks.vm`: a patch for `kpbmod.ko` and
+    `cc_dctcp.ko` with hooks for the first, which count their calls:
+    none while that module is absent or the other one comes; `coming`
+    after the module's load under the enabled set, with its function
+    redirected first, and after an enable with the module loaded;
+    `going` before the unload under the enabled set and after a
+    disable; neither under a disabled set, nor when a cumulative set
+    replaces theirs;
+  - `tests/realkernel/perthread.vm`: the patches of `busy.vm` built
+    with `--per-thread`. With a thread asleep in the old function the
+    enable returns and the switch stays open: other threads run the
+    new code, the sleeper the old, `kern.patch.transition` names it,
+    no other set is switched, the patch and its module do not go; the
+    switch completes by itself when the thread leaves. A disable over
+    a thread in the new code is turned round and ends as enabled; a
+    cumulative patch replaces a set thread by thread; an enable is
+    turned round and ends as not enabled; a module the patch changes
+    cannot be loaded during the switch; a `sleep 300` in the way of
+    an enable and then of the disable is woken on request, sleeps on
+    in the other code, and both switches complete with it still
+    there; a function of the test module with a jump that a sysctl
+    points into its first instructions is switched with all threads
+    at once, both ways, and thread by thread with the jump back
+    where it was. Then the hostname patch is
+    switched 120 times under four reading loops (every read is the old
+    or the new name), and the patch of `nanosleep.vm` is enabled while
+    a `sleep 300` sleeps in the function (a new `sleep` runs the new
+    code at once, and two seconds of scans stop no CPU) and switched
+    80 times among four loops of short sleeps; last, a patch for
+    three functions whose first instructions read memory (the running
+    thread through `%gs`, a field of an argument, a global variable
+    by `%rip`) is switched over a sleeper both ways, and the threads
+    that run those instructions in the stubs meanwhile get the
+    functions' own answers; the same for six functions of the test
+    module that are written by hand and start with a test of a byte,
+    jumps on a condition of both lengths, a store of 16 bits and a
+    locked count of a global behind a jump, with a frame and a `nop`
+    of twelve bytes before a loop, with `rdtsc` and `lfence`, and
+    with a `push` of an immediate, `pause` and `bswap`
+    (`kpbmod_entry.c`), each called through its stub, the first three
+    both ways; nothing stays allocated
+    and no thread is left;
+  - `tests/realkernel/nop.vm`, for `LIVEPATCH-NOP` (a kernel built
+    with `-fpatchable-function-entry=5`; not part of the suite): a
+    whole switch of a function nobody is in, and the start of one over
+    a sleeper, read fewer stacks with the CPUs stopped than a quarter
+    of the threads (4 of 83 in the first run); then all of
+    `perthread.vm`;
+  - `tests/realkernel/dtrace.vm` (4.10), with the guest's `dtrace` and
+    the DTrace modules the `LIVEPATCH-*` configs build: a patch is
+    refused over an enabled kinst probe at the entry of its function
+    (at the load) and over an fbt probe enabled after the load (at the
+    enable); with the patch enabled first a kinst probe at the entry
+    is not made, an fbt probe is enabled and neither written nor
+    fired, the patched function keeps working and the patch can be
+    disabled under the probe; fbt loaded under the patch has no probe
+    for the function, and has one again once the patch is gone; the
+    same two orders for an sdt tracepoint at the entry of
+    `cache_purge()`; `kern.text_claims` follows the enabled entries
+    and `kern.text_refusals` counts each write kept out; an fbt and an
+    sdt probe enabled over a patched entry fire in the function's own
+    code once the set is disabled under them (`kern.text_deferred`);
+    the sdt probe of `cache_purge()` fires in its new code; a probe of
+    `priv_check_cred()`, whose sites are in its middle, that is enabled
+    before the patch fires in the new code after the stop that enables
+    the set (`kern.patch.probe_sites`), one enabled after it does too,
+    and the patch is unloaded under an enabled probe. On
+    `LIVEPATCH-NOP` the jump takes the nop only, and the script
+    expects the probes behind it to work;
+  - `tests/realkernel/nmi.vm` (4.11): QEMU sends every CPU of the
+    guest NMIs, 400 a second (`@nmi` of `vm.py`: `inject-nmi` over
+    QMP), and the test module takes them (`debug.kpbmod.nmi`) and
+    counts them in a function of its own. A set is switched 300 times
+    under them: some NMIs fall into a stop, are put off and come
+    again (187 of them in the first run, each sent again). Then the
+    function the handler counts in is patched and switched 100 times
+    each way under the NMIs: its new code and its old code both count
+    (8353 and 7930 in the first run), and after the patch is disabled
+    only the old. Without the module's handler the guest stopped
+    answering at this rate, with no live patch in it too
+    (`UPSTREAM.md`);
+  - `tests/realkernel/mce.vm` (4.11): QEMU sends the CPUs of the
+    guest machine checks, one after the other, 200 a second (`@mce` of
+    `vm.py`: the monitor's `mce` command): an uncorrected error whose
+    reporting is not enabled, which the kernel's handler returns from,
+    leaving the record in the bank for the next scan. A set is
+    switched 2000 times under them: some fall into a stop, are put off
+    and handled after it (41 of 631 in one run). Then
+    `mca_scan()`, which the handler runs, is patched so that its new
+    code clears such a record, and switched 500 times each way under
+    the machine checks: with the set enabled a scan of the banks
+    finds nothing, with it disabled the records are there again.
+    A machine check must not come to a CPU that is still in the
+    handler of the one before (QEMU resets the guest, as a processor
+    shuts down), and QEMU's handling of its translated code made that
+    happen: `VM.settle()` of `vm.py` and `UPSTREAM.md` say how the
+    test keeps clear of it;
   - `tests/realkernel/preload.vm`: the boot loader loads the patch,
     alone (the module comes later) and together with its module;
   - `--suite` (`tests/realkernel/suite.vm`): all of them in one run of the VM
     (one boot, then two more for `preload.vm`); also
     on `LIVEPATCH-GENERIC` (`GENERIC`: every driver, DTrace hooks);
   - `tests/fuzz/fuzz.vm` on `LIVEPATCH-DEBUG`: 300 damaged copies
-    of each of three modules, one of them the patch for `cc_dctcp.ko`
+    of each of five modules, one of them the patch for `cc_dctcp.ko`
     with its list of modules, tried with the module loaded before it
-    and after it (`tests/fuzz/fuzzmod.py`: record fields,
+    and after it, one a patch that is switched thread by thread (4.9),
+    one with SDT probe sites in its code
+    (`tests/fuzz/fuzzmod.py`: record fields,
     counters, build-id, the relocations and symbols of the records,
-    strings; the file stays a well-formed object, so the checks of
+    the symbol of the room for stubs, strings; the file stays a well-formed object, so the checks of
     `kernel/` are tested and not the stock linker's trust in section
     headers). Each is given to `kldload`. One that differs only in
-    ignored fields must work when enabled; one whose replacement or hook
-    no longer points to the start of a function must be refused; any
+    ignored fields must work when enabled (a set whose flag for 4.9
+    is among them, either way); one whose replacement or hook
+    no longer points to the start of a function must be refused; one
+    whose hook takes its address from the module must be refused when
+    the module is loaded, and must keep the module out when it is
+    loaded first; any
     other may load, has its sysctls read and is unloaded. No panic, no
     report naming `kern_livepatch.c`, nothing left loaded, malloc type
     `livepatch` back to 0, and the undamaged modules still work.

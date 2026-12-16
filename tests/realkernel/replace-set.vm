@@ -1,0 +1,121 @@
+# replace-set.vm — a cumulative patch replaces the sets it names (kpatch-build)
+#
+# Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh on a tree
+# with kernel/ (also part of --suite).  cumulative.patch is built once
+# more, with --replace-set shadow_reads: enabling that set disables
+# shadow_reads in the same transition, as in replace.vm, and leaves every
+# other enabled set alone (there nanosleep_edom, which the patch built
+# with --replace takes out too).  A set it does not replace keeps a
+# function they both change, as it would against a plain set; a set it
+# names that is not enabled, or not loaded, is nothing to replace.  Exact
+# counts are read in a jail: other programs read the host's name too.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.2.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+
+@module shadow_reads shadow.patch --hooks shadow-hooks.c --post-unpatch kpbtest_post_unpatch
+@module nanosleep_edom nanosleep.patch
+@module hostname_tag hostname.patch
+@module only_shadow cumulative.patch --replace-set shadow_reads --hooks shadow-hooks.c --post-unpatch kpbtest_post_unpatch
+@include boot.vm
+# cron sleeps in nanosleep(2) between its minutes.
+service cron onestop
+pkill -x sleep; true
+kldload /mnt/shadow_reads.ko && kldload /mnt/nanosleep_edom.ko && kldload /mnt/only_shadow.ko && kldload /mnt/hostname_tag.ko
+@expect-rc 0
+sysctl -n kern.patch.shadow_reads.replace kern.patch.only_shadow.replace
+@expect (?s)^0\s+1\s*$
+sysctl -n kern.patch.only_shadow.replaces
+@expect (?m)^shadow_reads\s*$
+sysctl -n kern.patch.shadow_reads.replaces | wc -w
+@expect (?m)^\s*0\s*$
+jail -c name=kpbsel path=/ host.hostname=jailed persist
+@expect-rc 0
+sysctl kern.patch.shadow_reads.enable=1 kern.patch.nanosleep_edom.enable=1
+@expect-rc 0
+jexec kpbsel sysctl -n kern.hostname
+@expect (?m)^jailed-read1\s*$
+sleep 4242
+@expect-rc 1
+
+# The set takes the place of the one it names; the other stays enabled.
+sysctl kern.patch.only_shadow.enable=1
+@expect-rc 0
+dmesg | grep 'replaced by' | tail -1
+@expect livepatch: shadow_reads: replaced by only_shadow
+dmesg | grep -c 'replaced by only_shadow'
+@expect (?m)^1\s*$
+sysctl -n kern.patch.shadow_reads.enable kern.patch.nanosleep_edom.enable kern.patch.only_shadow.enable
+@expect (?s)^0\s+1\s+1\s*$
+sysctl kern.patch.trampolines
+@expect sysctl_hostname:\d+ 0x[0-9a-f]+ -> 0x[0-9a-f]+ \(only_shadow\)
+@expect sysctl_osreldate:\d+ 0x[0-9a-f]+ -> 0x[0-9a-f]+ \(only_shadow\)
+@expect kern_clock_nanosleep:\d+ 0x[0-9a-f]+ -> 0x[0-9a-f]+ \(nanosleep_edom\)
+sysctl -n kern.patch.trampolines | grep -c shadow_reads
+@expect (?m)^0\s*$
+# The new code goes on with the count of the set it replaced, and
+# kern_clock_nanosleep() is still the patched one.
+jexec kpbsel sysctl -n kern.hostname
+@expect (?m)^jailed-seen2\s*$
+sysctl -n kern.osreldate
+@expect (?m)^-\d+\s*$
+sleep 4242
+@expect-rc 1
+# The replaced module can go; the set that names it works without it.
+kldunload shadow_reads
+@expect-rc 0
+jexec kpbsel sysctl -n kern.hostname
+@expect (?m)^jailed-seen3\s*$
+sysctl kern.patch.only_shadow.enable=0
+@expect-rc 0
+sysctl -n kern.patch.shadow_count kern.patch.nanosleep_edom.enable
+@expect (?s)^0\s+1\s*$
+sysctl -n kern.hostname
+@expect (?m)^freebsd\s*$
+
+# A set it does not name is not replaced: a function that both change
+# stays with the one that has it, and nothing is switched.
+sysctl kern.patch.hostname_tag.enable=1
+@expect-rc 0
+sysctl kern.patch.only_shadow.enable=1
+@expect-rc 1
+@expect Device busy
+dmesg | grep 'already patched' | tail -1
+@expect livepatch: only_shadow: sysctl_hostname is already patched by hostname_tag
+sysctl -n kern.patch.hostname_tag.enable kern.patch.nanosleep_edom.enable kern.patch.only_shadow.enable
+@expect (?s)^1\s+1\s+0\s*$
+sysctl -n kern.hostname kern.osreldate
+@expect (?s)^kpatched-freebsd\s+\d+\s*$
+sysctl -n kern.patch.shadow_count
+@expect (?m)^0\s*$
+sysctl kern.patch.hostname_tag.enable=0
+@expect-rc 0
+
+# With the set it names gone, it is enabled like a plain one.
+sysctl kern.patch.only_shadow.enable=1
+@expect-rc 0
+dmesg | grep -c 'replaced by only_shadow'
+@expect (?m)^1\s*$
+jexec kpbsel sysctl -n kern.hostname
+@expect (?m)^jailed-seen1\s*$
+sysctl -n kern.patch.nanosleep_edom.enable
+@expect (?m)^1\s*$
+sysctl kern.patch.only_shadow.enable=0 kern.patch.nanosleep_edom.enable=0
+@expect-rc 0
+timeout 2 sleep 4242
+@expect-rc 124
+
+sysctl -n kern.patch.shadow_count kern.hostname
+@expect (?s)^0\s+freebsd\s*$
+kldunload only_shadow && kldunload hostname_tag && kldunload nanosleep_edom
+@expect-rc 0
+jail -r kpbsel
+@expect-rc 0
+service cron onestart
+vmstat -m | awk '$1 == "livepatch" || $1 == "livepatch_shadow" { print $1 "=" $2 }'
+@expect (?m)^livepatch=0\s*$
+@expect (?m)^livepatch_shadow=0\s*$
+dmesg | grep -c -e 'livepatch_' -e 'kern_livepatch'
+@expect (?m)^0\s*$

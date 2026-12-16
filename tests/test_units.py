@@ -25,9 +25,12 @@ import io
 import json
 import os
 import shutil
+import signal
 import struct
+import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 from unittest import mock
@@ -41,6 +44,7 @@ import test_pipeline as tp  # noqa: E402
 from kpb import (build, cli, diff, elf, extract, hooks, meta,  # noqa: E402
                  module,
                  patchmap, x86)
+from kpb import kernel  # noqa: E402
 from kpb.kernel import KernelError, KernelImage  # noqa: E402
 
 FAKEMAKE = "%s %s" % (sys.executable, os.path.join(HERE, "stubs",
@@ -210,6 +214,17 @@ class KernelImageTest(TmpCase):
         self.assertEqual(codes("livepatch_enable", "livepatch"),
                          ["protected"])
         self.assertEqual(codes("livepatch_enable", "kpatch"), [])
+        # What an NMI runs before kernel/ can hold it back.
+        n = KernelImage(image(self.path("kn"), [
+            (name, 16, 8, FUNC, GLOBAL)
+            for name in kernel.NMI_PATH + ("trap_pfault",)], code=code))
+        for name in kernel.NMI_PATH:
+            sym = n.find(name)[1]
+            self.assertEqual([c for c, _m in n.problems(sym, "livepatch")],
+                             ["protected"], name)
+            self.assertEqual(n.problems(sym, "kpatch-jmp"), [], name)
+        self.assertEqual(n.problems(n.find("trap_pfault")[1], "livepatch"),
+                         [])
         # No side in the image: the strictest rules.
         self.assertIsNone(k.live_patch_side)
         self.assertEqual(codes("nopush", None), ["push-rbp"])
@@ -220,6 +235,35 @@ class KernelImageTest(TmpCase):
         stats = k.function_stats("kpatch")
         self.assertEqual(stats["functions"], 7)
         self.assertEqual(stats["first_bytes"], {0x90: 1})
+        self.assertNotIn("per_thread", stats)
+        # Thread by thread: only the one made of nops starts with
+        # instructions that a stub can run ('good' is a push and zeroes).
+        stats = k.function_stats("livepatch")
+        self.assertEqual((stats["per_thread"], stats["entry_single"]),
+                         (1, 0))
+        self.assertRegex(k.per_thread_problem(k.find("good")[1]),
+                         "does not start with instructions that can run in "
+                         "a stub")
+        code = b"\x90" * 16 + bytes.fromhex("554889e5535b5dc3") + bytes(40)
+        k = KernelImage(image(self.path("k2"), [
+            ("good", 16, 8, FUNC, GLOBAL),
+            ("short", 16, 5, FUNC, GLOBAL),
+            ("nops", 8, 8, FUNC, GLOBAL)], code=code))
+        self.assertIsNone(k.per_thread_problem(k.find("good")[1]))
+        stats = k.function_stats("livepatch")
+        self.assertEqual((stats["patchable"], stats["per_thread"],
+                          stats["entry_single"]), (3, 2, 0))
+        # A nop of five bytes first, as -fpatchable-function-entry=5
+        # writes it: one instruction makes room for the jump.
+        code = bytes(16) + bytes.fromhex(
+            "0f1f440008" "65488b042500000000" "c3") + bytes(33)
+        k = KernelImage(image(self.path("k3"), [
+            ("entry", 16, 15, FUNC, GLOBAL),
+            ("bare", 16, 5, FUNC, GLOBAL)], code=code))
+        self.assertTrue(k.entry_single(k.find("entry")[1]))
+        stats = k.function_stats("livepatch")
+        self.assertEqual((stats["patchable"], stats["per_thread"],
+                          stats["entry_single"]), (2, 1, 1))
 
 
 def fake_extraction(funcs=(("f", 0),), relocs=(), target=None):
@@ -259,6 +303,28 @@ class ModuleWriterTest(TmpCase):
         self.assertIn('{ "p", kpb_funcs, 1, 1, 0, 0, 0, 0 },',
                       module.render_meta_c("p", [fake_extraction()],
                                            bytes(20), replace=True))
+        self.assertNotIn(module.REPLACES_SYMBOL, text)
+        # A cumulative patch that names the sets it replaces.
+        named = module.render_meta_c("p", [fake_extraction()], bytes(20),
+                                     replace=True, replaces=["a", "b_2"])
+        self.assertIn('{ "p", kpb_funcs, 1, 1, 0, 0, 0, 0 },', named)
+        self.assertRegex(named, r'struct kpb_replace livepatch_replaces\[\] '
+                                r'.*"\.kpatch\.replaces".* = \{\n'
+                                r'\t\{ "p", "a" \},\n\t\{ "p", "b_2" \},\n'
+                                r'\t\{ 0, 0 \},\n\};\n')
+        for replaces, kw, why in (
+                (["a"], {}, "only a cumulative patch names sets"),
+                (["p"], {"replace": True}, "the set p cannot replace itself"),
+                (["a", "b", "a"], {"replace": True},
+                 "the set a is named twice"),
+                (["a-b"], {"replace": True},
+                 "invalid name of a set to replace: 'a-b'"),
+                (["s%d" % i for i in range(module.MAX_REPLACES + 1)],
+                 {"replace": True}, "replaces 65 sets by name; the kernel "
+                 "side takes 64")):
+            with self.assertRaisesRegex(module.ModuleError, why):
+                module.render_meta_c("p", [fake_extraction()], bytes(20),
+                                     replaces=replaces, **kw)
         self.assertIn("kpb_relocs, 1,", text)
         self.assertIn("0x00, 0x01, 0x02", text)
         self.assertEqual(module.render_relocs_list(
@@ -270,6 +336,31 @@ class ModuleWriterTest(TmpCase):
         self.assertIn("OBJS+=\tkpb_tu0.o\n", mk)
         self.assertIn("SYSDIR=\t/usr/src/sys\n", mk)
         self.assertIn("\t${KPB_FINALIZE} ${KMOD}.ko kpb_relocs.txt\n", mk)
+        self.assertIn("EXPORT_SYMS=\tkpatch_info\n", mk)
+        self.assertIn("EXPORT_SYMS=\tkpatch_info livepatch_replaces\n",
+                      module.render_makefile("p", ["/w/kpb_tu0.o"],
+                                             "/usr/src", "py tool finalize",
+                                             replaces=True))
+
+    def test_render_per_thread(self):
+        # The set flag, and room for one stub for each function.
+        ex = fake_extraction(funcs=(("f", 0), ("g", 1), ("h", 0)))
+        text = module.render_meta_c("p", [ex], bytes(20), per_thread=True)
+        self.assertIn('{ "p", kpb_funcs, 3, 2, 0, 0, 0, 0 },', text)
+        self.assertIn('.pushsection .text.livepatch_stubs,\\"ax\\",'
+                      '@progbits\\n"', text)
+        self.assertIn('"\t.globl\tlivepatch_stubs\\n"', text)
+        self.assertIn('"\t.fill\t144, 1, 0xcc\\n"', text)
+        self.assertIn('"\t.size\tlivepatch_stubs, 144\\n"', text)
+        both = module.render_meta_c("p", [ex], bytes(20), replace=True,
+                                    per_thread=True)
+        self.assertIn('{ "p", kpb_funcs, 3, 3, 0, 0, 0, 0 },', both)
+        self.assertNotIn(module.STUBS_SYMBOL,
+                         module.render_meta_c("p", [ex], bytes(20)))
+        self.assertIn("EXPORT_SYMS=\tkpatch_info livepatch_stubs\n",
+                      module.render_makefile("p", ["/w/kpb_tu0.o"],
+                                             "/usr/src", "py tool finalize",
+                                             stubs=True))
 
     def ko(self, name, syms, etype=elf.ET_REL):
         return image(self.path(name), syms, etype=etype)
@@ -423,6 +514,135 @@ class ReaderCornersTest(TmpCase):
         ins = x86.decode(b"\x90\xc3")
         self.assertEqual(len(ins), 2)
         self.assertRegex(repr(ins[1]), r"^<Insn 0x1\+1>$")
+
+    def test_x86_entry(self):
+        # The start of a function that a stub of kernel/ can run in its
+        # place (tests/test_kernel_side.py holds the rule to the kernel's).
+        h = bytes.fromhex
+        self.assertEqual(x86.entry_len(h("554889e5415741564154")), 6)
+        self.assertEqual(x86.entry_len(h("f30f1efa554889e5")), 5)
+        self.assertEqual(x86.entry_len(h("4883ec184889f8c3")), 7)
+        # A global variable, addressed by %rip: the stub corrects it.
+        self.assertEqual(x86.entry_len(h("488b0500000000c3")), 7)
+        for code in ("", "55", "554889e5", "554889e5c3", "e800000000c3",
+                     "b801000000", "f737909090c3", "ff17909090c3",
+                     "f0ffc0909090c3", "66488b07909090"):
+            self.assertEqual(x86.entry_len(h(code)), 0, code)
+        # A test of a byte, 16 bits, a lock, a shift.
+        for code, n in (("f6050000000001c3", 7), ("f6470401905d", 5),
+                        ("66c7070100c3", 5), ("6689c8909090", 5),
+                        ("f0ff079090c3", 5), ("c1e8029090c3", 5),
+                        ("48b8000000000000000090", 10)):
+            self.assertEqual(x86.entry_len(h(code)), n, code)
+        # A jump on a condition: the stub's copy aims at the same place,
+        # which must not be one of the instructions the stub runs, and
+        # takes 32 bits of distance, which the stub must have room for.
+        for code, n in (("85ff7405b8110000005dc3", 9), ("85ff740155c3", 5),
+                        ("85ff740055c3", 0), ("85ff74fc55c3", 5),
+                        ("85ff74fd55c3", 0), ("0f8400010000c3", 6),
+                        ("7410741055c3", 5), ("741074107410c3", 0),
+                        ("741048c7470800000000c3", 10),
+                        ("741048c7050000000001000000c3", 0)):
+            self.assertEqual(x86.entry_len(h(code)), n, code)
+        self.assertRegex(x86.per_thread_problem(h("85ff740055c3")),
+                         r"does not start with instructions that can run")
+        # Inside a larger buffer, and never past 16 bytes of it.
+        buf = h("9090") + h("554889e553") + h("c3")
+        self.assertEqual(x86.entry_len(buf, 2), 5)
+        self.assertEqual(x86.entry_len(buf, 2, 7), 0)
+        self.assertEqual(x86.movable(h("41b801000000"), 0, 5), 0)
+        # nop: -fpatchable-function-entry=5 starts a function with one of
+        # five bytes, which makes room for the jump alone.
+        for code, n in (("90", 1), ("6690", 2), ("0f1f00", 3),
+                        ("0f1f4000", 4), ("0f1f440000", 5),
+                        ("0f1f440008", 5), ("660f1f440000", 6),
+                        ("0f1f8000000000", 7), ("0f1f840000000000", 8),
+                        ("660f1f840000000000", 9),
+                        ("66660f1f840000000000", 10), ("0f1fc0", 3),
+                        ("0f1f0500000000", 7), ("4190", 0), ("6689c8", 3),
+                        ("0f1f08", 0), ("0f1f44", 0), ("6666", 0),
+                        ("66666690", 4), ("2e90", 0),
+                        # the long ones that align the head of a loop:
+                        # any number of 66 and a 2e, fifteen bytes at most
+                        ("2e0f1f840000000000", 9),
+                        ("662e0f1f840000000000", 10),
+                        ("6666662e0f1f840000000000", 12),
+                        ("6666666666662e0f1f840000000000", 15),
+                        ("666666666666662e0f1f840000000000", 0),
+                        ("66" * 14 + "90", 15), ("66" * 15 + "90", 0),
+                        ("6666662e0f1f8400000000", 0),
+                        # pause, a push of an immediate, the time and
+                        # what orders its reading, bswap
+                        ("f390", 2), ("6a00", 2), ("6800000000", 5),
+                        ("68000000", 0), ("416a00", 0), ("666a00", 0),
+                        ("0f31", 2), ("0f01f9", 3), ("0f01f8", 0),
+                        ("0f01", 0), ("0faee8", 3), ("0faef0", 3),
+                        ("0faef8", 3), ("0fae07", 0), ("0faee9", 0),
+                        ("400f31", 0), ("0fce", 2), ("480fce", 3),
+                        ("410fc8", 3), ("660fc8", 0), ("f00fc8", 0)):
+            self.assertEqual(x86.movable(h(code), 0, len(code) // 2), n,
+                             code)
+        # First instructions of sixteen bytes, all the stub has room
+        # for: a frame and the nop before a loop.  The function must go
+        # on behind them, and its loop may start right there.
+        long = h("554889e5" + "6666662e0f1f840000000000")
+        self.assertEqual(x86.entry_len(long), 0)
+        self.assertEqual(x86.entry_len(long + h("c3")), 16)
+        self.assertEqual(x86.entry_len(h("9090") + long + h("c3"), 2), 16)
+        self.assertEqual(x86.entry_len(h("9090") + long + h("c3"), 2, 18), 0)
+        self.assertIsNone(x86.per_thread_problem(
+            long + h("ffc0") + h("ebfc") + h("5dc3")))
+        self.assertRegex(x86.per_thread_problem(
+            long + h("ffc0") + h("ebf0") + h("5dc3")),
+            r"a jump at \+0x12 aims at \+0x4, one of its first 16 bytes")
+        # With a jump on a condition among them the stub is too small.
+        self.assertEqual(x86.entry_len(
+            h("7410") + h("662e0f1f840000000000") + h("c3")), 12)
+        self.assertEqual(x86.entry_len(
+            h("7410") + h("666666662e0f1f840000000000") + h("c3")), 0)
+        # rdtsc(), as the compiler makes it.
+        self.assertEqual(x86.entry_len(
+            h("554889e50f3189c048c1e2204809d05dc3")), 6)
+        nop = h("0f1f440008")
+        self.assertEqual(x86.entry_len(nop + h("e800000000c3")), 5)
+        self.assertEqual(x86.entry_len(nop), 0)        # nothing follows
+        self.assertTrue(x86.entry_single(nop + h("c3")))
+        self.assertFalse(x86.entry_single(h("554889e553c3")))
+        self.assertFalse(x86.entry_single(h("9090909090c3")))
+        self.assertTrue(x86.entry_single(h("4881ec00010000c3")))
+        self.assertFalse(x86.entry_single(b""))
+        # Whatever follows the nop: a load through %gs, a call.
+        self.assertIsNone(x86.per_thread_problem(
+            nop + h("65488b042500000000") + h("c3")))
+
+        def target(code):
+            return x86.jump_target(code, x86.decode(code)[0])
+        self.assertEqual(target(h("eb10")), 0x12)
+        self.assertEqual(target(h("74fe")), 0)
+        self.assertEqual(target(h("e9fbffffff")), 0)
+        self.assertEqual(target(h("0f8500010000")), 0x106)
+        self.assertEqual(target(h("e2fc")), -2)
+        self.assertEqual(target(h("2e7402")), 5)
+        for code in ("e800000000", "c3", "ffe0", "4889e5", "0f1f00"):
+            self.assertIsNone(target(h(code)), code)
+
+        ok = h("554889e553") + h("31c0") + h("ebfc") + h("5b5dc3")
+        self.assertIsNone(x86.per_thread_problem(ok))
+        # A loop that starts over at the function's entry is as good.
+        self.assertIsNone(x86.per_thread_problem(
+            h("554889e553") + h("5b5d") + h("ebf7")))
+        self.assertRegex(x86.per_thread_problem(h("31c0c3")),
+                         r"does not start with instructions that can run "
+                         r"in a stub \(31c0c3\)")
+        # The loop head is the third instruction: it would run in the
+        # stub the first time and be jumped at, in place, the next.
+        loop = h("554889e531c0") + h("ffc0") + h("ebfa") + h("5dc3")
+        self.assertEqual(x86.entry_len(loop), 6)
+        self.assertRegex(x86.per_thread_problem(loop),
+                         r"a jump at \+0x8 aims at \+0x4, one of its first "
+                         r"6 bytes")
+        self.assertRegex(x86.per_thread_problem(h("554889e553") + h("0f38")),
+                         r"its code cannot be decoded \(truncated")
 
     def test_patchmap_missing_source(self):
         pmaps = patchmap.parse("--- a/sys/x.c\n+++ b/sys/x.c\n"
@@ -583,6 +803,9 @@ GHOST_PATCHED = GHOST_ORIG.replace(
 RK = os.path.join(HERE, "realkernel")
 
 
+SDT_SRC = tp.SDT_SRC
+
+
 class HooksTemplateTest(TmpCase):
     """kpatch-build hooks-template (kpb/hooks.py)."""
 
@@ -609,12 +832,31 @@ class HooksTemplateTest(TmpCase):
     @unittest.skipUnless(tp.have(tp.CC), "needs clang")
     def test_template_compiles(self):
         inc = self.stubs()
-        for name, shadow in (("livepatch", False), ("fix_42", True)):
-            text = hooks.render(name, shadow)
+        for name, shadow, mods in (("livepatch", False, ()),
+                                   ("fix_42", True, ()),
+                                   ("fix_m", False, ("cc_dctcp.ko",
+                                                     "if-x.ko"))):
+            text = hooks.render(name, shadow, mods)
             for h in meta.HOOK_NAMES:
                 self.assertRegex(text, r"(?m)^%s_%s\((void|int error)\)$" %
                                  (name, h))
+            # The hooks for a module, under the names the text tells
+            # build to use.
+            self.assertEqual(text.count("--obj-coming"), len(mods))
+            for obj, stem in zip(mods, ("cc_dctcp", "if_x")):
+                for h in module.OBJHOOK_NAMES:
+                    fn = "%s_%s_%s" % (name, stem, h)
+                    self.assertIn("--obj-%s %s=%s" % (h, obj, fn), text)
+                    self.assertIn("\nvoid\n%s(void)\n{\n}\n" % fn, text)
             self.assertEqual("livepatch_shadow_free_all(" in text, shadow)
+            # The variables go with their objects, from before the
+            # switch; a switch that failed takes the request back.
+            self.assertEqual(
+                "\tlivepatch_shadow_follow(%s_SHADOW_ID, NULL);\n"
+                "\treturn (0);\n" % name.upper() in text, shadow)
+            self.assertEqual(
+                "\t\tlivepatch_shadow_unfollow(%s_SHADOW_ID);\n\t}\n" %
+                name.upper() in text, shadow)
             self.assertEqual("<sys/livepatch.h>" in text, shadow)
             for line in text.splitlines():
                 self.assertEqual(line, line.rstrip(), "trailing space")
@@ -634,6 +876,11 @@ class HooksTemplateTest(TmpCase):
         for bad in ("", "9lives", "a-b", "a b", "x" * 49):
             with self.assertRaisesRegex(ValueError, "cannot start the name"):
                 hooks.render(bad)
+        for bad in (["foo"], ["kernel"], [".ko"], ["a.ko", "a.ko"],
+                    ["a-b.ko", "a_b.ko"]):
+            with self.assertRaisesRegex(ValueError, "a module by its file "
+                                        r"name \(foo\.ko\), once"):
+                hooks.render("fix", False, bad)
 
     def test_command(self):
         rc, out, _err = main("hooks-template")
@@ -651,6 +898,13 @@ class HooksTemplateTest(TmpCase):
         rc, _out, err = main("hooks-template", "-n", "a-b")
         self.assertEqual(rc, 1)
         self.assertIn("cannot start the name of a C function", err)
+        rc, out, _err = main("hooks-template", "--module", "a.ko",
+                             "--module", "b.ko")
+        self.assertEqual((rc, out), (0, hooks.render(
+            "livepatch", False, ["a.ko", "b.ko"])))
+        rc, _out, err = main("hooks-template", "--module", "a")
+        self.assertEqual(rc, 1)
+        self.assertIn("'a': a module by its file name (foo.ko), once", err)
 
     def test_file_of_the_vm_tests(self):
         # shadow-hooks.c of the real-kernel tests is the template, so the
@@ -779,6 +1033,31 @@ class BuildTest(BuildCase):
         self.assertEqual(rc, 0)
         self.assertIn("set hooked: post_unpatch=my_post pre_patch=my_pre",
                       out)
+        self.assertEqual(pm.objhooks, [])
+        self.assertNotIn("GOT reference", _log)
+        # What a compiler reads through the GOT in a hooks file (clang up
+        # to 18: the stack protector's guard) is rewritten, as in the
+        # code of the patch: the kernel's loader takes no such
+        # relocation.
+        with open(hooks, "a") as fh:
+            fh.write('__asm__(".text\\n.globl my_guard\\nmy_guard:\\n"\n'
+                     '    "\\tmovq\\tkpb_guard@GOTPCREL(%rip), %rax\\n"\n'
+                     '    "\\tretq\\n");\n')
+        ko, log = self.build(hooks=hooks, pre_patch="my_pre", name="relaxed")
+        self.assertIn("note:   1 GOT reference(s) of the hooks file "
+                      "rewritten as direct ones\n", log)
+        ef = elf.ElfFile(ko)
+        types = {r.type for sec in ef.sections if sec.type == elf.SHT_RELA
+                 for r in ef.relas_for(sec.info)}
+        self.assertFalse(types & set(elf.RELAXABLE_GOT_RELOCS))
+        self.assertEqual(module.PatchModule(ko).sets[0]["hooks"],
+                         {"pre_patch": "my_pre"})
+        # Hooks for a module belong to a patch that changes it.
+        with self.assertRaisesRegex(
+                build.BuildError, "hooks for a.ko, b.ko, but the patch "
+                "changes no module"):
+            self.build(hooks=hooks, obj_coming=["b.ko=my_pre"],
+                       obj_going=["a.ko=my_pre"])
 
     def test_cumulative_patch(self):
         # --replace is a set flag of kernel/: not for a kernel without
@@ -805,9 +1084,361 @@ class BuildTest(BuildCase):
         rc, out, _err = main("inspect", ko)
         self.assertEqual(rc, 0)
         self.assertIn("set all_fixes: replace\n", out)
+        self.assertEqual(pm.replaces, [])
         # Without it the flags stay 0, as the upstream side expects.
         ko, _log = self.build()
         self.assertEqual(module.PatchModule(ko).sets[0]["flags"], 0)
+
+    def test_per_thread(self):
+        # --per-thread is a set flag of kernel/, like --replace.
+        with self.assertRaisesRegex(
+                build.BuildError, "--per-thread needs a kernel with "
+                "'options LIVEPATCH'.*this one has no live-patching code"):
+            self.build(per_thread=True)
+        side = mock.patch.object(KernelImage, "live_patch_side",
+                                 new_callable=mock.PropertyMock)
+        with side as prop:
+            prop.return_value = "kpatch-jmp"
+            with self.assertRaisesRegex(
+                    build.BuildError, "has the upstream code, which "
+                    "switches all threads at once"):
+                self.build(per_thread=True)
+            prop.return_value = "livepatch"
+            with self.assertRaisesRegex(
+                    build.BuildError, "--per-thread cannot be used with "
+                    "--buildpatch"):
+                self.build(per_thread=True, buildpatch="auto")
+            # A function that does not start as a stub needs it to.
+            why = mock.patch.object(
+                KernelImage, "per_thread_problem",
+                side_effect=lambda sym: "starts badly"
+                if sym.name == "demo_helper" else None)
+            with why, self.assertRaisesRegex(
+                    build.BuildError, "--per-thread: the kernel cannot "
+                    "switch these thread by thread: 'demo_helper' starts "
+                    "badly$"):
+                self.build(per_thread=True)
+            free = mock.patch.object(KernelImage, "per_thread_problem",
+                                     return_value=None)
+            with free:
+                ko, _log = self.build(per_thread=True, name="by_thread")
+                both, _log = self.build(per_thread=True, replace=True,
+                                        name="by_both")
+            plain, _log = self.build()
+        pm = module.PatchModule(ko)
+        n = len(pm.sets[0]["funcs"])
+        self.assertGreater(n, 1)
+        self.assertEqual(pm.sets[0]["flags"], module.SET_PERTHREAD)
+        self.assertEqual(pm.stubs, {"size": n * module.STUB_SIZE,
+                                    "exec": True})
+        self.assertEqual(module.stub_problems(pm), [])
+        rc, out, _err = main("inspect", ko)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("set by_thread: per-thread\n", out)
+        rc, out, _err = main("inspect", "--json", ko)
+        self.assertEqual(json.loads(out)["stubs"]["size"],
+                         n * module.STUB_SIZE)
+        self.assertEqual(module.PatchModule(both).sets[0]["flags"],
+                         module.SET_REPLACE | module.SET_PERTHREAD)
+        rc, out, _err = main("inspect", both)
+        self.assertIn("set by_both: replace per-thread\n", out)
+        # The room is the kernel's to fill: breakpoints until then, in a
+        # section of its own that can be executed, behind a global symbol
+        # the module keeps.
+        ef = elf.ElfFile(ko)
+        sym, = [s for s in ef.symbols if s.name == module.STUBS_SYMBOL]
+        self.assertEqual((sym.bind, sym.type), (GLOBAL, OBJECT))
+        sec = ef.sec(sym.shndx)
+        self.assertEqual(sec.name, ".text.livepatch_stubs")
+        self.assertEqual(bytes(sec.data[sym.value:sym.value + sym.size]),
+                         b"\xcc" * (n * module.STUB_SIZE))
+        # Without the option: no flag, no room, nothing to say.
+        pm0 = module.PatchModule(plain)
+        self.assertIsNone(pm0.stubs)
+        self.assertEqual(module.stub_problems(pm0), [])
+        self.assertFalse([s for s in elf.ElfFile(plain).symbols
+                          if s.name == module.STUBS_SYMBOL])
+
+        # What the kernel side refuses, inspect reports.
+        def damaged(src, name, change):
+            with open(src, "rb") as fh:
+                data = bytearray(fh.read())
+            change(data, module.PatchModule(src), elf.ElfFile(src))
+            out = os.path.join(self.tmp, name)
+            with open(out, "wb") as fh:
+                fh.write(data)
+            return out
+
+        def set_flag(data, pm, ef):
+            _kind, sec, off = [s for s in pm.spans if s[0] == "set"][0]
+            struct.pack_into("<i", data, sec.offset + off +
+                             module.LAYOUT["set"][1]["flags"],
+                             module.SET_PERTHREAD)
+
+        def shrink(data, pm, ef):
+            s, = [s for s in ef.symbols if s.name == module.STUBS_SYMBOL]
+            struct.pack_into("<Q", data, ef.symtab.offset + s.index * 24 +
+                             16, module.STUB_SIZE)
+
+        def no_exec(data, pm, ef):
+            s, = [s for s in ef.symbols if s.name == module.STUBS_SYMBOL]
+            shoff, = struct.unpack_from("<Q", data, 0x28)
+            at = shoff + s.shndx * 64 + 8
+            flags, = struct.unpack_from("<Q", data, at)
+            struct.pack_into("<Q", data, at, flags & ~elf.SHF_EXECINSTR)
+
+        def too_long(data, pm, ef):
+            s, = [s for s in ef.symbols if s.name == module.STUBS_SYMBOL]
+            struct.pack_into("<Q", data, ef.symtab.offset + s.index * 24 +
+                             16, 1 << 20)
+
+        rc, out, _err = main("inspect", damaged(plain, "flag.ko", set_flag))
+        self.assertEqual(rc, 1)
+        self.assertIn("problem: set fix_demo is switched thread by thread, "
+                      "but the module has no room for stubs "
+                      "('livepatch_stubs')\n", out)
+        rc, out, _err = main("inspect", damaged(ko, "small.ko", shrink))
+        self.assertEqual(rc, 1)
+        self.assertIn("problem: room for 1 stub(s) (48 bytes), but %d "
+                      "function(s)\n" % n, out)
+        rc, out, _err = main("inspect", damaged(ko, "noexec.ko", no_exec))
+        self.assertEqual(rc, 1)
+        self.assertIn("problem: the room for stubs ('livepatch_stubs') is "
+                      "not in a section that can be executed\n", out)
+        rc, _out, err = main("inspect", damaged(ko, "long.ko", too_long))
+        self.assertEqual(rc, 1)
+        self.assertRegex(err, r"'livepatch_stubs' does not fit in section "
+                              r"\.text\.livepatch_stubs")
+        # And the build's own look at what it made.
+        with open(os.path.join(os.path.dirname(os.path.dirname(ko)), "work",
+                               "report.json")) as fh:
+            rep = json.load(fh)
+        ex = fake_extraction(
+            funcs=[(f["name"], f["sympos"])
+                   for f in rep["patched_functions"]],
+            relocs=[(r["name"], r["sympos"])
+                    for r in rep["static_references"]])
+        for r, rr in zip(ex.relocs, rep["static_references"]):
+            r.local_name = rr["symbol"]
+        build.check_module(ko, "by_thread", [ex], self.kimg, True)
+        with self.assertRaisesRegex(
+                build.BuildError, "the set is marked as switched thread by "
+                "thread$"):
+            build.check_module(ko, "by_thread", [ex], self.kimg)
+        with self.assertRaisesRegex(
+                build.BuildError, "no room for stubs; the set is not marked "
+                "as switched thread by thread$"):
+            build.check_module(plain, "fix_demo", [ex], self.kimg, True)
+
+    def test_cumulative_patch_for_chosen_sets(self):
+        # --replace-set makes a cumulative patch too, and asks of the
+        # kernel what --replace does.
+        with self.assertRaisesRegex(build.BuildError,
+                                    "--replace needs a kernel with"):
+            self.build(replace_set=["fix_a"])
+        side = mock.patch.object(KernelImage, "live_patch_side",
+                                 new_callable=mock.PropertyMock)
+        with side as prop:
+            prop.return_value = "livepatch"
+            with self.assertRaisesRegex(build.BuildError,
+                                        "cannot be used with --buildpatch"):
+                self.build(replace_set=["fix_a"], buildpatch="auto")
+            for names, why in ((["all_fixes"], "cannot replace itself"),
+                               (["fix_a", "fix_a"], "named twice"),
+                               (["9lives"], "invalid name of a set")):
+                with self.assertRaisesRegex(module.ModuleError, why):
+                    self.build(replace_set=names, name="all_fixes")
+            ko, _log = self.build(replace_set=["fix_a", "fix_b"],
+                                  name="all_fixes")
+        pm = module.PatchModule(ko)
+        self.assertEqual(pm.sets[0]["flags"], module.SET_REPLACE)
+        self.assertEqual(pm.replaces, [{"set": "all_fixes", "old": "fix_a"},
+                                       {"set": "all_fixes", "old": "fix_b"}])
+        rc, out, _err = main("inspect", ko)
+        self.assertEqual(rc, 0)
+        self.assertIn("set all_fixes: replace=fix_a,fix_b\n", out)
+        rc, out, _err = main("inspect", "--json", ko)
+        self.assertEqual(json.loads(out)["replaces"],
+                         [{"set": "all_fixes", "old": "fix_a"},
+                          {"set": "all_fixes", "old": "fix_b"}])
+        # inspect names what the kernel side would refuse: here the set
+        # is no longer a cumulative one.
+        self.assertEqual(json.loads(out)["problems"], [])
+        _kind, sec, off = [s for s in pm.spans if s[0] == "set"][0]
+        at = sec.offset + off + module.LAYOUT["set"][1]["flags"]
+        pm.elf.close()
+        with open(ko, "r+b") as fh:
+            fh.seek(at)
+            fh.write(struct.pack("<i", 0))
+        rc, out, _err = main("inspect", ko)
+        self.assertEqual(rc, 1)
+        for i in (0, 1):
+            self.assertIn("problem: replace record %d: all_fixes is not a "
+                          "cumulative set of the patch\n" % i, out)
+        # On the command line: repeatable, with or without --replace.
+        w = self.work()
+        with side as prop, \
+                mock.patch.object(tempfile, "tempdir", self.tmp):
+            prop.return_value = "livepatch"
+            rc, _out, err = main("build", "-s", self.srcdir, "-d",
+                                 self.objdir, "-O", w, "--make", FAKEMAKE,
+                                 "--replace-set", "fix_a", "--replace-set",
+                                 "fix_b", self.patch)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(
+            [r["old"] for r in module.PatchModule(
+                os.path.join(w, "fix_demo.ko")).replaces],
+            ["fix_a", "fix_b"])
+
+    # -- a build that is ended ----------------------------------------------
+
+    SLOWMAKE = r"""
+import os, sys, time
+if "-n" in sys.argv:
+    # Asked about the patched tree: say so, and wait to be let on.
+    open(%(ready)r, "w").close()
+    for _ in range(1200):
+        if os.path.exists(%(go)r):
+            break
+        time.sleep(0.05)
+os.execv(sys.executable, [sys.executable, %(fakemake)r] + sys.argv[1:])
+"""
+
+    def stopped_build(self, send, ignore=None):
+        """A build on the command line, kept at its 'make -n' with the
+        tree patched; send(process) there.  Returns (exit code, what it
+        wrote, the directory of its module)."""
+        w = self.work()
+        os.makedirs(w)
+        ready, go = os.path.join(w, "ready"), os.path.join(w, "go")
+        slow = os.path.join(w, "slowmake.py")
+        with open(slow, "w") as fh:
+            fh.write(self.SLOWMAKE % dict(
+                ready=ready, go=go,
+                fakemake=os.path.join(HERE, "stubs", "fakemake.py")))
+        before = self.tree_state()
+
+        def ignoring():
+            signal.signal(ignore, signal.SIG_IGN)
+        p = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "kpatch-build"), "build",
+             "-s", self.srcdir, "-d", self.objdir, "-O",
+             os.path.join(w, "out"), "-w", os.path.join(w, "work"),
+             "--make", "%s %s" % (sys.executable, slow), self.patch],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            universal_newlines=True, start_new_session=True,
+            preexec_fn=ignoring if ignore is not None else None)
+        try:
+            for _ in range(1200):
+                if os.path.exists(ready) or p.poll() is not None:
+                    break
+                time.sleep(0.05)
+            self.assertTrue(os.path.exists(ready), "the build never asked "
+                            "make")
+            # The test is about a tree that is patched at this moment.
+            self.assertNotEqual(self.tree_state(), before)
+            send(p)
+            open(go, "w").close() if ignore is not None else None
+            _out, err = p.communicate(timeout=120)
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.communicate()
+            if self.tree_state() != before:
+                # Not to fail every test after this one.
+                tp.sh(["patch", "-R", "-p1", "-s", "-f", "-d", self.srcdir,
+                       "-i", self.patch])
+                for path, (mtime, _data) in before.items():
+                    os.utime(path, ns=(mtime, mtime))
+                self.fail("the tree was left patched")
+        self.assertEqual(self.tree_state(), before)
+        out = tp.sh(["make", "-n", "kernel.full"], cwd=self.objdir,
+                    env=dict(os.environ, LC_ALL="C"))
+        self.assertIn("is up to date", out)
+        return p.returncode, err, os.path.join(w, "out")
+
+    def test_signal_puts_the_tree_back(self):
+        # SIGTERM for the tool alone: its make is still running.
+        rc, err, out = self.stopped_build(
+            lambda p: p.send_signal(signal.SIGTERM))
+        self.assertEqual(rc, 128 + signal.SIGTERM, err)
+        self.assertIn("kpatch-build: stopped by signal %d; the source tree "
+                      "is as it was" % signal.SIGTERM, err)
+        self.assertNotIn("Traceback", err)
+        self.assertFalse(os.path.exists(os.path.join(out, "fix_demo.ko")))
+
+    def test_signal_for_the_group_puts_the_tree_back(self):
+        # A terminal that goes away: the tool and all it started get
+        # SIGHUP.  Whether the tool sees the signal first or the end of
+        # its make, the tree goes back.
+        rc, err, _out = self.stopped_build(
+            lambda p: os.killpg(p.pid, signal.SIGHUP))
+        self.assertIn(rc, (128 + signal.SIGHUP, 1), err)
+        self.assertNotIn("Traceback", err)
+
+    def test_ignored_signal_stays_ignored(self):
+        # Under nohup(1) the build goes on.
+        rc, err, out = self.stopped_build(
+            lambda p: p.send_signal(signal.SIGHUP), ignore=signal.SIGHUP)
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(os.path.exists(os.path.join(out, "fix_demo.ko")))
+
+    def test_patch_already_in_the_tree(self):
+        # What a build ended by SIGKILL leaves: said in so many words,
+        # and nothing is touched.
+        before = self.tree_state()
+        tp.sh(["patch", "-p1", "-s", "-f", "-d", self.srcdir, "-i",
+               self.patch])
+        try:
+            left = self.tree_state()
+            with self.assertRaises(build.BuildError) as cm, \
+                    contextlib.redirect_stderr(io.StringIO()):
+                build.build(self.args())
+            self.assertRegex(str(cm.exception),
+                             r"^%s is in the sources of %s already: take "
+                             r"it out \(patch -R\)" % (self.patch,
+                                                       self.srcdir))
+            self.assertEqual(self.tree_state(), left)
+        finally:
+            tp.sh(["patch", "-R", "-p1", "-s", "-f", "-d", self.srcdir,
+                   "-i", self.patch])
+            for path, (mtime, _data) in before.items():
+                os.utime(path, ns=(mtime, mtime))
+        self.assertEqual(self.tree_state(), before)
+        # A patch that fits neither way is refused as before.
+        other = self.write_patch("nowhere.diff", "sys/kern/demo.c",
+                                 "no such line\n", "another\n")
+        with self.assertRaises(build.BuildError) as cm:
+            self.build(patches=[other])
+        self.assertIn("command failed", str(cm.exception))
+
+    def test_held_signals_wait(self):
+        if signal.getsignal(signal.SIGINT) is not signal.default_int_handler:
+            self.skipTest("SIGINT is handled elsewhere")
+        steps = []
+        with self.assertRaises(KeyboardInterrupt):
+            with build.held():
+                os.kill(os.getpid(), signal.SIGINT)
+                time.sleep(0.05)
+                steps.append("end of what is held")
+            time.sleep(0.05)
+            steps.append("never")
+        self.assertEqual(steps, ["end of what is held"])
+        # And the handlers of a build are gone after it.
+        stop = build.Stops()
+        stop.begin()
+        try:
+            self.assertEqual(signal.getsignal(signal.SIGTERM), stop.handler)
+            with self.assertRaises(build.Stopped) as cm:
+                os.kill(os.getpid(), signal.SIGTERM)
+                time.sleep(0.05)
+            self.assertEqual(cm.exception.signum, signal.SIGTERM)
+            # The second one ends nothing.
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(0.05)
+        finally:
+            stop.end()
+        self.assertEqual(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
 
     def test_command_line_build_defaults(self):
         w = self.work()
@@ -1100,6 +1731,17 @@ class BuildTest(BuildCase):
         self.assertIn("a copy is linked into the patch", warnings)
         self.assertIn("external 'ghost_extern' is not in the kernel symbol "
                       "table", warnings)
+        self.assertEqual(ex.missing, ["ghost_extern"])
+        # Another object of the same patch that defines it: one module
+        # is linked from both, and nothing is missing.
+        other = extract.Extraction(1, "other.c", "kpb_tu1.o")
+        extract.settle_externals([ex, other])
+        self.assertIn("ghost_extern", "\n".join(ex.warnings))
+        other.provides.add("ghost_extern")
+        extract.settle_externals([ex, other])
+        self.assertEqual(ex.missing, [])
+        self.assertNotIn("ghost_extern", "\n".join(ex.warnings))
+        self.assertIn("ghost_helper", "\n".join(ex.warnings))
         self.assertIn("ghost_helper", ex.copied)
         self.assertIn("ghost_table", ex.copied)
         self.assertEqual([f.name for f in ex.funcs], ["demo_handler"])
@@ -1117,6 +1759,111 @@ class BuildTest(BuildCase):
         self.assertEqual(syms["demo_unchanged"].shndx, elf.SHN_UNDEF)
         self.assertEqual(syms["ghost_public"].shndx, elf.SHN_UNDEF)
         self.assertEqual(syms["ghost_helper"].bind, elf.STB_LOCAL)
+
+    def test_sdt_probe_in_a_changed_function(self):
+        # The record of a probe site moves with the code of its function:
+        # no change of the set.
+        o, p = self.compile_pair("sdt", SDT_SRC % (1, "DEMO_PROBE();"),
+                                 SDT_SRC % (2, "DEMO_PROBE();"))
+        oi, pi = diff.ObjInfo(o), diff.ObjInfo(p)
+        d = diff.diff_objects(oi, pi)
+        self.assertEqual(d.changed, ["demo_first"])
+        self.assertEqual((d.errors, d.warnings), ([], []))
+        self.assertEqual(d.probe_sites, {"demo_first": 1})
+        self.assertEqual(d.as_dict()["probe_sites"], {"demo_first": 1})
+        sets = [s for s in pi.elf.sections
+                if s.name == diff.SDT_TRACEPOINT_SET]
+        recs = diff.tracepoints(pi, sets[0])
+        self.assertEqual(sorted(recs), ["demo_first", "demo_second"])
+        # A function that loses its probe site has changed itself.
+        o, p = self.compile_pair("sdt2", SDT_SRC % (1, "DEMO_PROBE();"),
+                                 SDT_SRC % (2, ""))
+        d = diff.diff_objects(diff.ObjInfo(o), diff.ObjInfo(p))
+        self.assertEqual(d.changed, ["demo_first", "demo_second"])
+        self.assertEqual(d.errors, [])
+        # The set of an object without one changed function is compared
+        # as a whole, and a record that names another probe is a change.
+        o, p = self.compile_pair(
+            "sdt3", SDT_SRC % (1, "DEMO_PROBE();"),
+            (SDT_SRC % (1, "DEMO_PROBE();")).replace(
+                ".quad sdt_demo_probe", ".quad sdt_demo_probe + 8"))
+        d = diff.diff_objects(diff.ObjInfo(o), diff.ObjInfo(p))
+        self.assertEqual(d.changed, [])
+        self.assertIn("linker set 'set_sdt_tracepoint_set' changed",
+                      "\n".join(d.errors))
+
+    def sdt_extract(self, name, text):
+        """The patch object of a change to demo_handler(), a function of
+        the test kernel, with a probe site in it and one in another."""
+        text = text.replace("demo_first", "demo_handler").replace(
+            "demo_sink", "demo_switch")
+        o, p = self.compile_pair(name, text % (1, "DEMO_PROBE();"),
+                                 text % (2, "DEMO_PROBE();"))
+        pi = diff.ObjInfo(p)
+        d = diff.diff_objects(diff.ObjInfo(o), pi)
+        self.assertEqual((d.changed, d.errors), (["demo_handler"], []))
+        out = os.path.join(self.tmp, name + ".o")
+        ex = extract.extract(d, pi, self.kimg, 0, out)
+        self.assertEqual(ex.errors, [])
+        new = elf.ElfFile(out)
+        self.addCleanup(new.close)
+        return ex, new, pi
+
+    def test_sdt_probe_sites_go_into_the_patch(self):
+        # A probe of the kernel (here a global of the test kernel stands
+        # for one): the record of the changed function is carried, bound
+        # to the new code; the one of the other function is not.
+        ex, new, pi = self.sdt_extract(
+            "sdtk", SDT_SRC.replace("sdt_demo_probe", "demo_unchanged"))
+        self.assertEqual((ex.probe_sites, ex.warnings), (1, []))
+        sec = [s for s in new.sections
+               if s.name == diff.SDT_TRACEPOINT_SET]
+        self.assertEqual(len(sec), 1)
+        self.assertEqual(bytes(sec[0].data), bytes(32))
+        self.assertTrue(sec[0].flags & elf.SHF_WRITE)
+        relas = sorted(new.relas_for(sec[0].index), key=lambda r: r.offset)
+        self.assertEqual([(r.offset, r.type) for r in relas],
+                         [(0, elf.R_X86_64_64), (8, elf.R_X86_64_64),
+                          (16, elf.R_X86_64_64)])
+        syms = [new.symbols[r.sym] for r in relas]
+        self.assertEqual([s.name for s in syms],
+                         ["demo_unchanged", "__kpb_new_0_demo_handler",
+                          "__kpb_new_0_demo_handler"])
+        self.assertEqual(syms[0].shndx, elf.SHN_UNDEF)
+        func = syms[1]
+        code = bytes(new.sections[func.shndx].data)
+        site = func.value + relas[1].addend
+        # The site is the nop of the probe, and its target lies after it
+        # in the same function.
+        self.assertEqual(code[site:site + 5].hex(), "660f1f0400")
+        self.assertTrue(relas[1].addend + 5 <= relas[2].addend < func.size)
+        self.assertEqual(relas[0].addend, 0)
+        log = io.StringIO()
+        build.print_report([], [ex], log)
+        self.assertIn("note: 1 DTrace SDT probe site(s) of the new code go "
+                      "into the patch", log.getvalue())
+
+    def test_sdt_probe_sites_left_out(self):
+        # A probe that the linker of the kernel could not bind by its
+        # name when the patch is loaded: the record stays out, and the
+        # build says so.
+        for name, text, why in (
+                ("sdtn", SDT_SRC, "the probe 'sdt_demo_probe' is not a "
+                 "symbol of the kernel"),
+                ("sdts", SDT_SRC.replace(
+                    "extern int", "__attribute__((used)) static int"),
+                 "the probe 'sdt_demo_probe' is static"),
+                ("sdtr", SDT_SRC.replace("sdt_demo_probe", "demo_unchanged")
+                 .replace(".quad 0\\n", ".quad demo_unchanged\\n"),
+                 "its record is not as sys/sdt.h writes it")):
+            ex, new, _pi = self.sdt_extract(name, text)
+            self.assertEqual(ex.probe_sites, 0, name)
+            self.assertEqual(ex.warnings, [
+                "1 DTrace SDT probe site(s) in 'demo_handler' left out of "
+                "the patch (%s): no probe fires there in the patched code"
+                % why], name)
+            self.assertNotIn(diff.SDT_TRACEPOINT_SET,
+                             [s.name for s in new.sections], name)
 
     def crafted_pair(self, name, add):
         """Two hand-made objects with demo_handler(): the patched one

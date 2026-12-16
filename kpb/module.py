@@ -32,14 +32,35 @@ import os
 import struct
 
 from . import __version__, elf
+from .meta import SET_NAME_RE
+
+C_NAME_RE = SET_NAME_RE
 
 METADATA_SYMBOL = "kpatch_info"
 FORMAT_VERSION = 0
 BUILD_ID_MAX = 32
 PATCH_USING_SYMPOS = 0x1
 # Set flag of kernel/ (LIVEPATCH_SET_REPLACE): a cumulative patch, whose
-# enabling disables every other enabled set in the same transition.
+# enabling disables every other enabled set in the same transition, or
+# only the sets the patch names (struct livepatch_md_replace; the list
+# ends with an entry without a set).
 SET_REPLACE = 0x1
+# Another one: the set is switched thread by thread (LIVEPATCH_SET_PERTHREAD
+# there).  The kernel then sends each thread to the old or the new code
+# through a stub; it writes the stubs, into room the module brings.
+SET_PERTHREAD = 0x2
+STUBS_SYMBOL = "livepatch_stubs"
+STUB_SIZE = 48
+REPLACES_SYMBOL = "livepatch_replaces"
+MAX_REPLACES = 64
+# kernel/ only: hooks of the set for a module the patch changes, run when
+# the set's functions in that module come into effect or go out of it,
+# also when the module is loaded or unloaded under the enabled set
+# (struct livepatch_md_objhook; the list ends with an entry without a
+# set).
+OBJHOOKS_SYMBOL = "livepatch_objhooks"
+MAX_OBJHOOKS = 64
+OBJHOOK_NAMES = ("coming", "going")
 SHN_FREEBSD_KPATCH = 0xFF21           # SHN_LOOS + 1
 # kernel/ only: the modules a patch changes, with what identifies their
 # build (struct livepatch_md_obj; the list ends with an entry without a
@@ -60,6 +81,8 @@ LAYOUT = {
                   "flags": 28}),
     "reloc": (24, {"sym": 0, "obj": 8, "sympos": 16, "flags": 20}),
     "obj": (16, {"name": 0, "funcs": 8, "id": 12}),
+    "replace": (16, {"set": 0, "old": 8}),
+    "objhook": (32, {"set": 0, "obj": 8, "coming": 16, "going": 24}),
 }
 RELOCS_LIST = "kpb_relocs.txt"
 
@@ -105,6 +128,18 @@ struct kpb_obj {			/* struct livepatch_md_obj (kernel/) */
 	unsigned int	id;
 };
 
+struct kpb_replace {			/* struct livepatch_md_replace (kernel/) */
+	const char	*set;
+	const char	*old;
+};
+
+struct kpb_objhook {			/* struct livepatch_md_objhook (kernel/) */
+	const char	*set;
+	const char	*obj;
+	void		(*coming)(void);
+	void		(*going)(void);
+};
+
 struct kpb_info {			/* struct kpatch_metadata */
 	int		version;
 	unsigned long	build_id_len;
@@ -117,7 +152,8 @@ struct kpb_info {			/* struct kpatch_metadata */
 """
 
 _TYPES = {"info": "kpb_info", "set": "kpb_set", "func": "kpb_func",
-          "reloc": "kpb_reloc", "obj": "kpb_obj"}
+          "reloc": "kpb_reloc", "obj": "kpb_obj", "replace": "kpb_replace",
+          "objhook": "kpb_objhook"}
 
 
 def _asserts():
@@ -148,11 +184,78 @@ def targets_of(extractions):
     return [seen[k] for k in sorted(seen)]
 
 
+def check_replaces(set_name, replaces):
+    """The sets a cumulative patch names to replace, as the kernel side
+    takes them."""
+    replaces = list(replaces or ())
+    if len(replaces) > MAX_REPLACES:
+        raise ModuleError("the patch replaces %d sets by name; the kernel "
+                          "side takes %d" % (len(replaces), MAX_REPLACES))
+    for i, old in enumerate(replaces):
+        if not SET_NAME_RE.match(old):
+            raise ModuleError("invalid name of a set to replace: %r" % old)
+        if old == set_name:
+            raise ModuleError("the set %s cannot replace itself" % old)
+        if old in replaces[:i]:
+            raise ModuleError("the set %s is named twice as one to "
+                              "replace" % old)
+    return replaces
+
+
+def check_obj_hooks(obj_hooks, targets):
+    """{module: {"coming": function, "going": function}} as the kernel
+    side takes it: [(module, coming or None, going or None)]."""
+    res = []
+    for obj in sorted(obj_hooks or {}):
+        fns = obj_hooks[obj]
+        if obj not in targets:
+            raise ModuleError("hooks for %s, which is not a module the "
+                              "patch changes" % obj)
+        for h in OBJHOOK_NAMES:
+            if fns.get(h) and not C_NAME_RE.match(fns[h]):
+                raise ModuleError("invalid name of a hook function for "
+                                  "%s: %r" % (obj, fns[h]))
+        if not any(fns.get(h) for h in OBJHOOK_NAMES):
+            raise ModuleError("no hook function for %s" % obj)
+        res.append((obj,) + tuple(fns.get(h) or None
+                                  for h in OBJHOOK_NAMES))
+    if len(res) > MAX_OBJHOOKS:
+        raise ModuleError("hooks for %d modules; the kernel side takes %d"
+                          % (len(res), MAX_OBJHOOKS))
+    return res
+
+
+def render_stubs(count):
+    """Room for the stubs of count functions: executable bytes behind
+    STUBS_SYMBOL, whose size tells the kernel how many there are."""
+    size = count * STUB_SIZE
+    return ["/* Room for the stubs of a switch thread by thread; the "
+            "kernel writes them. */",
+            "__asm__(",
+            '"\t.pushsection .text.%s,\\"ax\\",@progbits\\n"' %
+            STUBS_SYMBOL,
+            '"\t.globl\t%s\\n"' % STUBS_SYMBOL,
+            '"\t.type\t%s, @object\\n"' % STUBS_SYMBOL,
+            '"\t.p2align\t4\\n"',
+            '"%s:\\n"' % STUBS_SYMBOL,
+            '"\t.fill\t%d, 1, 0xcc\\n"' % size,
+            '"\t.size\t%s, %d\\n"' % (STUBS_SYMBOL, size),
+            '"\t.popsection\\n");', ""]
+
+
 def render_meta_c(set_name, extractions, build_id, hooks=None, sources=None,
-                  replace=False):
+                  replace=False, replaces=(), obj_hooks=None,
+                  per_thread=False):
+    """replace: a cumulative patch; replaces: the sets it replaces, by
+    name (none: every enabled set); obj_hooks: {module: {"coming":
+    function, "going": function}}; per_thread: the set is switched
+    thread by thread."""
     if not build_id or len(build_id) > BUILD_ID_MAX:
         raise ModuleError("kernel build-id missing or longer than %d bytes"
                           % BUILD_ID_MAX)
+    replaces = check_replaces(set_name, replaces)
+    if replaces and not replace:
+        raise ModuleError("only a cumulative patch names sets to replace")
     targets = targets_of(extractions)
     if len(targets) > MAX_OBJS:
         raise ModuleError("the patch changes %d modules; the kernel side "
@@ -163,6 +266,7 @@ def render_meta_c(set_name, extractions, build_id, hooks=None, sources=None,
             if rec.obj not in known:
                 raise ModuleError("no module image for %r" % rec.obj)
     hooks = hooks or {}
+    obj_hooks = check_obj_hooks(obj_hooks, {t[0] for t in targets})
     sec = '__attribute__((__section__("%s"), __used__))'
     out = ["/*",
            " * Live patch '%s': records for the kernel's live-patching" %
@@ -182,6 +286,12 @@ def render_meta_c(set_name, extractions, build_id, hooks=None, sources=None,
             proto = "int %s(void);" if h.startswith("pre") else \
                 "void %s(int);"
             out.append(proto % hooks[h])
+    declared = set()
+    for _obj, coming, going in obj_hooks:
+        for fn in (coming, going):
+            if fn and fn not in declared:
+                declared.add(fn)
+                out.append("void %s(void);" % fn)
     funcs = [f for ex in extractions for f in ex.funcs]
     if not funcs:
         raise ModuleError("no functions to patch")
@@ -201,8 +311,10 @@ def render_meta_c(set_name, extractions, build_id, hooks=None, sources=None,
                           ("pre_patch", "post_patch", "pre_unpatch",
                            "post_unpatch"))
     out += ["\t{ %s, kpb_funcs, %d, %d, %s }," % (
-        _cstr(set_name), len(funcs), SET_REPLACE if replace else 0,
-        hook_args), "};", ""]
+        _cstr(set_name), len(funcs), (SET_REPLACE if replace else 0) |
+        (SET_PERTHREAD if per_thread else 0), hook_args), "};", ""]
+    if per_thread:
+        out += render_stubs(len(funcs))
     relocs = reloc_order(extractions)
     if relocs:
         out.append("static struct kpb_reloc kpb_relocs[] %s = {" %
@@ -219,6 +331,19 @@ def render_meta_c(set_name, extractions, build_id, hooks=None, sources=None,
             out.append("\t{ %s, %d, 0x%08x }," % (_cstr(name), nfuncs,
                                                   ident))
         out += ["\t{ 0, 0, 0 },", "};", ""]
+    if replaces:
+        out.append("struct kpb_replace %s[] %s = {" %
+                   (REPLACES_SYMBOL, sec % ".kpatch.replaces"))
+        for old in replaces:
+            out.append("\t{ %s, %s }," % (_cstr(set_name), _cstr(old)))
+        out += ["\t{ 0, 0 },", "};", ""]
+    if obj_hooks:
+        out.append("struct kpb_objhook %s[] %s = {" %
+                   (OBJHOOKS_SYMBOL, sec % ".kpatch.objhooks"))
+        for obj, coming, going in obj_hooks:
+            out.append("\t{ %s, %s, %s, %s }," % (
+                _cstr(set_name), _cstr(obj), coming or "0", going or "0"))
+        out += ["\t{ 0, 0, 0, 0 },", "};", ""]
     bid = ", ".join("0x%02x" % b for b in build_id)
     out += ["struct kpb_info %s %s = {" % (METADATA_SYMBOL,
                                           sec % ".kpatch.info"),
@@ -236,11 +361,17 @@ def render_relocs_list(extractions):
 
 
 def render_makefile(set_name, objs, srcdir, finalize_cmd, extra_srcs=(),
-                    targets=False):
+                    targets=False, replaces=False, obj_hooks=False,
+                    stubs=False):
     """targets: the patch changes modules, and the kernel side has to
-    find their list by its name too."""
+    find their list by its name too; replaces, obj_hooks, stubs: the
+    same for the list of sets it replaces, for the hooks for modules and
+    for the room for stubs."""
     srcs = ["kpb_meta.c"] + [os.path.basename(s) for s in extra_srcs]
-    export = [METADATA_SYMBOL] + ([OBJS_SYMBOL] if targets else [])
+    export = [METADATA_SYMBOL] + ([OBJS_SYMBOL] if targets else []) + \
+        ([REPLACES_SYMBOL] if replaces else []) + \
+        ([OBJHOOKS_SYMBOL] if obj_hooks else []) + \
+        ([STUBS_SYMBOL] if stubs else [])
     return "\n".join([
         "# Generated by kpatch-build %s; do not edit." % __version__,
         "KMOD=\t%s" % set_name,
@@ -380,21 +511,97 @@ class PatchModule:
         self.marked = {s.name: s.value for s in self.elf.symbols
                        if s.shndx == SHN_FREEBSD_KPATCH}
         self.objs = self._objs()
+        self.replaces = self._replaces()
+        self.objhooks = self._objhooks()
+        self.stubs = self._stubs()
+
+    def _stubs(self):
+        """{size, exec}: the room for stubs, how many bytes and whether
+        its section can be executed; None without it."""
+        syms = [s for s in self.elf.symbols
+                if s.name == STUBS_SYMBOL and s.defined]
+        if not syms:
+            return None
+        sym = syms[0]
+        if sym.shndx >= elf.SHN_LORESERVE:
+            raise ModuleError("%s: '%s' is in no section" %
+                              (self.path, STUBS_SYMBOL))
+        sec = self.elf.sec(sym.shndx)
+        if sym.value + sym.size > sec.size:
+            raise ModuleError("%s: '%s' does not fit in section %s" %
+                              (self.path, STUBS_SYMBOL, sec.name))
+        return {"size": sym.size,
+                "exec": bool(sec.flags & elf.SHF_EXECINSTR)}
+
+    def _list(self, symbol):
+        """(section, offset) of an extension's array, or None."""
+        syms = [s for s in self.elf.symbols
+                if s.name == symbol and s.defined]
+        if not syms:
+            return None
+        if syms[0].shndx >= elf.SHN_LORESERVE:
+            raise ModuleError("%s: '%s' is in no section" %
+                              (self.path, symbol))
+        return self.elf.sec(syms[0].shndx), syms[0].value
+
+    def _replaces(self):
+        """[{set, old}]: the sets that cumulative sets of the patch
+        replace, where it names them."""
+        at = self._list(REPLACES_SYMBOL)
+        if at is None:
+            return []
+        sec, base = at
+        size, f = LAYOUT["replace"]
+        res = []
+        for i in range(MAX_REPLACES + 1):
+            o = base + i * size
+            if o + size > len(sec.data):
+                raise ModuleError("%s: '%s' has no end" %
+                                  (self.path, REPLACES_SYMBOL))
+            name = self._str(sec, o + f["set"])
+            if name is None:
+                return res
+            self.spans.append(("replace", sec, o))
+            res.append({"set": name, "old": self._str(sec, o + f["old"])})
+        raise ModuleError("%s: more than %d sets in '%s'" %
+                          (self.path, MAX_REPLACES, REPLACES_SYMBOL))
+
+    def _objhooks(self):
+        """[{set, obj, coming, going}]: the hooks of sets for modules,
+        by the names of their functions."""
+        at = self._list(OBJHOOKS_SYMBOL)
+        if at is None:
+            return []
+        sec, base = at
+        size, f = LAYOUT["objhook"]
+        res = []
+        for i in range(MAX_OBJHOOKS + 1):
+            o = base + i * size
+            if o + size > len(sec.data):
+                raise ModuleError("%s: '%s' has no end" %
+                                  (self.path, OBJHOOKS_SYMBOL))
+            name = self._str(sec, o + f["set"])
+            if name is None:
+                return res
+            self.spans.append(("objhook", sec, o))
+            rec = {"set": name, "obj": self._str(sec, o + f["obj"])}
+            for h in OBJHOOK_NAMES:
+                s = self._sym(sec, o + f[h])
+                rec[h] = None if s is None else s.name
+            res.append(rec)
+        raise ModuleError("%s: more than %d entries in '%s'" %
+                          (self.path, MAX_OBJHOOKS, OBJHOOKS_SYMBOL))
 
     def _objs(self):
         """[{name, funcs, id}]: the modules the patch changes."""
-        syms = [s for s in self.elf.symbols
-                if s.name == OBJS_SYMBOL and s.defined]
-        if not syms:
+        at = self._list(OBJS_SYMBOL)
+        if at is None:
             return []
-        if syms[0].shndx >= elf.SHN_LORESERVE:
-            raise ModuleError("%s: '%s' is in no section" %
-                              (self.path, OBJS_SYMBOL))
-        sec = self.elf.sec(syms[0].shndx)
+        sec, base = at
         size, f = LAYOUT["obj"]
         objs = []
         for i in range(MAX_OBJS + 1):
-            o = syms[0].value + i * size
+            o = base + i * size
             if o + size > len(sec.data):
                 raise ModuleError("%s: '%s' has no end" %
                                   (self.path, OBJS_SYMBOL))
@@ -457,3 +664,24 @@ class PatchModule:
                 hooks[h] = s.name
         return {"name": self._str(sec, off + f["name"]), "flags": flags,
                 "funcs": funcs, "hooks": hooks}
+
+
+def stub_problems(pm):
+    """What the kernel side would refuse about the room for stubs of a
+    module (a PatchModule), as a list of messages."""
+    nfuncs = sum(len(st["funcs"]) for st in pm.sets)
+    per_thread = [st["name"] or "?" for st in pm.sets
+                  if st["flags"] & SET_PERTHREAD]
+    if pm.stubs is None:
+        return ["set %s is switched thread by thread, but the module has "
+                "no room for stubs ('%s')" % (name, STUBS_SYMBOL)
+                for name in per_thread]
+    problems = []
+    if pm.stubs["size"] // STUB_SIZE < nfuncs:
+        problems.append("room for %d stub(s) (%d bytes), but %d "
+                        "function(s)" % (pm.stubs["size"] // STUB_SIZE,
+                                         pm.stubs["size"], nfuncs))
+    if not pm.stubs["exec"]:
+        problems.append("the room for stubs ('%s') is not in a section "
+                        "that can be executed" % STUBS_SYMBOL)
+    return problems

@@ -19,11 +19,13 @@ Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 """
 
 import os
+import re
 import shutil
 import struct
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -103,6 +105,25 @@ def fake_tree(t, patched=("patched", "kern_demo.c")):
             before.splitlines(True), after.splitlines(True),
             "a/sys/kern/" + patched[1], "b/sys/kern/" + patched[1]))
     return src, objdir, patch, before
+
+
+# A probe site as sys/sdt.h compiles it: a nop, and a record of it in
+# the tracepoint set.
+SDT_SRC = """
+extern int sdt_demo_probe;
+int demo_sink(int);
+#define DEMO_PROBE() do {						\\
+	__asm__ goto("0: nopw 0(%%%%rax,%%%%rax,1)\\n"			\\
+	    ".pushsection set_sdt_tracepoint_set, \\"aw\\"\\n"		\\
+	    ".quad sdt_demo_probe\\n.quad 0b\\n.quad %%l0\\n.quad 0\\n"	\\
+	    ".popsection" : : : : out);					\\
+	break;								\\
+out:									\\
+	demo_sink(1);							\\
+} while (0)
+int demo_first(int x) { DEMO_PROBE(); return (x + %d); }
+int demo_second(int x) { %s return (x * 3); }
+"""
 
 
 @unittest.skipUnless(have(CC) and have(LD), "needs clang and ld.lld")
@@ -216,6 +237,13 @@ class PipelineTest(unittest.TestCase):
             self.assertIn("\n%s rules (" % side, text)
         self.assertIn("no 'push %rbp' first", text)
         self.assertIn("first byte instead: %#04x" % first, text)
+        # Only the rules of kernel/ have a count of the functions that
+        # can be switched thread by thread.
+        self.assertEqual(len(re.findall(r"(?m)^  thread by thread +\d+ "
+                                        r"\(\d+\.\d%\)$", text)), 1)
+        self.assertRegex(text, r"(?s)\nlivepatch rules \(.*"
+                               r"\n  thread by thread +\d+ \(\d+\.\d%\)"
+                               r"\n  of them, one instruction +\d+ ")
 
     # -- diff ---------------------------------------------------------------
 
@@ -505,19 +533,47 @@ class PipelineTest(unittest.TestCase):
 
     # -- module in the kernel's record format (no buildpatch) ---------------
 
-    def build_native_module(self, tag="native"):
+    def build_native_module(self, tag="native", replaces=(), obj_hooks=None,
+                            per_thread=False):
         ex = self.run_extract()
         d = os.path.join(self.tmp, tag)
         os.makedirs(d, exist_ok=True)
+        objs = [ex.out_path]
+        exs = [ex]
+        if obj_hooks:
+            # Hooks belong to a module the patch lists.  The records
+            # stay those of the kernel: this is for what reads the lists
+            # (tests/test_modules.py builds a real patch for a module).
+            for name in sorted(obj_hooks):
+                target = types.SimpleNamespace(
+                    name=name, func_id=lambda: (8, 0x1234abcd))
+                if name == min(obj_hooks):
+                    ex.target = target
+                else:
+                    exs.append(types.SimpleNamespace(
+                        target=target, funcs=[], relocs=[], srcfile=None,
+                        out_path=None))
+            hc = os.path.join(d, "hooks.c")
+            with open(hc, "w") as fh:
+                for fn in sorted({f for fns in obj_hooks.values()
+                                  for f in fns.values() if f}):
+                    fh.write("void %s(void);\nvoid %s(void) { }\n" %
+                             (fn, fn))
+            objs.append(os.path.join(d, "hooks.o"))
+            sh([CC, "-c"] + KFLAGS + [hc, "-o", objs[-1]])
         mc = os.path.join(d, "kpb_meta.c")
         with open(mc, "w") as fh:
-            fh.write(module.render_meta_c("kpb_demo", [ex],
-                                          self.kimg.build_id))
+            fh.write(module.render_meta_c("kpb_demo", exs,
+                                          self.kimg.build_id,
+                                          replace=bool(replaces),
+                                          replaces=replaces,
+                                          obj_hooks=obj_hooks,
+                                          per_thread=per_thread))
         mo = os.path.join(d, "kpb_meta.o")
         sh([CC, "-c"] + KFLAGS + ["-I", os.path.join(HERE, "stubs"), mc,
                                   "-o", mo])
         ko = os.path.join(d, "kpb_demo.ko")
-        sh([LD, "-r", "-o", ko, ex.out_path, mo])
+        sh([LD, "-r", "-o", ko] + objs + [mo])
         return ex, ko
 
     def test_native_module(self):
@@ -535,8 +591,59 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual({f["flags"] for f in pm.sets[0]["funcs"]},
                          {module.PATCH_USING_SYMPOS})
         self.assertEqual(pm.marked, {n: i for i, n in enumerate(names)})
+        self.assertEqual(pm.replaces, [])
         with self.assertRaises(module.ModuleError):
             module.finalize(ko, names + ["no_such_symbol"])
+
+    def test_native_module_names_the_sets_it_replaces(self):
+        _ex, ko = self.build_native_module("native_replaces",
+                                           ["fix_a", "fix_b"])
+        pm = module.PatchModule(ko)
+        self.assertEqual(pm.sets[0]["flags"], module.SET_REPLACE)
+        self.assertEqual(pm.replaces, [{"set": "kpb_demo", "old": "fix_a"},
+                                       {"set": "kpb_demo", "old": "fix_b"}])
+        self.assertEqual([k for k, _s, _o in pm.spans].count("replace"), 2)
+        syms = {s.name: s for s in pm.elf.symbols}
+        self.assertEqual(syms[module.REPLACES_SYMBOL].bind, elf.STB_GLOBAL)
+        self.assertEqual(pm.elf.sec(syms[module.REPLACES_SYMBOL].shndx).name,
+                         ".kpatch.replaces")
+
+    def test_native_module_with_hooks_for_a_module(self):
+        _ex, ko = self.build_native_module(
+            "native_objhooks", obj_hooks={
+                "demo.ko": {"coming": "demo_up", "going": "demo_down"}})
+        pm = module.PatchModule(ko)
+        self.assertEqual(pm.objs, [{"name": "demo.ko", "funcs": 8,
+                                    "id": 0x1234abcd}])
+        self.assertEqual(pm.objhooks, [{
+            "set": "kpb_demo", "obj": "demo.ko", "coming": "demo_up",
+            "going": "demo_down"}])
+        self.assertEqual([k for k, _s, _o in pm.spans].count("objhook"), 1)
+        syms = {s.name: s for s in pm.elf.symbols}
+        self.assertEqual(syms[module.OBJHOOKS_SYMBOL].bind, elf.STB_GLOBAL)
+        self.assertEqual(pm.elf.sec(syms[module.OBJHOOKS_SYMBOL].shndx).name,
+                         ".kpatch.objhooks")
+        # A list without its end.
+        sec = pm.elf.sec(syms[module.OBJHOOKS_SYMBOL].shndx)
+        size = module.LAYOUT["objhook"][0]
+        self.assertEqual(sec.size, 2 * size)
+        pm.elf.close()
+        with open(ko, "rb") as fh:
+            data = bytearray(fh.read())
+        rela = [s for s in pm.elf.sections if s.type == elf.SHT_RELA and
+                s.info == sec.index][0]
+        self.assertEqual(rela.size, 4 * 24)
+        # The relocation of the module's name (the second of the four,
+        # at offset 8) gives the last record a set instead.
+        self.assertEqual(struct.unpack_from("<Q", data, rela.offset + 24),
+                         (8,))
+        struct.pack_into("<Q", data, rela.offset + 24, size)
+        bad = os.path.join(self.tmp, "native_objhooks", "noend.ko")
+        with open(bad, "wb") as fh:
+            fh.write(data)
+        with self.assertRaisesRegex(module.ModuleError,
+                                    "'livepatch_objhooks' has no end"):
+            module.PatchModule(bad)
 
     def test_finalize_refuses_local_symbols(self):
         ex, ko = self.build_native_module("native_local")

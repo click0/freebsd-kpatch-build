@@ -23,8 +23,11 @@ Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 """
 
 import re
+import struct
 
 from . import elf
+from .diff import (DiffError, SDT_TRACEPOINT_PLACE, SDT_TRACEPOINT_SET,
+                   SDT_TRACEPOINT_SIZE)
 from .kernel import KernelError
 
 
@@ -43,6 +46,8 @@ class PatchedFunc:
         self.srcfile = srcfile
         self.local = local
         self.obj = obj          # KERNEL, or the file name of a module
+        # Why kernel/ cannot switch it thread by thread, or None.
+        self.per_thread_problem = None
 
 
 class LocalReloc:
@@ -64,8 +69,30 @@ class Extraction:
         self.relocs = []     # LocalReloc
         self.copied = []     # unchanged locals copied into the patch
         self.relaxed = 0     # GOT references rewritten as direct ones
+        self.probe_sites = 0  # DTrace SDT tracepoint records carried
+        self.provides = set()  # global symbols the object defines
+        self.missing = []    # externals the kernel does not have
         self.warnings = []
         self.errors = []
+
+
+def missing_external(name):
+    return ("external '%s' is not in the kernel symbol table; the module "
+            "will fail to load unless another module provides it" % name)
+
+
+def settle_externals(extractions):
+    """The objects of one patch are linked into one module: what one of
+    them defines is not missing in another (a function the patch adds
+    to the kernel and calls from the new code of a module)."""
+    made = set()
+    for ex in extractions:
+        made |= ex.provides
+    for ex in extractions:
+        for name in ex.missing:
+            if name in made:
+                ex.warnings.remove(missing_external(name))
+        ex.missing = [n for n in ex.missing if n not in made]
 
 
 def _ident(s):
@@ -115,6 +142,42 @@ def relax_gotpcrel(data, off, rtype):
                        "be rewritten (opcode %#04x)" % (off, op))
 
 
+_RELA = struct.Struct("<QQq")       # r_offset, r_info, r_addend
+
+
+def relax_file(path):
+    """(the bytes of the file with every GOT reference of its code
+    rewritten as relax_gotpcrel() does it, their number).  For what the
+    compiler made of sources that are not a patch's code and go into a
+    module as they are: a hooks file, a module of the tests.  Nothing
+    moves: symbols, sizes and the other relocations stay."""
+    ef = elf.ElfFile(path)
+    with open(path, "rb") as fh:
+        buf = bytearray(fh.read())
+    count = 0
+    for sec in ef.sections:
+        if sec.type != elf.SHT_RELA:
+            continue
+        target = ef.sec(sec.info)
+        code = None
+        for i in range(sec.size // _RELA.size):
+            at = sec.offset + i * _RELA.size
+            offset, info, addend = _RELA.unpack_from(buf, at)
+            rtype = info & 0xFFFFFFFF
+            if rtype not in elf.RELAXABLE_GOT_RELOCS:
+                continue
+            if code is None:
+                code = bytearray(buf[target.offset:target.offset +
+                                     target.size])
+            rtype, offset = relax_gotpcrel(code, offset, rtype)
+            _RELA.pack_into(buf, at, offset, (info & ~0xFFFFFFFF) | rtype,
+                            addend)
+            count += 1
+        if code is not None:
+            buf[target.offset:target.offset + target.size] = code
+    return bytes(buf), count
+
+
 class _Extractor:
     def __init__(self, tudiff, obj, kimg, tu_id, out_path, target=None):
         self.d = tudiff
@@ -137,6 +200,8 @@ class _Extractor:
         self.symmap = {}      # key -> writer symbol
         self.queue = []
         self.prefix = "__kpb_%d_" % tu_id
+        self.tpsec = None     # writer section of the tracepoint records
+        self.tpdone = {}      # (section, record) -> None, or why left out
 
     # -- sections ------------------------------------------------------------
 
@@ -178,6 +243,8 @@ class _Extractor:
             wsec = self.include_section(sym.shndx, newname)
             self.symmap[key] = self.w.add_symbol(name, sym.value, sym.size,
                                                  bind, sym.type, wsec)
+            if bind == elf.STB_GLOBAL:
+                self.res.provides.add(name)
         return self.symmap[key]
 
     def undef(self, name, bind=elf.STB_GLOBAL):
@@ -196,10 +263,8 @@ class _Extractor:
             bind = elf.STB_WEAK if sym.bind == elf.STB_WEAK else elf.STB_GLOBAL
             if (bind != elf.STB_WEAK and ("undef", name) not in self.symmap
                     and not self.k.matches(name)):
-                self.res.warnings.append(
-                    "external '%s' is not in the kernel symbol table; the "
-                    "module will fail to load unless another module "
-                    "provides it" % name)
+                self.res.missing.append(name)
+                self.res.warnings.append(missing_external(name))
             return self.undef(name, bind)
         if sym.shndx >= elf.SHN_LORESERVE:
             raise ExtractError("symbol %s has special section index %#x" %
@@ -325,6 +390,121 @@ class _Extractor:
         if data is not None:
             wsec.data = bytes(data)
 
+    # -- DTrace SDT probe sites ----------------------------------------------
+
+    def site_owner(self, rela):
+        """The function of the patch that a field of a tracepoint record
+        points into, as (symbol of the object, offset), or None."""
+        sym = self.obj.elf.symbols[rela.sym]
+        off = rela.addend
+        if sym.type == elf.STT_SECTION:
+            try:
+                _, sym = self.obj.section_target(rela)
+            except DiffError:
+                return None
+            if sym is None:
+                return None
+            off -= sym.value
+        if sym.type != elf.STT_FUNC or \
+                self.obj.funcs.get(sym.name) is not sym or \
+                ("def", sym.index) not in self.symmap or \
+                not 0 <= off < max(sym.size, 1):
+            return None
+        return sym, off
+
+    def probe_of(self, rela):
+        """(name, None) of the probe a record names when the patch can
+        reach it, else (name, why not).  A probe is a variable; the
+        kernel's are global, and the linker of the kernel binds the
+        record to one by its name when the patch is loaded.  A module's
+        own would have to be found by position when the module comes,
+        which is after sdt has read the record."""
+        sym = self.obj.elf.symbols[rela.sym]
+        if sym.type == elf.STT_SECTION:
+            try:
+                _, sym = self.obj.section_target(rela)
+            except DiffError:
+                sym = None
+        if sym is None or not sym.name:
+            return "?", "its probe has no name"
+        name = sym.name
+        if sym.local:
+            return name, "the probe '%s' is static" % name
+        if self.t is not self.k and self.module_has_global(name):
+            return name, "the probe '%s' is the module's own" % name
+        try:
+            self.k.find(name, want_local=False)
+        except KernelError:
+            return name, "the probe '%s' is not a symbol of the kernel" % name
+        return name, None
+
+    def carry_sites(self):
+        """Copy the tracepoint records of the functions the patch
+        defines: sdt reads the set of every file that is loaded, the
+        patch module's too, and then its probes fire in the new code.
+        True when a record was added (which may ask for more code)."""
+        size = SDT_TRACEPOINT_SIZE
+        added = False
+        for sec in self.obj.elf.sections:
+            if sec.name != SDT_TRACEPOINT_SET or \
+                    sec.type != elf.SHT_PROGBITS:
+                continue
+            relas = {}
+            for r in self.obj.elf.relas_for(sec.index):
+                relas.setdefault(r.offset // size, []).append(r)
+            data = bytes(sec.data)
+            for k in range(len(data) // size):
+                if (sec.index, k) in self.tpdone:
+                    continue
+                recs = {r.offset % size: r for r in relas.get(k, ())}
+                place = recs.get(SDT_TRACEPOINT_PLACE)
+                owner = self.site_owner(place) if place is not None else None
+                if owner is None:
+                    continue    # not in the code of the patch (so far)
+                why = None
+                target = recs.get(2 * SDT_TRACEPOINT_PLACE)
+                if sorted(recs) != [0, SDT_TRACEPOINT_PLACE,
+                                    2 * SDT_TRACEPOINT_PLACE] or \
+                        len(relas[k]) != 3 or \
+                        any(r.type != elf.R_X86_64_64 for r in relas[k]):
+                    why = "its record is not as sys/sdt.h writes it"
+                else:
+                    other = self.site_owner(target)
+                    if other is None or other[0] is not owner[0]:
+                        why = "its code is not in the function"
+                    else:
+                        probe, why = self.probe_of(recs[0])
+                self.tpdone[(sec.index, k)] = (owner[0].name, why)
+                if why is not None:
+                    continue
+                if self.tpsec is None:
+                    self.tpsec = self.w.add_section(
+                        SDT_TRACEPOINT_SET, sec.type, sec.flags, b"",
+                        sec.addralign, sec.entsize)
+                at = len(self.tpsec.data)
+                self.tpsec.data += data[k * size:(k + 1) * size]
+                self.tpsec.size = len(self.tpsec.data)
+                self.w.add_rela(self.tpsec, at, self.undef(probe),
+                                elf.R_X86_64_64, recs[0].addend)
+                for r in (place, target):
+                    wsym, addend = self.target_of(r)
+                    self.w.add_rela(self.tpsec, at + r.offset % size, wsym,
+                                    r.type, addend)
+                self.res.probe_sites += 1
+                added = True
+        return added
+
+    def report_sites(self):
+        left = {}
+        for name, why in self.tpdone.values():
+            if why is not None:
+                left.setdefault((name, why), []).append(1)
+        for (name, why), n in sorted(left.items()):
+            self.res.warnings.append(
+                "%d DTrace SDT probe site(s) in '%s' left out of the patch "
+                "(%s): no probe fires there in the patched code" %
+                (len(n), name, why))
+
     # -- driver --------------------------------------------------------------
 
     def run(self):
@@ -358,13 +538,18 @@ class _Extractor:
                 self.res.errors.append("'%s' cannot be patched: %s" %
                                        (name, p))
             wsym = self.define_included_func(sym)
-            self.res.funcs.append(PatchedFunc(name, wsym.name, pos,
-                                              self.obj.srcfile, sym.local,
-                                              self.objname))
+            func = PatchedFunc(name, wsym.name, pos, self.obj.srcfile,
+                               sym.local, self.objname)
+            func.per_thread_problem = self.t.per_thread_problem(ksym)
+            self.res.funcs.append(func)
         for name in self.d.new_funcs:
             self.define_included_func(fsyms[name])
-        while self.queue:
-            self.process(self.queue.pop(0))
+        while True:
+            while self.queue:
+                self.process(self.queue.pop(0))
+            if not self.carry_sites():
+                break
+        self.report_sites()
 
 
 def extract(tudiff, patched_obj, kimg, tu_id, out_path, target=None):
