@@ -59,6 +59,14 @@ here; the work on this repository's own kernel side has a section below.
 - [x] Detect `__LINE__`-only differences (kernels with `WITNESS` or
       `INVARIANTS`) and report them separately (`kpb/patchmap.py`; left
       out of the patch unless `--keep-line-only`).
+- [ ] Two boots of `preload.vm` (the patch from the loader) hung in
+      QEMU on 2026-12-16, one on `LIVEPATCH-GENERIC` and one on
+      `LIVEPATCH-DEBUG`: one CPU held in the timer interrupt
+      (`callout_process()`), nothing of the live patch on any stack.
+      Find what keeps the timer busy, or show that it is not the
+      kernel's doing. Nine boots without a patch and the next suites
+      on `LIVEPATCH-GENERIC` and `LIVEPATCH-DEBUG` passed
+      (docs/UPSTREAM.md, 2026-12-16).
 
 ## Later
 

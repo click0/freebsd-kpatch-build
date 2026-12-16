@@ -1798,4 +1798,139 @@ host compares the rule for them; whether the VM's processor has
 `rdtscp` was not looked at, so the test module does not use it); a
 function of the kernel itself that starts with a loop,
 switched in the VM (the test module's does); `LIVEPATCH-GENERIC` and
-`LIVEPATCH-NOP` were counted, not run.
+`LIVEPATCH-NOP` were counted, not run (they were in the next entry).
+
+### 2026-12-16: the suites on `LIVEPATCH-NOP` and `LIVEPATCH-GENERIC`; left-over words below the innermost frame
+
+The suites on the two kernels that the entry above only counted, with
+its code (`c2ee053`):
+
+| Run | Result |
+|---|---|
+| `--suite` on `LIVEPATCH-GENERIC`, 4 CPUs | 501 checks passed; then the first boot of `preload.vm` (the patch for `cc_dctcp.ko` from the loader, without the module) did not reach the login prompt in 20 minutes |
+| `--suite` on `LIVEPATCH-NOP`, 2 CPUs | 488 checks passed; then `mce.vm` failed: not one of 500 attempts to disable `mca_quiet` went through |
+| `nop.vm` on `LIVEPATCH-NOP` | 113 checks, passed |
+
+**`mce.vm`: a word below the innermost frame.** Every attempt ended
+with `EBUSY` and the same line, `thread 100043 (pid 0, mca taskq) is
+in mca_quiet.ko (0xffffffff818180ba)`: a return address of the patch's
+`mca_scan()` (offset 0xba), on the stack of the taskqueue thread of
+`mca(4)`, which had scanned the banks with that code at the script's
+`hw.mca.force_scan` before and was asleep in `msleep_spin_sbt()` since.
+The thread was not in the code; the test of left-over words (4.12)
+did not take the word because it lay below the innermost frame, where
+neither of its two ways looks. The suite was run again with the
+script held there (the test of the disable passed that time, with
+`kern.patch.stale` at 9), and the thread's stack read through QEMU's
+gdb server: at the stack pointer that `cpu_switch()` saved, its
+return address (`sched_ule_sswitch+0x935`, the program counter saved
+with it), then the 256 bytes of registers and variables of
+`sched_ule_sswitch()`, then its frame. By the frames of
+`taskqueue_run_locked()`, `mca_scan_cpus()` and the kernel's own
+`mca_scan()`, the return address of the first call in `mca_scan()`
+lies 16 bytes above that stack pointer, among those variables; the
+word there read `ffffffff00000000`, the same address with its lower
+half written over by a store of 32 bits, which the scheduler makes on
+some paths and not on others. Earlier runs of `mce.vm` had passed
+(the suite on `LIVEPATCH-DEBUG` twice today, `mce.vm` alone on all
+three kernels on 2026-12-15).
+
+The fix is a third way of 4.12 (`kern.patch.unwind=2`): for a thread
+that is switched out, the call of the switch is the link below the
+innermost frame. Its return address lies at the saved stack pointer
+(`livepatch_md_switch_ret()` takes it only where it equals the saved
+program counter); when it lies inside a function that makes its frame
+before anything else, the saved frame pointer is that function's
+frame, and every word between the two is the function's own storage,
+whose one call under way is the switch. `test_left_over_return_addresses`
+of `tests/test_kernel_side.py` runs `livepatch_stale()` as it is on a
+made-up stack on the host: the three ways (7 cases), and 16 that must
+refuse (a thread on a CPU, a switch that returns into assembly, a word
+with no call before it, the switch's own word, the frame itself, a
+saved context between two frames for the first way, the end of the
+chain). Taking the new test out of the code fails it, and so does
+taking out the check of the call before the return address.
+
+**`preload.vm` on `LIVEPATCH-GENERIC`.** The console stopped after
+"Dual Console: Serial Primary, Video Secondary": `init` had started
+and run `rc`, and `rcorder` waited for a read of the disk (`biord`,
+holding the buffer and the vnode, `show alllocks`; nothing of the
+live patch). CPU 0 ran the interrupt thread of the virtio disk
+(`irq28: virtio_pci1`) and was found twice, a minute apart, in
+`callout_process()` of the timer interrupt with interrupts off; the
+other three CPUs were idle in `acpi_cpu_c1()`. No code of the patch
+was on those stacks, and the same boot passed in the earlier runs of
+the suite on this kernel; the boots of this run were slow from the
+start (the second boot of `boot.vm` took four and a half minutes).
+`ddb` gave the backtrace of the thread the NMI stopped only, an idle
+one: `tools/vmtest/vm.py` now asks for the backtrace of every thread
+that is on a CPU and not its idle thread as well.
+
+With both changes (`82eae1a`):
+
+| Run | Result |
+|---|---|
+| host: `python3 -m unittest discover -s tests`, `-s tests/fuzz` | 360 and 40 tests, OK; CI green |
+| `--suite` on `LIVEPATCH-NOP`, 2 CPUs | 512 checks, passed |
+| `nop.vm` on `LIVEPATCH-NOP` | 113 checks, passed |
+| `--suite` on `LIVEPATCH-DEBUG`, 4 CPUs | 506 checks passed; then the second boot of `preload.vm` (the patch and `cc_dctcp.ko` both from the loader) did not reach the login prompt in 20 minutes |
+| `--suite` on `LIVEPATCH-GENERIC`, 4 CPUs | 122 checks passed; then `vm.py` read the status of a command in `replace-set.vm` as 12, where the guest had printed 124 |
+
+**The status of a command.** `vm.py` took the status as soon as a
+number followed `__KPB_RC=` on the console, and the console had
+handed over "12" a moment before the "4". It now takes the status
+with the end of its line only (`da0324d`; the guest's console ends a
+line with `\r\r\n`, which the first form of the pattern did not
+take: `5a82a90`). `tests/test_vmscripts.py` has both cases.
+
+**The second boot of `preload.vm` on `LIVEPATCH-DEBUG`.** The console
+stopped after "Mounting local filesystems:.", and the picture was that
+of `LIVEPATCH-GENERIC` above: QEMU's gdb server showed one CPU in the
+timer interrupt (`lapic_handle_timer()`, `callout_process()`) on top
+of an `sh`, the others idle, and nothing of the live patch on any
+stack; the registers that `vm.py` asked the monitor for later had a
+CPU at the spin lock of the callouts (`kern_timeout.c`). The NMI of
+`vm.py` did not bring `ddb` up this time. Both hangs came in a boot
+with the patch from the loader, though not in the same one of the two,
+and those boots had passed in every earlier run of the suite. Nine
+boots of `LIVEPATCH-DEBUG` without a patch (`nextboot -k
+kernel.kpatch`, `reboot`) did not hang, and the suites on
+`LIVEPATCH-GENERIC` and `LIVEPATCH-DEBUG` passed afterwards, both
+boots of `preload.vm` included: what keeps the timer interrupt busy is
+not known.
+
+With the status fixed (`5a82a90`):
+
+| Run | Result |
+|---|---|
+| host: `python3 -m unittest discover -s tests` | 361 tests, OK; CI green |
+| nine boots of `LIVEPATCH-DEBUG`, 4 CPUs, no patch | passed, one and a half to two minutes each |
+| `--suite` on `LIVEPATCH-GENERIC`, 4 CPUs | 512 checks, passed |
+| `--suite` on `LIVEPATCH-DEBUG`, 4 CPUs | 326 checks passed; then `perthread.vm` found a switch under way that was a moment from its end |
+
+**`perthread.vm`: a switch put off by a held process lock.** The script
+disabled `pt_back`, a set switched thread by thread whose function
+nobody was in, and read `kern.patch.pt_back.transition` as soon as the
+write had returned: 1, where it expected 0. The console had
+"disabling thread by thread, 0 thread(s) to go", then "disabled". With
+nobody in the way the switch ends in the write, unless the stop that
+moves the threads on the CPUs finds the lock of a process held: that
+stop reads no stack (4.3), the write returns with the switch left to
+its thread, and the thread's next scan, 200 ms later in this script,
+ends it. So the script was wrong, not the kernel: it now waits for the
+end, as it does after the other switches, here and in the check before
+it that nobody in the function makes a switch end at once; that one
+now counts only messages that name threads in the way (`6525185`;
+docs/DESIGN.md 4.9 says it).
+
+| Run | Result |
+|---|---|
+| `--suite` on `LIVEPATCH-DEBUG`, 4 CPUs, with the script waiting (`6525185`) | 512 checks, passed |
+| `--suite` on `LIVEPATCH-NOP`, 2 CPUs, the same | 512 checks, passed |
+
+Not tested: the third way of 4.12 in the VM on purpose. Whether a
+word is left there depends on the scheduler's paths, and no script can
+make it so on every kernel; the run that met it is the one on
+`LIVEPATCH-NOP` above. A thread on a CPU, whose innermost frames are
+those of the rendezvous, is left as it was. What held the timer
+interrupt in the two boots that hung (TODO.md).
