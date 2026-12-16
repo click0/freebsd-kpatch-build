@@ -429,6 +429,9 @@ class VmConsoleTest(unittest.TestCase):
         m = vm.RC.search("echo __KPB_RC=$?\r\n__KPB_RC=124\r\nKPB> ")
         self.assertEqual(m.group(1), "124")
         self.assertEqual(vm.RC.search("__KPB_RC=0\n").group(1), "0")
+        # What the guest's console sends.
+        m = vm.RC.search("__KPB_RC=0\r\r\nKPB> ")
+        self.assertEqual(m.group(1), "0")
 
     def test_hang_guest_answers(self):
         m = self.machine([re.escape(vm.PROMPT), vm.RC.pattern])
