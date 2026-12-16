@@ -39,7 +39,14 @@
   the backtrace of every thread that is on a CPU and not its idle
   thread, not only of the one where the NMI stopped. A guest whose
   disk interrupt thread kept a CPU was left with only that CPU's
-  registers to tell why.
+  registers to tell why. It also reads the status of a command only
+  with the end of its line: a status of 124 that came in two pieces
+  was read as 12.
+- `tests/realkernel/perthread.vm` waits for the end of a switch thread
+  by thread that nobody is in the way of. A stop that finds the lock
+  of a process held leaves the switch to its thread for a moment
+  (docs/DESIGN.md 4.9), and a run of the suite on `LIVEPATCH-DEBUG`
+  read `transition` in that moment.
 - The table of the shadow variables grows with them (`kernel/`). It
   had 1024 chains for any number of variables, so with many of them
   every lookup walked a long chain under the spin mutex, and with an

@@ -757,7 +757,11 @@ livepatch, in the form that fits here:
   now, and nothing was stopped. Only when it finds none are the CPUs
   stopped, for the threads that were on a CPU when the pass came by
   (the one that scans, the idle threads, whoever was running): a
-  handful of stacks, whatever the number of threads.
+  handful of stacks, whatever the number of threads. A stop that finds
+  the lock of a process held reads no stack (4.3); the thread of the
+  switch stops the CPUs again at its next scan, so even a switch with
+  nobody in its code can end a moment after the write to `enable` has
+  returned (`kern.patch.<set>.transition` reads 1 until then).
 - **The end** has two parts. When no thread is marked, the entries get
   their final contents in that rendezvous: the `jmp` to the new
   function, or the original bytes. From then on no thread enters a

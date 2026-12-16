@@ -50,16 +50,18 @@ sysctl -n kern.patch.transition | wc -w
 sysctl kern.patch.transition_period=200
 @expect-rc 0
 
-# Nobody in the function: the switch is complete when the write returns.
+# Nobody in the function: the switch is complete when the write returns,
+# or a moment later when a stop of it found a process lock held: then
+# the thread of the switch stops the CPUs again, with no thread to go.
 sysctl kern.patch.pt_hold.enable=1
 @expect-rc 0
-sysctl -n kern.patch.pt_hold.enable kern.patch.pt_hold.transition debug.kpbmod.hold
+sh -c 'n=0; until [ "$(sysctl -n kern.patch.pt_hold.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n kern.patch.pt_hold.enable kern.patch.pt_hold.transition debug.kpbmod.hold'
 @expect (?s)^1\s+0\s+1000\s*$
 sysctl kern.patch.pt_hold.enable=0
 @expect-rc 0
-sysctl -n kern.patch.pt_hold.enable kern.patch.pt_hold.transition debug.kpbmod.hold
+sh -c 'n=0; until [ "$(sysctl -n kern.patch.pt_hold.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n kern.patch.pt_hold.enable kern.patch.pt_hold.transition debug.kpbmod.hold'
 @expect (?s)^0\s+0\s+0\s*$
-dmesg | grep -c 'pt_hold: .*thread by thread'
+dmesg | grep 'pt_hold: .*thread by thread' | grep -c -v ', 0 thread(s) to go'
 @expect (?m)^0\s*$
 
 # The kernel reads a function for jumps into the instructions that a stub
@@ -87,10 +89,11 @@ sysctl kern.patch.pt_back.enable=0
 sh -c 'echo "$(sysctl -n kern.patch.pt_back.enable) $(sysctl -n debug.kpbmod.back) $(dmesg | grep -c "pt_back: not switched thread by thread (kpbmod_back: a jump")"'
 @expect (?m)^0 17 2\s*$
 # With the jump where the compiler would put it: thread by thread, and
-# with nobody in the function that is over at once.
+# with nobody in the function that is over at once (or a moment later,
+# as above).
 sysctl debug.kpbmod.back_jump=0
 @expect-rc 0
-sh -c 'sysctl kern.patch.pt_back.enable=1 > /dev/null && echo "$(sysctl -n kern.patch.pt_back.enable) $(sysctl -n kern.patch.pt_back.transition) $(sysctl -n debug.kpbmod.back)" && sysctl kern.patch.pt_back.enable=0 > /dev/null && echo "$(sysctl -n kern.patch.pt_back.enable) $(sysctl -n kern.patch.pt_back.transition) $(sysctl -n debug.kpbmod.back) $(dmesg | grep -c "pt_back: not switched")"'
+sh -c 'w() { n=0; until [ "$(sysctl -n kern.patch.pt_back.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; }; sysctl kern.patch.pt_back.enable=1 > /dev/null && w && echo "$(sysctl -n kern.patch.pt_back.enable) $(sysctl -n kern.patch.pt_back.transition) $(sysctl -n debug.kpbmod.back)" && sysctl kern.patch.pt_back.enable=0 > /dev/null && w && echo "$(sysctl -n kern.patch.pt_back.enable) $(sysctl -n kern.patch.pt_back.transition) $(sysctl -n debug.kpbmod.back) $(dmesg | grep -c "pt_back: not switched")"'
 @expect-rc 0
 @expect (?m)^1 0 71\s*$
 @expect (?m)^0 0 17 2\s*$
