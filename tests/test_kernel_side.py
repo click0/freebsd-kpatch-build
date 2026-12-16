@@ -1523,8 +1523,8 @@ static uint8_t text[256];
 static int intr_off, held, pinned;
 static register_t intr_disable(void) { return (intr_off++); }
 static void intr_restore(register_t was) { intr_off = was; }
-static void sched_pin(void) { pinned++; }
-static void sched_unpin(void) { pinned--; }
+static void critical_enter(void) { pinned++; }
+static void critical_exit(void) { pinned--; }
 static void livepatch_md_nmi_hold(void) { held = 1; printf("hold\\n"); }
 static void livepatch_md_nmi_release(void) { held = 0; printf("release\\n"); }
 static void livepatch_md_nmi_resend(void) { printf("resend\\n"); }
@@ -1532,7 +1532,7 @@ static void livepatch_md_sync(void) { }
 static void livepatch_md_write(uintptr_t addr, const uint8_t *bytes, size_t len)
 {
 	if (intr_off == 0 || pinned == 0)
-		printf("write with interrupts on, or not pinned\\n");
+		printf("write with interrupts on, or not in a critical section\\n");
 	memcpy((void *)addr, bytes, len);
 }
 static void smp_no_rendezvous_barrier(void *arg) { (void)arg; }

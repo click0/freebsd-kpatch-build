@@ -294,7 +294,9 @@ interrupts disabled, so after the round that follows the removal of
 the table no CPU reads it any more, and it can be freed. NMIs and
 machine checks are put off meanwhile as in a stop (4.11): the handler
 of an NMI that met such a breakpoint would return with `iretq`, which
-lets the next NMI in before the first one is over.
+lets the next NMI in before the first one is over. The thread that
+writes is not preempted meanwhile (a critical section), so that they
+never wait for another thread.
 `kern.patch.pokes` counts these writes and `kern.patch.poke_traps`
 the breakpoints that were met; `kern.patch.poke_wait` (milliseconds,
 for tests) leaves the breakpoints in place that long, so that a test

@@ -46,7 +46,6 @@
 #include <sys/kernel.h>
 #include <sys/pcpu.h>
 #include <sys/proc.h>
-#include <sys/sched.h>
 #include <sys/smp.h>
 #include <sys/sysctl.h>
 #include <sys/livepatch.h>
@@ -441,7 +440,12 @@ livepatch_md_poke(struct livepatch_md_poke *v, size_t n)
 	}
 	v[n].addr = 0;
 	v[n].to = 0;
-	sched_pin();
+	/*
+	 * Not preempted while the breakpoints stand: the NMIs of every CPU
+	 * wait for the end, which must not wait for a thread of higher
+	 * priority.  The rounds are interrupts, which still come.
+	 */
+	critical_enter();
 	atomic_store_rel_ptr((volatile uintptr_t *)&livepatch_md_pokes,
 	    (uintptr_t)v);
 	/* Where the jumps lead is written already: no CPU has an old view. */
@@ -464,7 +468,7 @@ livepatch_md_poke(struct livepatch_md_poke *v, size_t n)
 	atomic_store_rel_ptr((volatile uintptr_t *)&livepatch_md_pokes, 0);
 	livepatch_md_nmi_release();
 	livepatch_md_poke_round(true);
-	sched_unpin();
+	critical_exit();
 	atomic_add_long(&livepatch_md_pokes_made, 1);
 	return (0);
 }
