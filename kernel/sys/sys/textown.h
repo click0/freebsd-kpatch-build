@@ -42,13 +42,15 @@
  * probe that was enabled meanwhile is in the code that runs again, and
  * one that was enabled and disabled leaves nothing.
  *
- * The claims change only while every CPU is stopped
- * (text_claims_set()).  That cannot happen while a CPU has interrupts
- * disabled, so an answer holds until the write that follows it, and no
- * lock is needed: the question can be asked in any context, a breakpoint
- * handler included.  Asked with interrupts enabled, it is answered for
- * the moment only: good enough to decide whether to make probes for a
- * function whose entry is not its own code right now.
+ * The claims change while every CPU is stopped (text_claims_set()), or
+ * new ones are added while the CPUs run, and their owner then waits for
+ * every CPU to take an interrupt before it relies on them.  Neither can
+ * happen while a CPU has interrupts disabled, so an answer holds until
+ * the write that follows it, and no lock is needed: the question can be
+ * asked in any context, a breakpoint handler included.  Asked with
+ * interrupts enabled, it is answered for the moment only: good enough to
+ * decide whether to make probes for a function whose entry is not its
+ * own code right now.
  */
 struct text_claim {
 	uintptr_t	lo;
@@ -62,12 +64,13 @@ bool	text_claimed(uintptr_t addr, size_t len);
 /* The same question before a write of the len bytes at bytes. */
 bool	text_claimed_write(uintptr_t addr, const void *bytes, size_t len);
 /*
- * Replace the claims by the n at v, which stay the caller's to keep.
- * Returns the ones that were in force, for the caller to free once the
- * CPUs run again.  With every CPU stopped.
+ * Replace the claims by the n at v, which has room for one more and stays
+ * the caller's to keep.  Returns the ones that were in force, for the
+ * caller to free once every CPU has taken an interrupt (after a stop, or
+ * a rendezvous).  With every CPU stopped, or for claims that only add to
+ * those in force.
  */
-const struct text_claim *text_claims_set(const struct text_claim *v,
-	    size_t n);
+const struct text_claim *text_claims_set(struct text_claim *v, size_t n);
 
 /*
  * For the owner of the claims, with every CPU stopped and after

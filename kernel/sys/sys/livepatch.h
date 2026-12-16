@@ -297,6 +297,26 @@ void	livepatch_shadow_object_freed(const void *obj);
 #define	TDA_LIVEPATCH		TDA_MOD4
 
 /*
+ * A switch thread by thread that writes the entries while the CPUs run
+ * (livepatch_md_poke()) marks every thread first, each under its locks,
+ * and a thread that is created meanwhile is marked too: thread_link()
+ * and do_fork() do this under the lock of its process, before the thread
+ * can run, the latter under the thread's lock as well (lock true).  Not
+ * 0 while the marking lasts.
+ */
+extern u_int	livepatch_marking;
+
+#define	LIVEPATCH_THREAD_NEW(td, lock) do {				\
+	if (__predict_false(atomic_load_int(&livepatch_marking) != 0)) { \
+		if (lock)						\
+			thread_lock(td);				\
+		(td)->td_flags |= TDF_LIVEPATCH;			\
+		if (lock)						\
+			thread_unlock(td);				\
+	}								\
+} while (0)
+
+/*
  * Machine-dependent part (e.g. sys/amd64/amd64/livepatch_machdep.c).
  */
 #define	LIVEPATCH_TEXT_MAX	16
@@ -317,10 +337,47 @@ bool	livepatch_md_tracepoint_made(uintptr_t addr);
 bool	livepatch_md_jump(int byte);
 /* Instruction that redirects from to to; returns its length or 0. */
 size_t	livepatch_md_redirect(uint8_t *insn, uintptr_t from, uintptr_t to);
-/* Write text; called with every CPU stopped and interrupts disabled. */
+/*
+ * Write text, with interrupts disabled: with every CPU stopped, or where
+ * no CPU runs those bytes meanwhile (a stub; livepatch_md_poke()).
+ */
 void	livepatch_md_write(uintptr_t addr, const uint8_t *bytes, size_t len);
 /* Make this CPU see modified text (serializing instruction). */
 void	livepatch_md_sync(void);
+/*
+ * Write jumps at the entries of functions while the other CPUs run, as
+ * Linux's text_poke_bp() does: a breakpoint over the first byte of each
+ * entry, then the rest of each jump, then its first byte, each step
+ * followed by an interrupt that every CPU takes, so that it sees the text
+ * as it is now (the call waits for all of them).  A CPU that meets one
+ * of the breakpoints meanwhile goes on where the jump leads
+ * (livepatch_md_bpt()).  NMIs and machine checks are held back from the
+ * first breakpoint to the last step, as in a stop: their handlers could
+ * meet a breakpoint, and the return from it would let the next NMI in
+ * while the stack of the last is still in use.  v holds n writes and room
+ * for one more, the end of the table that livepatch_md_bpt() reads; the
+ * caller may free it when this returns.  Each write starts with a jump
+ * (what follows it never runs); EINVAL, with nothing written, otherwise.
+ * No thread may be stopped inside the bytes that are replaced: they are
+ * written in three steps.
+ */
+struct livepatch_md_poke {
+	uintptr_t	addr;
+	const uint8_t	*bytes;
+	size_t		len;
+	uintptr_t	to;		/* (set) where the jump leads */
+};
+int	livepatch_md_poke(struct livepatch_md_poke *v, size_t n);
+/*
+ * Called by the trap code for every breakpoint in kernel mode, before any
+ * other handler of breakpoints (sys/amd64/amd64/exception.S; with FRED,
+ * trap_fred_k()), with interrupts disabled, while the table is not NULL:
+ * 1 when the breakpoint was one of livepatch_md_poke()'s and the frame
+ * now leads where its jump does, else 0.
+ */
+struct trapframe;
+extern struct livepatch_md_poke *volatile livepatch_md_pokes;
+int	livepatch_md_bpt(struct trapframe *frame);
 /* Current stack pointer of this CPU. */
 uintptr_t livepatch_md_sp(void);
 /*

@@ -1,0 +1,73 @@
+# exception.S.diff — breakpoints of a live patch that is written (kpatch-build)
+#
+# Applied by kernel/apply.sh to sys/amd64/amd64/exception.S of a FreeBSD
+# source tree (made against main, 2026).  A switch thread by thread can
+# write its jumps while the other CPUs run, as Linux does: a breakpoint
+# over the first byte of an entry first, then the rest of the jump, then
+# its first byte (livepatch_md_poke(), sys/sys/livepatch.h).  A CPU that
+# meets one of those breakpoints goes on where the jump leads.  The trap
+# code now asks the live-patching code about a breakpoint in kernel mode
+# before DTrace does, whose handler could itself run a function being
+# written, and only while such a write is made (one compare otherwise).
+# All of it is inside #ifdef LIVEPATCH.
+#
+# License: the changed file is under the 3-clause BSD license of the
+# University of California; these changes are contributed under the same
+# terms, as the FreeBSD license guide expects for changes to an existing
+# file, without a copyright line of their own.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.2.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+#
+--- a/sys/amd64/amd64/exception.S
++++ b/sys/amd64/amd64/exception.S
+@@ -38,6 +38,7 @@
+ 
+ #include "opt_atpic.h"
+ #include "opt_hwpmc_hooks.h"
++#include "opt_livepatch.h"
+ 
+ #include "assym.inc"
+ 
+@@ -252,6 +253,39 @@
+ 	pushfq
+ 	andq	$~(PSL_D | PSL_AC),(%rsp)
+ 	popfq
++#ifdef LIVEPATCH
++	/*
++	 * A breakpoint that a live patch has put over the entry of a
++	 * function while it writes a jump there (livepatch_md_poke()):
++	 * before any other handler of breakpoints, which could run that
++	 * function.  The table is NULL at any other time.
++	 */
++	cmpq	$0,livepatch_md_pokes(%rip)
++	je	1f
++	cmpl	$T_BPTFLT,TF_TRAPNO(%rsp)
++	jne	1f
++	testb	$SEL_RPL_MASK,TF_CS(%rsp)
++	jnz	1f
++	KMSAN_ENTER
++	movq	%rsp,%rdi
++	call	livepatch_md_bpt
++	movl	%eax,%ebx
++	KMSAN_LEAVE
++	testl	%ebx,%ebx
++	jnz	doreti
++	/* Not one of them: the registers as the handlers below expect. */
++	movq	TF_RDI(%rsp),%rdi
++	movq	TF_RSI(%rsp),%rsi
++	movq	TF_RDX(%rsp),%rdx
++	movq	TF_RCX(%rsp),%rcx
++	movq	TF_R8(%rsp),%r8
++	movq	TF_R9(%rsp),%r9
++	movq	TF_RAX(%rsp),%rax
++	movq	TF_RBX(%rsp),%rbx
++	movq	TF_R10(%rsp),%r10
++	movq	TF_R11(%rsp),%r11
++1:
++#endif
+ #ifdef KDTRACE_HOOKS
+ 	/*
+ 	 * DTrace Function Boundary Trace (fbt) probes are triggered

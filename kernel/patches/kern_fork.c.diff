@@ -1,0 +1,53 @@
+# kern_fork.c.diff — new processes while a live patch marks all (kpatch-build)
+#
+# Applied by kernel/apply.sh to sys/kern/kern_fork.c of a FreeBSD source
+# tree (made against main, 2026).  The same as kern_thread.c.diff for the
+# thread of a new process: the switch passes over a process that is still
+# being created, and do_fork() marks its thread when it makes the process
+# whole, under the lock of the process (LIVEPATCH_THREAD_NEW(),
+# sys/sys/livepatch.h).  All of it is inside #ifdef LIVEPATCH.
+#
+# License: the changed file is under the 3-clause BSD license of the
+# University of California; these changes are contributed under the same
+# terms, as the FreeBSD license guide expects for changes to an existing
+# file, without a copyright line of their own.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.2.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+#
+--- a/sys/kern/kern_fork.c
++++ b/sys/kern/kern_fork.c
+@@ -36,6 +36,7 @@
+ 
+ #include "opt_ktrace.h"
+ #include "opt_kstack_pages.h"
++#include "opt_livepatch.h"
+ 
+ #define EXTERR_CATEGORY	EXTERR_CAT_FORK
+ #include <sys/systm.h>
+@@ -52,6 +53,9 @@
+ #include <sys/ktr.h>
+ #include <sys/ktrace.h>
+ #include <sys/sysctl.h>
++#ifdef LIVEPATCH
++#include <sys/livepatch.h>
++#endif
+ #include <sys/lock.h>
+ #include <sys/malloc.h>
+ #include <sys/msan.h>
+@@ -792,6 +796,13 @@
+ 	PROC_SLOCK(p2);
+ 	p2->p_state = PRS_NORMAL;
+ 	PROC_SUNLOCK(p2);
++#ifdef LIVEPATCH
++	/*
++	 * A switch of live patches that marks every thread passes over a
++	 * process that is still new: its thread is marked here.
++	 */
++	LIVEPATCH_THREAD_NEW(td2, true);
++#endif
+ 
+ #ifdef KDTRACE_HOOKS
+ 	/*

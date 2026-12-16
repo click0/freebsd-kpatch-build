@@ -4,10 +4,13 @@
 # -k LIVEPATCH-NOP (not part of --suite: the other test kernels have no
 # such entries).  The kernel is built with -fpatchable-function-entry=5:
 # one instruction makes room for the jump at the start of each function.
-# A switch thread by thread then starts without reading a stack, and the
-# CPUs are stopped only to write the text and to look at the few threads
-# that were on them: kern.patch.stop_stacks counts the stacks read with
-# the CPUs stopped.  Then all of perthread.vm on this kernel.
+# A switch thread by thread then starts without reading a stack and
+# without stopping the CPUs: its jumps are written while they run, a
+# breakpoint first (kern.patch.pokes; kern.patch.transition_poke=0 stops
+# them for it instead).  The CPUs are stopped only to look at the few
+# threads that were on them, and for the last write: kern.patch.stops
+# counts the stops, kern.patch.stop_stacks the stacks read in them.  Then
+# all of perthread.vm on this kernel.
 #
 # Author: Vladyslav V. Prodan
 # Contact: github.com/click0
@@ -24,20 +27,29 @@ sysctl -n kern.patch.stops kern.patch.stop_stacks
 
 # A function nobody is in.  Enabled and disabled, with the stacks that
 # were read meanwhile while every CPU was stopped: a few, of the threads
-# on the CPUs, however many threads there are.
+# on the CPUs, however many threads there are; and the writes made while
+# they ran.  Then the same with the start in a stop.
 kldload /mnt/host_pt.ko
 @expect-rc 0
-sh -c 'done_() { n=0; until [ "$(sysctl -n kern.patch.host_pt.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n + 1)); done; }; t=$(($(procstat -ta | wc -l) - 1)); for v in 1 0; do a=$(sysctl -n kern.patch.stop_stacks); sysctl kern.patch.host_pt.enable=$v > /dev/null || exit 1; done_; b=$(sysctl -n kern.patch.stop_stacks); echo "enable=$v hostname=$(sysctl -n kern.hostname) threads=$t read=$((b - a)) few=$(((b - a) * 4 < t))"; done'
+sh -c 'done_() { n=0; until [ "$(sysctl -n kern.patch.host_pt.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n + 1)); done; }; t=$(($(procstat -ta | wc -l) - 1)); for v in 1 0; do a=$(sysctl -n kern.patch.stop_stacks); p=$(sysctl -n kern.patch.pokes); sysctl kern.patch.host_pt.enable=$v > /dev/null || exit 1; done_; b=$(sysctl -n kern.patch.stop_stacks); echo "enable=$v hostname=$(sysctl -n kern.hostname) threads=$t read=$((b - a)) few=$(((b - a) * 4 < t)) pokes=$(($(sysctl -n kern.patch.pokes) - p))"; done'
 @expect-rc 0
-@expect (?m)^enable=1 hostname=kpatched-freebsd threads=\d\d+ read=\d+ few=1\s*$
-@expect (?m)^enable=0 hostname=freebsd threads=\d\d+ read=\d+ few=1\s*$
+@expect (?m)^enable=1 hostname=kpatched-freebsd threads=\d\d+ read=\d+ few=1 pokes=1\s*$
+@expect (?m)^enable=0 hostname=freebsd threads=\d\d+ read=\d+ few=1 pokes=1\s*$
+sysctl kern.patch.transition_poke=0
+@expect-rc 0
+sh -c 'done_() { n=0; until [ "$(sysctl -n kern.patch.host_pt.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n + 1)); done; }; for v in 1 0; do p=$(sysctl -n kern.patch.pokes); sysctl kern.patch.host_pt.enable=$v > /dev/null || exit 1; done_; echo "enable=$v hostname=$(sysctl -n kern.hostname) pokes=$(($(sysctl -n kern.patch.pokes) - p))"; done'
+@expect-rc 0
+@expect (?m)^enable=1 hostname=kpatched-freebsd pokes=0\s*$
+@expect (?m)^enable=0 hostname=freebsd pokes=0\s*$
+sysctl kern.patch.transition_poke=1
+@expect-rc 0
 dmesg | grep -c 'host_pt: not switched thread by thread'
 @expect (?m)^0\s*$
 kldunload host_pt
 @expect-rc 0
 
-# A function a thread sleeps in: the same at the start, and nothing is
-# stopped while the switch waits for the sleeper.
+# A function a thread sleeps in: nothing is stopped at the start, nor
+# while the switch waits for the sleeper.
 kldload /mnt/nano_pt.ko
 @expect-rc 0
 service cron onestop
@@ -47,9 +59,9 @@ daemon -f sleep 300
 sysctl kern.patch.transition_period=20
 @expect-rc 0
 sleep 1
-sh -c 't=$(($(procstat -ta | wc -l) - 1)); a=$(sysctl -n kern.patch.stop_stacks); sysctl kern.patch.nano_pt.enable=1 > /dev/null || exit 1; b=$(sysctl -n kern.patch.stop_stacks); echo "threads=$t read=$((b - a)) few=$(((b - a) * 4 < t))"'
+sh -c 's=$(sysctl -n kern.patch.stops); a=$(sysctl -n kern.patch.stop_stacks); p=$(sysctl -n kern.patch.pokes); sysctl kern.patch.nano_pt.enable=1 > /dev/null || exit 1; echo "stops=$(($(sysctl -n kern.patch.stops) - s)) read=$(($(sysctl -n kern.patch.stop_stacks) - a)) pokes=$(($(sysctl -n kern.patch.pokes) - p))"'
 @expect-rc 0
-@expect (?m)^threads=\d\d+ read=\d+ few=1\s*$
+@expect (?m)^stops=0 read=0 pokes=1\s*$
 sysctl -n kern.patch.transition
 @expect ^nano_pt: enabling, scan \d+, \d+ thread\(s\) to go: .*\(pid \d+, sleep\) in kern_clock_nanosleep
 sh -c 'scan() { sysctl -n kern.patch.transition | sed "s/.* scan \([0-9]*\),.*/\1/"; }; a=$(sysctl -n kern.patch.stops); s=$(scan); sleep 2; b=$(sysctl -n kern.patch.stops); t=$(scan); echo "stops=$((b - a)) scans=$((t - s))"'

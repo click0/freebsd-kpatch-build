@@ -1,0 +1,49 @@
+# kern_thread.c.diff — new threads while a live patch marks all (kpatch-build)
+#
+# Applied by kernel/apply.sh to sys/kern/kern_thread.c of a FreeBSD source
+# tree (made against main, 2026).  A switch thread by thread that writes
+# its jumps while the CPUs run marks every thread first, each under its
+# locks, and a thread that is created meanwhile has to be marked as well
+# (LIVEPATCH_THREAD_NEW(), sys/sys/livepatch.h).  thread_link(), which
+# every new thread of a process that runs already goes through, under
+# the lock of that process, now does so.  All of it is inside
+# #ifdef LIVEPATCH.
+#
+# License: the changed file is BSD-2-Clause (Julian Elischer); these
+# changes are contributed under the same terms, as the FreeBSD license
+# guide expects for changes to an existing file, without a copyright line
+# of their own.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.2.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+#
+--- a/sys/kern/kern_thread.c
++++ b/sys/kern/kern_thread.c
+@@ -31,10 +31,14 @@
+ #include "opt_witness.h"
+ #include "opt_hwpmc_hooks.h"
+ #include "opt_hwt_hooks.h"
++#include "opt_livepatch.h"
+ 
+ #include <sys/systm.h>
+ #include <sys/asan.h>
+ #include <sys/kernel.h>
++#ifdef LIVEPATCH
++#include <sys/livepatch.h>
++#endif
+ #include <sys/lock.h>
+ #include <sys/msan.h>
+ #include <sys/mutex.h>
+@@ -1084,6 +1088,10 @@
+ 	TD_SET_STATE(td, TDS_INACTIVE);
+ 	td->td_proc     = p;
+ 	td->td_flags    = TDF_INMEM;
++#ifdef LIVEPATCH
++	/* While a switch of live patches marks every thread. */
++	LIVEPATCH_THREAD_NEW(td, false);
++#endif
+ 
+ 	LIST_INIT(&td->td_contested);
+ 	LIST_INIT(&td->td_lprof[0]);

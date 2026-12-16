@@ -43,6 +43,7 @@
 #include <sys/kernel.h>
 #include <sys/pcpu.h>
 #include <sys/proc.h>
+#include <sys/sched.h>
 #include <sys/smp.h>
 #include <sys/sysctl.h>
 #include <sys/livepatch.h>
@@ -157,10 +158,11 @@ livepatch_md_sync(void)
 }
 
 /*
- * NMIs while the CPUs are stopped (sys/livepatch.h).  The state is NONE,
- * or OTHERS while the working CPU waits for the handlers that had begun
- * on the other CPUs (its own still run: one of them may be the request of
- * a debugger or a panic to stop), or ALL.  A handler tells that it runs
+ * NMIs while the CPUs are stopped, or while breakpoints stand at entries
+ * (livepatch_md_poke()); sys/livepatch.h.  The state is NONE, or OTHERS
+ * while the working CPU waits for the handlers that had begun on the
+ * other CPUs (its own still run: one of them may be the request of a
+ * debugger or a panic to stop), or ALL.  A handler tells that it runs
  * before it asks for the state, and the working CPU sets the state
  * before it looks for handlers, each with a full barrier in between: one
  * of the two sees the other.
@@ -189,7 +191,8 @@ static u_long livepatch_mc_handled;
 SYSCTL_DECL(_kern_patch);
 SYSCTL_ULONG(_kern_patch, OID_AUTO, nmi_held, CTLFLAG_RD,
     &livepatch_nmi_held, 0,
-    "NMIs that came while every CPU was stopped and were put off");
+    "NMIs that came while every CPU was stopped, or entries were written "
+    "with a breakpoint first, and were put off");
 SYSCTL_ULONG(_kern_patch, OID_AUTO, nmi_resent, CTLFLAG_RD,
     &livepatch_nmi_resent, 0,
     "Times a CPU sent itself an NMI that was put off");
@@ -198,7 +201,8 @@ SYSCTL_ULONG(_kern_patch, OID_AUTO, mc_seen, CTLFLAG_RD,
     "Times the handler of machine checks asked whether CPUs are stopped");
 SYSCTL_ULONG(_kern_patch, OID_AUTO, mc_held, CTLFLAG_RD,
     &livepatch_mc_held, 0,
-    "Machine checks that came while every CPU was stopped and were put off");
+    "Machine checks that came while every CPU was stopped, or entries were "
+    "written with a breakpoint first, and were put off");
 SYSCTL_ULONG(_kern_patch, OID_AUTO, mc_again, CTLFLAG_RD,
     &livepatch_mc_handled, 0,
     "Times a CPU ran the handler for machine checks that were put off");
@@ -336,6 +340,130 @@ livepatch_md_mc_again(void)
 		mca_intr();
 	}
 	critical_exit();
+}
+
+/*
+ * Writes with the other CPUs running (sys/livepatch.h).  The table of the
+ * breakpoints is read by the trap code, which tests it before it calls
+ * livepatch_md_bpt(): one load for every other breakpoint.
+ */
+struct livepatch_md_poke *volatile livepatch_md_pokes;
+static u_long livepatch_md_pokes_made;
+static u_long livepatch_md_poke_traps;
+static u_int livepatch_md_poke_wait;
+
+SYSCTL_ULONG(_kern_patch, OID_AUTO, pokes, CTLFLAG_RD,
+    &livepatch_md_pokes_made, 0,
+    "Times that entries were written while the other CPUs ran, a "
+    "breakpoint first");
+SYSCTL_ULONG(_kern_patch, OID_AUTO, poke_traps, CTLFLAG_RD,
+    &livepatch_md_poke_traps, 0,
+    "Times that a CPU met such a breakpoint and went on where the jump "
+    "leads");
+SYSCTL_UINT(_kern_patch, OID_AUTO, poke_wait, CTLFLAG_RW,
+    &livepatch_md_poke_wait, 0,
+    "Milliseconds the breakpoints of such a write stay before the jumps "
+    "are written (for tests; at most 1000)");
+
+int
+livepatch_md_bpt(struct trapframe *frame)
+{
+	const struct livepatch_md_poke *v;
+	uintptr_t at;
+
+	v = (const struct livepatch_md_poke *)atomic_load_acq_ptr(
+	    (volatile uintptr_t *)&livepatch_md_pokes);
+	if (v == NULL)
+		return (0);
+	/* The trap leaves the address after the breakpoint. */
+	at = frame->tf_rip - 1;
+	for (; v->addr != 0; v++) {
+		if (v->addr == at) {
+			frame->tf_rip = v->to;
+			atomic_add_long(&livepatch_md_poke_traps, 1);
+			return (1);
+		}
+	}
+	return (0);
+}
+
+static void
+livepatch_md_poke_write(uintptr_t addr, const uint8_t *bytes, size_t len)
+{
+	register_t intr;
+
+	intr = intr_disable();
+	livepatch_md_write(addr, bytes, len);
+	intr_restore(intr);
+}
+
+/*
+ * The action of a round: every CPU, this one included, executes a
+ * serializing instruction after the text it may run was written, and none
+ * is any longer in a handler of a breakpoint that began before (they run
+ * with interrupts disabled).  The last round also sends the NMIs that
+ * were put off.
+ */
+static void
+livepatch_md_poke_sync(void *arg)
+{
+	livepatch_md_sync();
+	if (arg != NULL)
+		livepatch_md_nmi_resend();
+}
+
+static void
+livepatch_md_poke_round(bool last)
+{
+	static int resend;
+
+	smp_rendezvous(smp_no_rendezvous_barrier, livepatch_md_poke_sync,
+	    smp_no_rendezvous_barrier, last ? &resend : NULL);
+}
+
+int
+livepatch_md_poke(struct livepatch_md_poke *v, size_t n)
+{
+	static const uint8_t bpt = LIVEPATCH_INT3;
+	size_t i;
+	u_int ms;
+
+	for (i = 0; i < n; i++) {
+		if (v[i].addr == 0 || v[i].len < LIVEPATCH_JMP_LEN ||
+		    v[i].len > LIVEPATCH_TEXT_MAX ||
+		    v[i].bytes[0] != LIVEPATCH_JMP)
+			return (EINVAL);
+		v[i].to = v[i].addr + LIVEPATCH_JMP_LEN +
+		    (intptr_t)(int32_t)le32dec(v[i].bytes + 1);
+	}
+	v[n].addr = 0;
+	v[n].to = 0;
+	sched_pin();
+	atomic_store_rel_ptr((volatile uintptr_t *)&livepatch_md_pokes,
+	    (uintptr_t)v);
+	/* Where the jumps lead is written already: no CPU has an old view. */
+	livepatch_md_poke_round(false);
+	livepatch_md_nmi_hold();
+	for (i = 0; i < n; i++)
+		livepatch_md_poke_write(v[i].addr, &bpt, 1);
+	livepatch_md_poke_round(false);
+	ms = atomic_load_int(&livepatch_md_poke_wait);
+	if (ms != 0)
+		DELAY(MIN(ms, 1000) * 1000);
+	for (i = 0; i < n; i++)
+		livepatch_md_poke_write(v[i].addr + 1, v[i].bytes + 1,
+		    v[i].len - 1);
+	livepatch_md_poke_round(false);
+	for (i = 0; i < n; i++)
+		livepatch_md_poke_write(v[i].addr, v[i].bytes, 1);
+	livepatch_md_poke_round(false);
+	/* No CPU can run a breakpoint of these any more. */
+	atomic_store_rel_ptr((volatile uintptr_t *)&livepatch_md_pokes, 0);
+	livepatch_md_nmi_release();
+	livepatch_md_poke_round(true);
+	sched_unpin();
+	atomic_add_long(&livepatch_md_pokes_made, 1);
+	return (0);
 }
 
 uintptr_t
