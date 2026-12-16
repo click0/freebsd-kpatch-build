@@ -2472,19 +2472,51 @@ livepatch_rendezvous(struct livepatch_rv *rv)
 	return (rv->error);
 }
 
-/* The same, again while a thread is in the way, as often as the tunable. */
+/*
+ * The same, again while a thread is in the way, as often as the tunable.
+ * A process lock that the last try found held says less than a thread
+ * that an earlier one found in the code: that one is reported.
+ */
 static int
 livepatch_rendezvous_tries(struct livepatch_rv *rv)
 {
+	char comm[sizeof(rv->busy_comm)];
+	const char *what;
+	uintptr_t addr;
+	lwpid_t tid;
+	pid_t pid;
 	int error, try, tries;
+	bool busy;
 
+	busy = false;
+	tid = 0;
+	pid = 0;
+	what = NULL;
+	addr = 0;
 	tries = MAX(livepatch_tries, 1);
 	for (try = 1;; try++) {
 		error = livepatch_rendezvous(rv);
+		if (error == EBUSY) {
+			busy = true;
+			tid = rv->busy_tid;
+			pid = rv->busy_pid;
+			memcpy(comm, rv->busy_comm, sizeof(comm));
+			what = rv->busy_what;
+			addr = rv->busy_addr;
+		}
 		if ((error != EBUSY && error != EAGAIN) || try >= tries)
-			return (error);
+			break;
 		pause("lpatch", MAX(hz / 10, 1));
 	}
+	if (error == EAGAIN && busy) {
+		rv->busy_tid = tid;
+		rv->busy_pid = pid;
+		memcpy(rv->busy_comm, comm, sizeof(comm));
+		rv->busy_what = what;
+		rv->busy_addr = addr;
+		error = EBUSY;
+	}
+	return (error);
 }
 
 /* Say why a switch of the set did not happen; the error for the caller. */

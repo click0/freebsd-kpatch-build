@@ -253,6 +253,9 @@ Details that keep the scan honest without changing lock semantics
 
 - A process whose lock is held is not walked in that attempt (its thread
   list may be half updated on a stopped CPU); the attempt is retried.
+  When the last attempt fails so and an earlier one found a thread in
+  the code, the message names that thread: it is what keeps the switch
+  from being made, and a held lock is a moment.
 - New (`PRS_NEW`) processes and inactive threads are skipped (a
   process that has exited keeps its last thread, which may still be on
   its way out, so zombies are walked); a thread that is on a CPU is
