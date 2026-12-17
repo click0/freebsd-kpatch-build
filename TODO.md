@@ -154,17 +154,24 @@ not a plan to replace the author's subsystem.
       at every entry its start reads no stack, and every C function
       can be switched so (2026-12-10; `tests/realkernel/LIVEPATCH-NOP`,
       `nop.vm`, `kern.patch.stops`; docs/DESIGN.md 4.9).
-- [ ] What is left of it: the writes of the text without a rendezvous
-      (the `int3`-first protocol of Linux; it needs a hook in the
-      breakpoint trap path, docs/DESIGN.md 4.9); a switch with all
-      threads at once, which still reads every stack with the CPUs
-      stopped. *(Looked at on 2026-12-15, and proposed to be dropped:
-      the stop of a switch thread by thread on a kernel with `nop`
-      entries only writes a few bytes, and the protocol would put
-      three rounds of interrupts to all CPUs and a hook in the trap
-      path, next to DTrace's, in its place; a switch with all
-      threads at once needs the stop by what it is. The owner
-      decides.)*
+- [x] The writes of the text without a rendezvous, where a stop
+      would be for the writes alone: the start of a switch thread by
+      thread that reads no stack (every disable, and every enable on a
+      kernel with `nop` entries) writes its entries while the other
+      CPUs run, as Linux does (`int3` first, the rest of the jump, the
+      first byte, a round of interrupts in between; a hook in the
+      breakpoint trap path before DTrace's; threads marked one by one,
+      and new ones mark themselves meanwhile). The owner asked for it
+      on 2026-12-16 (`kern.patch.pokes`, `poke_traps`,
+      `transition_poke`; `nop.vm`, `perthread.vm`; docs/DESIGN.md
+      4.4, 4.9).
+- [ ] What is left of it: a switch with all threads at once, which
+      still reads every stack with the CPUs stopped, and the last write
+      of a switch thread by thread, which the stop that reads the
+      stacks of the threads on the CPUs makes. *(Proposed on
+      2026-12-15 to be dropped: a switch with all threads at once
+      needs the stop by what it is, and the last write is made in a
+      stop that is there anyway. The owner decides.)*
 - [x] Per-task consistency model with asynchronous transitions, for
       functions that are always on some stack: `build --per-thread`,
       `LIVEPATCH_SET_PERTHREAD`, stubs in the patch module that choose

@@ -31,6 +31,13 @@
 # uma_zfree(9) report what they are given while a patch asked for its
 # shadow variables to be freed with their objects.
 #
+# A switch thread by thread may write its jumps while the CPUs run, a
+# breakpoint first: patches/exception.S.diff and patches/trap.c.diff
+# (FRED) have the trap code ask about a breakpoint in kernel mode before
+# DTrace does (sys/amd64/amd64), and patches/kern_thread.c.diff and
+# patches/kern_fork.c.diff mark the threads that are created while such a
+# switch marks every thread (sys/kern).
+#
 # Running it again on the same tree is safe.  -n only checks that the tree
 # can take the changes.  Then add 'options LIVEPATCH' to the kernel config.
 #
@@ -145,11 +152,28 @@ for f in kern/kern_malloc.c vm/uma_core.c; do
 	    < "$HERE/patches/$(basename "$f").diff") > /dev/null ||
 	    die "patches/$(basename "$f").diff does not apply to $1"
 done
+# Breakpoints of a switch that writes its jumps while the CPUs run
+# (livepatch_md_bpt()), and threads that are created while it marks every
+# thread (LIVEPATCH_THREAD_NEW()).
+POKES=
+for f in amd64/amd64/exception.S amd64/amd64/trap.c kern/kern_thread.c \
+    kern/kern_fork.c; do
+	[ -f "$SYS/$f" ] || die "no sys/$f in $1"
+	if grep -q -e livepatch_md_bpt -e LIVEPATCH_THREAD_NEW "$SYS/$f"; then
+		continue
+	fi
+	POKES="$POKES $f"
+	(cd "$1" && patch -p1 -N -s --dry-run \
+	    < "$HERE/patches/$(basename "$f").diff") > /dev/null ||
+	    die "patches/$(basename "$f").diff does not apply to $1"
+done
 if [ "$CHECK" = 1 ]; then
 	say "$1 can take the changes (linker hooks: $HOOKS; DTrace sdt:" \
 	    "$SDTS, fbt: $FBTS, kinst: $KINSTS; NMI handler: $NMIS;" \
 	    "machine check handler: $MCS;" \
-	    "allocators: $([ -n "$FREES" ] && echo todo || echo done))"
+	    "allocators: $([ -n "$FREES" ] && echo todo || echo done);" \
+	    "breakpoints and new threads:" \
+	    "$([ -n "$POKES" ] && echo todo || echo done))"
 	exit 0
 fi
 
@@ -198,7 +222,7 @@ if [ "$MCS" = todo ]; then
 	say "patched sys/x86/x86/mca.c"
 fi
 
-for f in $FREES; do
+for f in $FREES $POKES; do
 	(cd "$1" && patch -p1 -N -s < "$HERE/patches/$(basename "$f").diff")
 	rm -f "$SYS/$f.orig"
 	say "patched sys/$f"

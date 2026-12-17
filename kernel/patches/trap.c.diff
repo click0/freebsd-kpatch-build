@@ -1,0 +1,53 @@
+# trap.c.diff — the same breakpoints, with FRED (kpatch-build)
+#
+# Applied by kernel/apply.sh to sys/amd64/amd64/trap.c of a FreeBSD source
+# tree (made against main, 2026).  The same question as exception.S.diff
+# asks, for a kernel that takes its events by FRED: trap_fred_k() asks
+# the live-patching code about a breakpoint before anything else, while a
+# switch writes its jumps a breakpoint first (livepatch_md_bpt(),
+# sys/sys/livepatch.h).  All of it is inside #ifdef LIVEPATCH.
+#
+# License: the changed file is under the 4-clause BSD license of the
+# University of California; these changes are contributed under the same
+# terms, as the FreeBSD license guide expects for changes to an existing
+# file, without a copyright line of their own.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.2.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+#
+--- a/sys/amd64/amd64/trap.c
++++ b/sys/amd64/amd64/trap.c
+@@ -47,6 +47,7 @@
+ #include "opt_hwpmc_hooks.h"
+ #include "opt_isa.h"
+ #include "opt_kdb.h"
++#include "opt_livepatch.h"
+ 
+ #include <sys/param.h>
+ #include <sys/asan.h>
+@@ -57,6 +58,9 @@
+ #include <sys/kdb.h>
+ #include <sys/kernel.h>
+ #include <sys/ktr.h>
++#ifdef LIVEPATCH
++#include <sys/livepatch.h>
++#endif
+ #include <sys/lock.h>
+ #include <sys/msan.h>
+ #include <sys/mutex.h>
+@@ -1837,6 +1841,13 @@
+ 
+ 	td = curthread;
+ 	vec = frame->tf_idt.tf_fred_evinfo2 & TF_FRED_EVINFO2_VECMASK;
++#ifdef LIVEPATCH
++	/* As in exception.S: before any other handler of breakpoints. */
++	if ((frame->tf_idt.tf_fred_evinfo2 & TF_FRED_EVINFO2_TYPEMASK) ==
++	    TF_FRED_EVINFO2_TYPE_INT3 && vec == IDT_BP &&
++	    livepatch_md_pokes != NULL && livepatch_md_bpt(&frame->tf_idt))
++		return;
++#endif
+ 	switch (frame->tf_idt.tf_fred_evinfo2 & TF_FRED_EVINFO2_TYPEMASK) {
+ 	case TF_FRED_EVINFO2_TYPE_EXTINT:
+ 		trap_fred_extint(frame, vec);

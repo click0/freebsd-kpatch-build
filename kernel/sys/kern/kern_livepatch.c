@@ -225,6 +225,11 @@ SYSCTL_INT(_kern_patch, OID_AUTO, transition_tries, CTLFLAG_RWTUN,
 SYSCTL_INT(_kern_patch, OID_AUTO, transition_period, CTLFLAG_RWTUN,
     &livepatch_period, 0,
     "Milliseconds between two scans of a switch thread by thread");
+static int livepatch_poke = 1;
+SYSCTL_INT(_kern_patch, OID_AUTO, transition_poke, CTLFLAG_RWTUN,
+    &livepatch_poke, 0,
+    "Start a switch thread by thread that reads no stack without stopping "
+    "the CPUs: its entries are written a breakpoint first");
 /* What the switches have cost the rest of the system. */
 static u_long livepatch_stops;
 static u_long livepatch_stop_stacks;
@@ -2295,8 +2300,34 @@ livepatch_rv_master(struct livepatch_rv *rv)
 static size_t	livepatch_tr_claims(const struct livepatch_rv *rv,
 		    struct text_claim *c, size_t n);
 
+/*
+ * Room for them: each function record may hold one entry, and a switch as
+ * many.
+ */
 static void
-livepatch_claims(struct livepatch_rv *rv)
+livepatch_claims_alloc(struct livepatch_rv *rv)
+{
+	struct livepatch_file *f;
+	size_t i;
+
+	sx_assert(&livepatch_lock, SA_XLOCKED);
+	rv->claims_max = 0;
+	TAILQ_FOREACH(f, &livepatch_files, link) {
+		for (i = 0; i < f->nsets; i++)
+			rv->claims_max += 2 * f->sets[i].nfuncs;
+	}
+	/* And one more for text_claims_set(). */
+	rv->claims = mallocarray(rv->claims_max + 1, sizeof(*rv->claims),
+	    M_LIVEPATCH, M_WAITOK);
+}
+
+/*
+ * The claims as the text has them now, at rv->claims, and how many; then
+ * in force, and the old ones in rv->claims_old.  Without a claim nothing
+ * is kept (and nothing stays allocated).
+ */
+static size_t
+livepatch_claims_set(struct livepatch_rv *rv)
 {
 	struct livepatch_file *f;
 	struct livepatch_func *fn;
@@ -2320,16 +2351,24 @@ livepatch_claims(struct livepatch_rv *rv)
 		}
 	}
 	n = livepatch_tr_claims(rv, c, n);
-	/* Without a claim nothing is kept (and nothing stays allocated). */
 	rv->claims_old = text_claims_set(n != 0 ? c : NULL, n);
 	rv->claims_kept = n != 0;
+	return (n);
+}
+
+static void
+livepatch_claims(struct livepatch_rv *rv)
+{
+	size_t n;
+
+	n = livepatch_claims_set(rv);
 	/*
 	 * What the others were kept from writing where there is no claim
 	 * any more: the entry of a function is its own code again, and a
 	 * probe that was enabled meanwhile belongs there now.
 	 */
 	text_deferred_run(livepatch_md_write);
-	livepatch_sites(c, n);
+	livepatch_sites(rv->claims, n);
 }
 
 static void
@@ -2412,18 +2451,7 @@ livepatch_mc_again(void)
 static int
 livepatch_rendezvous(struct livepatch_rv *rv)
 {
-	struct livepatch_file *f;
-	size_t i;
-
-	/* Each function record may hold one entry, and a switch as many. */
-	sx_assert(&livepatch_lock, SA_XLOCKED);
-	rv->claims_max = 0;
-	TAILQ_FOREACH(f, &livepatch_files, link) {
-		for (i = 0; i < f->nsets; i++)
-			rv->claims_max += 2 * f->sets[i].nfuncs;
-	}
-	rv->claims = mallocarray(rv->claims_max + 1, sizeof(*rv->claims),
-	    M_LIVEPATCH, M_WAITOK);
+	livepatch_claims_alloc(rv);
 	sx_slock(&allproc_lock);
 	sched_pin();
 	rv->master = curcpu;
@@ -2444,19 +2472,51 @@ livepatch_rendezvous(struct livepatch_rv *rv)
 	return (rv->error);
 }
 
-/* The same, again while a thread is in the way, as often as the tunable. */
+/*
+ * The same, again while a thread is in the way, as often as the tunable.
+ * A process lock that the last try found held says less than a thread
+ * that an earlier one found in the code: that one is reported.
+ */
 static int
 livepatch_rendezvous_tries(struct livepatch_rv *rv)
 {
+	char comm[sizeof(rv->busy_comm)];
+	const char *what;
+	uintptr_t addr;
+	lwpid_t tid;
+	pid_t pid;
 	int error, try, tries;
+	bool busy;
 
+	busy = false;
+	tid = 0;
+	pid = 0;
+	what = NULL;
+	addr = 0;
 	tries = MAX(livepatch_tries, 1);
 	for (try = 1;; try++) {
 		error = livepatch_rendezvous(rv);
+		if (error == EBUSY) {
+			busy = true;
+			tid = rv->busy_tid;
+			pid = rv->busy_pid;
+			memcpy(comm, rv->busy_comm, sizeof(comm));
+			what = rv->busy_what;
+			addr = rv->busy_addr;
+		}
 		if ((error != EBUSY && error != EAGAIN) || try >= tries)
-			return (error);
+			break;
 		pause("lpatch", MAX(hz / 10, 1));
 	}
+	if (error == EAGAIN && busy) {
+		rv->busy_tid = tid;
+		rv->busy_pid = pid;
+		memcpy(rv->busy_comm, comm, sizeof(comm));
+		rv->busy_what = what;
+		rv->busy_addr = addr;
+		error = EBUSY;
+	}
+	return (error);
 }
 
 /* Say why a switch of the set did not happen; the error for the caller. */
@@ -2678,6 +2738,8 @@ struct livepatch_tr {
 	bool			enable;		/* what was asked for */
 	bool			back;		/* turned round */
 	bool			started;	/* the entries lead to stubs */
+	bool			poking;		/* are made to, the CPUs
+						   running (livepatch_tr_poke()) */
 	bool			final;		/* and no longer: only the
 						   stubs are left to leave */
 	struct livepatch_set	**replaced;
@@ -2703,6 +2765,8 @@ struct livepatch_tr {
 /* The switch under way, if any; livepatch_lock. */
 static struct livepatch_tr *livepatch_tr;
 static u_int livepatch_tr_gen;
+/* While livepatch_tr_poke() marks the threads (sys/livepatch.h). */
+u_int livepatch_marking;
 
 static void
 livepatch_tr_free(struct livepatch_tr *tr)
@@ -2727,7 +2791,7 @@ livepatch_tr_claims(const struct livepatch_rv *rv, struct text_claim *c,
 	size_t i;
 
 	tr = rv->tr != NULL ? rv->tr : livepatch_tr;
-	if (tr == NULL || !tr->started || tr->final)
+	if (tr == NULL || (!tr->started && !tr->poking) || tr->final)
 		return (n);
 	for (i = 0; i < tr->nsites && n < rv->claims_max; i++) {
 		c[n].lo = tr->sites[i].addr;
@@ -3174,31 +3238,17 @@ livepatch_tr_move(struct livepatch_rv *rv)
 	return (EINPROGRESS);
 }
 
-/*
- * The start, with every CPU stopped: nothing changes unless every site
- * holds what it should and no thread is stopped where the text changes.
- * Where one instruction makes room for the jump at every entry, as with
- * -fpatchable-function-entry, there is no such place and no stack is
- * read here: the stubs were left by all before the last switch ended.
- */
+/* Does every site hold what it should?  If not, EIO, and which. */
 static int
-livepatch_tr_start(struct livepatch_rv *rv)
+livepatch_tr_text(struct livepatch_rv *rv)
 {
 	struct livepatch_tr *tr;
 	struct livepatch_site *st;
 	const char *why;
 	size_t i;
-	int error;
 	bool ok;
 
 	tr = rv->tr;
-	if (tr->ngate > tr->nstubs) {
-		rv->ranges = tr->gate;
-		rv->nranges = tr->ngate;
-		error = livepatch_threads(rv, livepatch_check_td);
-		if (error != 0)
-			return (error);
-	}
 	for (i = 0; i < tr->nsites; i++) {
 		st = &tr->sites[i];
 		if (st->from != NULL)
@@ -3212,6 +3262,36 @@ livepatch_tr_start(struct livepatch_rv *rv)
 			return (EIO);
 		}
 	}
+	return (0);
+}
+
+/*
+ * The start, with every CPU stopped: nothing changes unless every site
+ * holds what it should and no thread is stopped where the text changes.
+ * Where one instruction makes room for the jump at every entry, as with
+ * -fpatchable-function-entry, there is no such place and no stack is
+ * read here: the stubs were left by all before the last switch ended.
+ * Such a start does without the stop (livepatch_tr_poke()), unless
+ * kern.patch.transition_poke is 0.
+ */
+static int
+livepatch_tr_start(struct livepatch_rv *rv)
+{
+	struct livepatch_tr *tr;
+	size_t i;
+	int error;
+
+	tr = rv->tr;
+	if (tr->ngate > tr->nstubs) {
+		rv->ranges = tr->gate;
+		rv->nranges = tr->ngate;
+		error = livepatch_threads(rv, livepatch_check_td);
+		if (error != 0)
+			return (error);
+	}
+	error = livepatch_tr_text(rv);
+	if (error != 0)
+		return (error);
 	/* Every thread on the side that is left, or none (EAGAIN). */
 	error = livepatch_threads(rv, livepatch_tr_mark_td);
 	if (error != 0)
@@ -3223,6 +3303,126 @@ livepatch_tr_start(struct livepatch_rv *rv)
 		livepatch_md_write(tr->sites[i].addr, tr->sites[i].jmp,
 		    tr->sites[i].len);
 	tr->started = true;
+	return (0);
+}
+
+/*
+ * Every thread on the side that is left, with nothing stopped: each under
+ * its locks.  A thread that is created meanwhile marks itself
+ * (LIVEPATCH_THREAD_NEW()): that of a process that is being created when
+ * it is set up, after the scan has seen the process (kern_fork.c), any
+ * other when it is linked to its process (kern_thread.c).  Either holds
+ * the lock of the process, as the scan does when it looks at it.
+ */
+static void
+livepatch_tr_mark_all(void)
+{
+	struct thread *td;
+	struct proc *p;
+
+	atomic_store_int(&livepatch_marking, 1);
+	sx_slock(&allproc_lock);
+	FOREACH_PROC_IN_SYSTEM(p) {
+		PROC_LOCK(p);
+		if (p->p_state != PRS_NEW) {
+			FOREACH_THREAD_IN_PROC(p, td) {
+				thread_lock(td);
+				td->td_flags |= TDF_LIVEPATCH;
+				thread_unlock(td);
+			}
+		}
+		PROC_UNLOCK(p);
+	}
+	sx_sunlock(&allproc_lock);
+}
+
+/* Every CPU takes an interrupt: none is where interrupts are disabled. */
+static void
+livepatch_round_action(void *arg __unused)
+{
+	livepatch_md_sync();
+}
+
+static void
+livepatch_round(void)
+{
+	smp_rendezvous(smp_no_rendezvous_barrier, livepatch_round_action,
+	    smp_no_rendezvous_barrier, NULL);
+}
+
+/*
+ * The claims as the text has them, with the CPUs running: after a round
+ * no CPU is still on its way to write where the old ones kept it out (it
+ * asks and writes with interrupts disabled), and they can be freed.
+ */
+static void
+livepatch_claims_now(struct livepatch_rv *rv)
+{
+	livepatch_claims_alloc(rv);
+	(void)livepatch_claims_set(rv);
+	livepatch_round();
+	free(__DECONST(void *, rv->claims_old), M_LIVEPATCH);
+	if (!rv->claims_kept)
+		free(rv->claims, M_LIVEPATCH);
+}
+
+/*
+ * The start where no stack has to be read (livepatch_tr_start()), without
+ * a stop.  First the claims on the entries: DTrace keeps out of them, and
+ * after a round no CPU is still on its way to write there (it asks and
+ * writes with interrupts disabled), so the text that is checked then
+ * stays.  Then every thread is marked, the stubs are written (no thread
+ * runs them: the switch before ended when all had been seen outside), and
+ * the entries, a breakpoint first (livepatch_md_poke()).  A thread that
+ * runs an entry meanwhile goes to the stub as it does after.  Then the
+ * claims once more, as a stop would leave them: those of the jumps to the
+ * replacements are gone.  0, or EIO and nothing changed: a stop gives the
+ * claims back.
+ */
+static int
+livepatch_tr_poke(struct livepatch_rv *rv)
+{
+	struct livepatch_md_poke *v;
+	struct livepatch_tr *tr;
+	register_t intr;
+	size_t i;
+	int error;
+
+	tr = rv->tr;
+	tr->poking = true;
+	livepatch_claims_now(rv);
+	error = livepatch_tr_text(rv);
+	v = NULL;
+	if (error == 0) {
+		livepatch_tr_mark_all();
+		for (i = 0; i < tr->nsites; i++) {
+			intr = intr_disable();
+			livepatch_md_write(tr->sites[i].stub, tr->sites[i].code,
+			    LIVEPATCH_STUB_SIZE);
+			intr_restore(intr);
+		}
+		v = mallocarray(tr->nsites + 1, sizeof(*v), M_LIVEPATCH,
+		    M_WAITOK | M_ZERO);
+		for (i = 0; i < tr->nsites; i++) {
+			v[i].addr = tr->sites[i].addr;
+			v[i].bytes = tr->sites[i].jmp;
+			v[i].len = tr->sites[i].len;
+		}
+		error = livepatch_md_poke(v, tr->nsites);
+		atomic_store_int(&livepatch_marking, 0);
+		free(v, M_LIVEPATCH);
+		livepatch_mc_again();
+	}
+	if (error == 0)
+		tr->started = true;
+	tr->poking = false;
+	if (error != 0) {
+		(void)livepatch_rv_simple(livepatch_rv_sync, NULL, NULL, NULL,
+		    NULL);
+		return (error);
+	}
+	/* The entries lead to the stubs now, no longer to replacements. */
+	livepatch_claims_now(rv);
 	return (0);
 }
 
@@ -3250,8 +3450,12 @@ livepatch_tr_run(struct livepatch_tr *tr, uintptr_t self_sp)
 	rv->self_sp = self_sp;
 	rv->self_td = curthread;
 	if (!tr->started) {
-		rv->work = livepatch_tr_start;
-		error = livepatch_rendezvous_tries(rv);
+		if (tr->ngate == tr->nstubs && livepatch_poke != 0)
+			error = livepatch_tr_poke(rv);
+		else {
+			rv->work = livepatch_tr_start;
+			error = livepatch_rendezvous_tries(rv);
+		}
 		if (error != 0) {
 			error = livepatch_report(tr->set, rv, error);
 			free(rv, M_LIVEPATCH);

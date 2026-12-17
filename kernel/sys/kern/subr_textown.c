@@ -38,7 +38,7 @@ struct text_deferred {
 	uint8_t		bytes[TEXT_DEFERRED_LEN];
 };
 
-static const struct text_claim *text_claims;
+static const struct text_claim *volatile text_claims;
 static u_long text_nclaims;
 static u_long text_refusals;
 static struct text_deferred text_deferrals[TEXT_DEFERRED_MAX];
@@ -58,23 +58,24 @@ SYSCTL_ULONG(_kern, OID_AUTO, text_deferred_lost, CTLFLAG_RD,
     "Writes kept out of such a range that could not be noted");
 
 /*
- * The claims are replaced only with every CPU stopped, and the old ones
- * freed after that: with interrupts disabled, nothing changes under the
- * loop.
+ * The old claims are freed only after every CPU has taken an interrupt
+ * since they were replaced: with interrupts disabled, the ones read stay.
+ * They end with an empty range, which one pointer leads to: a CPU that
+ * reads them while they are replaced gets the old or the new.
  */
 static bool
 text_in_claims(uintptr_t addr, size_t len)
 {
 	const struct text_claim *c;
 	register_t intr;
-	u_long i;
 	bool claimed;
 
 	claimed = false;
 	intr = intr_disable();
-	c = text_claims;
-	for (i = 0; i < text_nclaims && !claimed; i++)
-		claimed = addr < c[i].hi && addr + len > c[i].lo;
+	c = (const struct text_claim *)atomic_load_acq_ptr(
+	    (volatile uintptr_t *)&text_claims);
+	for (; c != NULL && c->hi != 0 && !claimed; c++)
+		claimed = addr < c->hi && addr + len > c->lo;
 	intr_restore(intr);
 	return (claimed);
 }
@@ -175,12 +176,17 @@ text_deferred_forget(uintptr_t lo, uintptr_t hi)
 }
 
 const struct text_claim *
-text_claims_set(const struct text_claim *v, size_t n)
+text_claims_set(struct text_claim *v, size_t n)
 {
 	const struct text_claim *old;
 
+	if (v != NULL) {
+		v[n].lo = 0;
+		v[n].hi = 0;
+	}
 	old = text_claims;
-	text_claims = v;
+	atomic_store_rel_ptr((volatile uintptr_t *)&text_claims,
+	    (uintptr_t)v);
 	text_nclaims = n;
 	return (old);
 }

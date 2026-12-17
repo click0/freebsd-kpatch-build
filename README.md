@@ -252,7 +252,10 @@ do not, `kernel-info --functions` counts the ones that do). On a
 kernel built with `makeoptions
 CONF_CFLAGS="-fpatchable-function-entry=5"` every C function starts
 with one `nop` that makes room for the jump: all of them can be
-switched this way, and the switch starts without reading a stack.
+switched this way, and the switch starts without reading a stack or
+stopping the CPUs: its jumps are written while they run, a breakpoint
+first, as Linux does (a disable starts so on any kernel;
+`kern.patch.pokes` counts it).
 While it waits for a thread, no CPU is stopped: the scans read the
 threads that are off the CPUs one by one (`kern.patch.stops` and
 `kern.patch.stop_stacks` count what the switches did stop and read).

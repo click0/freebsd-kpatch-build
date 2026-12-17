@@ -390,7 +390,8 @@ The write to <code>enable</code> returns at once.</p>
   wherever they run (three of four do): the stub runs them for the old code. On a kernel built with
   <code>-fpatchable-function-entry=5</code> every function starts with one <code>nop</code> that makes room for
   the jump: there every function can be switched this way, and the switch starts without reading a
-  stack.</span><span lang="uk">Потік ядра
+  stack or stopping the CPUs: the jump goes in while they run, a breakpoint first, and a CPU that meets the
+  breakpoint goes where the jump leads (a disable starts so on any kernel).</span><span lang="uk">Потік ядра
   переглядає стеки раз на секунду: стеки потоків, що не на процесорах, нічого не зупиняючи, а процесори
   зупиняються лише заради жменьки тих, що були на процесорі, коли жоден інший потік не заважає. Потік, що спить у старій функції,
   закінчує її там і переходить опісля, тож жоден потік не бачить старих і нових функцій одного патча впереміш.
@@ -399,7 +400,9 @@ The write to <code>enable</code> returns at once.</p>
   хоч би де їх виконували (так починаються три з чотирьох): для старого коду їх виконує заглушка. На ядрі,
   зібраному з <code>-fpatchable-function-entry=5</code>, кожна функція починається з одного <code>nop</code>,
   який дає місце для переходу: там так можна перемикати кожну функцію, і перемикання починається, не читаючи
-  жодного стека.</span></figcaption>
+  жодного стека й не зупиняючи процесорів: перехід записується, поки вони працюють, спершу точка зупину, і
+  процесор, що натрапив на неї, іде туди, куди веде перехід (так починається вимкнення на будь-якому
+  ядрі).</span></figcaption>
 </figure>
 
 <h2 id="s8">8. <span lang="en">The life of a set</span><span lang="uk">Життя набору</span></h2>

@@ -1934,3 +1934,99 @@ make it so on every kernel; the run that met it is the one on
 `LIVEPATCH-NOP` above. A thread on a CPU, whose innermost frames are
 those of the rendezvous, is left as it was. What held the timer
 interrupt in the two boots that hung (TODO.md).
+
+### 2026-12-16: the start of a switch thread by thread without a stop
+
+`kernel/` (branch `int3-writes`, `e4d314f`): the start of a switch
+thread by thread that reads no stack (every disable, every enable on
+`LIVEPATCH-NOP`) no longer stops the CPUs. The claims are published
+first, the threads are marked one by one, and the jumps are written
+while the other CPUs run, as Linux's `text_poke_bp()` writes: a
+breakpoint, the rest of the jump, its first byte, a round of
+interrupts after each step (docs/DESIGN.md 4.4, 4.9).
+
+| Run | Result |
+|---|---|
+| `nop.vm` on `LIVEPATCH-NOP`, 2 CPUs (`e4d314f`) | 116 checks, passed: `host_pt` enabled and disabled with one write each without a stop (`kern.patch.pokes`), and the stacks of 4 of 82 threads read in the stops of the moves; with `kern.patch.transition_poke=0`, no such write; `nano_pt` enabled over a sleeper with no stop at all (`stops=0 read=0 pokes=1`), and no stop in two seconds of its scans |
+| `--suite` on `LIVEPATCH-DEBUG`, 4 CPUs | 243 checks passed; then `busy.vm` failed (below) |
+| the same with that fixed (`6f06a96`) | 375 checks passed; then `perthread.vm` stopped in `ddb` (below) |
+
+**A held lock in the message of `busy.vm`.** The script expects the
+message that names the thread in the code; it got `hold_all:
+process 1408 (getty) kept the process lock`. The last of the
+attempts of a stop had met the lock of a process, held for a moment,
+and the message named what the last attempt met. It now names the
+thread in the code when the last attempt failed so and an earlier one
+found that thread (`6f06a96`): the thread is what keeps the switch
+from being made, a held lock is a moment.
+
+**A breakpoint that no table knew.** In the 60 enables and disables of
+`host_pt` under four loops that read `kern.hostname`, after 46
+disables, a CPU stopped in `ddb` at `sysctl_hostname+0x1`, the byte
+after the breakpoint of its entry, which `livepatch_md_bpt()` had not
+taken. `ddb` had stopped the other CPUs, which it cannot do while the
+write holds their NMIs (it would have printed "timeout stopping
+cpus"): so the write was over, and the table of its breakpoints was
+gone. The likely cause is QEMU's TCG: it translates the text into
+code of its own, and a translation of the entry that it begins before
+the byte is written may be finished after the write and kept (in
+QEMU 8.2, `accel/tcg`, a page is watched for writes from the moment
+the first translation of it is linked, which is after its text was
+read; a write to a page that is not watched finds nothing to throw
+away). A diagnostic kernel that kept the table after
+the write and counted such breakpoints saw none in 400 disables
+(the same 4 loops; `kern.patch.pokes` 400, `poke_traps` 19), so the
+race is rare. The fix (`8adcbfe`) writes the first byte of every
+entry a second time after the round that follows the first write, the
+same byte: on hardware that changes nothing; in QEMU the round has
+waited for such a translation to be finished, and the write to its
+page throws it away. `test_jumps_written_a_breakpoint_first` of
+`tests/test_kernel_side.py` counts the writes (15 for 3 entries, 6 of
+them a byte that is there already).
+
+**The console of a boot that stood still.** In the first run of the
+suite the console of the first boot of the new kernel stopped after
+"Timecounters tick every 1.000 msec" for nine minutes, and went on as
+soon as the QEMU monitor was asked for the registers (`info registers
+-a` over QMP): the guest had been idle and had even run programs in
+the meantime; what stood still was the output of QEMU's serial port.
+
+With the fix:
+
+| Run | Result |
+|---|---|
+| `--suite` on `LIVEPATCH-DEBUG`, 4 CPUs | 513 checks, passed; `kern.patch.pokes` 111 and `poke_traps` 121 at the end of `stress.vm` |
+| `--suite` on `LIVEPATCH-GENERIC`, 4 CPUs | 410 checks passed; then `perthread.vm` read 14 claims where it expects 7 (below) |
+
+**The claims after the write.** During a disable of `pt_forms` that
+waited for a sleeper, `kern.text_claims` read 14. The claims had been
+worked out before the jumps were written, when the entries still held
+the jumps to the replacements, and with those of the switch the list
+had each entry twice; a stop works the list out again from the text,
+and on the other two kernels a scan had stopped the CPUs before the
+script read it. They are now worked out once more after the write, as
+the end of a stop would (`13ec77f`).
+
+With both fixes:
+
+| Run | Result |
+|---|---|
+| host: `python3 -m unittest discover -s tests`, `-s tests/fuzz` | 362 tests and the fuzz tests, OK |
+| `--suite` on `LIVEPATCH-GENERIC`, 4 CPUs | 291 checks passed; then `stale.vm` failed (below) |
+| `--suite` on `LIVEPATCH-NOP`, 2 CPUs | 513 checks, passed; `kern.patch.pokes` 220 and `poke_traps` 128 at the end of `stress.vm` |
+| `--suite` on `LIVEPATCH-GENERIC`, 4 CPUs, again | 513 checks, passed; `pokes` 111, `poke_traps` 157 |
+| `--suite` on `LIVEPATCH-DEBUG`, 4 CPUs | 513 checks, passed; `pokes` 111, `poke_traps` 161 |
+
+**`stale.vm` on `LIVEPATCH-GENERIC`.** With `kern.patch.unwind=1` the
+enable of `priv_note` must be refused: the sleeper of the test module
+keeps a return address into `priv_check_cred()` in its buffer, next to
+words that look like a context an interrupt saved, and the first way
+of 4.12 does not take such a word. It went through at the first
+attempt. Nothing of that path changed on this branch (an enable of a
+set switched with all threads at once, in a stop), the same script
+passed in the run before and in the one after, and on the other two
+kernels. A word the sleeper left over can be written over before it
+sleeps, by an interrupt that comes after the call that left it has
+returned and before the function that sleeps has made its frame over
+it: then there is nothing to refuse. That this is what
+happened is not shown; the run kept no more than the console.

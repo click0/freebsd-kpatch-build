@@ -47,6 +47,12 @@ MC_DIFF = os.path.join(KERNEL, "patches", "mca.c.diff")
 FREE_DIFFS = (("sys/kern/kern_malloc.c", os.path.join(
     KERNEL, "patches", "kern_malloc.c.diff")), ("sys/vm/uma_core.c",
     os.path.join(KERNEL, "patches", "uma_core.c.diff")))
+# The trap code and the creation of threads (livepatch_md_poke()).
+POKE_DIFFS = tuple((rel, os.path.join(KERNEL, "patches", os.path.basename(
+    rel) + ".diff")) for rel in ("sys/amd64/amd64/exception.S",
+                                 "sys/amd64/amd64/trap.c",
+                                 "sys/kern/kern_thread.c",
+                                 "sys/kern/kern_fork.c"))
 TEXTOWN_H = os.path.join(KERNEL, "sys", "sys", "textown.h")
 TEXTOWN_C = os.path.join(KERNEL, "sys", "kern", "subr_textown.c")
 APPLY = os.path.join(KERNEL, "apply.sh")
@@ -192,6 +198,8 @@ static int intr_off;
 static register_t intr_disable(void) { return (intr_off++); }
 static void intr_restore(register_t was) { intr_off = was; }
 #define atomic_add_long(p, v) (*(p) += (v))
+#define atomic_load_acq_ptr(p) (*(p))
+#define atomic_store_rel_ptr(p, v) (*(p) = (v))
 #define mtx_lock_spin(m) ((m)->held++)
 #define mtx_unlock_spin(m) ((m)->held--)
 %s
@@ -207,7 +215,8 @@ static void put(uintptr_t addr, const uint8_t *bytes, size_t len)
 }
 int main(void)
 {
-	static struct text_claim claims[8];
+	/* And one more: text_claims_set() ends them. */
+	static struct text_claim claims[8 + 1];
 	char line[256], hex[64];
 	uint8_t bytes[32];
 	unsigned long lo, hi;
@@ -1468,6 +1477,186 @@ main(void)
         self.assertGreater(bad, 3000)
 
     @unittest.skipUnless(shutil.which(CC), "needs clang")
+    def test_jumps_written_a_breakpoint_first(self):
+        # livepatch_md_poke() and livepatch_md_bpt() as they are in the
+        # kernel file, over a buffer that stands for the text.  Each round
+        # of interrupts is where another CPU may run an entry: it must find
+        # the old instruction, a breakpoint that the table sends where the
+        # jump leads, or the whole jump, never a mix.
+        md = read(MD)
+        header = read(HEADER)
+        defines = re.findall(
+            r"(?m)^#define\tLIVEPATCH_(?:JMP|JMP_LEN|INT3)\t.*$", md)
+        defines += re.findall(r"(?m)^#define\tLIVEPATCH_TEXT_MAX\t.*$",
+                              header)
+        self.assertEqual(len(defines), 4, defines)
+        struct = re.search(r"(?ms)^struct livepatch_md_poke \{.*?^\};",
+                           header).group(0)
+        body = md[md.index("struct livepatch_md_poke *volatile "
+                           "livepatch_md_pokes;"):
+                  md.index("uintptr_t\nlivepatch_md_sp(void)")]
+        tmp = tempfile.mkdtemp(prefix="kpb-poke.")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        src = os.path.join(tmp, "poke.c")
+        with open(src, "w") as f:
+            f.write("""\
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+typedef unsigned int u_int;
+typedef unsigned long u_long;
+typedef long register_t;
+struct trapframe { uintptr_t tf_rip; };
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#define SYSCTL_ULONG(...) struct unused_a
+#define SYSCTL_UINT(...) struct unused_b
+#define atomic_load_acq_ptr(p) (*(p))
+#define atomic_store_rel_ptr(p, v) (*(p) = (v))
+#define atomic_add_long(p, v) (*(p) += (v))
+#define atomic_load_int(p) (*(p))
+#define DELAY(us) ((void)(us))
+static uint32_t le32dec(const void *p) { uint32_t v; memcpy(&v, p, 4); return (v); }
+static uint8_t text[256];
+static int intr_off, held, pinned, writes, again;
+static register_t intr_disable(void) { return (intr_off++); }
+static void intr_restore(register_t was) { intr_off = was; }
+static void critical_enter(void) { pinned++; }
+static void critical_exit(void) { pinned--; }
+static void livepatch_md_nmi_hold(void) { held = 1; printf("hold\\n"); }
+static void livepatch_md_nmi_release(void) { held = 0; printf("release\\n"); }
+static void livepatch_md_nmi_resend(void) { printf("resend\\n"); }
+static void livepatch_md_sync(void) { }
+static void livepatch_md_write(uintptr_t addr, const uint8_t *bytes, size_t len)
+{
+	if (intr_off == 0 || pinned == 0)
+		printf("write with interrupts on, or not in a critical section\\n");
+	writes++;
+	if (memcmp((void *)addr, bytes, len) == 0)
+		again++;
+	memcpy((void *)addr, bytes, len);
+}
+static void smp_no_rendezvous_barrier(void *arg) { (void)arg; }
+static void smp_rendezvous(void (*)(void *), void (*)(void *),
+    void (*)(void *), void *);
+%s
+%s
+%s
+static uintptr_t sites[3];
+static size_t nsites;
+/* What a CPU that runs the entry does: where it goes, or 0 for a mix. */
+static void
+smp_rendezvous(void (*setup)(void *), void (*action)(void *),
+    void (*teardown)(void *), void *arg)
+{
+	struct trapframe tf;
+	size_t i;
+	uint8_t *b;
+
+	(void)setup;
+	(void)teardown;
+	printf("round%%s", held ? " held" : "");
+	for (i = 0; i < nsites; i++) {
+		b = (uint8_t *)sites[i];
+		if (b[0] == LIVEPATCH_INT3) {
+			tf.tf_rip = sites[i] + 1;
+			if (livepatch_md_bpt(&tf) == 0)
+				printf(" lost");
+			else
+				printf(" %%ld", (long)(tf.tf_rip - (uintptr_t)text));
+		} else if (b[0] == LIVEPATCH_JMP)
+			printf(" %%ld", (long)(sites[i] + 5 +
+			    (int32_t)le32dec(b + 1) - (uintptr_t)text));
+		else if (memcmp(b, "\\x0f\\x1f\\x44\\x00\\x00", 5) == 0)
+			printf(" %%ld", (long)(sites[i] + 5 - (uintptr_t)text));
+		else
+			printf(" mix");
+	}
+	/* Some other breakpoint, not of the table. */
+	tf.tf_rip = (uintptr_t)text + 201;
+	printf(" %%d\\n", livepatch_md_bpt(&tf));
+	action(arg);
+}
+static void
+jump(uint8_t *b, uintptr_t at, uintptr_t to)
+{
+	int32_t rel = (int32_t)(to - (at + 5));
+
+	b[0] = LIVEPATCH_JMP;
+	memcpy(b + 1, &rel, 4);
+}
+int main(void)
+{
+	static const uint8_t nop[5] = { 0x0f, 0x1f, 0x44, 0x00, 0x00 };
+	struct livepatch_md_poke v[4];
+	uint8_t new[3][LIVEPATCH_TEXT_MAX];
+
+	memset(text, 0xcc, sizeof(text));
+	/* A nop of five bytes, a jump to an old replacement, a nop again. */
+	sites[0] = (uintptr_t)text + 16;
+	sites[1] = (uintptr_t)text + 48;
+	sites[2] = (uintptr_t)text + 80;
+	nsites = 3;
+	memcpy(text + 16, nop, 5);
+	jump(text + 48, sites[1], (uintptr_t)text + 112);
+	memcpy(text + 80, nop, 5);
+	text[85] = 0x55;
+	jump(new[0], sites[0], (uintptr_t)text + 160);
+	jump(new[1], sites[1], (uintptr_t)text + 176);
+	jump(new[2], sites[2], (uintptr_t)text + 192);
+	memset(new[2] + 5, 0x90, 1);
+	memset(v, 0, sizeof(v));
+	v[0].addr = sites[0]; v[0].bytes = new[0]; v[0].len = 5;
+	v[1].addr = sites[1]; v[1].bytes = new[1]; v[1].len = 5;
+	v[2].addr = sites[2]; v[2].bytes = new[2]; v[2].len = 6;
+	/* Not a jump: nothing at all. */
+	new[2][0] = 0x90;
+	printf("%%d\\n", livepatch_md_poke(v, 3) == EINVAL);
+	new[2][0] = LIVEPATCH_JMP;
+	printf("%%d\\n", livepatch_md_poke(v, 3));
+	printf("%%d %%d %%d %%lu %%d %%d %%d\\n", livepatch_md_pokes == NULL,
+	    memcmp(text + 16, new[0], 5) == 0 &&
+	    memcmp(text + 48, new[1], 5) == 0 &&
+	    memcmp(text + 80, new[2], 6) == 0, intr_off + pinned + held,
+	    livepatch_md_poke_traps, (int)livepatch_md_pokes_made, writes,
+	    again);
+	return (0);
+}
+""" % (struct, "\n".join(defines), body))
+        exe = os.path.join(tmp, "poke")
+        p = subprocess.run([CC, "-std=gnu11", "-O1", "-Wall", "-Werror",
+                            "-Wno-unused-function", "-o", exe, src],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           universal_newlines=True)
+        self.assertEqual(p.returncode, 0, p.stdout)
+        q = subprocess.run([exe], stdout=subprocess.PIPE,
+                           universal_newlines=True)
+        self.assertEqual(q.returncode, 0)
+        # The old places are 21 (after the nop), 112, 85; the new 160,
+        # 176, 192.  The table is set before the first round and taken
+        # away after the fifth; the NMIs are held from the first
+        # breakpoint to the end of the fifth round.  Each first byte is
+        # written twice, a round between (QEMU's translations): 15
+        # writes, 6 of a byte that is there already.
+        self.assertEqual(q.stdout.split("\n"), [
+            "1",
+            "round 21 112 85 0",
+            "hold",
+            "round held 160 176 192 0",
+            "round held 160 176 192 0",
+            "round held 160 176 192 0",
+            "round held 160 176 192 0",
+            "release",
+            "round 160 176 192 0",
+            "resend",
+            "0",
+            "1 1 0 6 1 15 6",
+            ""])
+        self.assertNotIn("interrupts on", q.stdout)
+
+    @unittest.skipUnless(shutil.which(CC), "needs clang")
     def test_stub_code(self):
         at, new, old, fn = (0xffffffff82000040, 0xffffffff82001000,
                             0xffffffff82003000, 0xffffffff80abc000)
@@ -1734,7 +1923,7 @@ provide(linker_symval_t *symval)
         # The files the diffs were made against, as far as they show.
         for rel, diff in ((self.SDT, SDT_DIFF),
                           (self.NMI, NMI_DIFF),
-                          (self.MC, MC_DIFF)) + FREE_DIFFS:
+                          (self.MC, MC_DIFF)) + FREE_DIFFS + POKE_DIFFS:
             before = []
             for line in read(diff).split("\n"):
                 if line[:1] in (" ", "-") and not line.startswith("--- "):
@@ -1764,7 +1953,8 @@ provide(linker_symval_t *symval)
         self.assertEqual(rc, 0, out)
         self.assertIn("DTrace sdt: todo, fbt: todo, kinst: todo; "
                       "NMI handler: todo; machine check handler: todo; "
-                      "allocators: todo", out)
+                      "allocators: todo; breakpoints and new threads: "
+                      "todo)", out)
         self.assertNotIn("text_claimed", self.get(self.FBT))
         rc, out = self.apply()
         self.assertEqual(rc, 0, out)
@@ -1823,14 +2013,37 @@ provide(linker_symval_t *symval)
                           "#endif\n", self.get(rel))
             self.assertFalse(os.path.exists(
                 os.path.join(self.tmp, rel + ".orig")))
+        # A breakpoint in kernel mode is asked about before DTrace's
+        # handler, and only while a table is set; with FRED as well.
+        trap = self.get(POKE_DIFFS[0][0])
+        self.assertRegex(trap, r"\tcmpq\t\$0,livepatch_md_pokes\(%rip\)\n"
+                         r"\tje\t1f\n(.*\n)*\tcall\tlivepatch_md_bpt\n"
+                         r"(.*\n)*1:\n#endif\n#ifdef KDTRACE_HOOKS\n")
+        self.assertIn("livepatch_md_bpt(&frame->tf_idt))\n\t\treturn;\n",
+                      self.get(POKE_DIFFS[1][0]))
+        # A new thread is marked while a switch marks all.
+        self.assertIn("\ttd->td_flags    = TDF_INMEM;\n#ifdef LIVEPATCH\n"
+                      "\t/* While a switch of live patches marks every "
+                      "thread. */\n\tLIVEPATCH_THREAD_NEW(td, false);\n",
+                      self.get(POKE_DIFFS[2][0]))
+        self.assertIn("\tp2->p_state = PRS_NORMAL;\n\tPROC_SUNLOCK(p2);\n"
+                      "#ifdef LIVEPATCH\n", self.get(POKE_DIFFS[3][0]))
+        self.assertIn("\tLIVEPATCH_THREAD_NEW(td2, true);\n",
+                      self.get(POKE_DIFFS[3][0]))
+        for rel, _ in POKE_DIFFS:
+            self.assertIn('#include "opt_livepatch.h"\n', self.get(rel))
+            self.assertFalse(os.path.exists(
+                os.path.join(self.tmp, rel + ".orig")))
         # Again: nothing changes.
         files = (self.FBT, self.KINST, self.SDT, self.NMI, self.MC,
-                 "sys/conf/files") + tuple(rel for rel, _ in FREE_DIFFS)
+                 "sys/conf/files") + tuple(
+                     rel for rel, _ in FREE_DIFFS + POKE_DIFFS)
         first = [self.get(rel) for rel in files]
         rc, out = self.apply("-n")
         self.assertIn("DTrace sdt: done, fbt: done, kinst: done; "
                       "NMI handler: done; machine check handler: done; "
-                      "allocators: done", out)
+                      "allocators: done; breakpoints and new threads: "
+                      "done)", out)
         rc, out = self.apply()
         self.assertEqual(rc, 0, out)
         self.assertEqual([self.get(rel) for rel in files], first)

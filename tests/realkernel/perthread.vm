@@ -279,6 +279,13 @@ sh -c 'for i in 1 2 3 4; do daemon -f sh -c "while [ ! -e /tmp/pt.stop ]; do sys
 sh -c 'i=0; w=0; while [ $i -lt 60 ]; do for v in 1 0; do sysctl kern.patch.host_pt.enable=$v > /dev/null || exit 1; n=0; until [ "$(sysctl -n kern.patch.host_pt.transition)" = 0 ]; do n=$((n+1)); w=$((w+1)); [ $n -lt 400 ] || exit 2; sleep 0.05; done; [ "$(sysctl -n kern.patch.host_pt.enable)" = $v ] || exit 3; done; i=$((i+1)); done; echo "cycles=$i waits=$w"'
 @expect-rc 0
 @expect cycles=60 waits=\d+
+# A disable, and on LIVEPATCH-NOP an enable too, writes the jumps while
+# the other CPUs run, a breakpoint first: the breakpoints stay half a
+# second here, and the loops meet them.
+@timeout 120
+sh -c 'p=$(sysctl -n kern.patch.pokes); t=$(sysctl -n kern.patch.poke_traps); sysctl kern.patch.poke_wait=500 > /dev/null; for v in 1 0; do sysctl kern.patch.host_pt.enable=$v > /dev/null || exit 1; n=0; until [ "$(sysctl -n kern.patch.host_pt.transition)" = 0 ]; do n=$((n+1)); [ $n -lt 400 ] || exit 2; sleep 0.05; done; done; sysctl kern.patch.poke_wait=0 > /dev/null; e=1; [ "$(sysctl -n kern.ident)" = LIVEPATCH-NOP ] && e=2; echo "pokes=$(($(sysctl -n kern.patch.pokes) - p == e)) met=$(($(sysctl -n kern.patch.poke_traps) > t))"'
+@expect-rc 0
+@expect (?m)^pokes=1 met=1\s*$
 touch /tmp/pt.stop; sleep 2; cat /tmp/pt.out.* | sort | uniq -c
 @expect (?m)^\s*\d+ freebsd\s*$
 @expect (?m)^\s*\d+ kpatched-freebsd\s*$
