@@ -347,10 +347,11 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   room for each function record behind `livepatch_stubs`, the kernel
   writes stubs there that choose the code by `TDF_LIVEPATCH` of the
   thread, a scan in a kernel thread moves the threads one by one, and
-  `kern.patch.transition` shows the switch; one at a time, and it can
-  be turned round by writing the other value to `enable`; the scans
-  read the threads that are off the CPUs under their thread locks and
-  stop the CPUs only for the others, `kern.patch.stops` and
+  `kern.patch.transition` shows the switch; one at a time (a limit
+  the owner decided to keep, 2026-12-17: do not propose lifting it),
+  and it can be turned round by writing the other value to `enable`;
+  the scans read the threads that are off the CPUs under their thread
+  locks and stop the CPUs only for the others, `kern.patch.stops` and
   `kern.patch.stop_stacks` count that, and a switch ends only when
   every thread was seen outside the stubs; a thread a scan cannot
   move is asked to look for itself on its way to user mode,
@@ -445,7 +446,9 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   its `livepatch_` prefix. `kern.patch.pokes`, `poke_traps`,
   `poke_wait` (ms, tests), `transition_poke=0` (start in a stop as
   before). The final write and the moves stay in the stops that read
-  the threads on the CPUs. `perthread.vm` and `nop.vm` check it.
+  the threads on the CPUs, and a switch with all threads at once
+  stays a stop (owner's decision, 2026-12-17). `perthread.vm` and
+  `nop.vm` check it.
 - An NMI does not wait for stopped CPUs (docs/DESIGN.md 4.11).
   `nmi_handle_intr()` calls `livepatch_md_nmi_enter()` first
   (`kernel/patches/cpu_machdep.c.diff`): while the CPUs are stopped

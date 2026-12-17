@@ -1348,7 +1348,8 @@ open; the branch's form has neither.
   stubs of every function test that bit; two switches at once would
   need a bit each and an order between sets that share a function.
   Linux has one transition at a time too (a second patch gets
-  `EBUSY` until the first is through).
+  `EBUSY` until the first is through). This stays so: the owner
+  decided on 2026-12-17 to keep it as a limit.
 - **Conservative scan.** A return address left by a call that has
   returned, in a slot the current frames do not overwrite, still counts
   where 4.12 cannot tell it: in the innermost frame of a stack; in the
@@ -1415,9 +1416,12 @@ open; the branch's form has neither.
    thread), and the `int3`-first protocol (`text_poke_bp` in Linux)
    for the writes (done for the start of a switch thread by thread
    that reads no stack, 4.4; the owner's decision, 2026-12-16). Not
-   planned: a switch with all threads at once without the stop, which
-   is what that model is (no thread may be in the code, and only
-   stopped threads can be asked).
+   planned (the owner's decision, 2026-12-17): a switch with all
+   threads at once without the stop, which is what that model is (no
+   thread may be in the code, and only stopped threads can be asked),
+   and the last write of a switch thread by thread without one (it is
+   made in the stop that reads the threads on the CPUs, which is
+   there anyway).
 4. Per-task consistency model, asynchronous transitions (done: 4.9,
    `build --per-thread`; threads change sides at the edge of the
    kernel and sleepers are woken on request; the first instructions
