@@ -165,13 +165,12 @@ not a plan to replace the author's subsystem.
       on 2026-12-16 (`kern.patch.pokes`, `poke_traps`,
       `transition_poke`; `nop.vm`, `perthread.vm`; docs/DESIGN.md
       4.4, 4.9).
-- [ ] What is left of it: a switch with all threads at once, which
-      still reads every stack with the CPUs stopped, and the last write
-      of a switch thread by thread, which the stop that reads the
-      stacks of the threads on the CPUs makes. *(Proposed on
-      2026-12-15 to be dropped: a switch with all threads at once
-      needs the stop by what it is, and the last write is made in a
-      stop that is there anyway. The owner decides.)*
+- [x] What is left of it is not done, by the owner's decision
+      (2026-12-17): a switch with all threads at once still reads
+      every stack with the CPUs stopped, which that model needs by
+      what it is, and the last write of a switch thread by thread is
+      made in the stop that reads the stacks of the threads on the
+      CPUs, which is there anyway.
 - [x] Per-task consistency model with asynchronous transitions, for
       functions that are always on some stack: `build --per-thread`,
       `LIVEPATCH_SET_PERTHREAD`, stubs in the patch module that choose
@@ -197,9 +196,10 @@ not a plan to replace the author's subsystem.
       2026-12-16 also first instructions of sixteen bytes, as a
       function that starts with a loop has them, long nops, a `push`
       of an immediate, `bswap`, `pause`, `rdtsc` and the fences: 99.2%
-      of the functions instead of 76%); more than one switch at a time
-      (one bit of a thread says which side it is on; Linux has one
-      transition at a time too: proposed to be left as a limit).
+      of the functions instead of 76%). More than one switch at a time
+      is not planned: a limit kept by the owner's decision
+      (2026-12-17; one bit of a thread says which side it is on, and
+      Linux has one transition at a time too).
       (The check that no jump of a function aims into the
       instructions the stub runs is the kernel's too since
       2026-12-15: `livepatch_md_entry_jumps()`.)
