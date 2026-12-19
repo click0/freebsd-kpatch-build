@@ -21,6 +21,13 @@ here; the work on this repository's own kernel side has a section below.
       and damaged modules against `kernel/` in the VM (`tests/fuzz/`),
       unit tests for the error paths
       (`tests/test_units.py`) (2026-12-06; docs/UPSTREAM.md).
+- [x] Fuzz tests for C code of `kernel/` on the host, under
+      AddressSanitizer: the shadow variables under random operations
+      (`test_fuzz_shadow.py`), `livepatch_stale()` on random stacks
+      (`test_fuzz_stale.py`, which found a sum that wrapped in
+      `livepatch_md_frame_up()`: a program's `%rbp` of -8 panicked
+      the kernel in a switch; fixed, `stale.vm` sleeps under one)
+      (2026-12-19; docs/UPSTREAM.md).
 - [x] Upstream branch: stress run, `kern.hostname` read in a loop while
       enabling and disabling (B2, B5), and 64+ enable/disable cycles (B5)
       (`tests/realkernel/stress-upstream.vm` with `KPATCH-MINI`,

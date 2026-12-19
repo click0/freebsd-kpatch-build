@@ -1220,7 +1220,15 @@ holds:
    thread (`pcb_rbp` of one that is switched out; the frame of the
    rendezvous action of one on a CPU), and `w` is not the place of a
    return address in it. Each link must lie higher than the one before,
-   inside the stack, and return to kernel code.
+   inside the stack, and return to kernel code. The outermost frame of
+   a thread that came from user mode keeps the program's `%rbp` (the
+   entry code saves it in the trap frame and leaves it in the
+   register), so a link can hold any value: the end of a frame is
+   compared without a sum, which could wrap. Until 2026-12-19 it was
+   `up + 16 > top`, and a program whose `%rbp` was -8 could have the
+   scan read address 0 when a word above that frame looked like a
+   return address into the code that is left (`test_fuzz_stale.py`
+   found it, `stale.vm` panicked a kernel with it, `UPSTREAM.md`).
 2. No context saved by an interrupt or a trap lies between the two
    links around `w` (the same test as for an interrupted program
    counter, 4.3). What was interrupted may be the first or the last
@@ -1478,7 +1486,14 @@ open; the branch's form has neither.
   those a bmake with filemon(4) wrote on FreeBSD),
   `tests/fuzz/` feeds damaged objects, kernel images, modules, diffs
   and meta files to every reader and to the command line: each must
-  end in one of the tool's own one-line errors.
+  end in one of the tool's own one-line errors. It also compiles C
+  code of `kernel/` on the host with AddressSanitizer and
+  UndefinedBehaviorSanitizer and runs it on random input: the shadow
+  variables (4.7) under random operations, with readers and frees on
+  other CPUs in the middle of a step (`test_fuzz_shadow.py`), and
+  `livepatch_stale()` (4.12) on random stacks against the three
+  arguments worked out on their own (`test_fuzz_stale.py`); each
+  also builds the code with known mistakes put in and must find them.
 - `tools/vmtest/run-cycle.sh --overlay`: applies `kernel/` to a stock
   tree, builds `LIVEPATCH-MINI`, a patch, and runs a script in QEMU:
   - `tests/realkernel/hostname.vm`: enable, observe, disable, unload;
@@ -1586,7 +1601,13 @@ open; the branch's form has neither.
     of that second kind that has called a function of the kernel
     (`priv_check_cred()`), with a patch for the kernel and none for
     the test module loaded: the calling code is in a module that no
-    patch changes, and the set is switched past it as well;
+    patch changes, and the set is switched past it as well. And one
+    that sleeps under a frame whose saved frame pointer is -8, as a
+    program's `%rbp` may be in the outermost frame of a thread, with a
+    return address into the changed function above it: the chain ends
+    there without a read outside the stack, the word counts as a
+    thread inside with `unwind` 1 and 2, and the set is enabled once
+    the sleeper is gone (before 2026-12-19 the scan read address 0);
   - `tests/realkernel/objhooks.vm`: a patch for `kpbmod.ko` and
     `cc_dctcp.ko` with hooks for the first, which count their calls:
     none while that module is absent or the other one comes; `coming`

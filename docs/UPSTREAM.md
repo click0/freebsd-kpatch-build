@@ -2101,3 +2101,88 @@ objects and with `free_all`, which makes the table); the tables freed
 at the unload of a patch module; whether a free was in its critical
 section on another CPU while a table was freed (the writers free
 objects while the others make variables, but nothing counts it).
+
+### 2026-12-19: fuzz targets for C code of `kernel/`; a frame pointer of -8
+
+Two fuzz targets run code of `kernel/` on the host, compiled with
+AddressSanitizer and UndefinedBehaviorSanitizer (gcc here: clang 18 of
+the cloud host has no sanitizer runtime), on random input against a
+model that the harness keeps on its own:
+
+- `tests/fuzz/test_fuzz_shadow.py`: the shadow variables of
+  `kern_livepatch.c` with smaller tables (16 to 1024 chains), under
+  random operations: variables made with and without waiting, looked
+  up, freed, objects freed, ids followed with destructors, `free_all`,
+  bursts, allocations that fail without waiting; and, at an unlock now
+  and then and around every store that publishes a table or a moved
+  chain, what another CPU does: another operation, or a free stopped
+  between its two reads. After every operation the table, the done
+  list and every variable are checked against the model. Nothing was
+  found in the code. Four copies with a known mistake (a table freed
+  before the fence and the wait; a chain's mark stored after its
+  variables were moved; a new variable put into the new table while
+  its old chain is not moved; the walk of `free_all` without its count
+  of tables) each fail within 94 runs (a run makes 200 to 3200
+  operations).
+- `tests/fuzz/test_fuzz_stale.py`: `livepatch_stale()` with
+  `livepatch_md_frame_up()` and `livepatch_md_trappc()` on random
+  stacks of made-up code: chains of frames that loop, leave the stack
+  or end in any value, return addresses, contexts saved by interrupts,
+  noise. Each stack is a block of its own, so a read outside it stops
+  the run, and the answer must be the one the three arguments of
+  DESIGN.md 4.12 give.
+
+The second one failed at once, on every seed: `livepatch_md_frame_up()`
+tested the end of a frame as `up + 2 * sizeof(uintptr_t) > top`, and for
+a saved frame pointer of -8 or -16 the sum wraps to 8 or 0, so the
+test passed and the next line read the word at `up + 8`: address 0.
+Such a frame pointer is not only made up. The entry of a system call
+or a trap from user mode (`fast_syscall`, `alltraps` in `exception.S`)
+saves the program's `%rbp` in the trap frame and leaves it in the
+register, so the first C function, `amd64_syscall()` or `trap_check()`,
+pushes the program's value as the link of its frame, and the chain of
+every thread that came from user mode ends in a value the program
+chose. The trap frame above that frame holds the program's other
+registers, so the program can also put there a word that reads as a
+return address into the code a switch changes. A program that did
+both before a system call that sleeps could have the scan read
+address 0 when a set was enabled: an unprivileged way to panic the
+kernel during a switch.
+
+`stale.vm` now has such a sleeper: with `debug.kpbmod.stale_mode=8`
+the test module calls the function that sleeps from a frame of its own
+(`kpbmod_stale_badfp()`, in assembly) with `%rbp` set to -8 and the
+return address of the patched function's last call pushed above it.
+On the code before the fix (`LIVEPATCH-DEBUG`, 4 CPUs) the enable
+panicked the kernel: `Fatal trap 12: page fault while in kernel mode`,
+`fault virtual address = 0x0`, `rcx: fffffffffffffff8`, in the thread
+of `sysctl`. The test now compares without a sum (`up >= top ||
+top - up < 2 * sizeof(uintptr_t)`): the chain ends there, nothing
+outside the stack is read, and the word above the end of the chain
+counts as a thread inside, as every doubt does.
+
+On the host with the fix: 3000 runs of 2000 stacks pass (33 s); in
+6000000 stacks the first argument decided 20274 words, the second
+279007, the third 260178. Five copies with a known mistake (the return
+address of a frame taken for one left over; no search for a saved
+context between two frames; the second argument with
+`kern.patch.unwind=1`; a read of the word past the end of the stack;
+the sum that wraps) each fail within 4 runs.
+
+In the VM:
+
+| Run | Result |
+|---|---|
+| `stale.vm` on `LIVEPATCH-DEBUG`, 4 CPUs, before the fix | panic at the first enable over the new sleeper (`stale.vm:211`): `Fatal trap 12`, fault virtual address 0x0, `rcx: fffffffffffffff8`, thread `sysctl` |
+| `stale.vm` on `LIVEPATCH-DEBUG`, 4 CPUs | passed: over the new sleeper the enable is refused as busy with `unwind` 2 and 1 (`thread ... is in kpbmod_stale_work`), and goes on and off once the sleeper is gone |
+| `--suite` on `LIVEPATCH-DEBUG`, 4 CPUs | 518 checks (five new), passed, `preload.vm` with them |
+
+Not tested: the suites on `LIVEPATCH-GENERIC` and `LIVEPATCH-NOP` with
+the fix; a program that sets its registers so (the sleeper of the test
+module makes the frame in the kernel). The shadow target found nothing
+that the VM could confirm or refute.
+
+The upstream branch walks the frame pointers with `stack_save_td()`,
+whose test of a frame against the stack (`kstack_contains()` of
+`amd64/include/stack.h`) takes that wrap into account
+(`va + len >= va`).
