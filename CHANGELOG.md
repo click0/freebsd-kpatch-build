@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- The table of the shadow variables gets smaller again (`kernel/`),
+  and the tables it is done with are freed. A table that had grown
+  to 2^20 chains (8 MB) stayed when the variables were gone, and the
+  tables it had outgrown with it. Now, below one variable in 32
+  chains, a table with four, sixteen or more times fewer chains is
+  made, never fewer than 1024; `livepatch_shadow_free_all()` fills it
+  at once. A free reads the table without a lock in a critical
+  section, and a call that may sleep frees the tables that are done
+  with after `cpus_fence_seq_cst()` and `quiesce_all_critical()`, as
+  lock profiling frees its records. docs/DESIGN.md 4.7.
 - The start of a switch thread by thread no longer stops the CPUs
   when it has no stack to read (`kernel/`): every disable, and every
   enable on a kernel with a `nop` at the entries. Its jumps are

@@ -524,21 +524,25 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   address they free (`LIVEPATCH_OBJECT_FREED()`; the two allocator
   diffs) while `livepatch_shadow_followed` is not 0.
   `livepatch_shadow_object_freed()` reads the head of the hash chain
-  without the mutex first: keep the path of a free that finds nothing
-  that short. The table gets more chains (`livepatch_shadow_step()`,
-  a few chains moved by every call that takes the mutex), and that
-  read stays right by three rules, which
-  `test_shadow_table_grows` of `tests/test_kernel_side.py` holds the
-  code to on the host: the old table is the one a free reads until
-  its last chain is moved, a moved chain's head is
-  `LIVEPATCH_SHADOW_MOVED` from one store on and never empty, and a
-  new variable goes into the old chain while that is not moved. A
-  table that was outgrown is never freed (a free may read it at any
-  time later). A destructor is code of a module: `unfollow`, a second
-  `follow`, `free_all` and the unload of that module
-  (`livepatch_shadow_unload()`, for a replaced set, whose hooks do not
-  run) wait for the calls under way (`running`). The template's
-  `pre_patch` follows its id; `follow.vm` runs it.
+  without the mutex first, in a critical section: keep the path of a
+  free that finds nothing that short (no atomic instruction). The
+  table gets more chains, and fewer again below one variable in 32
+  chains (`livepatch_shadow_fit()`; `livepatch_shadow_step()`, a few
+  chains moved by every call that takes the mutex), and that read
+  stays right by three rules, which `test_shadow_table_grows` of
+  `tests/test_kernel_side.py` holds the code to on the host: the old
+  table is the one a free reads until its last chain is moved, a
+  moved chain's head is `LIVEPATCH_SHADOW_MOVED` from one store on
+  and never empty, and a new variable goes into the old chain while
+  that is not moved. A table that is done with is freed only by a
+  call that may sleep, after `cpus_fence_seq_cst()` and
+  `quiesce_all_critical()` (`livepatch_shadow_reap()`): never free
+  one where a free may still have its pointer. A destructor is code
+  of a module: `unfollow`, a second `follow`, `free_all` and the
+  unload of that module (`livepatch_shadow_unload()`, for a replaced
+  set, whose hooks do not run) wait for the calls under way
+  (`running`). The template's `pre_patch` follows its id; `follow.vm`
+  runs it.
 - A changed function's SDT probe sites are records of
   `set_sdt_tracepoint_set` (32 bytes, the site's address at offset 8)
   that move with its code. `diff.diff_tracepoints()` compares that set
