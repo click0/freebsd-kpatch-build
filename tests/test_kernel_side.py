@@ -362,10 +362,35 @@ mtx_unlock_spin(struct mtx *m)
 #define atomic_store_ptr(p, v)	(*(p) = (v))
 #define atomic_store_rel_ptr(p, v)	(*(p) = (v))
 #define pause(wmesg, t)	abort()
+static int critnest;
+#define critical_enter()	(critnest++)
+#define critical_exit()	(assert(critnest > 0), critnest--)
+#define atomic_thread_fence_rel()	do { } while (0)
+/*
+ * The fence on every CPU, and the wait for the critical sections that
+ * were under way then: here, the one of the free that another CPU began
+ * (reader_begin() below) ends.
+ */
+static u_long fences, quiesces;
+static void reader_end(void);
+static void
+cpus_fence_seq_cst(void)
+{
+	fences++;
+}
+static void
+quiesce_all_critical(void)
+{
+	assert(critnest == 0);
+	assert(fences > quiesces);
+	quiesces = fences;
+	reader_end();
+}
 typedef void livepatch_shadow_dtor_t(void *obj, void *data);
 static long in_use[2];		/* by malloc type: variables, tables */
 static int tables_fail;		/* a table cannot be had without waiting */
 static int M_LIVEPATCH_SHADOW, M_LIVEPATCH_SHTAB;
+static void table_gone(void *p);
 #define malloc(size, type, flags)	kmalloc(size, &type, flags)
 #define free(p, type)	kfree(p, &type)
 static void *
@@ -384,17 +409,83 @@ kfree(void *p, int *type)
 	if (p == NULL)
 		return;
 	in_use[type == &M_LIVEPATCH_SHTAB]--;
-	(free)(p);
+	if (type == &M_LIVEPATCH_SHTAB)
+		table_gone(p);
+	else
+		(free)(p);
 }
 %(body)s
 
 /*
+ * A table that is freed is kept, its heads made empty: a free that read
+ * it afterwards would miss what is there.
+ */
+static struct livepatch_shadow_table *gone[64];
+static int ngone;
+static void
+table_gone(void *p)
+{
+	struct livepatch_shadow_table *t = p;
+
+	assert(t != livepatch_shadow_tab && t != livepatch_shadow_next &&
+	    t != &livepatch_shadow_first);
+	assert(ngone < 64);
+	gone[ngone++] = t;
+	memset(t->heads, 0, (t->mask + 1) * sizeof(t->heads[0]));
+}
+static bool
+table_is_gone(struct livepatch_shadow_table *t)
+{
+	int i;
+
+	for (i = 0; i < ngone; i++) {
+		if (gone[i] == t)
+			return (true);
+	}
+	return (false);
+}
+
+/*
+ * A free on another CPU, for an object with a variable, stopped between
+ * its two reads: it has entered its critical section and read the
+ * pointer to the table.  When it goes on it must find the head of the
+ * object's chain not empty, whatever has happened meanwhile.
+ */
+static struct livepatch_shadow_table *reader_t;
+static const void *reader_obj;
+static bool reader_in;
+static u_long readers, reader_bad;
+static void
+reader_begin(const void *obj)
+{
+	assert(!reader_in);
+	reader_in = true;
+	reader_t = livepatch_shadow_tab;
+	reader_obj = obj;
+}
+static void
+reader_end(void)
+{
+	if (!reader_in)
+		return;
+	if (table_is_gone(reader_t) || LIST_FIRST(&reader_t->heads[
+	    livepatch_shadow_hash(reader_obj) & reader_t->mask]) == NULL)
+		reader_bad++;
+	reader_in = false;
+	readers++;
+}
+
+/*
  * What a free does before it takes the mutex, with a pointer to a table
  * it may have read at any time: true when it would go on to the mutex.
+ * No free reads a table that is freed (reader_end() holds the kernel to
+ * that).
  */
 static bool
 reader_locks(struct livepatch_shadow_table *t, const void *obj)
 {
+	if (table_is_gone(t))
+		return (true);
 	return (LIST_FIRST(&t->heads[livepatch_shadow_hash(obj) & t->mask]) !=
 	    NULL);
 }
@@ -452,6 +543,8 @@ topup(void)
 		assert(nothers < 20000);
 	}
 	filling = livepatch_shadow_next != NULL;
+	/* Another free, which reads the table now and the head later. */
+	reader_begin(others[0]);
 }
 
 static int
@@ -480,6 +573,7 @@ walk(void)
 	between = topup;
 	livepatch_shadow_free_all(ID, dtor);
 	between = NULL;
+	reader_end();
 	/* The walk has filled what was begun. */
 	if (livepatch_shadow_next != NULL)
 		bad++;
@@ -500,9 +594,11 @@ walk(void)
 	    filling, livepatch_shadow_freed, late, livepatch_shadow_followed,
 	    bad);
 	livepatch_shadow_free_all(OTHER, NULL);
-	printf("end %%u variables %%ld tables %%ld chains %%lu next %%d\n",
-	    livepatch_shadow_count, in_use[0], in_use[1],
-	    livepatch_shadow_chains, livepatch_shadow_next != NULL);
+	printf("end %%u variables %%ld tables %%ld chains %%lu next %%d "
+	    "readers %%lu rbad %%lu done %%d\n", livepatch_shadow_count,
+	    in_use[0], in_use[1], livepatch_shadow_chains,
+	    livepatch_shadow_next != NULL, readers, reader_bad,
+	    livepatch_shadow_done != NULL);
 	return (0);
 }
 
@@ -532,11 +628,19 @@ main(int argc, char **argv)
 		objs[i] = (malloc)(48);
 		data = livepatch_shadow_alloc(objs[i], ID, sizeof(*data),
 		    flags);
+		/* The free below goes on, if the call did not wait for it. */
+		reader_end();
 		if (data == NULL) {
 			bad++;
 			continue;
 		}
 		*data = objs[i];
+		/*
+		 * Another CPU frees an object with a variable: it reads the
+		 * table now, before the lookups below may fill one, and the
+		 * head after the next call that makes a variable.
+		 */
+		reader_begin(objs[i * 7 / 8]);
 		/* A second one for the object is refused, or handed out. */
 		if (i %% 1000 == 0 && (livepatch_shadow_alloc(objs[i], ID, 8,
 		    flags) != NULL || livepatch_shadow_get_or_alloc(objs[i],
@@ -567,6 +671,7 @@ main(int argc, char **argv)
 				bad++;
 		}
 	}
+	reader_end();
 	chains = livepatch_shadow_chains;
 	printf("made %%u chains %%lu tables %%lu mid %%lu filling %%d bad %%lu\n",
 	    livepatch_shadow_count, chains, nseen, mid,
@@ -611,10 +716,12 @@ main(int argc, char **argv)
 			bad++;
 	}
 	j = livepatch_shadow_count;
+	reader_begin(objs[2]);
 	livepatch_shadow_free_all(ID, dtor);
-	printf("all %%lu dtors %%lu wrong %%lu left %%u followed %%u bad %%lu\n",
-	    j, dtors, dtor_bad, livepatch_shadow_count,
-	    livepatch_shadow_followed, bad);
+	reader_end();
+	printf("all %%lu dtors %%lu wrong %%lu left %%u followed %%u chains %%lu "
+	    "bad %%lu\n", j, dtors, dtor_bad, livepatch_shadow_count,
+	    livepatch_shadow_followed, livepatch_shadow_chains, bad);
 	/*
 	 * What a free costs that has nothing to find, with the few variables
 	 * that are left: the times it took the mutex.  (Eight bytes into an
@@ -623,12 +730,14 @@ main(int argc, char **argv)
 	locks = 0;
 	for (i = 0; i < n; i++)
 		livepatch_shadow_object_freed((char *)objs[i] + 0x4008);
-	printf("frees %%lu locked %%lu left %%u\n", n, locks,
-	    livepatch_shadow_count);
+	printf("frees %%lu locked %%lu left %%u chains %%lu\n", n, locks,
+	    livepatch_shadow_count, livepatch_shadow_chains);
 	livepatch_shadow_free_all(OTHER, NULL);
-	printf("end %%u variables %%ld tables %%ld chains %%lu next %%d\n",
-	    livepatch_shadow_count, in_use[0], in_use[1],
-	    livepatch_shadow_chains, livepatch_shadow_next != NULL);
+	printf("end %%u variables %%ld tables %%ld chains %%lu next %%d "
+	    "readers %%lu rbad %%lu done %%d\n", livepatch_shadow_count,
+	    in_use[0], in_use[1], livepatch_shadow_chains,
+	    livepatch_shadow_next != NULL, readers, reader_bad,
+	    livepatch_shadow_done != NULL);
 	return (0);
 }
 """
@@ -639,11 +748,15 @@ main(int argc, char **argv)
         # kernel, over stand-ins for the mutex and malloc(9), in one
         # thread.  The program makes N objects with a variable each and
         # after every one asks, for some of those made so far and for
-        # every table that has been the one a free reads, whether a free
-        # that read its pointer then would still go on to the mutex; then
-        # the variables go in the three ways there are.  Arguments: N,
-        # wait or nowait, fail (no table without waiting), and a count
-        # after which the rest begins as soon as a table is being filled.
+        # every table that has been the one a free reads and is not
+        # freed, whether a free that read its pointer then would still go
+        # on to the mutex; then the variables go in the three ways there
+        # are.  A free on another CPU reads the table before each call
+        # that makes a variable and the head after it, or when the call
+        # waits for the critical sections (a table that is freed has its
+        # heads made empty).  Arguments: N, wait or nowait, fail (no
+        # table without waiting), and a count after which the rest
+        # begins as soon as a table is being filled.
         code = read(MI)
         body = (code[code.index("static MALLOC_DEFINE(M_LIVEPATCH_SHADOW,"):
                      code.index("/*\n * A file is unloaded: the destructors")]
@@ -674,6 +787,11 @@ main(int argc, char **argv)
                 words = line.split()
                 got[words[0]] = dict(zip(words[0::2],
                                          (int(w) for w in words[1::2])))
+            # No free read a table after it was freed, nor found an
+            # empty head where a variable was; none is left unfreed.
+            self.assertGreater(got["end"]["readers"], 0, args)
+            self.assertEqual((got["end"]["rbad"], got["end"]["done"]),
+                             (0, 0), (args, got))
             if args[0] == "walk":
                 self.assertEqual(sorted(got), ["end", "walk"], args)
                 self.assertEqual((got["end"]["end"], got["end"]["variables"],
@@ -700,19 +818,27 @@ main(int argc, char **argv)
                           got["all"]["dtors"]), (500, 500, 1500))
         # Many: three more tables, each four times the one before, and
         # some of the variables were made while one was being filled.
+        # When most are gone the table gets smaller again, and the tables
+        # done with are freed: those that a call which may wait finds,
+        # the rest by free_all.
         for how in ("wait", "nowait"):
             got = run(100000, how)
             self.assertEqual((got["made"]["made"], got["made"]["chains"],
-                              got["made"]["tables"], got["end"]["tables"],
-                              got["end"]["chains"]),
-                             (100000, 65536, 4, 3, 65536), how)
+                              got["made"]["tables"]),
+                             (100000, 65536, 4), how)
             self.assertGreater(got["made"]["mid"], 100, how)
             self.assertEqual((got["freed"]["freed"], got["all"]["dtors"]),
                              (33334, 100000), how)
-            # With 334 variables left in 65536 chains a free that has
-            # nothing to find takes the mutex about once in 200 times.
-            self.assertEqual(got["frees"]["left"], 334)
-            self.assertLess(got["frees"]["locked"], 100000 // 100, how)
+            # 334 variables are left: the smallest table with no more
+            # than 32 chains a variable, 4096; a free that has nothing to
+            # find takes the mutex about once in 13 times.
+            self.assertEqual((got["frees"]["left"], got["all"]["chains"],
+                              got["frees"]["chains"]), (334, 4096, 4096))
+            self.assertGreater(got["frees"]["locked"], 100000 // 20, how)
+            self.assertLess(got["frees"]["locked"], 100000 // 8, how)
+            # None left: the smallest there is, the one table allocated.
+            self.assertEqual((got["end"]["tables"], got["end"]["chains"]),
+                             (1, 1024), how)
         # No memory for a table and no waiting: everything as before on
         # the chains there are, and a free pays for it.
         got = run(100000, "nowait", "fail")
@@ -721,15 +847,20 @@ main(int argc, char **argv)
                          (1024, 1, 0, 100000))
         self.assertGreater(got["frees"]["locked"], 100000 // 5)
         # The most chains there are; more variables make the chains long.
+        # 2334 left fit 65536 chains, in one table, not four after
+        # another.
         got = run(700000)
         self.assertEqual((got["made"]["chains"], got["made"]["tables"],
-                          got["end"]["tables"], got["all"]["dtors"]),
-                         (1 << 20, 6, 5, 700000))
-        # The three ways out while the fourth table is being filled.
+                          got["all"]["chains"], got["end"]["tables"],
+                          got["end"]["chains"], got["all"]["dtors"]),
+                         (1 << 20, 6, 65536, 1, 1024, 700000))
+        # The three ways out while the fourth table is being filled; 110
+        # left fit the smallest table.
         got = run(100000, "wait", "-", 30000)
         self.assertEqual((got["made"]["made"], got["made"]["chains"],
-                          got["made"]["filling"], got["end"]["tables"],
-                          got["all"]["dtors"]), (32769, 65536, 1, 3, 32769))
+                          got["made"]["filling"], got["all"]["chains"],
+                          got["end"]["tables"], got["all"]["dtors"]),
+                         (32769, 65536, 1, 1024, 1, 32769))
         # free_all gives the mutex up between the pieces of its walk,
         # and another CPU begins a table just then: the walk starts
         # again and still frees every variable of its id, whether the

@@ -701,12 +701,13 @@ class TestModuleTest(unittest.TestCase):
                       "debug.kpbfollow.left debug.kpbfollow.wrong\n", script)
         # Many at a time: more than the first table and the two after it
         # take at two variables a chain, fewer than the fourth would.
+        # The few that are left afterwards fit the first size again.
         with open(os.path.join(ROOT, "kernel", "sys", "kern",
                                "kern_livepatch.c")) as f:
             kern = f.read()
-        first, grow, load = [int(re.search(
+        first, grow, load, sparse = [int(re.search(
             r"(?m)^#define\tLIVEPATCH_SHADOW_%s\t(\d+)\t" % name,
-            kern).group(1)) for name in ("HASH", "GROW", "LOAD")]
+            kern).group(1)) for name in ("HASH", "GROW", "LOAD", "SPARSE")]
         writers, each = re.search(
             r"for n in ([\d ]+); do sysctl debug\.kpbfollow\.many=(\d+) "
             r"> /dev/null & done", script).groups()
@@ -720,18 +721,20 @@ class TestModuleTest(unittest.TestCase):
                 chains *= grow
                 tables += 1
             self.assertEqual((first, chains, tables), (1024, 65536, 3))
+        # Three variables of jails and the 25 left behind above.
+        self.assertLess((3 + 25) * sparse, first * grow)
         self.assertIn('[ "$(sysctl -n debug.kpbfollow.many_ready)" = %d ]'
                       % writers, script)
         self.assertIn("@expect (?s)ready=%d\\b.*freed=%d count=0\\b\n"
                       % (writers, many // 2), script)
-        self.assertIn("@expect (?m)^%d\\s+0\\s+%d\\s*$\n" % (many, chains),
-                      script)
+        self.assertIn("@expect (?m)^%d\\s+0\\s+%d\\s+%d\\s*$\n"
+                      % (many, chains, first), script)
         # Two writers' worth or more at a time: they ran together.
         peak = re.search(r"@expect peak=(\S+)\\b\n", script).group(1)
         for n, fits in ((2 * each - 1, False), (2 * each, True),
                         (many, True), (many + 10000, False)):
             self.assertEqual(bool(re.match(peak + "$", "%d" % n)), fits, n)
-        self.assertIn("@expect tables=%d\\b\n" % tables, script)
+        self.assertIn("@expect tables=1\\b\n", script)
         self.assertLessEqual(each, int(re.search(
             r"#define\tKPBFOLLOW_MANY_MAX (\d+)\b", text).group(1)))
         mid = re.search(r"#define\tKPBFOLLOW_MANY_ID (0x[0-9a-f]+)\b",

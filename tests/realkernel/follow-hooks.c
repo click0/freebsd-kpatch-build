@@ -196,6 +196,8 @@ SYSCTL_PROC(_debug_kpbfollow, OID_AUTO, objects,
  * livepatch_shadow_free_all().  Several callers at once each have an id
  * of their own; many_hold keeps them back until all of them are there,
  * and many_peak tells how many objects they had between them.
+ * many_chains is the most chains the table had when a caller had made
+ * all of its variables: the table gets fewer again when they are gone.
  */
 #define	KPBFOLLOW_MANY_ID 0x0a77e5ed
 #define	KPBFOLLOW_MANY_MAX 200000
@@ -204,6 +206,7 @@ static u_int kpbfollow_many_hold;
 static u_int kpbfollow_many_ready;
 static u_int kpbfollow_many_live;
 static u_int kpbfollow_many_peak;
+static u_long kpbfollow_many_chains;
 static u_int kpbfollow_many_gone;
 static u_int kpbfollow_many_wrong;
 SYSCTL_UINT(_debug_kpbfollow, OID_AUTO, many_hold, CTLFLAG_RW,
@@ -213,6 +216,10 @@ SYSCTL_UINT(_debug_kpbfollow, OID_AUTO, many_ready, CTLFLAG_RD,
 SYSCTL_UINT(_debug_kpbfollow, OID_AUTO, many_peak, CTLFLAG_RD,
     &kpbfollow_many_peak, 0,
     "the most objects the writers of \"many\" had at a time");
+SYSCTL_ULONG(_debug_kpbfollow, OID_AUTO, many_chains, CTLFLAG_RD,
+    &kpbfollow_many_chains, 0,
+    "the most chains of the table when a writer of \"many\" had all its "
+    "variables");
 SYSCTL_UINT(_debug_kpbfollow, OID_AUTO, many_gone, CTLFLAG_RD,
     &kpbfollow_many_gone, 0, "variables of \"many\" its destructor saw");
 SYSCTL_UINT(_debug_kpbfollow, OID_AUTO, many_wrong, CTLFLAG_RD,
@@ -232,6 +239,8 @@ kpbfollow_many(SYSCTL_HANDLER_ARGS)
 {
 	void **data, **objs;
 	uintptr_t id;
+	u_long chains, seen;
+	size_t len;
 	u_int i, live, n, peak, wrong;
 	int error;
 
@@ -262,6 +271,17 @@ kpbfollow_many(SYSCTL_HANDLER_ARGS)
 			peak = atomic_load_int(&kpbfollow_many_peak);
 		} while (live > peak && atomic_cmpset_int(
 		    &kpbfollow_many_peak, peak, live) == 0);
+	}
+	len = sizeof(chains);
+	if (kernel_sysctlbyname(curthread,
+	    __DECONST(char *, "kern.patch.shadow_chains"), &chains, &len,
+	    NULL, 0, NULL, 0) != 0)
+		wrong++;
+	else {
+		do {
+			seen = atomic_load_long(&kpbfollow_many_chains);
+		} while (chains > seen && atomic_cmpset_long(
+		    &kpbfollow_many_chains, seen, chains) == 0);
 	}
 	/* Each is found, in whatever table it is by now. */
 	for (i = 0; i < n; i++) {

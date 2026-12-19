@@ -4216,24 +4216,27 @@ SYSINIT(livepatch, SI_SUB_KLD, SI_ORDER_ANY, livepatch_init, NULL);
  * the head of the address's chain without the mutex first, so that a free
  * costs a few reads as long as no variable hashes there.
  *
- * The table gets more chains when the variables are many: with
- * LIVEPATCH_SHADOW_LOAD of them a chain on average a table with
- * LIVEPATCH_SHADOW_GROW times the chains is made, and every call that
- * takes the mutex anyway moves a few chains of the old table over
- * (livepatch_shadow_step()), so that nobody holds the mutex for the whole
- * of it.  Until the last chain is moved the old table is the one a free
- * reads, and three rules keep that read right:
+ * The table fits the number of variables.  With LIVEPATCH_SHADOW_LOAD of
+ * them a chain on average a table with LIVEPATCH_SHADOW_GROW times the
+ * chains is made; with fewer variables than one for every
+ * LIVEPATCH_SHADOW_SPARSE chains, one with LIVEPATCH_SHADOW_GROW, or a
+ * power of it, times fewer chains, never fewer than LIVEPATCH_SHADOW_HASH.
+ * Every call that takes the mutex anyway moves a few chains of the old
+ * table over (livepatch_shadow_step()), so that nobody holds the mutex
+ * for the whole of it.  Until the last chain is moved the old table is
+ * the one a free reads, and three rules keep that read right:
  *
  * - A chain that was moved has LIVEPATCH_SHADOW_MOVED for its head, never
  *   NULL, from the first instant: the free takes the mutex and is led to
  *   the new table.
  * - A new variable goes into the old table's chain as long as that chain
  *   was not moved.
- * - A table that was outgrown is never freed: a free that has read the
- *   pointer to it may read one of its heads at any time later, and all of
- *   them say "moved".  Together they are a third of the last table.
- *
- * The table does not get smaller again.
+ * - A free reads the pointer to the table and the head in a critical
+ *   section, and a table that is done with is freed only after every CPU
+ *   has been seen outside one (livepatch_shadow_reap()): until then a
+ *   free that read the pointer before the table was done with may still
+ *   read one of its heads, and all of them say "moved".  The calls that
+ *   may sleep free such tables; the others leave them on a list.
  */
 static MALLOC_DEFINE(M_LIVEPATCH_SHADOW, "livepatch_shadow",
     "Shadow variables of kernel live patches");
@@ -4245,6 +4248,7 @@ static MALLOC_DEFINE(M_LIVEPATCH_SHTAB, "livepatch_shtab",
 #define	LIVEPATCH_SHADOW_HASH_MAX (1UL << 20)	/* and at most */
 #define	LIVEPATCH_SHADOW_GROW	4	/* times the chains in the next table */
 #define	LIVEPATCH_SHADOW_LOAD	2	/* variables a chain that ask for it */
+#define	LIVEPATCH_SHADOW_SPARSE	32	/* chains a variable that ask for fewer */
 #define	LIVEPATCH_SHADOW_STEP	8	/* chains a call moves on its way */
 #define	LIVEPATCH_SHADOW_PIECE	4096	/* chains in one hold of the mutex */
 
@@ -4269,7 +4273,7 @@ LIST_HEAD(livepatch_shadow_head, livepatch_shadow);
 struct livepatch_shadow_table {
 	struct livepatch_shadow_head *heads;
 	u_long		mask;		/* chains - 1 */
-	struct livepatch_shadow_table *older;	/* outgrown, and kept */
+	struct livepatch_shadow_table *older;	/* on the list of the done */
 };
 
 /* The head of a chain whose variables are in the next table. */
@@ -4286,6 +4290,10 @@ static struct livepatch_shadow_table *livepatch_shadow_tab =
 static struct livepatch_shadow_table *livepatch_shadow_next;
 static u_long livepatch_shadow_moved;	/* chains that are in it already */
 static u_long livepatch_shadow_chains = LIVEPATCH_SHADOW_HASH;
+/* Tables a free may still read, for livepatch_shadow_reap(). */
+static struct livepatch_shadow_table *livepatch_shadow_done;
+/* Tables begun: a walk that lets go of the mutex sees whether one was. */
+static u_long livepatch_shadow_gen;
 static LIST_HEAD(, livepatch_shadow_follow) livepatch_shadow_follows =
     LIST_HEAD_INITIALIZER(livepatch_shadow_follows);
 static struct mtx livepatch_shadow_mtx;
@@ -4365,11 +4373,15 @@ livepatch_shadow_step(u_long n)
 	}
 	if (livepatch_shadow_moved <= t->mask)
 		return;
-	nt->older = t;
 	atomic_store_rel_ptr((uintptr_t *)&livepatch_shadow_tab,
 	    (uintptr_t)nt);
 	livepatch_shadow_next = NULL;
 	livepatch_shadow_moved = 0;
+	/* The first table is not allocated. */
+	if (t != &livepatch_shadow_first) {
+		t->older = livepatch_shadow_done;
+		livepatch_shadow_done = t;
+	}
 }
 
 /* What every call does that takes the mutex for one object. */
@@ -4381,29 +4393,136 @@ livepatch_shadow_lock(void)
 }
 
 /*
- * A table with more chains, when the variables ask for one and none is
- * being filled; else NULL.  Read without the mutex: whoever puts the
- * table in looks again.
+ * The chains for n variables in a table that has these: more when they
+ * are many, fewer when they are few, else as many.
+ */
+static u_long
+livepatch_shadow_fit(u_long n, u_long chains)
+{
+	if (n >= chains * LIVEPATCH_SHADOW_LOAD)
+		return (chains < LIVEPATCH_SHADOW_HASH_MAX ?
+		    chains * LIVEPATCH_SHADOW_GROW : chains);
+	while (chains > LIVEPATCH_SHADOW_HASH &&
+	    n * LIVEPATCH_SHADOW_SPARSE < chains)
+		chains /= LIVEPATCH_SHADOW_GROW;
+	return (chains);
+}
+
+/*
+ * A table that fits the variables better, when none is being filled;
+ * else NULL.  Read without the mutex: livepatch_shadow_begin() looks
+ * again.
  */
 static struct livepatch_shadow_table *
-livepatch_shadow_grown(int mflags)
+livepatch_shadow_resized(int mflags)
 {
 	struct livepatch_shadow_table *nt;
-	u_long chains;
+	u_long chains, fit;
 
 	chains = livepatch_shadow_chains;
-	if (livepatch_shadow_count < chains * LIVEPATCH_SHADOW_LOAD ||
-	    chains >= LIVEPATCH_SHADOW_HASH_MAX ||
-	    livepatch_shadow_next != NULL)
+	fit = livepatch_shadow_fit(livepatch_shadow_count, chains);
+	if (fit == chains || livepatch_shadow_next != NULL)
 		return (NULL);
-	chains *= LIVEPATCH_SHADOW_GROW;
-	nt = malloc(sizeof(*nt) + chains * sizeof(nt->heads[0]),
+	nt = malloc(sizeof(*nt) + fit * sizeof(nt->heads[0]),
 	    M_LIVEPATCH_SHTAB, mflags | M_ZERO);
 	if (nt == NULL)
 		return (NULL);
 	nt->heads = (struct livepatch_shadow_head *)(nt + 1);
-	nt->mask = chains - 1;
+	nt->mask = fit - 1;
 	return (nt);
+}
+
+/*
+ * Put in a table of livepatch_shadow_resized() as the one to fill, if it
+ * still fits and none is being filled; else the caller frees it.
+ */
+static bool
+livepatch_shadow_begin(struct livepatch_shadow_table *nt)
+{
+	mtx_assert(&livepatch_shadow_mtx, MA_OWNED);
+	if (nt == NULL || livepatch_shadow_next != NULL ||
+	    livepatch_shadow_fit(livepatch_shadow_count,
+	    livepatch_shadow_chains) != nt->mask + 1)
+		return (false);
+	livepatch_shadow_next = nt;
+	livepatch_shadow_chains = nt->mask + 1;
+	livepatch_shadow_gen++;
+	return (true);
+}
+
+/* A table that fits better, begun if it still does: whether one was. */
+static bool
+livepatch_shadow_try(int mflags)
+{
+	struct livepatch_shadow_table *nt;
+	bool begun;
+
+	nt = livepatch_shadow_resized(mflags);
+	if (nt == NULL)
+		return (false);
+	livepatch_shadow_lock();
+	begun = livepatch_shadow_begin(nt);
+	mtx_unlock_spin(&livepatch_shadow_mtx);
+	if (!begun)
+		free(nt, M_LIVEPATCH_SHTAB);
+	return (begun);
+}
+
+/*
+ * Free the tables that are done with.  None of them is the one a free
+ * reads any more, but a free may have read the pointer to one just
+ * before, and still read one of its heads: it does both in a critical
+ * section (livepatch_shadow_object_freed()).  A fence on every CPU makes
+ * that section seen, and quiesce_all_critical() waits for its end, the
+ * way lock profiling frees its records (subr_lock.c).  For the calls
+ * that may sleep; it costs a read when there is nothing to free.
+ */
+static void
+livepatch_shadow_reap(void)
+{
+	struct livepatch_shadow_table *t, *older;
+
+	if (atomic_load_ptr(&livepatch_shadow_done) == NULL)
+		return;
+	mtx_lock_spin(&livepatch_shadow_mtx);
+	t = livepatch_shadow_done;
+	livepatch_shadow_done = NULL;
+	mtx_unlock_spin(&livepatch_shadow_mtx);
+	if (t == NULL)
+		return;
+	cpus_fence_seq_cst();
+	quiesce_all_critical();
+	for (; t != NULL; t = older) {
+		older = t->older;
+		free(t, M_LIVEPATCH_SHTAB);
+	}
+}
+
+/* The table being filled, if any, filled here, a piece at a time. */
+static void
+livepatch_shadow_finish(void)
+{
+	mtx_lock_spin(&livepatch_shadow_mtx);
+	while (livepatch_shadow_next != NULL) {
+		livepatch_shadow_step(LIVEPATCH_SHADOW_PIECE);
+		mtx_unlock_spin(&livepatch_shadow_mtx);
+		mtx_lock_spin(&livepatch_shadow_mtx);
+	}
+	mtx_unlock_spin(&livepatch_shadow_mtx);
+}
+
+/*
+ * After many variables went: a table that fits what is left, moved
+ * here, and the tables that are done with freed.  For the calls that may
+ * sleep; a table that cannot be had without waiting is done without.
+ */
+static void
+livepatch_shadow_settle(void)
+{
+	livepatch_shadow_finish();
+	if (livepatch_shadow_try(M_NOWAIT))
+		livepatch_shadow_finish();
+	livepatch_shadow_reap();
 }
 
 static struct livepatch_shadow *
@@ -4468,6 +4587,7 @@ livepatch_shadow_follow(uintptr_t id, livepatch_shadow_dtor_t *dtor)
 	mtx_unlock_spin(&livepatch_shadow_mtx);
 	if (old != NULL)
 		livepatch_shadow_follow_end(old);
+	livepatch_shadow_reap();
 }
 
 void
@@ -4484,6 +4604,7 @@ livepatch_shadow_unfollow(uintptr_t id)
 	mtx_unlock_spin(&livepatch_shadow_mtx);
 	if (fl != NULL)
 		livepatch_shadow_follow_end(fl);
+	livepatch_shadow_reap();
 }
 
 /*
@@ -4514,6 +4635,7 @@ livepatch_shadow_unload(linker_file_t lf)
 		    (uintmax_t)fl->id);
 		livepatch_shadow_follow_end(fl);
 	}
+	livepatch_shadow_reap();
 }
 
 /*
@@ -4531,10 +4653,16 @@ livepatch_shadow_object_freed(const void *obj)
 	struct livepatch_shadow *sh, *next;
 	struct livepatch_shadow_follow *fl;
 
+	/* livepatch_shadow_reap() frees no table under these two reads. */
+	critical_enter();
 	t = (struct livepatch_shadow_table *)atomic_load_ptr(
 	    &livepatch_shadow_tab);
-	head = &t->heads[livepatch_shadow_hash(obj) & t->mask];
-	if (atomic_load_ptr(&LIST_FIRST(head)) == NULL)
+	sh = atomic_load_ptr(&LIST_FIRST(&t->heads[livepatch_shadow_hash(obj) &
+	    t->mask]));
+	/* Paired with cpus_fence_seq_cst() there. */
+	atomic_thread_fence_rel();
+	critical_exit();
+	if (sh == NULL)
 		return;
 	LIST_INIT(&gone);
 	livepatch_shadow_lock();
@@ -4593,14 +4721,10 @@ livepatch_shadow_new(const void *obj, uintptr_t id, size_t size, int mflags,
 	new->obj = obj;
 	new->id = id;
 	/* Without one the chains get longer, and nothing else. */
-	nt = livepatch_shadow_grown(mflags);
+	nt = livepatch_shadow_resized(mflags);
 	livepatch_shadow_lock();
-	if (nt != NULL && livepatch_shadow_next == NULL && nt->mask + 1 ==
-	    livepatch_shadow_chains * LIVEPATCH_SHADOW_GROW) {
-		livepatch_shadow_next = nt;
-		livepatch_shadow_chains = nt->mask + 1;
+	if (livepatch_shadow_begin(nt))
 		nt = NULL;
-	}
 	sh = livepatch_shadow_find(obj, id);
 	if (sh == NULL) {
 		LIST_INSERT_HEAD(livepatch_shadow_chain(obj), new, link);
@@ -4609,6 +4733,8 @@ livepatch_shadow_new(const void *obj, uintptr_t id, size_t size, int mflags,
 	mtx_unlock_spin(&livepatch_shadow_mtx);
 	/* Somebody else made one meanwhile. */
 	free(nt, M_LIVEPATCH_SHTAB);
+	if ((mflags & M_WAITOK) != 0)
+		livepatch_shadow_reap();
 	if (sh == NULL)
 		return (new->data);
 	/* Somebody else was first. */
@@ -4652,6 +4778,8 @@ livepatch_shadow_free(const void *obj, uintptr_t id,
 	if (dtor != NULL)
 		dtor(__DECONST(void *, sh->obj), sh->data);
 	free(sh, M_LIVEPATCH_SHADOW);
+	/* Fewer chains when they have become too many; it does not wait. */
+	(void)livepatch_shadow_try(M_NOWAIT);
 }
 
 void
@@ -4661,7 +4789,7 @@ livepatch_shadow_free_all(uintptr_t id, livepatch_shadow_dtor_t *dtor)
 	struct livepatch_shadow_head gone;
 	struct livepatch_shadow *sh, *next;
 	struct livepatch_shadow_follow *fl;
-	u_long end, i;
+	u_long chains, end, gen, i;
 
 	LIST_INIT(&gone);
 	mtx_lock_spin(&livepatch_shadow_mtx);
@@ -4670,10 +4798,11 @@ livepatch_shadow_free_all(uintptr_t id, livepatch_shadow_dtor_t *dtor)
 	 * the mutex is given up, for the interrupts and for whoever waits
 	 * for it.  A table that is being filled is filled first, and one
 	 * that is begun between two pieces means another walk: a variable
-	 * may have gone from a chain ahead to one that seems done.  That
-	 * happens a few times in the life of a system.  The id is followed
-	 * until the walk is over, so that an object freed meanwhile takes
-	 * its variable along as before.
+	 * may have gone from a chain ahead to one that seems done, and the
+	 * table walked may be freed once that one is filled.  That happens
+	 * a few times in the life of a system.  The id is followed until
+	 * the walk is over, so that an object freed meanwhile takes its
+	 * variable along as before.
 	 */
 	for (;;) {
 		while (livepatch_shadow_next != NULL) {
@@ -4682,9 +4811,10 @@ livepatch_shadow_free_all(uintptr_t id, livepatch_shadow_dtor_t *dtor)
 			mtx_lock_spin(&livepatch_shadow_mtx);
 		}
 		t = livepatch_shadow_tab;
-		for (i = 0; i <= t->mask && livepatch_shadow_tab == t &&
-		    livepatch_shadow_next == NULL;) {
-			end = MIN(i + LIVEPATCH_SHADOW_PIECE, t->mask + 1);
+		chains = t->mask + 1;
+		gen = livepatch_shadow_gen;
+		for (i = 0; i < chains && livepatch_shadow_gen == gen;) {
+			end = MIN(i + LIVEPATCH_SHADOW_PIECE, chains);
 			for (; i < end; i++) {
 				LIST_FOREACH_SAFE(sh, &t->heads[i], link,
 				    next) {
@@ -4698,7 +4828,7 @@ livepatch_shadow_free_all(uintptr_t id, livepatch_shadow_dtor_t *dtor)
 			mtx_unlock_spin(&livepatch_shadow_mtx);
 			mtx_lock_spin(&livepatch_shadow_mtx);
 		}
-		if (i > t->mask)
+		if (i == chains)
 			break;
 	}
 	/* The id is done with: nothing of it is left to follow. */
@@ -4715,4 +4845,5 @@ livepatch_shadow_free_all(uintptr_t id, livepatch_shadow_dtor_t *dtor)
 	}
 	if (fl != NULL)
 		livepatch_shadow_follow_end(fl);
+	livepatch_shadow_settle();
 }
