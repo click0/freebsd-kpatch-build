@@ -286,9 +286,10 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   ports tree) on the owner's behalf. `MAINTAINER` is the address the
   owner gave for it; it is the only address of a person in the
   repository, and belongs in the port's Makefile only.
-- A weekly scheduled task updates docs/ANALYSIS.md and docs/UPSTREAM.md and
-  opens PRs (branch `upstream-sync-<date>`) for code changes. Check open PRs
-  before starting similar work.
+- A weekly scheduled task (Mondays) checks upstream. It never pushes to
+  `main`: all its changes, docs and code, go to a branch
+  `upstream-sync-<date>` with a PR into `main` (one open PR at a time; it
+  adds to an open one). Check open PRs before starting similar work.
 
 ## Key technical facts
 
