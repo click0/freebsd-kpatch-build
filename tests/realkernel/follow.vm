@@ -8,7 +8,8 @@
 # goes when the jail's memory does.  Then the same with a destructor
 # (follow-hooks.c), whose module is unloaded after a cumulative patch
 # took its set's place; in between, 120000 variables of three threads
-# at a time, for which the table of the variables gets more chains.
+# at a time, for which the table of the variables gets more chains, and
+# fewer again when they are gone.
 #
 # Author: Vladyslav V. Prodan
 # Contact: github.com/click0
@@ -106,22 +107,24 @@ sysctl -n kern.patch.shadow_followed
 # each with 40000 objects and an id of its own, kept back until all three
 # are there.  The table of the variables starts with 1024 chains and gets
 # four times as many whenever there are two variables a chain, a few
-# chains moved by every call, so it has 65536 in the end and three tables
-# were allocated; meanwhile every writer finds each of its variables,
+# chains moved by every call, so it has 65536 when a writer has made all
+# of its variables; meanwhile every writer finds each of its variables,
 # sees half of them go with their objects and frees the rest with
-# livepatch_shadow_free_all().  The tables stay (a free may still be
-# reading an old one), in a malloc type of their own.
+# livepatch_shadow_free_all().  With the few variables that are left the
+# table has 1024 chains again, and of the tables, in a malloc type of
+# their own, only that one is left: the others were freed once no free
+# could still be reading them (the first was not allocated).
 sysctl debug.kpbfollow.many_hold=1
 @expect-rc 0
 @timeout 300
 sh -c 'c0=$(sysctl -n kern.patch.shadow_count); f1=$(sysctl -n kern.patch.shadow_freed); for n in 1 2 3; do sysctl debug.kpbfollow.many=40000 > /dev/null & done; n=0; until [ "$(sysctl -n debug.kpbfollow.many_ready)" = 3 ] || [ $n = 100 ]; do sleep 0.1; n=$((n + 1)); done; echo "ready=$(sysctl -n debug.kpbfollow.many_ready)"; sysctl debug.kpbfollow.many_hold=0 > /dev/null; wait; echo "freed=$(( $(sysctl -n kern.patch.shadow_freed) - f1 )) count=$(( $(sysctl -n kern.patch.shadow_count) - c0 ))"'
 @expect (?s)ready=3\b.*freed=60000 count=0\b
-sysctl -n debug.kpbfollow.many_gone debug.kpbfollow.many_wrong kern.patch.shadow_chains
-@expect (?m)^120000\s+0\s+65536\s*$
+sysctl -n debug.kpbfollow.many_gone debug.kpbfollow.many_wrong debug.kpbfollow.many_chains kern.patch.shadow_chains
+@expect (?m)^120000\s+0\s+65536\s+1024\s*$
 echo "peak=$(sysctl -n debug.kpbfollow.many_peak)"
 @expect peak=(8[0-9]{4}|9[0-9]{4}|1[0-2][0-9]{4})\b
 vmstat -m | awk '$1 == "livepatch_shtab" { print "tables=" $2 }'
-@expect tables=3\b
+@expect tables=1\b
 sysctl -n kern.patch.shadow_followed
 @expect (?m)^1\s*$
 

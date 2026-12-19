@@ -413,22 +413,32 @@ wherever the patched code runs; memory is allocated and freed outside
 the mutex (`alloc` with `M_WAITOK` may sleep, the others do not). The
 data itself is the patch's to lock, as a field would be.
 
-The hash table starts with 1024 chains and gets more when the
-variables are many (2026-12-15; before, the chains only got longer).
-With two variables a chain on average, `alloc` allocates a table with
-four times the chains, up to 2^20 of them (`kern.patch.shadow_chains`;
-with `M_NOWAIT` and no memory the old table goes on). Nobody holds the
-mutex while a whole table is moved: every call that takes it for one
-object anyway moves eight chains of the old table over first, and
-`free_all`, which has to see every chain, walks 4096 of them at a time
-and lets go of the mutex in between (the id stays followed until the
-walk is over, so an object freed meanwhile takes its variable along;
-a table that is begun meanwhile means another walk). A table that was outgrown is
-never freed, for the sake of the read without the mutex described
-below; all of them together are a third of the last one, in a malloc
-type of their own (`livepatch_shtab`), so that `livepatch_shadow`
-counts the variables and nothing else. The table does not get smaller
-again.
+The hash table starts with 1024 chains, gets more when the variables
+are many (2026-12-15; before, the chains only got longer) and fewer
+again when they are few (2026-12-19). With two variables a chain on
+average, `alloc` allocates a table with four times the chains, up to
+2^20 of them (`kern.patch.shadow_chains`; with `M_NOWAIT` and no
+memory the old table goes on). With fewer variables than one in 32
+chains, a table with four, sixteen or more times fewer chains: the
+smallest that still has no more than 32 chains a variable, and never
+fewer than 1024. `free_all` makes it when it is done, and
+`livepatch_shadow_free()` and `alloc` make it when they find the
+table too big (`free_all` and `livepatch_shadow_free()` without
+waiting for memory). Between the two limits the number of variables
+changes sixteen times or more before the table changes back. Nobody
+holds the mutex while a whole table is moved: every call that takes
+it for one object anyway moves eight chains of the old table over
+first, and `free_all`, which has to see every chain, walks 4096 of
+them at a time and lets go of the mutex in between (the id stays
+followed until the walk is over, so an object freed meanwhile takes
+its variable along; a table that is begun meanwhile means another
+walk), and fills a table it begins itself in pieces of the same size.
+The tables are in a malloc type of their own (`livepatch_shtab`), so
+that `livepatch_shadow` counts the variables and nothing else. A
+table that is done with, outgrown or too big, is freed by the next
+call that may sleep (`alloc` with `M_WAITOK`, `free_all`, `follow`,
+`unfollow`, the unload of a patch module), when no free can still be
+reading it (below); the first table is not allocated and stays.
 
 A variable has to go when its object does: left behind, it is found
 again by whatever is allocated at that address next. The patch can
@@ -452,10 +462,12 @@ there is one, has seen it. What that costs every free in the kernel:
 - with no id followed, one read of a variable that hardly ever
   changes (`livepatch_shadow_followed`);
 - with one followed, a read of the head of the address's hash chain,
-  without a lock (the pointer to the table, its size, the head); the
-  spin mutex is taken only when some variable hashes there, which the
-  growing table keeps rare: with 334 variables left in 65536 chains,
-  one free in 200 (the host test counts it). An item of a malloc(9)
+  without a lock (the pointer to the table, its size, the head), in a
+  critical section (an increment and a decrement of a counter of the
+  thread); the spin mutex is taken only when some variable hashes
+  there: with 334 variables left in 4096 chains, the table `free_all`
+  leaves them, about one free in 12 (the host test counts it). An
+  item of a malloc(9)
   zone is looked up twice, by `free()` under the address its caller
   knows (a debugging allocator may hand another one on) and by
   `uma_zfree()`.
@@ -468,8 +480,18 @@ chain is moved. A chain that was moved gets a head that says so, in
 one store, never an empty one: the free takes the mutex and is led to
 the new table. And a new variable goes into the old table's chain as
 long as that chain was not moved. A free that read the pointer to a
-table long ago finds only heads that say "moved" in it, which is why
-the tables stay.
+table just before its last chain was moved finds only heads that say
+"moved" in it, as long as the table is there. So the free reads the
+pointer and the head in a critical section, and a table that is done
+with is freed only after `cpus_fence_seq_cst()`, an interrupt on every
+CPU, which makes such a section seen there, and
+`quiesce_all_critical()`, which waits until each CPU has been seen
+outside a critical section; lock profiling (`subr_lock.c`) frees its
+records the same way. The wait is the cost of the call that frees,
+once for the tables that are done with; the free itself pays for no
+atomic instruction. The host test stops a free on another CPU between
+its two reads, around the calls that fill and free tables, and empties
+the heads of a table when it is freed.
 
 What "its object" means here is the address that is freed. A structure
 inside another is not freed by itself, an item of a per-CPU zone is
@@ -1483,7 +1505,8 @@ open; the branch's form has neither.
     variable to the new set; in between, three threads at once with
     40000 objects each and a variable for every one, for which the
     table gets its 65536 chains, half freed with their objects and
-    half with `free_all`;
+    half with `free_all`, after which it has 1024 again and the
+    tables done with are freed;
   - `tests/realkernel/replace.vm`: a cumulative patch takes the place of
     two enabled sets (one function redirected anew with its shadow
     variable taken over, one given back its code), the replaced modules

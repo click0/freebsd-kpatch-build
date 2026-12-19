@@ -280,11 +280,17 @@ not a plan to replace the author's subsystem.
       a host test of the table in `tests/test_kernel_side.py`, and
       120000 variables of three threads in `follow.vm`; docs/DESIGN.md
       4.7).
-- [ ] What is left of it: the table does not get smaller again, and
-      the tables it has outgrown are kept; an object that is not the
-      start of an allocation (a structure inside another, an item of
-      a per-CPU zone) is not followed; memory given back without
-      `free(9)` or `uma_zfree(9)` is not seen.
+- [x] The table gets smaller again, and the tables it is done with
+      are freed (2026-12-19; `livepatch_shadow_fit()`,
+      `livepatch_shadow_reap()`: a free reads the table in a critical
+      section, and a call that may sleep frees a table after every CPU
+      was seen outside one; the host test stops a free between its two
+      reads, and `follow.vm` sees 1024 chains and one table after its
+      120000 variables; docs/DESIGN.md 4.7).
+- [ ] What is left of it: an object that is not the start of an
+      allocation (a structure inside another, an item of a per-CPU
+      zone) is not followed; memory given back without `free(9)` or
+      `uma_zfree(9)` is not seen.
 - [x] A VM test of a replace that fails as busy: a thread kept in the
       new code of the set that is replaced (2026-12-08;
       `tests/realkernel/busy.vm`, `debug.kpbmod.hold` of the test
