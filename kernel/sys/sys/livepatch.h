@@ -226,9 +226,12 @@ int	link_elf_obj_livepatch_relocate(linker_file_t lf);
  *	afterwards.
  *
  * The lookups take a spin mutex for a short time and can be called from
- * any context but an NMI; the allocating calls follow malloc(9).  The
- * data stays where it is until it is freed: freeing it while another
- * thread may still use it is the patch's business to prevent.
+ * any context but an NMI; the allocating calls follow malloc(9), and so
+ * does livepatch_shadow_free() with M_NOWAIT (it may begin a smaller
+ * table).  With M_WAITOK they also free the hash tables that are done
+ * with (outgrown, or too big), after a round of interrupts on every
+ * CPU.  The data stays where it is until it is freed: freeing it while
+ * another thread may still use it is the patch's business to prevent.
  *
  * A patch that cannot change the code where its object dies lets the
  * allocators tell:
