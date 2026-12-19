@@ -2030,3 +2030,74 @@ sleeps, by an interrupt that comes after the call that left it has
 returned and before the function that sleeps has made its frame over
 it: then there is nothing to refuse. That this is what
 happened is not shown; the run kept no more than the console.
+
+### 2026-12-19: the table of the shadow variables gets smaller again
+
+`kernel/` (branch `todo-next`, `2ea4fb9`): the hash table of the
+shadow variables grew with them (2026-12-15) and stayed as it was when
+they went, with every table it had outgrown: up to 2^20 chains, 8 MB,
+and a third of that again, for a patch that had once had many
+variables. Now a table with four, sixteen or more times fewer chains
+is made below one variable in 32 chains, never fewer than 1024:
+`free_all` makes it and fills it before it returns,
+`livepatch_shadow_free()` and `alloc` begin it when they find the
+table too big. Between growing (at two variables a chain) and
+shrinking the number of variables changes sixteen times or more.
+
+The tables that are done with are freed. That is what kept them: a
+free reads the pointer to the table and the head of a chain without
+a lock, and may read the head of a table that is no longer the one a
+free reads. The free now does both reads in a critical section
+(`critical_enter()`, a counter of the thread: no atomic instruction on
+that path), and a call that may sleep (`alloc` with `M_WAITOK`,
+`free_all`, `follow`, `unfollow`, the unload of a patch module) frees
+the listed tables after `cpus_fence_seq_cst()`, an interrupt on every
+CPU that makes such a section seen there, and
+`quiesce_all_critical()`, which waits until each CPU has been seen
+outside one. Lock profiling (`subr_lock.c`) frees its records that
+way. `free_all`, which lets the mutex go between pieces of its walk,
+tells a new table by a count of the tables begun, not by the pointer
+to the one it walks, which may be freed and its memory handed out
+again. The upstream branch has no shadow variables; Linux keeps its
+own in a fixed table.
+
+On the host (`test_shadow_table_grows`, the kernel's code over
+stand-ins; a free on "another CPU" is stopped between its two reads,
+around every call that makes a variable and around `free_all`, and a
+table that is freed loses its heads, so that a read of it afterwards
+misses):
+
+| Variables | Chains at most | After `free_all` of most | At the end | Tables allocated at the end |
+|---|---|---|---|---|
+| 1500 | 1024 | 1024 (5 left) | 1024 | 0 |
+| 100000, with and without waiting | 65536 | 4096 (334 left) | 1024 | 1 |
+| 100000, no memory for a table without waiting | 1024 | 1024 | 1024 | 0 |
+| 700000 | 1048576 | 65536 (2334 left) | 1024 | 1 |
+| 32769, then on while the fourth table is being filled | 65536 | 1024 (110 left) | 1024 | 1 |
+
+In every run each stopped free went on to the mutex, none read a table
+that was freed, and no table was left on the list. With the tables
+freed before the fence and the wait instead of after, 3, 1 and 5 of
+the stopped frees read a freed table in the runs of 100000 (waiting,
+not waiting) and 700000, and one in a walk of `free_all`.
+
+What a free with nothing to find costs, with the 334 variables left:
+8125 of 100000 frees took the mutex on 4096 chains (494 on 65536
+before; 32671 on 1024). That is the price of a table of 32 KB instead
+of 512 KB; a table that was made smaller has no more than one
+variable in 8 chains.
+
+In the VM:
+
+| Run | Result |
+|---|---|
+| `follow.vm` on `LIVEPATCH-DEBUG`, 4 CPUs | 38 checks, passed: the three writers of 40000 variables each saw 65536 chains when each had all of its variables (`debug.kpbfollow.many_chains`, new); with fewer than 30 variables left afterwards the table had 1024 chains, and `vmstat -m` showed one allocation of `livepatch_shtab` (three before: the outgrown tables; the first is not allocated) |
+| `--suite` on `LIVEPATCH-DEBUG`, 4 CPUs | 513 checks, passed, `preload.vm` with them |
+| `--suite` on `LIVEPATCH-GENERIC`, 4 CPUs | 513 checks, passed |
+
+Not tested: a smaller table begun by `livepatch_shadow_free()` or
+`alloc` in the VM (`follow.vm` frees its many variables with their
+objects and with `free_all`, which makes the table); the tables freed
+at the unload of a patch module; whether a free was in its critical
+section on another CPU while a table was freed (the writers free
+objects while the others make variables, but nothing counts it).
