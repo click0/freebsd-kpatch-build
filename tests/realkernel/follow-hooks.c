@@ -13,9 +13,12 @@
  * with a variable of a second id, gives them back, and counts what the
  * destructor of that id saw (debug.kpbfollow.zfree, zone, smr, moved):
  * zfree(9), a zone of its own (uma_zfree(9)), a zone with SMR
- * (uma_zfree_smr(9)), a realloc(9) that moves the object; and n more
- * that are freed after the id is followed no longer, whose variables
- * must stay (debug.kpbfollow.left).
+ * (uma_zfree_smr(9)), a realloc(9) that moves the object, a member of a
+ * structure that is freed with the structure and an item of a per-CPU
+ * zone, which the zone frees by its base (livepatch_shadow_within(), in
+ * debug.kpbfollow.inside and pcpu); and n more that are freed after the
+ * id is followed no longer, whose variables must stay
+ * (debug.kpbfollow.left).
  *
  * Author: Vladyslav V. Prodan
  * Contact: github.com/click0
@@ -33,6 +36,8 @@
 #include <sys/sx.h>
 #include <sys/sysctl.h>
 #include <sys/livepatch.h>
+
+#include <sys/pcpu.h>
 
 #include <vm/uma.h>
 
@@ -67,11 +72,19 @@ kpbfollow_dtor(void *obj, void *data)
 }
 
 /*
- * The four ways memory goes; the fifth number is of the variables that
+ * The six ways memory goes; the last number is of the variables that
  * were left when nothing followed the id.
  */
 enum { KPBFOLLOW_ZFREE, KPBFOLLOW_ZONE, KPBFOLLOW_SMR, KPBFOLLOW_MOVED,
-    KPBFOLLOW_LEFT, KPBFOLLOW_KINDS };
+    KPBFOLLOW_INSIDE, KPBFOLLOW_PCPU, KPBFOLLOW_LEFT, KPBFOLLOW_KINDS };
+
+/* An object inside another allocation: member is the object. */
+struct kpbfollow_outer {
+	u_int	head;
+	char	pad[52];
+	u_int	member;
+	uint64_t tail;
+};
 
 static struct sx kpbfollow_sx;
 SX_SYSINIT(kpbfollow_sx, &kpbfollow_sx, "kpbfollow");
@@ -87,18 +100,34 @@ SYSCTL_UINT(_debug_kpbfollow, OID_AUTO, smr, CTLFLAG_RD,
     &kpbfollow_seen[KPBFOLLOW_SMR], 0, "... with uma_zfree_smr()");
 SYSCTL_UINT(_debug_kpbfollow, OID_AUTO, moved, CTLFLAG_RD,
     &kpbfollow_seen[KPBFOLLOW_MOVED], 0, "... with a realloc() that moved");
+SYSCTL_UINT(_debug_kpbfollow, OID_AUTO, inside, CTLFLAG_RD,
+    &kpbfollow_seen[KPBFOLLOW_INSIDE], 0,
+    "... with the structure they were members of");
+SYSCTL_UINT(_debug_kpbfollow, OID_AUTO, pcpu, CTLFLAG_RD,
+    &kpbfollow_seen[KPBFOLLOW_PCPU], 0,
+    "... with an item of a per-CPU zone, freed by its base");
 SYSCTL_UINT(_debug_kpbfollow, OID_AUTO, left, CTLFLAG_RD,
     &kpbfollow_seen[KPBFOLLOW_LEFT], 0,
     "variables left behind an object when the id was not followed");
 SYSCTL_UINT(_debug_kpbfollow, OID_AUTO, wrong, CTLFLAG_RD, &kpbfollow_wrong,
     0, "variables that did not hold the address of their object");
 
+/* Where the kind is written: the first CPU's copy of a per-CPU item. */
+static u_int *
+kpbfollow_kindp(void *obj, u_int kind)
+{
+
+	return (kind == KPBFOLLOW_PCPU ? zpcpu_get_cpu((u_int *)obj, 0) :
+	    obj);
+}
+
 static void
 kpbfollow_obj_dtor(void *obj, void *data)
 {
 
 	/* The variable is the one of this object, and the object is whole. */
-	if (*(void **)data != obj || *(u_int *)obj != kpbfollow_kind)
+	if (*(void **)data != obj ||
+	    *kpbfollow_kindp(obj, kpbfollow_kind) != kpbfollow_kind)
 		atomic_add_int(&kpbfollow_wrong, 1);
 	atomic_add_int(&kpbfollow_seen[kpbfollow_kind], 1);
 }
@@ -108,7 +137,7 @@ kpbfollow_tag(void *obj, u_int kind)
 {
 	void **data;
 
-	*(u_int *)obj = kind;
+	*kpbfollow_kindp(obj, kind) = kind;
 	kpbfollow_kind = kind;
 	data = livepatch_shadow_alloc(obj, KPBFOLLOW_OBJ_ID, sizeof(*data),
 	    M_WAITOK);
@@ -118,9 +147,20 @@ kpbfollow_tag(void *obj, u_int kind)
 		*data = obj;
 }
 
+/* The variable of obj goes with base, or with obj again (base obj). */
+static void
+kpbfollow_within(void *obj, void *base, int expect)
+{
+
+	if (livepatch_shadow_within(obj, KPBFOLLOW_OBJ_ID, base, M_WAITOK) !=
+	    expect)
+		atomic_add_int(&kpbfollow_wrong, 1);
+}
+
 static int
 kpbfollow_objects(SYSCTL_HANDLER_ARGS)
 {
+	struct kpbfollow_outer *s, *t;
 	uma_zone_t zone;
 	void *obj, *moved;
 	u_int before, i, n;
@@ -170,6 +210,68 @@ kpbfollow_objects(SYSCTL_HANDLER_ARGS)
 			atomic_add_int(&kpbfollow_wrong, 1);
 		free(moved, M_TEMP);
 	}
+
+	/*
+	 * A member of a structure: its variable is put inside another
+	 * allocation first, then inside the structure, and goes with the
+	 * structure, not with the other one.  The start of the structure has
+	 * no variable to put anywhere.
+	 */
+	for (i = 0; i < n; i++) {
+		s = malloc(sizeof(*s), M_TEMP, M_WAITOK | M_ZERO);
+		t = malloc(sizeof(*t), M_TEMP, M_WAITOK);
+		obj = &s->member;
+		kpbfollow_tag(obj, KPBFOLLOW_INSIDE);
+		before = kpbfollow_seen[KPBFOLLOW_INSIDE];
+		kpbfollow_within(obj, t, 0);
+		kpbfollow_within(obj, s, 0);
+		kpbfollow_within(&s->head, s, ENOENT);
+		free(t, M_TEMP);
+		if (kpbfollow_seen[KPBFOLLOW_INSIDE] != before)
+			atomic_add_int(&kpbfollow_wrong, 1);
+		free(s, M_TEMP);
+		if (kpbfollow_seen[KPBFOLLOW_INSIDE] != before + 1 ||
+		    livepatch_shadow_get(obj, KPBFOLLOW_OBJ_ID) != NULL)
+			atomic_add_int(&kpbfollow_wrong, 1);
+	}
+	/*
+	 * Taken back: with the member as its base again, the variable stays
+	 * when the structure goes (a destructor called would show in
+	 * debug.kpbfollow.inside), and a variable that is freed takes its
+	 * link along.
+	 */
+	s = malloc(sizeof(*s), M_TEMP, M_WAITOK | M_ZERO);
+	obj = &s->member;
+	kpbfollow_tag(obj, KPBFOLLOW_INSIDE);
+	kpbfollow_within(obj, s, 0);
+	kpbfollow_within(obj, obj, 0);
+	free(s, M_TEMP);
+	if (livepatch_shadow_get(obj, KPBFOLLOW_OBJ_ID) == NULL)
+		atomic_add_int(&kpbfollow_wrong, 1);
+	livepatch_shadow_free(obj, KPBFOLLOW_OBJ_ID, NULL);
+	s = malloc(sizeof(*s), M_TEMP, M_WAITOK | M_ZERO);
+	obj = &s->member;
+	kpbfollow_tag(obj, KPBFOLLOW_INSIDE);
+	kpbfollow_within(obj, s, 0);
+	livepatch_shadow_free(obj, KPBFOLLOW_OBJ_ID, NULL);
+	free(s, M_TEMP);
+
+	/*
+	 * An item of a per-CPU zone is known by its offset, and the zone
+	 * frees its base.
+	 */
+	zone = uma_zcreate("kpbfollow_pcpu", sizeof(uint64_t), NULL, NULL,
+	    NULL, NULL, UMA_ALIGN_PTR, UMA_ZONE_PCPU);
+	for (i = 0; i < n; i++) {
+		obj = uma_zalloc_pcpu(zone, M_WAITOK | M_ZERO);
+		kpbfollow_tag(obj, KPBFOLLOW_PCPU);
+		kpbfollow_within(obj, zpcpu_offset_to_base(obj), 0);
+		before = kpbfollow_seen[KPBFOLLOW_PCPU];
+		uma_zfree_pcpu(zone, obj);
+		if (kpbfollow_seen[KPBFOLLOW_PCPU] != before + 1)
+			atomic_add_int(&kpbfollow_wrong, 1);
+	}
+	uma_zdestroy(zone);
 
 	/* Followed no longer: these variables stay behind their objects. */
 	livepatch_shadow_unfollow(KPBFOLLOW_OBJ_ID);

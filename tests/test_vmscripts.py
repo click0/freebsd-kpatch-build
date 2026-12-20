@@ -729,14 +729,20 @@ class TestModuleTest(unittest.TestCase):
         self.assertNotIn("unfollow(KPBFOLLOW_ID", text)
         self.assertNotIn("free_all(KPBFOLLOW_ID", text)
         # The objects the file makes itself have an id of their own,
-        # one object for every way memory is given back, and the
-        # script asks for the five counts.
+        # one object for every way memory is given back (two of them
+        # inside another allocation), and the script asks for the
+        # seven counts.
         oid = re.search(r"#define\tKPBFOLLOW_OBJ_ID (0x[0-9a-f]+)\b",
                         text).group(1)
         self.assertNotEqual(int(oid, 16), int(sid, 16))
         for call in ("zfree(obj, M_TEMP)", "uma_zfree(zone, obj)",
                      "uma_zfree_smr(zone, obj)",
                      "realloc(obj, 8192, M_TEMP, M_WAITOK)",
+                     "kpbfollow_within(obj, s, 0)",
+                     "kpbfollow_within(&s->head, s, ENOENT)",
+                     "kpbfollow_within(obj, obj, 0)",
+                     "kpbfollow_within(obj, zpcpu_offset_to_base(obj), 0)",
+                     "uma_zfree_pcpu(zone, obj)",
                      "livepatch_shadow_unfollow(KPBFOLLOW_OBJ_ID)"):
             self.assertIn(call, text)
         with open(os.path.join(RK, "follow.vm")) as f:
@@ -744,7 +750,10 @@ class TestModuleTest(unittest.TestCase):
         self.assertIn("sysctl debug.kpbfollow.objects=25 ", script)
         self.assertIn("sysctl -n debug.kpbfollow.zfree debug.kpbfollow.zone "
                       "debug.kpbfollow.smr debug.kpbfollow.moved "
+                      "debug.kpbfollow.inside debug.kpbfollow.pcpu "
                       "debug.kpbfollow.left debug.kpbfollow.wrong\n", script)
+        self.assertIn("@expect rc=0 freed=150 count=0 within=0\\b\n",
+                      script)
         # Many at a time: more than the first table and the two after it
         # take at two variables a chain, fewer than the fourth would.
         # The few that are left afterwards fit the first size again.
