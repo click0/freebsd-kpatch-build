@@ -16,9 +16,14 @@ a machine can pick the files for the kernel it runs:
                     "id": "83342796"}]}]}
 
 Everything but the file's name, size and digest is read from the module
-(module.PatchModule).  The list is a description, not a signature: the
-kernel checks the build-id and the records of a module, not where it
-came from, and whoever fetches the list has to trust the way it came.
+(module.PatchModule).  The kernel checks the build-id and the records of
+a module, not where it came from.  So the list can be signed, by
+openssl(1) of the base system: the signature is what `openssl dgst
+-sha256 -sign KEY` makes of the list's bytes, in INDEX.json.sig, and a
+machine checks it with the publisher's public key before it reads a
+line of the list (`openssl dgst -sha256 -verify` by hand); the list
+then vouches for each file by its SHA-256.  A list without a signature
+is only as good as the way it came.
 
 Author: Vladyslav V. Prodan
 Contact: github.com/click0
@@ -29,6 +34,8 @@ Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 import json
 import os
 import re
+import shutil
+import subprocess
 
 from . import module
 from .snapshot import sha256
@@ -37,10 +44,59 @@ FORMAT = 1
 MAX_INDEX = 16 << 20
 _HEX = re.compile(r"[0-9a-f]+\Z")
 _FILE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*\Z")
+SIG = ".sig"
 
 
 class IndexFileError(ValueError):
     pass
+
+
+def _openssl(argv, data, what):
+    """openssl(1) with argv, data on its standard input."""
+    path = shutil.which("openssl")
+    if path is None:
+        raise IndexFileError("%s: openssl(1) is not here: it signs lists "
+                             "and checks their signatures" % what)
+    try:
+        return subprocess.run([path] + argv, input=data,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except OSError as e:
+        raise IndexFileError("%s: openssl: %s" % (what, e.strerror or e))
+
+
+def _said(p):
+    """The first line openssl wrote about what went wrong."""
+    for line in (p.stderr + p.stdout).decode("utf-8", "replace").splitlines():
+        if line.strip():
+            return line.strip()
+    return "status %d" % p.returncode
+
+
+def sign(data, key):
+    """The signature of data by the private key in the file key (PEM; RSA
+    or EC): what `openssl dgst -sha256 -sign KEY` makes of it."""
+    p = _openssl(["dgst", "-sha256", "-sign", key], data, key)
+    if p.returncode != 0 or not p.stdout:
+        raise IndexFileError("%s: cannot sign with it (openssl: %s)" %
+                             (key, _said(p)))
+    return p.stdout
+
+
+def check(data, signature, pubkey, where):
+    """Raise unless signature (a file) is the signature of data by the
+    private key of pubkey (a file, PEM)."""
+    if not os.path.isfile(signature):
+        raise IndexFileError("%s: not signed: no %s" % (where, signature))
+    p = _openssl(["dgst", "-sha256", "-verify", pubkey, "-signature",
+                  signature], data, where)
+    if p.returncode == 0:
+        return
+    if b"Verification failure" in p.stdout + p.stderr:
+        raise IndexFileError("%s: %s is not a signature of this list by "
+                             "the key %s (another key, or the list was "
+                             "changed)" % (where, signature, pubkey))
+    raise IndexFileError("%s: cannot check %s with %s (openssl: %s)" %
+                         (where, signature, pubkey, _said(p)))
 
 
 def entry(path, base_url=None):
@@ -105,16 +161,24 @@ def check_entry(e, where):
             raise bad("%s: bad list of replaced sets" % name)
 
 
-def read(path):
-    """The entries of an index file, checked."""
+def read(path, pubkey=None, signature=None):
+    """The entries of an index file, checked; with pubkey (a file, PEM),
+    only when signature (path + SIG by default) is a signature of the
+    bytes that are read by its private key."""
     try:
         if os.path.getsize(path) > MAX_INDEX:
             raise IndexFileError("%s: too large for an index" % path)
         with open(path, "rb") as fh:
-            doc = json.loads(fh.read().decode("utf-8"))
-    except (OSError, ValueError, RecursionError) as e:
-        if isinstance(e, IndexFileError):
-            raise
+            data = fh.read(MAX_INDEX + 1)
+    except OSError as e:
+        raise IndexFileError("%s: not an index of patches (%s)" % (path, e))
+    if len(data) > MAX_INDEX:
+        raise IndexFileError("%s: too large for an index" % path)
+    if pubkey is not None:
+        check(data, signature or path + SIG, pubkey, path)
+    try:
+        doc = json.loads(data.decode("utf-8"))
+    except (ValueError, RecursionError) as e:
         raise IndexFileError("%s: not an index of patches (%s)" % (path, e))
     if not isinstance(doc, dict) or isinstance(doc.get("format"), bool) or \
             not isinstance(doc.get("format"), int):
@@ -134,9 +198,11 @@ def read(path):
     return patches
 
 
-def write(path, entries, update=False):
+def write(path, entries, update=False, key=None, signature=None):
     """Write the index; with update, the entries of the file that is
-    there stay, but for those of the same file names."""
+    there stay, but for those of the same file names.  With key (a
+    private key, PEM), also its signature, to signature (path + SIG by
+    default)."""
     names = [e["file"] for e in entries]
     twice = sorted({n for n in names if names.count(n) > 1})
     if twice:
@@ -148,17 +214,21 @@ def write(path, entries, update=False):
     doc = {"format": FORMAT,
            "patches": sorted(old + list(entries),
                              key=lambda e: (e["build_id"], e["file"]))}
-    tmp = path + ".part"
-    try:
-        with open(tmp, "w") as fh:
-            json.dump(doc, fh, indent=1, sort_keys=True)
-            fh.write("\n")
-        os.replace(tmp, path)
-    except OSError as e:
-        raise IndexFileError("%s: %s" % (path, e.strerror or e))
-    finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
+    data = (json.dumps(doc, indent=1, sort_keys=True) + "\n").encode()
+    files = [(path, data)]
+    if key is not None:
+        files.append((signature or path + SIG, sign(data, key)))
+    for name, content in files:
+        tmp = name + ".part"
+        try:
+            with open(tmp, "wb") as fh:
+                fh.write(content)
+            os.replace(tmp, name)
+        except OSError as e:
+            raise IndexFileError("%s: %s" % (name, e.strerror or e))
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
     return doc["patches"]
 
 

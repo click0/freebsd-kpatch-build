@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- `kpatch-build index` signs the list of published patches:
+  `--sign-key KEY` has openssl(1) sign the list (`openssl dgst -sha256
+  -sign`, RSA or EC keys) into `INDEX.json.sig`, and `--pubkey KEY`
+  (with `--select`, `--verify`, or alone) reads the list only when that
+  is a signature of its bytes by the publisher's key. The list names
+  every module by its SHA-256, so a checked list vouches for the files
+  it describes. A machine without the tool checks it with `openssl dgst
+  -sha256 -verify` of the base system; signatures were checked both
+  ways against FreeBSD 15.2's openssl in the VM (docs/PUBLISHING.md).
 - `tools/vmtest/vm.py` boots every `@reboot` in a new QEMU. QEMU keeps
   the code it has translated across a reset of the guest, and the
   guest's memory keeps what the boot before left in it: in the boots
