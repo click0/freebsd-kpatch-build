@@ -145,14 +145,15 @@ here; the work on this repository's own kernel side has a section below.
       4, 5). The list says when it was written (`"issued"`), and
       `--seen FILE` refuses one older than the list taken last,
       `--max-age DAYS` one older than that (2026-12-20).
+- [x] The patches of a real kernel built in a directory unpacked
+      from its snapshot by the `tar` FreeBSD has (libarchive's
+      `bsdtar`): the 29 modules of the suite on `LIVEPATCH-META`, byte
+      for byte those of the whole build directory; the guest's `tar`
+      unpacks the same files, modes, times and links (2026-12-20;
+      docs/UPSTREAM.md).
 - [ ] Published kernels, what is left: a run in a real `make release`
-      on a FreeBSD host; a build of a real kernel's patch in a
-      directory FreeBSD's `tar` unpacked (its `tar` unpacks the
-      archive right, links included; the cloud host's makes no links
-      out of the directory, so the build ran in the build directory
-      with the rest moved away); a snapshot of a kernel that was not
-      built in meta mode; the compiler of the build (not in the
-      snapshot).
+      on a FreeBSD host; a snapshot of a kernel that was not built in
+      meta mode; the compiler of the build (not in the snapshot).
 - [x] FreeBSD port (`sysutils/kpatch-build`): in the repository,
       `port/sysutils/kpatch-build`, for the last release (2026-12-09;
       `tools/vmtest/port-check.sh` stages it in the VM,

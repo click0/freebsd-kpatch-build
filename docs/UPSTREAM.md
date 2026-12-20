@@ -2341,3 +2341,41 @@ Not tested: a link moved or freed while a table was being filled in
 the VM (the fuzz target does it); a variable inside memory that
 another CPU frees at the same moment (the writers of `follow.vm`
 use objects of their own).
+
+### 2026-12-20: patches built where FreeBSD's `tar` unpacked a snapshot; the suite on `LIVEPATCH-META`
+
+The snapshot of a real build directory (2026-12-15) had been unpacked
+right by the `tar` of FreeBSD 15.2 in the guest, but a build had run
+only in the build directory itself with everything else moved away:
+the `tar` of the cloud host made no links out of the directory. The
+host now has `bsdtar` (libarchive 3.7.2, Ubuntu's `libarchive-tools`),
+the program that FreeBSD's `tar` is (libarchive 3.8.11 in the guest).
+On `LIVEPATCH-META` (`LIVEPATCH-MINI` in meta mode without filemon,
+the tree with `kernel/` at `92853cf`, build-id `89dace52…`):
+
+| Step | Result |
+|---|---|
+| `run-cycle.sh --overlay -k LIVEPATCH-META --suite` | 518 checks, passed, `preload.vm` with them; 29 patch modules, those of the kernel and its modules built from the meta files |
+| `snapshot` | 2797 files, 87.4 MB (168.4 MB left out), 2258 sources listed; `.tar.xz` 19 MB, 48 seconds, 139 MB of memory |
+| the build directory moved away, the archive unpacked in its place by the host's `bsdtar` | 2766 files, 32 links (`machine` and the others into the source tree) |
+| the same archive unpacked by `tar` in the guest | every file with the SHA-256, the mode and the time of the host's, the same 32 links with the same targets |
+| `run-cycle.sh --no-kernel --no-vm` there: the 29 modules again | "build directory from a snapshot of revision 16c6a7d5…+: 2258 source file(s) are as the build read them"; all 29 byte for byte the ones of the whole directory |
+
+**Found: a test that wanted one kept-out place where the kernel had
+two.** The suite had last run on `LIVEPATCH-META` before `dtrace.vm`
+counted the writes sdt is kept from (`kern.text_deferred`). On this
+kernel, without `INVARIANTS`, clang inlines `cache_purge()` into
+`cache_vop_rename()` and `cache_vop_rmdir()`, so `cache-purge.patch`
+changes all three (four probe sites of the new code instead of one),
+and `cache_vop_rmdir()` starts with the inlined site of
+`vfs:namecache:purge:done`: two places kept out, where the script
+wanted one. The kernel was right; the script now wants at least one
+(none on `LIVEPATCH-NOP`) and prints the count. `LIVEPATCH-DEBUG`
+and `-GENERIC` have `INVARIANTS`, whose assertions keep
+`cache_purge()` out of line; `LIVEPATCH-NOP` has none, but there the
+inlined site comes after the five bytes of nop, which the jump
+replaces alone.
+
+Not tested: a snapshot of a kernel built with filemon(4) or in a
+`make release`, a kernel the size of `GENERIC` in meta mode, and a
+source tree checked out again at the revision of the manifest.
