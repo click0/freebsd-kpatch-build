@@ -44,9 +44,9 @@ DIFF = os.path.join(KERNEL, "patches", "link_elf_obj.c.diff")
 SDT_DIFF = os.path.join(KERNEL, "patches", "sdt_machdep.c.diff")
 NMI_DIFF = os.path.join(KERNEL, "patches", "cpu_machdep.c.diff")
 MC_DIFF = os.path.join(KERNEL, "patches", "mca.c.diff")
-FREE_DIFFS = (("sys/kern/kern_malloc.c", os.path.join(
-    KERNEL, "patches", "kern_malloc.c.diff")), ("sys/vm/uma_core.c",
-    os.path.join(KERNEL, "patches", "uma_core.c.diff")))
+FREE_DIFFS = tuple((rel, os.path.join(KERNEL, "patches", os.path.basename(
+    rel) + ".diff")) for rel in ("sys/kern/kern_malloc.c",
+                                 "sys/vm/uma_core.c", "sys/vm/vm_kern.c"))
 # The trap code and the creation of threads (livepatch_md_poke()).
 POKE_DIFFS = tuple((rel, os.path.join(KERNEL, "patches", os.path.basename(
     rel) + ".diff")) for rel in ("sys/amd64/amd64/exception.S",
@@ -2118,6 +2118,8 @@ int main(void)
         # Each change goes under the license of the file it changes.
         self.assertIn("BSD-3-Clause", read(FREE_DIFFS[0][1])[:1200])
         self.assertIn("BSD-2-Clause", read(FREE_DIFFS[1][1])[:1200])
+        self.assertIn("contributed under BSD-3-Clause",
+                      read(FREE_DIFFS[2][1])[:1400])
         # The providers under the CDDL get their lines from apply.sh:
         # no text of theirs is kept here but the lines it looks for.
         for name in os.listdir(os.path.join(KERNEL, "patches")):
@@ -2328,6 +2330,10 @@ fbt_unload(void)
                       self.get(FREE_DIFFS[0][0]))
         self.assertEqual(self.get(FREE_DIFFS[1][0]).count(
             "\tLIVEPATCH_OBJECT_FREED(item);\n"), 2)
+        # kmem_free(9) before the memory is unmapped.
+        self.assertIn("\tLIVEPATCH_OBJECT_FREED(addr);\n#endif\n"
+                      "\tsize = round_page(size);\n",
+                      self.get(FREE_DIFFS[2][0]))
         for rel, _ in FREE_DIFFS:
             self.assertIn('#include "opt_livepatch.h"\n', self.get(rel))
             self.assertIn("#ifdef LIVEPATCH\n#include <sys/livepatch.h>\n"

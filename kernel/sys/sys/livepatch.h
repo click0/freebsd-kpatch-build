@@ -238,7 +238,8 @@ int	link_elf_obj_livepatch_relocate(linker_file_t lf);
  *
  * livepatch_shadow_follow(): from now on a variable with this id is freed
  *	when the memory of its object is given back with free(9), zfree(9),
- *	uma_zfree(9) or uma_zfree_smr(9); dtor, if not NULL, sees it first.
+ *	uma_zfree(9), uma_zfree_smr(9) or kmem_free(9); dtor, if not NULL,
+ *	sees it first.
  *	Call it before the first variable is made, e.g. in a pre_patch
  *	hook.  A second call for an id replaces the destructor.
  * livepatch_shadow_unfollow(): no longer; the variables stay.
@@ -283,7 +284,8 @@ void	livepatch_shadow_follow(uintptr_t id, livepatch_shadow_dtor_t *dtor);
 void	livepatch_shadow_unfollow(uintptr_t id);
 
 /*
- * For the allocators (kernel/patches/kern_malloc.c.diff, uma_core.c.diff):
+ * For the allocators (kernel/patches/kern_malloc.c.diff, uma_core.c.diff,
+ * vm_kern.c.diff):
  * the memory at an address is given back.  One read of a variable that
  * hardly ever changes while no id is followed.
  */

@@ -29,9 +29,10 @@
 # whether a switch is being made (sys/x86/x86/cpu_machdep.c);
 # patches/mca.c.diff: the handler of a machine check asks the same
 # (sys/x86/x86/mca.c); and
-# patches/kern_malloc.c.diff and patches/uma_core.c.diff: free(9) and
-# uma_zfree(9) report what they are given while a patch asked for its
-# shadow variables to be freed with their objects.
+# patches/kern_malloc.c.diff, patches/uma_core.c.diff and
+# patches/vm_kern.c.diff: free(9), uma_zfree(9) and kmem_free(9) report
+# what they are given while a patch asked for its shadow variables to be
+# freed with their objects.
 #
 # A switch thread by thread may write its jumps while the CPUs run, a
 # breakpoint first: patches/exception.S.diff and patches/trap.c.diff
@@ -181,7 +182,7 @@ else
 fi
 # Memory that is freed (LIVEPATCH_OBJECT_FREED(), sys/sys/livepatch.h).
 FREES=
-for f in kern/kern_malloc.c vm/uma_core.c; do
+for f in kern/kern_malloc.c vm/uma_core.c vm/vm_kern.c; do
 	[ -f "$SYS/$f" ] || die "no sys/$f in $1"
 	if grep -q LIVEPATCH_OBJECT_FREED "$SYS/$f"; then
 		continue
