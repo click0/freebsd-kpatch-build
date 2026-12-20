@@ -2510,3 +2510,26 @@ at the entry of `priv_check_cred()`.
 Not tested: a probe of a module, or a static one, in new code (the
 tool leaves those sites out and says so), and a patch built with
 `--buildpatch`.
+
+### 2026-12-20: the compiler compared string for string
+
+`build` compared the compiler of the commands with the one
+`kernel.full` names by its version only (clang 18.1.3). It now also
+compiles an empty object with it and wants each string of that
+object's `.comment` among the kernel's, as Linux's `kpatch-build`
+does: another build of the same version, another vendor's, is refused.
+On the way: the kernel's commands give the target as two arguments
+(`-target x86_64-unknown-freebsd16.0`), and the part of the command
+that asked the compiler for its version kept `-target` without its
+value, so that clang was asked with the target `--sysroot=...`
+(`Target: unknown-unknown-sysroot=...`); `--version` does not care,
+an object would have been made for that target.
+
+| Run | Result |
+|---|---|
+| host: `python3 -m unittest discover -s tests` (`test_compiler_identity`: compilers that say the kernel's version and write the kernel's string, another string, none, or make no object), `-s tests/fuzz` | 373 tests and 44 fuzz tests, OK |
+| the command of `kern_priv.o` from the meta file of `LIVEPATCH-META` | `Ubuntu clang version 18.1.3 (1ubuntu1)`, the kernel's string; the target kept |
+| `sdt-upstream.vm` on `gsoc-livepatch`, `-k KPATCH-DEBUG` | the patch built with the check, 17 checks, passed |
+
+Not tried: a kernel built by FreeBSD's own clang, and a toolchain made
+again by `make kernel-toolchain` for a published kernel (TODO.md).
