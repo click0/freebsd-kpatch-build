@@ -72,9 +72,10 @@ kernel/               kernel side: sys/ overlay, link_elf_obj.c.diff, apply.sh
                       the probes fbt left out; patches/cpu_machdep.c.diff:
                       the handler of an NMI asks whether a switch is
                       being made, and patches/mca.c.diff: the handler
-                      of a machine check does; patches/kern_malloc.c.diff and
-                      uma_core.c.diff: free(9) and uma_zfree(9) report
-                      what they free while a shadow variable is
+                      of a machine check does; patches/kern_malloc.c.diff,
+                      uma_core.c.diff and vm_kern.c.diff: free(9),
+                      uma_zfree(9) and kmem_free(9) report what they
+                      free while a shadow variable is
                       followed; patches/exception.S.diff and
                       trap.c.diff: a breakpoint in kernel mode asks
                       the live-patching code first while it writes
@@ -547,9 +548,10 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   left-over one must not) belong together.
 - A shadow variable goes with its object when its id is followed
   (docs/DESIGN.md 4.7): `livepatch_shadow_follow(id, dtor)`, and
-  `free(9)`, `zfree(9)`, `uma_zfree(9)`, `uma_zfree_smr(9)` report the
-  address they free (`LIVEPATCH_OBJECT_FREED()`; the two allocator
-  diffs) while `livepatch_shadow_followed` is not 0.
+  `free(9)`, `zfree(9)`, `uma_zfree(9)`, `uma_zfree_smr(9)` and
+  `kmem_free(9)` report the address they free
+  (`LIVEPATCH_OBJECT_FREED()`; the three allocator diffs) while
+  `livepatch_shadow_followed` is not 0.
   `livepatch_shadow_object_freed()` reads the head of the hash chain
   without the mutex first, in a critical section: keep the path of a
   free that finds nothing that short (no atomic instruction). The

@@ -455,9 +455,11 @@ void  livepatch_shadow_follow(uintptr_t id, livepatch_shadow_dtor_t *dtor);
 void  livepatch_shadow_unfollow(uintptr_t id);
 ```
 
-`free(9)`, `zfree(9)`, `uma_zfree(9)` and `uma_zfree_smr(9)` report
-the address they are given (`LIVEPATCH_OBJECT_FREED()`, put there by
-`kernel/patches/kern_malloc.c.diff` and `uma_core.c.diff`), and a
+`free(9)`, `zfree(9)`, `uma_zfree(9)`, `uma_zfree_smr(9)` and
+`kmem_free(9)` report the address they are given
+(`LIVEPATCH_OBJECT_FREED()`, put there by
+`kernel/patches/kern_malloc.c.diff`, `uma_core.c.diff` and
+`vm_kern.c.diff`), and a
 variable of a followed id at that address is freed, after `dtor`, if
 there is one, has seen it. What that costs every free in the kernel:
 
@@ -472,7 +474,9 @@ there is one, has seen it. What that costs every free in the kernel:
   item of a malloc(9)
   zone is looked up twice, by `free()` under the address its caller
   knows (a debugging allocator may hand another one on) and by
-  `uma_zfree()`.
+  `uma_zfree()`; an allocation larger than those zones by `free()`
+  and by `kmem_free()`, which gives its pages back, as it does the
+  slabs of uma(9) zones whose items went by `uma_zfree()`.
 
 That read is of a table that may be on its way out, and three rules
 keep it right for a variable that is there for the whole of the free
@@ -522,9 +526,11 @@ fuzz test of the table puts variables inside other objects, moves
 them and frees them every way, also on other CPUs in the middle of an
 operation; `follow.vm` does it with a member of a structure from
 `malloc(9)` and the items of a per-CPU zone.
-Memory that goes back another way (`kmem_free()`, pages, objects that
-a subsystem keeps and hands out again without freeing them) is not
-seen at all. In an SMR zone the variable goes when the item is handed
+`kmem_free()` reports before it unmaps the memory, so the memory of
+`kmem_malloc(9)` and `kmem_alloc_contig(9)` goes with its variables as
+well (`follow.vm`). Memory that goes back another way (pages of
+`vm_page_alloc(9)` and the like, objects that a subsystem keeps and
+hands out again without freeing them) is not seen at all. In an SMR zone the variable goes when the item is handed
 to `uma_zfree_smr()`; a reader that still sees the item finds no
 variable and must not make one.
 

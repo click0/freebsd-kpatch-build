@@ -2444,3 +2444,26 @@ Not tested: an unload that is refused after `kld_unload_try` (its
 file keeps no notes: fbt has those probes again when it is loaded
 again), `LIVEPATCH-NOP` and `LIVEPATCH-GENERIC` with these changes, and
 a function noted while a set is switched thread by thread.
+
+### 2026-12-20: shadow variables of memory that `kmem_free(9)` gives back
+
+A followed variable (2026-12-15) went with memory that `free(9)`,
+`zfree(9)`, `uma_zfree(9)` or `uma_zfree_smr(9)` gives back. Memory of
+`kmem_malloc(9)` and `kmem_alloc_contig(9)` goes by `kmem_free(9)`,
+which reported nothing. `kernel/patches/vm_kern.c.diff` has it report
+the address it is given, before it unmaps the memory, and `apply.sh`
+applies it with the other two. An allocation of `malloc(9)` larger
+than its zones is now reported twice, by `free()` and by
+`kmem_free()`, which gives its pages back; so are the slabs of uma(9)
+zones whose items `uma_zfree()` reported. The second report finds
+nothing: one more read of a hash chain while an id is followed, none
+otherwise. Kernel `LIVEPATCH-DEBUG`, 4 CPUs.
+
+| Run | Result |
+|---|---|
+| host: `python3 -m unittest discover -s tests` (`ApplyTest`: the diff applied to a made-up tree), `-s tests/fuzz` | 372 tests and 44 fuzz tests, OK |
+| `follow.vm` | 38 checks: `debug.kpbfollow.objects=25` frees 200 variables with their memory (25 of each of eight ways), none wrong; 25 pages of `kmem_malloc()` given back by `kmem_free()`, 25 allocations of 256 KiB by `malloc()`, each variable's destructor called once |
+| `--suite` | 532 checks, passed, `preload.vm` with them |
+
+Not tested: `kmem_alloc_contig(9)` (the same `kmem_free()`), and memory
+that goes back another way, which is not seen (TODO.md).

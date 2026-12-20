@@ -319,9 +319,15 @@ not a plan to replace the author's subsystem.
       the chain of `base`; the fuzz test of the table, and `follow.vm`
       with a member of a structure and the items of a per-CPU zone;
       docs/DESIGN.md 4.7).
-- [ ] What is left of it: memory given back without `free(9)` or
-      `uma_zfree(9)` (`kmem_free()`, pages, objects a subsystem keeps
-      and hands out again) is not seen.
+- [x] Memory given back by `kmem_free(9)` (`kmem_malloc(9)`,
+      `kmem_alloc_contig(9)`): its variables go with it (2026-12-20;
+      `patches/vm_kern.c.diff`; `follow.vm` with pages of
+      `kmem_malloc()` and allocations of `malloc(9)` larger than its
+      zones, which `free()` and `kmem_free()` both report;
+      docs/DESIGN.md 4.7).
+- [ ] What is left of it: memory given back without `free(9)`,
+      `uma_zfree(9)` or `kmem_free(9)` (pages of `vm_page_alloc(9)`,
+      objects a subsystem keeps and hands out again) is not seen.
 - [x] A VM test of a replace that fails as busy: a thread kept in the
       new code of the set that is replaced (2026-12-08;
       `tests/realkernel/busy.vm`, `debug.kpbmod.hold` of the test

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- A followed shadow variable (`kernel/`) also goes with memory that
+  `kmem_free(9)` gives back, that of `kmem_malloc(9)` and
+  `kmem_alloc_contig(9)`: `kernel/patches/vm_kern.c.diff`, which
+  `apply.sh` applies with the other two allocator diffs. An
+  allocation of `malloc(9)` larger than its zones is reported by
+  `free(9)` and again by `kmem_free(9)`, which finds nothing then.
+  `follow.vm` checks both.
 - fbt loaded while a function is patched (`kernel/`) makes the probes
   it left out for it once the patch is gone, without being loaded
   again: `subr_textown.c` notes the functions it leaves out
