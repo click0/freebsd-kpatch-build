@@ -5,6 +5,8 @@ publishes patches for several kernels puts a list next to them, so that
 a machine can pick the files for the kernel it runs:
 
     {"format": 1,
+     "issued": 1797768000,               when it was written (seconds
+                                         since 1970, UTC)
      "patches": [
       {"file": "fix_mib.ko", "size": 4520, "sha256": "...",
        "build_id": "47b4d7c4...",        the kernel it is for
@@ -25,6 +27,13 @@ line of the list (`openssl dgst -sha256 -verify` by hand); the list
 then vouches for each file by its SHA-256.  A list without a signature
 is only as good as the way it came.
 
+A signed list does not say by itself that it is the newest: an older
+one, signed as well, could be served in its place.  So the list says
+when it was written ("issued": seconds since 1970, UTC, and always more
+than the list it was written over), and a machine can refuse a list
+older than the last one it took (a file that records that time) or
+older than a number of days.
+
 Author: Vladyslav V. Prodan
 Contact: github.com/click0
 Version: 0.2.0
@@ -36,6 +45,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 
 from . import module
 from .snapshot import sha256
@@ -165,6 +175,11 @@ def read(path, pubkey=None, signature=None):
     """The entries of an index file, checked; with pubkey (a file, PEM),
     only when signature (path + SIG by default) is a signature of the
     bytes that are read by its private key."""
+    return read_doc(path, pubkey, signature)["patches"]
+
+
+def read_doc(path, pubkey=None, signature=None):
+    """As read(): {"issued": seconds or None, "patches": the entries}."""
     try:
         if os.path.getsize(path) > MAX_INDEX:
             raise IndexFileError("%s: too large for an index" % path)
@@ -186,6 +201,10 @@ def read(path, pubkey=None, signature=None):
     if doc["format"] != FORMAT:
         raise IndexFileError("%s: format %d, this tool reads %d" %
                              (path, doc["format"], FORMAT))
+    issued = doc.get("issued")
+    if issued is not None and (isinstance(issued, bool) or
+                               not isinstance(issued, int) or issued < 0):
+        raise IndexFileError("%s: bad time of issue" % path)
     patches = doc.get("patches")
     if not isinstance(patches, list):
         raise IndexFileError("%s: no list of patches" % path)
@@ -195,7 +214,58 @@ def read(path, pubkey=None, signature=None):
         if e["file"] in seen:
             raise IndexFileError("%s: %s is listed twice" % (path, e["file"]))
         seen.add(e["file"])
-    return patches
+    return {"issued": issued, "patches": patches}
+
+
+def when(issued):
+    """A time of issue as people read it."""
+    try:
+        return time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(issued))
+    except (OverflowError, OSError, ValueError):
+        return "at %d" % issued
+
+
+def fresh(issued, where, seen=None, max_age=None, now=None):
+    """Raise when a list issued at issued (seconds) is older than max_age
+    seconds, or than the list whose time the file seen records; else
+    record its time there, when it is later."""
+    if issued is None:
+        raise IndexFileError("%s: the list does not say when it was "
+                             "written (an older kpatch-build wrote it): "
+                             "write it again" % where)
+    now = time.time() if now is None else now
+    if max_age is not None and now - issued > max_age:
+        raise IndexFileError("%s: issued %s, more than %g day(s) ago" %
+                             (where, when(issued), max_age / 86400.0))
+    if seen is None:
+        return
+    last = 0
+    try:
+        with open(seen, "rb") as fh:
+            text = fh.read(65).decode("ascii").strip()
+        if not text.isdigit() or len(text) > 30:
+            raise ValueError
+        last = int(text)
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError):
+        raise IndexFileError("%s: not a time of issue that kpatch-build "
+                             "index recorded" % seen)
+    if issued < last:
+        raise IndexFileError("%s: issued %s, before the list taken last "
+                             "(%s, %s): an old list served again?" %
+                             (where, when(issued), when(last), seen))
+    if issued > last:
+        tmp = seen + ".part"
+        try:
+            with open(tmp, "w") as fh:
+                fh.write("%d\n" % issued)
+            os.replace(tmp, seen)
+        except OSError as e:
+            raise IndexFileError("%s: %s" % (seen, e.strerror or e))
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
 
 
 def write(path, entries, update=False, key=None, signature=None):
@@ -208,10 +278,20 @@ def write(path, entries, update=False, key=None, signature=None):
     if twice:
         raise IndexFileError("%s: two modules of one file name; a list "
                              "names each file once" % ", ".join(twice))
+    prev = None
+    if os.path.exists(path):
+        try:
+            prev = read_doc(path)
+        except IndexFileError:
+            if update:
+                raise
     old = []
-    if update and os.path.exists(path):
-        old = [e for e in read(path) if e["file"] not in names]
-    doc = {"format": FORMAT,
+    if update and prev:
+        old = [e for e in prev["patches"] if e["file"] not in names]
+    issued = int(time.time())
+    if prev and prev["issued"] is not None:
+        issued = max(issued, prev["issued"] + 1)
+    doc = {"format": FORMAT, "issued": issued,
            "patches": sorted(old + list(entries),
                              key=lambda e: (e["build_id"], e["file"]))}
     data = (json.dumps(doc, indent=1, sort_keys=True) + "\n").encode()

@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import time
 import unittest
 from unittest import mock
 
@@ -675,6 +676,72 @@ class IndexTest(tu.BuildCase):
         with self.assertRaisesRegex(index.IndexFileError, "nodir/i.json"):
             index.write(os.path.join(self.tmp, "nodir", "i.json"), [other])
 
+    def test_time_of_issue(self):
+        path = os.path.join(self.tmp, "issued.json")
+        self.addCleanup(os.unlink, path)
+        e = index.entry(self.ko)
+
+        def write_at(t, **kw):
+            with mock.patch.object(index.time, "time", return_value=t):
+                index.write(path, [e], **kw)
+            return index.read_doc(path)["issued"]
+        self.assertEqual(write_at(1000.7), 1000)
+        # Always later than the list it is written over, even when the
+        # clock went back, with --update or not.
+        self.assertEqual(write_at(1000), 1001)
+        self.assertEqual(write_at(500, update=True), 1002)
+        self.assertEqual(write_at(2000), 2000)
+        # A file there that is not a list is written over (but not
+        # with update, which keeps its entries).
+        tb.write(path, "{")
+        self.assertEqual(write_at(1500), 1500)
+        tb.write(path, "{")
+        with self.assertRaisesRegex(index.IndexFileError,
+                                    "not an index of patches"):
+            write_at(1500, update=True)
+        # A list of before the time of issue reads; it has none.
+        tb.write(path, json.dumps({"format": 1, "patches": [e]}))
+        self.assertEqual(index.read_doc(path), {"issued": None,
+                                                "patches": [e]})
+        self.assertEqual(write_at(7), 7)
+        self.assertIn('"issued": 7,', read(path).decode())
+
+    def test_fresh(self):
+        d = os.path.join(self.tmp, "fresh")
+        os.mkdir(d)
+        self.addCleanup(shutil.rmtree, d)
+        seen = os.path.join(d, "patches.seen")
+        day = 86400
+        index.fresh(10 * day, "l.json", max_age=3 * day, now=12 * day)
+        with self.assertRaisesRegex(
+                index.IndexFileError, r"l.json: issued 1970-01-11 00:00:00 "
+                r"UTC, more than 1.5 day\(s\) ago"):
+            index.fresh(10 * day, "l.json", max_age=1.5 * day, now=12 * day)
+        with self.assertRaisesRegex(index.IndexFileError,
+                                    "l.json: the list does not say when"):
+            index.fresh(None, "l.json", seen)
+        # The first list taken is recorded; a later one moves the
+        # record on; the same one again is taken; an older one is not.
+        index.fresh(200, "l.json", seen)
+        self.assertEqual(read(seen), b"200\n")
+        index.fresh(300, "l.json", seen)
+        index.fresh(300, "l.json", seen)
+        self.assertEqual(read(seen), b"300\n")
+        with self.assertRaisesRegex(
+                index.IndexFileError, r"l.json: issued 1970-01-01 00:03:20 "
+                r"UTC, before the list taken last \(1970-01-01 00:05:00 "
+                r"UTC, .*patches.seen\): an old list served again\?"):
+            index.fresh(200, "l.json", seen)
+        self.assertEqual(read(seen), b"300\n")
+        for bad in ("", "x", "-1", "1.5", "9" * 70, "\xff"):
+            tb.write(seen, bad)
+            with self.assertRaisesRegex(index.IndexFileError,
+                                        "not a time of issue that"):
+                index.fresh(400, "l.json", seen)
+        with self.assertRaisesRegex(index.IndexFileError, "nodir/s"):
+            index.fresh(400, "l.json", os.path.join(d, "nodir", "s"))
+        self.assertEqual(index.when(10 ** 30), "at %d" % 10 ** 30)
+
     def test_verify(self):
         entries = [index.entry(self.ko), index.entry(self.all)]
         self.assertEqual(index.verify(entries, self.out), [])
@@ -709,6 +776,14 @@ class IndexTest(tu.BuildCase):
                 ({"format": True}, "not an index of patches"),
                 ({"format": 2, "patches": []}, "format 2, this tool reads"),
                 ({"format": 1}, "no list of patches"),
+                ({"format": 1, "issued": "1", "patches": []},
+                 "bad time of issue"),
+                ({"format": 1, "issued": True, "patches": []},
+                 "bad time of issue"),
+                ({"format": 1, "issued": -1, "patches": []},
+                 "bad time of issue"),
+                ({"format": 1, "issued": 1.5, "patches": []},
+                 "bad time of issue"),
                 ({"format": 1, "patches": [5]}, "an entry is not an object"),
                 ({"format": 1, "patches": [good, good]},
                  "fix_demo.ko is listed twice"),
@@ -782,6 +857,8 @@ class IndexTest(tu.BuildCase):
                 (["index", self.ko], "-o INDEX.json, or --select"),
                 (["index", "--select", "00", path, path],
                  "take one index file"),
+                (["index", "--select", "00"], "take one index file"),
+                (["index", "-o", path], "no patch module to list"),
                 (["index", "--verify", self.out, "-o", path, path],
                  "read an index; -o, --update, --base-url and --sign-key "
                  "write one"),
@@ -907,6 +984,48 @@ class IndexTest(tu.BuildCase):
         rc, out, err = run("index", "--pubkey", pub, "--signature", sig,
                            path)
         self.assertEqual((rc, out.count("\n"), err), (0, 2, ""))
+        # The time of issue: the list taken last is recorded, and an
+        # older one, signed as well, is refused.
+        older = os.path.join(d, "older.json")
+        shutil.copy(path, older)
+        shutil.copy(sig, older + ".sig")
+        rc, out, err = run("index", "-o", path, "--sign-key", key,
+                           "--update", self.ko)
+        self.assertEqual((rc, err), (0, ""))
+        seen = os.path.join(d, "seen")
+        for p in (older, path, path):
+            rc, out, err = run("index", "--pubkey", pub, "--seen", seen,
+                               "--max-age", "1", p)
+            self.assertEqual((rc, out.count("\n"), err), (0, 2, ""))
+        self.assertEqual(int(read(seen)), index.read_doc(path)["issued"])
+        rc, out, err = run("index", "--pubkey", pub, "--seen", seen, older)
+        self.assertEqual((rc, out, err.count("\n")), (1, "", 1))
+        self.assertIn("an old list served again?", err)
+        # Signed again with no module: the same entries, a new time.
+        before = index.read_doc(path)
+        rc, out, err = run("index", "-o", path, "--update", "--sign-key",
+                           key)
+        self.assertEqual((rc, err), (0, ""))
+        after = index.read_doc(path, pub)
+        self.assertEqual(after["patches"], before["patches"])
+        self.assertGreater(after["issued"], before["issued"])
+        with mock.patch.object(index.time, "time",
+                               return_value=time.time() + 3 * 86400):
+            rc, out, err = run("index", "--pubkey", pub, "--max-age", "2",
+                               path)
+        self.assertEqual((rc, out), (1, ""))
+        self.assertIn("more than 2 day(s) ago", err)
+        for argv, what in (
+                (["index", "--seen", seen, path], "need --pubkey"),
+                (["index", "--select", "00", "--max-age", "1", path],
+                 "need --pubkey"),
+                (["index", "--pubkey", pub, "--max-age", "0", path],
+                 "a number of days above 0"),
+                (["index", "--pubkey", pub, "--max-age", "nan", path],
+                 "a number of days above 0")):
+            rc, out, err = run(*argv)
+            self.assertEqual((rc, out, err.count("\n")), (1, "", 1), argv)
+            self.assertIn(what, err)
 
 
 if __name__ == "__main__":

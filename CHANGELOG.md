@@ -11,6 +11,13 @@
   it describes. A machine without the tool checks it with `openssl dgst
   -sha256 -verify` of the base system; signatures were checked both
   ways against FreeBSD 15.2's openssl in the VM (docs/PUBLISHING.md).
+- The list of `index` says when it was written (`"issued"`, seconds
+  since 1970, always later than the list it was written over), so that
+  an older signed list cannot be served for the newest: with
+  `--pubkey`, `--seen FILE` refuses a list written before the one
+  taken last (whose time `FILE` records), and `--max-age DAYS` one
+  written more than that many days ago. Lists written before have no
+  time of issue; they read as before, but not with these two options.
 - `tools/vmtest/vm.py` boots every `@reboot` in a new QEMU. QEMU keeps
   the code it has translated across a reset of the guest, and the
   guest's memory keeps what the boot before left in it: in the boots

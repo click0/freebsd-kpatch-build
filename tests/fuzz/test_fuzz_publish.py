@@ -126,7 +126,7 @@ class PublishFuzzTest(fuzzlib.FuzzCase):
                            "per_thread": False}],
                  "modules": [{"name": "m.ko", "functions": 2,
                               "id": "0000beef"}]}
-        good = {"format": 1, "patches": [
+        good = {"format": 1, "issued": 1797768000, "patches": [
             entry, dict(entry, file="other.ko", build_id="cd" * 20)]}
         path = os.path.join(self.tmp, "index.json")
         with open(os.path.join(self.tmp, "fix.ko"), "w") as fh:
