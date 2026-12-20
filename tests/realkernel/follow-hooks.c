@@ -10,18 +10,10 @@
  *
  * A prison is given back with free(9).  For the other ways memory goes,
  * a write of n to debug.kpbfollow.objects makes n objects of each kind
- * with a variable of a second id, gives them back, and counts what the
- * destructor of that id saw (debug.kpbfollow.zfree, zone, smr, moved):
- * zfree(9), a zone of its own (uma_zfree(9)), a zone with SMR
- * (uma_zfree_smr(9)), a realloc(9) that moves the object, a member of a
- * structure that is freed with the structure and an item of a per-CPU
- * zone, which the zone frees by its base (livepatch_shadow_within(), in
- * debug.kpbfollow.inside and pcpu), a page of kmem_malloc(9) given back
- * by kmem_free(9) and an allocation of malloc(9) larger than its zones,
- * which free(9) and kmem_free(9) both report (debug.kpbfollow.kmem and
- * large: once each); and n more that are freed after the
- * id is followed no longer, whose variables must stay
- * (debug.kpbfollow.left).
+ * (the list before KPBFOLLOW_KINDS) with a variable of a second id,
+ * gives them back, and counts what the destructor of that id saw; and n
+ * more that are freed after the id is followed no longer, whose
+ * variables must stay (debug.kpbfollow.left).
  *
  * Author: Vladyslav V. Prodan
  * Contact: github.com/click0
@@ -42,8 +34,14 @@
 
 #include <sys/pcpu.h>
 
+#include <sys/rwlock.h>
+
 #include <vm/vm.h>
+#include <vm/vm_param.h>
+#include <vm/pmap.h>
 #include <vm/vm_extern.h>
+#include <vm/vm_object.h>
+#include <vm/vm_page.h>
 #include <vm/uma.h>
 
 #define	KPBFOLLOW_ID	0x05364f9d	/* the id of shadow.patch */
@@ -78,12 +76,27 @@ kpbfollow_dtor(void *obj, void *data)
 }
 
 /*
- * The eight ways memory goes; the last number is of the variables that
- * were left when nothing followed the id.
+ * The ten ways memory goes, each counted in debug.kpbfollow: zfree(9)
+ * (zfree), a zone of its own (zone: uma_zfree(9)), a zone with SMR (smr:
+ * uma_zfree_smr(9)), a realloc(9) that moves the object (moved), a
+ * member of a structure that is freed with the structure (inside) and
+ * an item of a per-CPU zone, which the zone frees by its base (pcpu;
+ * the two by livepatch_shadow_within()), a page of kmem_malloc(9) given
+ * back by kmem_free(9) (kmem), an allocation of malloc(9) larger than
+ * its zones, which free(9) and kmem_free(9) both report (large: once
+ * each), a page of vm_page_alloc_noobj(9) given back by vm_page_free(9),
+ * known by its struct vm_page (page), and the struct vm_page of a page
+ * of kmem_malloc(9) with a variable larger than the zones of malloc(9)
+ * (kpage): kmem_free(9) frees that page with the lock of kernel_object
+ * held, which free(9) of the variable would take again.  The record of a
+ * variable that goes with a page waits for a call that may sleep
+ * (kern.patch.shadow_late); debug.kpbfollow.locked counts the
+ * destructors that ran under that lock.  The last number is of the variables that were left when
+ * nothing followed the id.
  */
 enum { KPBFOLLOW_ZFREE, KPBFOLLOW_ZONE, KPBFOLLOW_SMR, KPBFOLLOW_MOVED,
     KPBFOLLOW_INSIDE, KPBFOLLOW_PCPU, KPBFOLLOW_KMEM, KPBFOLLOW_LARGE,
-    KPBFOLLOW_LEFT, KPBFOLLOW_KINDS };
+    KPBFOLLOW_PAGE, KPBFOLLOW_KPAGE, KPBFOLLOW_LEFT, KPBFOLLOW_KINDS };
 
 /* An object inside another allocation: member is the object. */
 struct kpbfollow_outer {
@@ -98,6 +111,7 @@ SX_SYSINIT(kpbfollow_sx, &kpbfollow_sx, "kpbfollow");
 static u_int kpbfollow_seen[KPBFOLLOW_KINDS];
 static u_int kpbfollow_kind;
 static u_int kpbfollow_wrong;
+static u_int kpbfollow_locked;
 
 SYSCTL_UINT(_debug_kpbfollow, OID_AUTO, zfree, CTLFLAG_RD,
     &kpbfollow_seen[KPBFOLLOW_ZFREE], 0, "variables that went with zfree()");
@@ -118,17 +132,33 @@ SYSCTL_UINT(_debug_kpbfollow, OID_AUTO, kmem, CTLFLAG_RD,
 SYSCTL_UINT(_debug_kpbfollow, OID_AUTO, large, CTLFLAG_RD,
     &kpbfollow_seen[KPBFOLLOW_LARGE], 0,
     "... with free() of more than the zones of malloc() hold");
+SYSCTL_UINT(_debug_kpbfollow, OID_AUTO, page, CTLFLAG_RD,
+    &kpbfollow_seen[KPBFOLLOW_PAGE], 0,
+    "... with a page given back by vm_page_free(), by its struct vm_page");
+SYSCTL_UINT(_debug_kpbfollow, OID_AUTO, kpage, CTLFLAG_RD,
+    &kpbfollow_seen[KPBFOLLOW_KPAGE], 0,
+    "... with a page of kmem_malloc(), by its struct vm_page");
+SYSCTL_UINT(_debug_kpbfollow, OID_AUTO, locked, CTLFLAG_RD,
+    &kpbfollow_locked, 0,
+    "destructors that ran with the lock of kernel_object held");
 SYSCTL_UINT(_debug_kpbfollow, OID_AUTO, left, CTLFLAG_RD,
     &kpbfollow_seen[KPBFOLLOW_LEFT], 0,
     "variables left behind an object when the id was not followed");
 SYSCTL_UINT(_debug_kpbfollow, OID_AUTO, wrong, CTLFLAG_RD, &kpbfollow_wrong,
     0, "variables that did not hold the address of their object");
 
-/* Where the kind is written: the first CPU's copy of a per-CPU item. */
+/*
+ * Where the kind is written: the first CPU's copy of a per-CPU item; the
+ * memory of a page, which the struct vm_page names (its own words are
+ * the VM's).
+ */
 static u_int *
 kpbfollow_kindp(void *obj, u_int kind)
 {
 
+	if (kind == KPBFOLLOW_PAGE || kind == KPBFOLLOW_KPAGE)
+		return ((u_int *)PHYS_TO_DMAP(VM_PAGE_TO_PHYS(
+		    (vm_page_t)obj)));
 	return (kind == KPBFOLLOW_PCPU ? zpcpu_get_cpu((u_int *)obj, 0) :
 	    obj);
 }
@@ -142,21 +172,29 @@ kpbfollow_obj_dtor(void *obj, void *data)
 	    *kpbfollow_kindp(obj, kpbfollow_kind) != kpbfollow_kind)
 		atomic_add_int(&kpbfollow_wrong, 1);
 	atomic_add_int(&kpbfollow_seen[kpbfollow_kind], 1);
+	if (VM_OBJECT_WOWNED(kernel_object))
+		atomic_add_int(&kpbfollow_locked, 1);
 }
 
 static void
-kpbfollow_tag(void *obj, u_int kind)
+kpbfollow_tag_size(void *obj, u_int kind, size_t size)
 {
 	void **data;
 
 	*kpbfollow_kindp(obj, kind) = kind;
 	kpbfollow_kind = kind;
-	data = livepatch_shadow_alloc(obj, KPBFOLLOW_OBJ_ID, sizeof(*data),
-	    M_WAITOK);
+	data = livepatch_shadow_alloc(obj, KPBFOLLOW_OBJ_ID, size, M_WAITOK);
 	if (data == NULL)
 		atomic_add_int(&kpbfollow_wrong, 1);
 	else
 		*data = obj;
+}
+
+static void
+kpbfollow_tag(void *obj, u_int kind)
+{
+
+	kpbfollow_tag_size(obj, kind, sizeof(void *));
 }
 
 /* The variable of obj goes with base, or with obj again (base obj). */
@@ -174,6 +212,7 @@ kpbfollow_objects(SYSCTL_HANDLER_ARGS)
 {
 	struct kpbfollow_outer *s, *t;
 	uma_zone_t zone;
+	vm_page_t m;
 	void *obj, *moved;
 	u_int before, i, n;
 	int error;
@@ -306,6 +345,40 @@ kpbfollow_objects(SYSCTL_HANDLER_ARGS)
 		before = kpbfollow_seen[KPBFOLLOW_LARGE];
 		free(obj, M_TEMP);
 		if (kpbfollow_seen[KPBFOLLOW_LARGE] != before + 1)
+			atomic_add_int(&kpbfollow_wrong, 1);
+	}
+
+	/*
+	 * A page of vm_page_alloc_noobj(9), known by its struct vm_page,
+	 * which vm_page_free(9) gives back.  The record of its variable
+	 * waits for a call that may sleep: the next livepatch_shadow_alloc().
+	 */
+	for (i = 0; i < n; i++) {
+		m = vm_page_alloc_noobj(VM_ALLOC_WIRED | VM_ALLOC_WAITOK);
+		kpbfollow_tag(m, KPBFOLLOW_PAGE);
+		before = kpbfollow_seen[KPBFOLLOW_PAGE];
+		vm_page_unwire_noq(m);
+		vm_page_free(m);
+		if (kpbfollow_seen[KPBFOLLOW_PAGE] != before + 1 ||
+		    livepatch_shadow_get(m, KPBFOLLOW_OBJ_ID) != NULL)
+			atomic_add_int(&kpbfollow_wrong, 1);
+	}
+
+	/*
+	 * The struct vm_page of a page of kmem_malloc(9), with a variable
+	 * larger than the zones of malloc(9): kmem_free(9) frees the page
+	 * with the lock of kernel_object held, and free(9) of the variable
+	 * would take that lock again.  The destructor runs under it, and
+	 * the record waits as the one of a page above.
+	 */
+	for (i = 0; i < n; i++) {
+		obj = kmem_malloc(PAGE_SIZE, M_WAITOK);
+		m = PHYS_TO_VM_PAGE(pmap_kextract((vm_offset_t)obj));
+		kpbfollow_tag_size(m, KPBFOLLOW_KPAGE, KPBFOLLOW_LARGE_SIZE);
+		before = kpbfollow_seen[KPBFOLLOW_KPAGE];
+		kmem_free(obj, PAGE_SIZE);
+		if (kpbfollow_seen[KPBFOLLOW_KPAGE] != before + 1 ||
+		    livepatch_shadow_get(m, KPBFOLLOW_OBJ_ID) != NULL)
 			atomic_add_int(&kpbfollow_wrong, 1);
 	}
 

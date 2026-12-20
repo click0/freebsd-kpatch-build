@@ -743,8 +743,9 @@ class TestModuleTest(unittest.TestCase):
         # The objects the file makes itself have an id of their own,
         # one object for every way memory is given back (two of them
         # inside another allocation, one given back by kmem_free(9)
-        # alone and one by free(9) and kmem_free(9)), and the script
-        # asks for the nine counts.
+        # alone, one by free(9) and kmem_free(9), and two pages by
+        # their struct vm_page), and the script asks for the eleven
+        # counts.
         oid = re.search(r"#define\tKPBFOLLOW_OBJ_ID (0x[0-9a-f]+)\b",
                         text).group(1)
         self.assertNotEqual(int(oid, 16), int(sid, 16))
@@ -759,6 +760,11 @@ class TestModuleTest(unittest.TestCase):
                      "kmem_malloc(PAGE_SIZE, M_WAITOK)",
                      "kmem_free(obj, PAGE_SIZE)",
                      "malloc(KPBFOLLOW_LARGE_SIZE, M_TEMP, M_WAITOK)",
+                     "vm_page_alloc_noobj(VM_ALLOC_WIRED | VM_ALLOC_WAITOK)",
+                     "vm_page_free(m)",
+                     "kpbfollow_tag_size(m, KPBFOLLOW_KPAGE, "
+                     "KPBFOLLOW_LARGE_SIZE)",
+                     "VM_OBJECT_WOWNED(kernel_object)",
                      "livepatch_shadow_unfollow(KPBFOLLOW_OBJ_ID)"):
             self.assertIn(call, text)
         with open(os.path.join(RK, "follow.vm")) as f:
@@ -768,8 +774,14 @@ class TestModuleTest(unittest.TestCase):
                       "debug.kpbfollow.smr debug.kpbfollow.moved "
                       "debug.kpbfollow.inside debug.kpbfollow.pcpu "
                       "debug.kpbfollow.kmem debug.kpbfollow.large "
+                      "debug.kpbfollow.page debug.kpbfollow.kpage "
                       "debug.kpbfollow.left debug.kpbfollow.wrong\n", script)
-        self.assertIn("@expect rc=0 freed=200 count=0 within=0\\b\n",
+        self.assertIn("@expect rc=0 freed=250 count=0 within=0\\b\n",
+                      script)
+        # The destructors of the pages of kmem_malloc(9) ran under the
+        # lock of kernel_object, and no record waits at the end.
+        self.assertIn("sysctl -n debug.kpbfollow.locked "
+                      "kern.patch.shadow_late\n@expect (?m)^25\\s+0\\s*$\n",
                       script)
         # Many at a time: more than the first table and the two after it
         # take at two variables a chain, fewer than the fourth would.
