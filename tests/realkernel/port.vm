@@ -1,0 +1,71 @@
+# port.vm — a patch for the module of a port (kpatch-build)
+#
+# Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh on a tree
+# with kernel/.  if_re.ko is the Realtek driver of net/realtek-re-kmod
+# (tests/realkernel/ports/re/SOURCE): run-cycle.sh fetches its source at
+# the port's commit and builds it as the port does, in its directory with
+# SYSDIR the tree's; one file of 47,000 lines, nothing of the test's own.
+# Its re_probe() runs for every PCI device that has no driver when the
+# driver comes, and for one that devctl(8) asks to attach; QEMU's
+# machine has such devices (on a MINIMAL kernel the IDE controller and
+# the bridge of the PIIX, 1.1 and 1.3).  The patch (re-probe.patch) has
+# re_probe() print a line with the device's ids at every call; there is
+# no Realtek device, so nothing attaches.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.2.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+
+@module re_probe re-probe.patch --module-dir ports/re
+@include boot.vm
+kldstat -q -n if_re.ko
+@expect-rc 1
+pciconf -l | sed -n 's/^none[0-9]*@\(pci[0-9:]*\):[[:space:]].*/\1/p' | head -1 | tee /tmp/kpbdev
+@expect (?m)^pci\d+:\d+:\d+:\d+\s*$
+
+# The patch before the module: the driver's first calls of re_probe(),
+# when it comes, run the new code.
+kldload /mnt/re_probe.ko
+@expect-rc 0
+dmesg | grep 'livepatch: re_probe' | tail -1
+@expect livepatch: re_probe\.ko: if_re\.ko is not loaded; its functions are patched when it is
+sysctl kern.patch.re_probe.enable=1
+@expect-rc 0
+sysctl -n kern.patch.re_probe.pending
+@expect (?m)^1\s*$
+dmesg -c > /dev/null; kldload if_re
+@expect-rc 0
+sysctl -n kern.patch.re_probe.pending
+@expect (?m)^0\s*$
+dmesg | grep 'livepatch: re_probe' | tail -1
+@expect livepatch: re_probe\.ko: if_re\.ko is loaded, 1 function\(s\) redirected
+dmesg -c | grep -c '^kpbtest: re_probe [0-9a-f]\{4\}:[0-9a-f]\{4\}$'
+@expect (?m)^[1-9]\d*\s*$
+sysctl kern.patch.trampolines
+@expect re_probe 0x[0-9a-f]+ -> 0x[0-9a-f]+ \(re_probe\)
+# One device asked again: one call, of the new code.
+devctl attach $(cat /tmp/kpbdev); dmesg -c | grep -c '^kpbtest: re_probe '
+@expect (?m)^1\s*$
+# Switched back with the module loaded: the old code, which prints
+# nothing.
+sysctl kern.patch.re_probe.enable=0
+@expect-rc 0
+devctl attach $(cat /tmp/kpbdev); dmesg -c | grep -c '^kpbtest: re_probe '
+@expect (?m)^0\s*$
+# On again; the module goes and comes, patched again when it does.
+sysctl kern.patch.re_probe.enable=1
+@expect-rc 0
+devctl attach $(cat /tmp/kpbdev); dmesg -c | grep -c '^kpbtest: re_probe '
+@expect (?m)^1\s*$
+kldunload if_re && sysctl -n kern.patch.re_probe.pending
+@expect (?m)^1\s*$
+kldload if_re && sysctl -n kern.patch.re_probe.pending
+@expect (?m)^0\s*$
+dmesg -c | grep -c '^kpbtest: re_probe '
+@expect (?m)^[1-9]\d*\s*$
+sysctl kern.patch.re_probe.enable=0 && kldunload re_probe && kldunload if_re
+@expect-rc 0
+kldstat
+sysctl kern.patch
+dmesg | tail -20

@@ -118,12 +118,19 @@ fi
 # A module built outside the kernel build ('--module-dir DIR' of a
 # @module line): the tests build a copy of its directory, in place, as
 # a port does in its work directory.  A file that is there already
-# keeps its timestamp.
+# keeps its timestamp.  A directory with a SOURCE file is that of a
+# port's module, whose files are fetched (tools/vmtest/fetch-source.sh).
 EXT=()
 while read -r d; do
 	c=$WORK/ext/$(basename "$d")
 	mkdir -p "$c"
-	for f in "$d"/*; do
+	from=$d
+	if [ -f "$d/SOURCE" ]; then
+		from=$WORK/fetch/$(basename "$d")
+		"$KPB/tools/vmtest/fetch-source.sh" "$d" "$from" ||
+		    fail "fetching the source of $d"
+	fi
+	for f in "$from"/*; do
 		cmp -s "$f" "$c/$(basename "$f")" || cp "$f" "$c/" ||
 		    fail "copying $f"
 	done

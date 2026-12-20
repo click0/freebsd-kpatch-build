@@ -1,0 +1,16 @@
+# SOURCE — the module of a port, fetched for the tests (kpatch-build)
+#
+# net/realtek-re-kmod 1102.01 of the ports tree builds if_re.ko, the
+# Realtek driver, from this commit of github.com/alexdupre/rtl_bsd_drv
+# (its GH_TAGNAME 5a108ea), as it is: make in that directory, with
+# SYSDIR the tree's (USES=kmod).  run-cycle.sh has
+# tools/vmtest/fetch-source.sh fetch it; nothing of it is kept in this
+# repository.  Used by tests/realkernel/port.vm.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.2.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+
+REPO=https://github.com/alexdupre/rtl_bsd_drv
+REF=5a108ead7bbf95ac469eeb154f8bbb5f142c72a3

@@ -134,8 +134,11 @@ class VmScriptsTest(unittest.TestCase):
                     if flag == "--hooks":
                         self.assertTrue(os.path.isfile(arg), (name, arg))
                     if flag == "--module-dir":
-                        self.assertTrue(os.path.isfile(
-                            os.path.join(arg, "Makefile")), (name, arg))
+                        # The module's sources, or a SOURCE file that
+                        # says where those of a port's module are.
+                        self.assertTrue(any(os.path.isfile(
+                            os.path.join(arg, f))
+                            for f in ("Makefile", "SOURCE")), (name, arg))
             loaded = set()
             for _, line in items:
                 loaded.update(re.findall(r"/mnt/(\w+)\.ko", line))
@@ -1148,6 +1151,118 @@ class ExternalTestModuleTest(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("clang"), "needs clang")
+class PortModuleTest(unittest.TestCase):
+    """port.vm: the module of a port, whose source run-cycle.sh fetches
+    at the commit tests/realkernel/ports/re/SOURCE names."""
+
+    PORT = os.path.join(RK, "ports", "re")
+    FETCH = os.path.join(ROOT, "tools", "vmtest", "fetch-source.sh")
+
+    def test_source(self):
+        with open(os.path.join(self.PORT, "SOURCE")) as f:
+            text = f.read()
+        for field in ("Author: Vladyslav V. Prodan",
+                      "Contact: github.com/click0", "Version: ",
+                      "Idea: Federico Angelilli", "net/realtek-re-kmod"):
+            self.assertIn(field, text)
+        self.assertRegex(text, r"(?m)^REPO=https://github\.com/"
+                         r"alexdupre/rtl_bsd_drv$")
+        self.assertRegex(text, r"(?m)^REF=[0-9a-f]{40}$")
+        # Nothing of the driver is kept here.
+        self.assertEqual(os.listdir(self.PORT), ["SOURCE"])
+        _items, mods = vm.parse_script(os.path.join(RK, "port.vm"))
+        self.assertEqual(mods, [("re_probe", os.path.join(
+            RK, "re-probe.patch"), "--module-dir", self.PORT)])
+        with open(os.path.join(ROOT, "tools", "vmtest", "run-cycle.sh")) as f:
+            sh = f.read()
+        self.assertIn('if [ -f "$d/SOURCE" ]', sh)
+        self.assertIn("fetch-source.sh", sh)
+
+    def fetch(self, source, dest):
+        d = os.path.dirname(source)
+        return subprocess.run(["sh", self.FETCH, d, dest],
+                              stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT,
+                              universal_newlines=True)
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_fetch_source(self):
+        tmp = tempfile.mkdtemp(prefix="kpb-fetch.")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        repo = os.path.join(tmp, "repo")
+        os.makedirs(repo)
+        env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
+                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+
+        def git(*args):
+            return subprocess.run(["git", "-C", repo] + list(args), env=env,
+                                  check=True, stdout=subprocess.PIPE,
+                                  universal_newlines=True).stdout.strip()
+        git("init", "-q")
+        with open(os.path.join(repo, "Makefile"), "w") as f:
+            f.write("KMOD= m\n")
+        git("add", "Makefile")
+        git("commit", "-q", "-m", "one")
+        first = git("rev-parse", "HEAD")
+        with open(os.path.join(repo, "Makefile"), "w") as f:
+            f.write("KMOD= m2\n")
+        git("commit", "-q", "-a", "-m", "two")
+        src = os.path.join(tmp, "port", "SOURCE")
+        os.makedirs(os.path.dirname(src))
+        dest = os.path.join(tmp, "dest")
+
+        def source(repo_, ref):
+            with open(src, "w") as f:
+                f.write("# a port\nREPO=%s\nREF=%s\n" % (repo_, ref))
+        # Not an https address, not a full commit id: nothing is fetched.
+        source("http://example.org/x", first)
+        res = self.fetch(src, dest)
+        self.assertEqual(res.returncode, 1, res.stdout)
+        self.assertIn("REPO is not an https:// address", res.stdout)
+        source("https://example.org/x", first[:12])
+        res = self.fetch(src, dest)
+        self.assertIn("REF is not a full commit id", res.stdout)
+        source("https://example.org/x", "main")
+        self.assertIn("REF is not a commit id", self.fetch(src, dest).stdout)
+        self.assertFalse(os.path.exists(dest))
+        # The first commit, not the newest: a file:// repository stands
+        # for the https one here.
+        with open(self.FETCH) as f:
+            script = f.read().replace("https://*) ;;", "https://*|file://*) ;;")
+        self.FETCH = os.path.join(tmp, "fetch-source.sh")
+        with open(self.FETCH, "w") as f:
+            f.write(script)
+        source("file://" + repo, first)
+        res = self.fetch(src, dest)
+        self.assertEqual(res.returncode, 0, res.stdout)
+        with open(os.path.join(dest, "Makefile")) as f:
+            self.assertEqual(f.read(), "KMOD= m\n")
+        self.assertNotIn(".git", os.listdir(dest))
+        # A second time it leaves the files as they are: a build there
+        # keeps its timestamps.
+        old = os.stat(os.path.join(dest, "Makefile")).st_mtime_ns
+        os.utime(os.path.join(dest, "Makefile"), ns=(old - 10 ** 9,) * 2)
+        res = self.fetch(src, dest)
+        self.assertEqual((res.returncode, res.stdout), (0, ""))
+        self.assertEqual(os.stat(os.path.join(dest, "Makefile")).st_mtime_ns,
+                         old - 10 ** 9)
+        # Another commit: the directory is made again.
+        source("file://" + repo, git("rev-parse", "HEAD"))
+        self.assertEqual(self.fetch(src, dest).returncode, 0)
+        with open(os.path.join(dest, "Makefile")) as f:
+            self.assertEqual(f.read(), "KMOD= m2\n")
+
+    def test_patch_names_the_driver(self):
+        """The patch names its file from the module's directory, and
+        adds a line to re_probe() that says it was called."""
+        with open(os.path.join(RK, "re-probe.patch")) as f:
+            text = f.read()
+        self.assertTrue(text.startswith("--- a/if_re.c\n+++ b/if_re.c\n"))
+        self.assertIn('+        printf("kpbtest: re_probe %04x:%04x\\n"',
+                      text)
+        self.assertIn("kpatch-build test", text)
+
+
 class RelaxModuleTest(unittest.TestCase):
     """tools/vmtest/relaxko.py: a module the kernel loads, from one with
     GOT references."""
