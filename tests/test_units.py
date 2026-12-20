@@ -685,6 +685,41 @@ class BuildPiecesTest(TmpCase):
                          ["sys/kern/a.c", "sys/kern/gone.c",
                           "sys/kern/new.c"])
 
+    @unittest.skipUnless(shutil.which("patch"), "needs patch")
+    def test_patched_in_the_second_of_the_object(self):
+        """bmake compares whole seconds: a file patched in the second in
+        which its object was made has to be dated after it, and gets its
+        time back afterwards."""
+        src = os.path.join(self.tmp, "src")
+        os.makedirs(src)
+        c, o = os.path.join(src, "a.c"), os.path.join(src, "a.o")
+        with open(c, "w") as fh:
+            fh.write("a\n")
+        with open(o, "w") as fh:
+            fh.write("object\n")
+        old = 1700000000 * 10 ** 9 + 123
+        os.utime(c, ns=(old, old))
+        p = self.path("x.patch")
+        with open(p, "w") as fh:
+            fh.write("--- a/a.c\n+++ b/a.c\n@@ -1 +1 @@\n-a\n+b\n")
+        sp = build.SourcePatch(src, [p], 1)
+        # The object is made, and the patch applied, in one second.
+        while time.time() % 1 > 0.5:
+            time.sleep(0.05)
+        os.utime(o, None)
+        sp.apply()
+        try:
+            self.assertGreater(int(os.stat(c).st_mtime),
+                               int(os.stat(o).st_mtime))
+            with open(c) as fh:
+                self.assertEqual(fh.read(), "b\n")
+        finally:
+            sp.revert()
+            sp.restore_times()
+        self.assertEqual(os.stat(c).st_mtime_ns, old)
+        with open(c) as fh:
+            self.assertEqual(fh.read(), "a\n")
+
     def test_make_n_lines(self):
         out = "\n".join([
             "cc -c -O2 'unbalanced.c",                  # not a shell line

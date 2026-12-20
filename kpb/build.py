@@ -33,6 +33,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 
 from . import bmeta, diff, elf, extract, meta, module, patchmap, snapshot
 from .kernel import KernelError, KernelImage, ModuleImage, comment_strings
@@ -216,6 +217,20 @@ class SourcePatch:
             with held():
                 self._patch(p)
                 self.applied.append(p)
+        # bmake compares times in whole seconds: a file patched in the
+        # second in which its object was made would look no newer than
+        # the object, and make -n would leave it out (a module built
+        # right before the patch).  The patched files are dated in the
+        # next second; restore_times() gives them their own times back.
+        ahead = int(time.time()) + 1
+        with held():
+            for f in self.files:
+                try:
+                    st = os.stat(f)
+                except FileNotFoundError:
+                    continue
+                if st.st_mtime < ahead:
+                    os.utime(f, ns=(st.st_atime_ns, ahead * 10 ** 9))
 
     def revert(self):
         while self.applied:
