@@ -2654,6 +2654,13 @@ the tool, each found by a run that failed:
   then changed `re_probe` alone (35 functions differed in `__LINE__`
   only and were left out; 15,920 bytes).
 
+`port.vm` is in the suite now, after `extmod.vm`. `--suite` on
+`LIVEPATCH-DEBUG`, 4 CPUs, with these changes: 546 checks (the 533 of
+before and 13 of `port.vm`), passed, `preload.vm` with them; the
+reports of the other 29 patches are those of the run before, line for
+line, and none has a renamed static; the only lock order report is the
+stock pair of vtnet(4) and the sysctl lock.
+
 Not tested: a port whose module has several source files, or debug
 information (`foo.ko.full`); a patch that adds a static of a name the
 file numbers already.
