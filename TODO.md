@@ -160,10 +160,18 @@ here; the work on this repository's own kernel side has a section below.
       On the way: the value of `-target x86_64-...`, two arguments in
       the kernel's commands, was left out of what asked the compiler
       for its version.
+- [x] A snapshot of a kernel built without meta mode: the sources
+      from the compiler's `.depend` files and the makefiles make reads
+      (manifest format 2); a build in the unpacked directory takes the
+      commands from `make -n` and the objects that read the patch from
+      the `.depend` files (2026-12-20; `tests/test_publish.py`; the 29
+      modules of the suite on `LIVEPATCH-DEBUG`, byte for byte those
+      of the whole build directory, docs/UPSTREAM.md). A patch to a
+      file the build makes other files from (`vnode_if.src`, a `.m`
+      file) needs meta mode.
 - [ ] Published kernels, what is left: a run in a real `make release`
       on a FreeBSD host (with the toolchain that `kernel-toolchain`
-      makes again); a snapshot of a kernel that was not built in meta
-      mode; the compiler itself is not in the snapshot.
+      makes again); the compiler itself is not in the snapshot.
 - [x] FreeBSD port (`sysutils/kpatch-build`): in the repository,
       `port/sysutils/kpatch-build`, for the last release (2026-12-09;
       `tools/vmtest/port-check.sh` stages it in the VM,

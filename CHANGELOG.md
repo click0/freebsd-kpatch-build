@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- `snapshot` keeps the build directory of a kernel built without meta
+  mode too, when the compiler wrote its `.depend` files (the kernel's
+  build always asks it to). The manifest (format 2, `"commands":
+  "make"`) lists the sources those files name and the makefiles make
+  reads (`make -V .MAKE.MAKEFILES`, `--make` names the make), each
+  held to the time of what was built from it. A `build` in the
+  directory unpacked from it takes the commands from `make -n` and
+  keeps those of the objects whose `.depend` files name a patched
+  file; a patched file that no object reads is refused unless it is a
+  C source or header. On `LIVEPATCH-DEBUG` the 29 patch modules of the
+  VM suite built in the unpacked directory were those of the whole
+  one, byte for byte.
 - A followed shadow variable (`kernel/`) also goes with a page, named by
   its `struct vm_page`: `kernel/patches/vm_page.c.diff` has
   `vm_page_free_prep()`, which every page goes through on its way back

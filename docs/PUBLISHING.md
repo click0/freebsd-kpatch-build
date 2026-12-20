@@ -27,12 +27,23 @@ cd /usr/src
 make buildkernel KERNCONF=GENERIC WITH_META_MODE=yes
 ```
 
-- **Meta mode.** bmake then writes next to every object the command
-  that made it and, with filemon(4), the files the command read. A
-  later build takes the commands from there and needs neither the
-  kernel's objects nor the timestamps of the sources. Without
+- **Meta mode, best.** bmake then writes next to every object the
+  command that made it and, with filemon(4), the files the command
+  read. A later build takes the commands from there and needs neither
+  the kernel's objects nor the timestamps of the sources. Without
   filemon (`-DNO_FILEMON`) the `.depend` files of the compiler name
   the headers, which is enough.
+- **Without meta mode** the build directory can be kept too, from the
+  `.depend` files the compiler writes next to every object (the
+  kernel's build always asks for them): they name the sources and
+  headers each object read. A later build has make print the
+  commands (`make -n`, which finds none of the objects and prints all
+  of them) and keeps those of the objects whose `.depend` files name
+  a patched file. The commands are then made again from the makefiles
+  of the tree, not read from the build, so `snapshot` lists those
+  makefiles with the sources; and a patch to a file that the build
+  makes other files from (`vnode_if.src`, a `.m` file of kobj) is
+  refused, which meta mode can tell.
 - **Fixed places.** The commands name the source tree and the build
   directory by their full paths. A patch can only be built with both
   where they were: build releases in `/usr/src` and `/usr/obj`, or in
@@ -64,6 +75,14 @@ kpatch-build snapshot -s /usr/src \
     -o kernel-GENERIC.tar.xz
 ```
 
+For a kernel built without meta mode, run it where `build` will run,
+in `make buildenv` of the tree: it asks make which makefiles it reads
+(`make -V .MAKE.MAKEFILES`, in the build directory and in the source
+directory of every module), and `--make` names another make, as for
+`build`. The line it prints then ends with `(no meta files: the
+commands will come from make, the objects that read a patch from the
+.depend files)`.
+
 ```
 kernel-GENERIC.tar.xz: kernel 47b4d7c4..., 5213 file(s), 310.2 MB (2104.7 MB left out), 4876 source file(s) listed
 unpack: mkdir -p /usr/obj/usr/src/amd64.amd64/sys/GENERIC && tar -xf kernel-GENERIC.tar.xz -C /usr/obj/usr/src/amd64.amd64/sys/GENERIC
@@ -71,21 +90,28 @@ unpack: mkdir -p /usr/obj/usr/src/amd64.amd64/sys/GENERIC && tar -xf kernel-GENE
 
 (The numbers above only show the form of the line.)
 
-In the archive: `kernel.full` and `kernel`, the meta files and
-`.depend` files, what the build generated (`opt_*.h`, `vnode_if.h`,
+In the archive: `kernel.full` and `kernel`, the meta files (if any)
+and `.depend` files, the makefiles `config(8)` wrote, what the build
+generated (`opt_*.h`, `vnode_if.h`,
 ...), and the directories of the modules built with the kernel, whole
 (`--no-modules` leaves them out, for patches of the kernel itself
 only). Not in it: the kernel's own objects and the split debug files.
 
 First in the archive is `kpb-snapshot.json`, the manifest: the two
 directories, the kernel's build-id, the revision of the sources when
-the tree is a git checkout, and the SHA-256 of every source file the
-build read. `snapshot` refuses
+the tree is a git checkout, where the commands come from (`"commands"`:
+`"meta"`, format 1, or `"make"`, format 2), and the SHA-256 of every
+source file the build read, with the makefiles of the tree when make
+is to tell the commands. `snapshot` refuses
 
-- a directory that was not built in meta mode: keep such a directory
-  whole, and the source tree with its timestamps, instead;
-- a source that was changed after the object that read it was made:
-  the list would describe other files than the build read.
+- a directory with neither meta files nor `.depend` files: keep such
+  a directory whole, and the source tree with its timestamps, instead;
+- a source that was changed after the object that read it was made,
+  or a makefile changed after the kernel or its module was linked:
+  the list would describe other files than the build read;
+- without meta mode, a module whose objects make would put elsewhere
+  than in its build directory, or whose source directory has no
+  `Makefile` (`--no-modules` leaves the modules out).
 
 Publish the archive next to the kernel, under a name that tells the
 kernel: its build-id is what a machine reports with `sysctl -n
@@ -121,10 +147,17 @@ touches anything, checks that
 
 Then it takes the compile commands from the meta files; make is not
 asked about the kernel (`--commands make` is refused there, since a
-snapshot has no objects for make to compare). The patch module is the
-one the whole build directory would have given: the tests build both
-and compare them byte for byte, and so did a run with the 29 patches
-of the VM suite on a real kernel, in a directory `bsdtar` unpacked
+snapshot has no objects for make to compare). Of a kernel built
+without meta mode (`"commands": "make"`) it takes them from `make -n`
+and keeps those of the objects whose `.depend` files name a patched
+file (`--commands meta` is refused there); an object without a
+`.depend` file makes it refuse a patched file that is not the source
+of a command, since nothing tells whether that object reads it. The
+patch
+module is the one the whole build directory would have given: the
+tests build both and compare them byte for byte, and so did a run with
+the 29 patches of the VM suite on a real kernel in meta mode, in a
+directory `bsdtar` unpacked, and one on a real kernel built without it
 (docs/UPSTREAM.md, 2026-12-20).
 
 A cumulative patch (`--replace`, needs `kernel/`) is the convenient
@@ -247,15 +280,17 @@ from it.
 
 - No kernel is built, uploaded or signed by these commands, and they
   were not run in a `make release` or on a FreeBSD build host: the
-  tests run them on the trees of the test suite and on a kernel
-  cross-built in meta mode (docs/UPSTREAM.md). The signatures were
-  checked both ways between the host's openssl and that of FreeBSD
-  15.2 in the VM (docs/UPSTREAM.md, 2026-12-20).
+  tests run them on the trees of the test suite and on kernels
+  cross-built with and without meta mode (docs/UPSTREAM.md). The
+  signatures were checked both ways between the host's openssl and
+  that of FreeBSD 15.2 in the VM (docs/UPSTREAM.md, 2026-12-20).
 - Only the list is signed, and it vouches for the modules by their
   SHA-256; the modules themselves carry no signature, and the kernel
   does not ask for one.
-- A kernel that was not built in meta mode has no snapshot; its whole
-  build directory and source tree have to be kept as they are.
+- Without meta mode, a patch to a file that is neither a C source nor
+  a header and that no object reads by its `.depend` file (a file the
+  build makes others from, a makefile) cannot be built from a
+  snapshot.
 - The compiler and the source tree are not in the archive.
 - Modules built outside the kernel build (`build --module-dir`) have
   directories of their own, which a snapshot does not reach.

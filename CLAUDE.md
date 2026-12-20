@@ -54,7 +54,9 @@ kpb/bmeta.py          bmake meta files (META_MODE): commands, files read
 kpb/hooks.py          template of a hooks file (callbacks, shadow variable)
 kpb/snapshot.py       what later patches need of a kernel build directory:
                       an archive with a manifest (the sources the build
-                      read); build checks a directory unpacked from one
+                      read, from the meta files or, without meta mode,
+                      the .depend files and the makefiles make reads);
+                      build checks a directory unpacked from one
 kpb/index.py          a list of published patch modules by the kernel's
                       build-id, signed and checked by openssl(1)
 kpb/build.py          FreeBSD pipeline: patch, meta files or make -n
@@ -675,16 +677,24 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   filemon: its records are tested on the meta files a FreeBSD bmake
   wrote for the test trees (`tests/fixtures/filemon`, `regen.sh` there
   writes them again in the VM after a change to those trees or flags).
-- Published kernels (docs/PUBLISHING.md): `snapshot` is for a kernel
-  built in meta mode only, because nothing else lets a later build do
-  without the objects and the timestamps; it refuses sources changed
-  after the target that read them was made. A build directory with
+- Published kernels (docs/PUBLISHING.md): `snapshot` takes what the
+  build read from the meta files of a kernel built in meta mode
+  (manifest format 1, `"commands": "meta"`), else from the `.depend`
+  files of the compiler and the makefiles that `make -V
+  .MAKE.MAKEFILES` names (format 2, `"make"`; run it in buildenv with
+  `--make`, as `build`); it refuses sources changed after the target
+  that read them was made. A build directory with
   `kpb-snapshot.json` in it is one unpacked from a snapshot:
   `snapshot.check()` compares the place, the build-id, the listed
   links (`machine`, `x86`: absolute, into the source tree; not every
   unpacker makes them) and every listed source before the tree is
-  touched, and the commands come
-  from the meta files only. The manifest and the index are read from
+  touched, and the commands come from the meta files, or for format
+  2 from `make -n`, which finds no object and prints every command,
+  filtered by the `.depend` files (`build.select_depend()`: a patched
+  file that no object reads must be a C source or header, and an
+  object without a `.depend` file refuses a patched file it may
+  read); never the one way for the kernel and the other for its
+  modules. The manifest and the index are read from
   outside (`SnapshotError`, `IndexFileError`, both `ValueError`;
   `tests/fuzz/test_fuzz_publish.py`). Neither command uploads
   anything. `index --sign-key` signs the bytes of the list by
