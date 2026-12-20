@@ -35,7 +35,7 @@ import sys
 import threading
 
 from . import bmeta, diff, elf, extract, meta, module, patchmap, snapshot
-from .kernel import KernelError, KernelImage, ModuleImage
+from .kernel import KernelError, KernelImage, ModuleImage, comment_strings
 
 COMPILERS = re.compile(r"(^|/)(cc|c\+\+|clang(\+\+)?(-\d+)?|gcc\d*|"
                        r"x86_64-[\w.-]+-(cc|gcc|clang))$")
@@ -599,31 +599,91 @@ def compiler_version(cc_argv, env):
     return (("gcc", m.group(1)) if m else None), first
 
 
+# Flags that select the compiler and its target, which come along for
+# --version and for the object of compiler_marks().  Each also comes as
+# two arguments: the kernel's commands say '-target x86_64-...'.
+SELECTING = ("-target", "--target", "--sysroot", "-B")
+
+
 def compiler_argv(cmd):
     """Compiler part of a compile command (keeps ccache/target flags)."""
     argv = list(cmd.argv)
     i = 1 if os.path.basename(argv[0]) == "ccache" else 0
     cc = argv[i:i + 1]
-    # Flags that select the compiler/target must come along for --version.
-    for a in argv[i + 1:]:
-        if a.startswith(("-target", "--target", "--sysroot", "-B")):
+    rest = argv[i + 1:]
+    k = 0
+    while k < len(rest):
+        a = rest[k]
+        if a in SELECTING and k + 1 < len(rest):
+            cc += rest[k:k + 2]
+            k += 2
+            continue
+        if a.startswith(SELECTING):
             cc.append(a)
+        k += 1
     return cc
 
 
-def check_compiler(kimg, cmd, env):
-    ver, line = compiler_version(compiler_argv(cmd), env)
+IDENT_SOURCE = "int kpb_ident;\n"
+
+
+def compiler_marks(cc_argv, env, workdir):
+    """What the compiler writes into the .comment of an object it makes:
+    the strings the .comment of a kernel holds of the compiler that
+    built it.  Linux's kpatch-build compares the two the same way."""
+    os.makedirs(workdir, exist_ok=True)
+    src = os.path.join(workdir, "kpb-ident.c")
+    obj = os.path.join(workdir, "kpb-ident.o")
+    with open(src, "w") as fh:
+        fh.write(IDENT_SOURCE)
+    run(cc_argv + ["-c", "-o", obj, src], cwd=workdir, env=env,
+        capture=True)
+    try:
+        return comment_strings(elf.ElfFile(obj))
+    except elf.ElfError as e:
+        raise BuildError("%s: %s" % (obj, e))
+
+
+def check_compiler(kimg, cmd, env, workdir):
+    """The compiler of cmd must be the one that built the kernel: of its
+    version, and writing what the kernel's .comment has of its compiler.
+    Another build of the same version (another vendor's, another
+    revision) can make other code from the same source."""
+    cc = compiler_argv(cmd)
+    ver, line = compiler_version(cc, env)
     kvers = kimg.compiler_versions()
     if not kvers:
         log("warning: kernel image has no .comment; compiler not verified")
         return
+    advice = ("Different inlining decisions can silently leave old code "
+              "in place.  Build inside 'make buildenv' of the same tree, "
+              "or pass --skip-compiler-check if you know what you are "
+              "doing.")
     if ver not in kvers:
         raise BuildError(
             "compiler mismatch: kernel built with %s, current compiler is "
-            "'%s'.  Different inlining decisions can silently leave old code "
-            "in place.  Build inside 'make buildenv' of the same tree, or "
-            "pass --skip-compiler-check if you know what you are doing." %
-            (", ".join("%s %s" % v for v in sorted(kvers)), line))
+            "'%s'.  %s" % (", ".join("%s %s" % v for v in sorted(kvers)),
+                           line, advice))
+    try:
+        marks = compiler_marks(cc, env, workdir)
+    except BuildError as e:
+        raise BuildError("the compiler '%s' made no object that tells "
+                         "what it writes into .comment (%s); pass "
+                         "--skip-compiler-check to compare its version "
+                         "only" % (line, str(e).strip()))
+    if not marks:
+        log("warning: the compiler writes no .comment; only its version "
+            "was compared")
+        return
+    kids = kimg.compiler_ids
+    other = [m for m in marks if m not in kids]
+    if other:
+        raise BuildError(
+            "compiler mismatch: the kernel was built by %s, the current "
+            "compiler writes '%s': %s %s of another build.  %s" % (
+                " and ".join("'%s'" % k for k in kids
+                             if KernelImage.ident_version(k) == ver)
+                or "another compiler", other[0], ver[0], ver[1], advice))
 
 
 def running_build_id():
@@ -1213,7 +1273,8 @@ def build(args):
                     log("module %s: %d function(s), id %08x" % ((
                         c.module,) + images[c.module].func_id()))
             if not args.skip_compiler_check:
-                check_compiler(kimg, clist[0], env)
+                check_compiler(kimg, clist[0], env,
+                               os.path.join(workdir, "ident"))
             log("%d object(s) affected; compiling patched sources" %
                 len(clist))
             patched = compile_all(clist, os.path.join(workdir, "patched"),

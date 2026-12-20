@@ -48,6 +48,20 @@ class KernelError(Exception):
     pass
 
 
+def comment_strings(ef):
+    """The strings of the .comment section of an ELF file, each once, in
+    their order: the compiler's ident, the linker's."""
+    sec = ef.section(".comment")
+    if sec is None:
+        return []
+    seen = []
+    for p in bytes(sec.data).split(b"\0"):
+        s = p.decode("utf-8", "replace").strip()
+        if s and s not in seen:
+            seen.append(s)
+    return seen
+
+
 class KernelImage:
     def __init__(self, path):
         self.path = path
@@ -79,27 +93,22 @@ class KernelImage:
     @property
     def compiler_ids(self):
         """Strings from .comment, e.g. 'FreeBSD clang version 19.1.7 (...)'."""
-        sec = self.elf.section(".comment")
-        if sec is None:
-            return []
-        parts = bytes(sec.data).split(b"\0")
-        seen = []
-        for p in parts:
-            s = p.decode("utf-8", "replace").strip()
-            if s and s not in seen:
-                seen.append(s)
-        return seen
+        return comment_strings(self.elf)
+
+    @staticmethod
+    def ident_version(s):
+        """(compiler, version) of a string of .comment; None for one that
+        names no compiler (the linker's)."""
+        m = re.search(r"clang version (\d+\.\d+\.\d+)", s)
+        if m:
+            return ("clang", m.group(1))
+        m = re.search(r"GCC: \(.*\) (\d+\.\d+\.\d+)", s)
+        if m:
+            return ("gcc", m.group(1))
+        return None
 
     def compiler_versions(self):
-        vers = set()
-        for s in self.compiler_ids:
-            m = re.search(r"clang version (\d+\.\d+\.\d+)", s)
-            if m:
-                vers.add(("clang", m.group(1)))
-            m = re.search(r"GCC: \(.*\) (\d+\.\d+\.\d+)", s)
-            if m:
-                vers.add(("gcc", m.group(1)))
-        return vers
+        return {v for v in map(self.ident_version, self.compiler_ids) if v}
 
     # -- symbols -------------------------------------------------------------
 

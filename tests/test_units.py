@@ -24,6 +24,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import shutil
 import signal
 import struct
@@ -1635,24 +1636,106 @@ os.execv(sys.executable, [sys.executable, %(fakemake)r] + sys.argv[1:])
                          (("gcc", "13.2.0"), "gcc (GCC) 13.2.0"))
         self.assertEqual(build.compiler_version([odd], None),
                          (None, "some compiler"))
+        # The kernel's commands give the target as two arguments; its
+        # value comes along (until 2026-12-20 it did not, and --version
+        # was asked for the target '--sysroot=/x').
         cmd = build.CompileCmd("x.c", "x.o", [
             "/usr/bin/ccache", gcc, "-target", "x86_64-unknown-freebsd15.0",
             "--sysroot=/x", "-B/y", "-c", "-O2", "x.c"])
-        self.assertEqual(build.compiler_argv(cmd),
-                         [gcc, "-target", "--sysroot=/x", "-B/y"])
+        self.assertEqual(build.compiler_argv(cmd), [
+            gcc, "-target", "x86_64-unknown-freebsd15.0", "--sysroot=/x",
+            "-B/y"])
+        cmd = build.CompileCmd("x.c", "x.o", [
+            gcc, "--target=x86_64-unknown-freebsd15.0", "-c", "--sysroot",
+            "/x", "-B", "/y", "-Bz", "-O2", "x.c", "-target"])
+        self.assertEqual(build.compiler_argv(cmd), [
+            gcc, "--target=x86_64-unknown-freebsd15.0", "--sysroot", "/x",
+            "-B", "/y", "-Bz", "-target"])
+        ident = os.path.join(self.tmp, "ident")
         with self.assertRaisesRegex(
                 build.BuildError, "compiler mismatch: kernel built with "
                 r"clang \d+\.\d+\.\d+, current compiler is "
                 r"'gcc \(GCC\) 13.2.0'"):
             build.check_compiler(self.kimg,
-                                 build.CompileCmd("x.c", "x.o", [gcc]), None)
+                                 build.CompileCmd("x.c", "x.o", [gcc]), None,
+                                 ident)
         bare = KernelImage(image(os.path.join(self.tmp, "bare"),
                                  [("f", 16, 8, FUNC, GLOBAL)]))
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             build.check_compiler(bare, build.CompileCmd("x.c", "x.o", [gcc]),
-                                 None)
+                                 None, ident)
         self.assertIn("compiler not verified", err.getvalue())
+
+    def fake_clang(self, name, version, mark):
+        """A compiler that says it is version and writes mark into the
+        .comment of the object it makes (none for None; no object for
+        False)."""
+        path = os.path.join(self.tmp, name)
+        with open(path, "w") as fh:
+            fh.write(
+                "#!%s\nimport sys\nsys.path.insert(0, %r)\n"
+                "from kpb import elf\n"
+                "a = sys.argv[1:]\n"
+                "if '--version' in a:\n"
+                "    print(%r)\n"
+                "    sys.exit(0)\n"
+                "mark = %r\n"
+                "if mark is False:\n"
+                "    sys.exit('cannot compile')\n"
+                "w = elf.ElfWriter()\n"
+                "if mark is not None:\n"
+                "    w.add_section('.comment', elf.SHT_PROGBITS, 0,\n"
+                "                  b'\\0' + mark.encode() + b'\\0')\n"
+                "w.write(a[a.index('-o') + 1])\n" %
+                (sys.executable, ROOT, version, mark))
+        os.chmod(path, 0o755)
+        return path
+
+    def test_compiler_identity(self):
+        # The same version is not enough: what the compiler writes into
+        # an object's .comment must be what the kernel's has.
+        line = [c for c in self.kimg.compiler_ids
+                if KernelImage.ident_version(c)][0]
+        ver = KernelImage.ident_version(line)
+        ident = os.path.join(self.tmp, "ident2")
+        same = self.fake_clang("cc-same", line, line)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            build.check_compiler(self.kimg, build.CompileCmd(
+                "x.c", "x.o", [same, "-target", "x86_64-unknown-freebsd15.0",
+                               "-c", "x.c"]), None, ident)
+        self.assertEqual(err.getvalue(), "")
+        with open(os.path.join(ident, "kpb-ident.c")) as fh:
+            self.assertEqual(fh.read(), build.IDENT_SOURCE)
+        other = self.fake_clang("cc-other", line,
+                                "Vendor clang version %s (other)" % ver[1])
+        with self.assertRaisesRegex(
+                build.BuildError,
+                r"compiler mismatch: the kernel was built by '%s', the "
+                r"current compiler writes 'Vendor clang version %s "
+                r"\(other\)': clang %s of another build" % (
+                    re.escape(line), re.escape(ver[1]), re.escape(ver[1]))):
+            build.check_compiler(self.kimg, build.CompileCmd(
+                "x.c", "x.o", [other]), None, ident)
+        broken = self.fake_clang("cc-broken", line, False)
+        with self.assertRaisesRegex(
+                build.BuildError, r"the compiler '%s' made no object that "
+                r"tells what it writes into \.comment \(command failed "
+                r"\(1\): [^\n]*\ncannot compile\); pass "
+                r"--skip-compiler-check" %
+                re.escape(line)):
+            build.check_compiler(self.kimg, build.CompileCmd(
+                "x.c", "x.o", [broken]), None, ident)
+        silent = self.fake_clang("cc-silent", line, None)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            build.check_compiler(self.kimg, build.CompileCmd(
+                "x.c", "x.o", [silent]), None, ident)
+        self.assertIn("writes no .comment; only its version", err.getvalue())
+        # The real one, which built the fake kernel.
+        build.check_compiler(self.kimg, build.CompileCmd(
+            "x.c", "x.o", [tp.CC, "-c", "x.c"]), None, ident)
 
     def test_find_buildpatch(self):
         w = self.work()
