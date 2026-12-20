@@ -2563,3 +2563,35 @@ Not tested with a variable: the other ways pages go (the pages of an
 object that is destroyed, those the page daemon frees), which take the
 same `vm_page_free_prep()`; while `follow.vm` follows its ids they
 pass the hook and find nothing.
+
+### 2026-12-20: a snapshot of a kernel built without meta mode
+
+`snapshot` refused a build directory without meta files: nothing but
+the meta files told a later build the commands and the objects a
+patch goes into once the objects are gone. Now the `.depend` files,
+which the compiler writes next to every object of the kernel and its
+modules in any mode, name the sources and headers each object read,
+and `make -V .MAKE.MAKEFILES` (in the build directory, and in the
+source directory of each module with the `MAKEOBJDIRPREFIX` of its
+build directory) the makefiles. The manifest (format 2, `"commands":
+"make"`) lists both, each held to the time of what was built from it.
+A `build` in the directory unpacked from it has make print the
+commands, which it does for every object since none is there, and
+keeps those of the objects whose `.depend` files name a patched file
+(`build.select_depend()`). On `LIVEPATCH-DEBUG` (not in meta mode, the
+tree with `kernel/` at `c3f6194`, build-id `02a87862…`), `snapshot`
+in buildenv with the build's bmake (`--make`):
+
+| Step | Result |
+|---|---|
+| the 29 patch modules of the suite in the whole build directory (`run-cycle.sh --no-kernel --no-vm --suite`) | 52 seconds, the commands from `make -n` on the patched tree |
+| `snapshot` | 1526 files, 88.1 MB (169.2 MB left out), 2253 sources listed, 41 of them makefiles (`share/mk`, `sys/conf`, the modules' `Makefile`s); `.tar.xz` 19 MB, 42 seconds, 148 MB of memory |
+| the build directory moved away, the archive unpacked in its place by `bsdtar` | 1494 files with the bytes and times of the build directory's, 32 links with the same targets |
+| the 29 modules there | "build directory from a snapshot of revision 16c6a7d5…+: 2253 source file(s) are as the build read them", the commands of 28 (all but the one for the module built outside the kernel build) from make filtered by the `.depend` files; 76 seconds; all 29 byte for byte the ones of the whole directory |
+
+Not tested on the real tree: a patch to a file that the build makes
+others from (`vnode_if.src`, a `.m` file), which no `.depend` file
+names: the tool refuses it without meta files, as a unit test checks
+with a patch to a makefile. Not listed: the makefiles of `sys/modules`
+above a module's directory, which choose the directories `make -n
+modules-all` visits, not a command.
