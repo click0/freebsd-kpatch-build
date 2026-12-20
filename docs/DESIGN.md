@@ -181,6 +181,7 @@ kern.patch.shadow_count       shadow variables in use (4.7)
 kern.patch.shadow_chains      chains of their hash table
 kern.patch.shadow_followed    ids whose variables are freed with their objects
 kern.patch.shadow_freed       variables that were
+kern.patch.shadow_within      variables that go with other memory
 kern.patch.<set>.per_thread   1: the set is switched thread by thread (4.9)
 kern.patch.<set>.transition   1: such a switch of the set is under way
 kern.patch.transition         that switch: direction, scans, who is left
@@ -493,10 +494,33 @@ atomic instruction. The host test stops a free on another CPU between
 its two reads, around the calls that fill and free tables, and empties
 the heads of a table when it is freed.
 
-What "its object" means here is the address that is freed. A structure
-inside another is not freed by itself, an item of a per-CPU zone is
-known to its users by another address, and a `realloc(9)` that moves
-an object frees its variables: none of these is followed usefully.
+What "its object" means here is the address that is freed, and a
+`realloc(9)` that moves an object frees its variables. An object that
+is not the start of its memory is named with that memory:
+
+```c
+int   livepatch_shadow_within(const void *obj, uintptr_t id,
+          const void *base, int mflags);
+```
+
+A member of a structure goes when the structure does (`base` is the
+outer one), and an item of a per-CPU zone, which its users know by an
+offset, when the zone frees its base (`zpcpu_offset_to_base()` of the
+item: `uma_zfree_pcpu()` hands that to `uma_zfree()`). The variable
+stays in the chain of `obj`, where every lookup finds it, and gets a
+*link*, a record with no data in the chain of `base`, which is what a
+free reads; the two point at each other and leave the table together
+(`livepatch_shadow_take()`), so the variable goes with `base`, with
+`obj` if that is ever freed itself, or by `livepatch_shadow_free()`,
+whichever comes first, and its link with it. A second call moves the
+link, one with `obj` as `base` drops it; `kern.patch.shadow_within`
+counts the links, and the table's size counts them with the
+variables. A walk of a chain that takes a variable steps over its
+partner when that is the next record (`livepatch_shadow_after()`). The
+fuzz test of the table puts variables inside other objects, moves
+them and frees them every way, also on other CPUs in the middle of an
+operation; `follow.vm` does it with a member of a structure from
+`malloc(9)` and the items of a per-CPU zone.
 Memory that goes back another way (`kmem_free()`, pages, objects that
 a subsystem keeps and hands out again without freeing them) is not
 seen at all. In an SMR zone the variable goes when the item is handed

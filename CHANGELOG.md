@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- A shadow variable of an object that is not the start of its memory
+  goes with that memory (`kernel/`): `livepatch_shadow_within(obj, id,
+  base, mflags)` names where the memory begins, the outer structure of
+  a member or the base of an item of a per-CPU zone
+  (`zpcpu_offset_to_base()`), and the variable goes when `base` is
+  freed while its id is followed. A second call moves it, one with
+  `obj` as `base` takes it back; `kern.patch.shadow_within` counts
+  them. The fuzz test of the table does it under random operations
+  (three more mistakes it must find), and `follow.vm` with a member of
+  a structure and the items of a per-CPU zone.
 - `kpatch-build index` signs the list of published patches:
   `--sign-key KEY` has openssl(1) sign the list (`openssl dgst -sha256
   -sign`, RSA or EC keys) into `INDEX.json.sig`, and `--pubkey KEY`

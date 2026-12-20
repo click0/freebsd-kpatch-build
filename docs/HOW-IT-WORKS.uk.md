@@ -362,7 +362,9 @@ flowchart LR
 
 `livepatch_shadow_get()`, `_alloc()`, `_get_or_alloc()`, `_free()`;
 після `_follow()` ядро звільняє дані, коли звільняється пам'ять
-об'єкта. `kpatch-build hooks-template --shadow` пише приклад.
+об'єкта, а `_within()` називає цю пам'ять для об'єкта всередині неї
+(поле структури, елемент per-CPU зони).
+`kpatch-build hooks-template --shadow` пише приклад.
 
 ### Хуки
 

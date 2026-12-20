@@ -558,7 +558,13 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   unload of that module (`livepatch_shadow_unload()`, for a replaced
   set, whose hooks do not run) wait for the calls under way
   (`running`). The template's `pre_patch` follows its id; `follow.vm`
-  runs it.
+  runs it. An object inside other memory (a member, an item of a
+  per-CPU zone) is named with that memory by
+  `livepatch_shadow_within()`: its variable gets a link, a record
+  with `islink` in the chain of the base, and the two leave the table
+  together (`livepatch_shadow_take()`); a walk that takes one steps
+  over its partner (`livepatch_shadow_after()`), and `find()` never
+  returns a link.
 - A changed function's SDT probe sites are records of
   `set_sdt_tracepoint_set` (32 bytes, the site's address at offset 8)
   that move with its code. `diff.diff_tracepoints()` compares that set

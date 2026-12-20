@@ -305,10 +305,16 @@ not a plan to replace the author's subsystem.
       was seen outside one; the host test stops a free between its two
       reads, and `follow.vm` sees 1024 chains and one table after its
       120000 variables; docs/DESIGN.md 4.7).
-- [ ] What is left of it: an object that is not the start of an
-      allocation (a structure inside another, an item of a per-CPU
-      zone) is not followed; memory given back without `free(9)` or
-      `uma_zfree(9)` is not seen.
+- [x] An object that is not the start of its allocation (a member of
+      a structure, an item of a per-CPU zone):
+      `livepatch_shadow_within(obj, id, base, mflags)` has its variable
+      go with the memory that begins at `base` (2026-12-20; a link in
+      the chain of `base`; the fuzz test of the table, and `follow.vm`
+      with a member of a structure and the items of a per-CPU zone;
+      docs/DESIGN.md 4.7).
+- [ ] What is left of it: memory given back without `free(9)` or
+      `uma_zfree(9)` (`kmem_free()`, pages, objects a subsystem keeps
+      and hands out again) is not seen.
 - [x] A VM test of a replace that fails as busy: a thread kept in the
       new code of the set that is replaced (2026-12-08;
       `tests/realkernel/busy.vm`, `debug.kpbmod.hold` of the test

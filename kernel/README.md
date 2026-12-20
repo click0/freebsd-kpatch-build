@@ -311,7 +311,11 @@ given in place of `NULL` sees the variable and the object first (in
 the thread that frees: it cannot sleep). A patch that does change that
 place can free the variable there itself, with
 `livepatch_shadow_free(pr, FIX_ID, NULL)`, and leave the first call
-out.
+out. An object that is not the start of its memory (a member of a
+larger structure, an item of a per-CPU zone) is not what is freed;
+`livepatch_shadow_within(obj, FIX_ID, base, M_NOWAIT)` has its variable
+go with the memory that begins at `base` instead (for a per-CPU item,
+`zpcpu_offset_to_base(obj)`).
 
 `kpatch-build hooks-template --shadow -n fix_foo` writes the hooks file
 with the id and these hooks; `sysctl kern.patch.shadow_count` and
@@ -319,7 +323,8 @@ with the id and these hooks; `sysctl kern.patch.shadow_count` and
 (`kern.patch.shadow_chains`: the size of the hash table, which grows
 with the variables and gets smaller again when they are gone),
 `kern.patch.shadow_followed` and `kern.patch.shadow_freed` what is
-followed and what went that way. Details: ../docs/DESIGN.md, 4.6 and
+followed and what went that way, `kern.patch.shadow_within` how many
+variables go with other memory. Details: ../docs/DESIGN.md, 4.6 and
 4.7.
 
 ## License
