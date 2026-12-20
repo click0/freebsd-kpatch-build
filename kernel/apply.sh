@@ -18,10 +18,12 @@
 # kernel: sys/conf/files), patches/sdt_machdep.c.diff is applied, and
 # DTrace's fbt and kinst (sys/cddl/dev/fbt/x86/fbt_isa.c,
 # sys/cddl/dev/kinst/amd64/kinst_isa.c) get the question before their
-# writes and before they make probes for a function.  Those two files are
-# under the CDDL, so no diff of them is kept here: the lines are put in by
-# sed, next to lines that must be there.  A tree without one of the three
-# files is left as it is for that provider.
+# writes and before they make probes for a function, and fbt
+# (sys/cddl/dev/fbt/fbt.c) makes the probes it left out so once the
+# function's entry is given up.  Those files are under the CDDL, so no
+# diff of them is kept here: the lines are put in by sed, next to lines
+# that must be there.  A tree without one of the providers' files is left
+# as it is for that provider.
 #
 # And patches/cpu_machdep.c.diff is applied: the handler of an NMI asks
 # whether a switch is being made (sys/x86/x86/cpu_machdep.c);
@@ -118,6 +120,43 @@ provider() {	# FILE STORE RANGE: none, done or todo
 }
 FBTS=$(provider "$FBT" "$FBT_STORE" "$FBT_RANGE")
 KINSTS=$(provider "$KINST" "$KINST_STORE" "$KINST_RANGE")
+# fbt makes its probes when a file is loaded.  The functions it leaves out
+# are noted (text_claimed_func()), and it makes their probes when DTrace
+# asks it for probes after their entries are given up
+# (text_provide_left()).  fbt.c, under the CDDL too: the lines that must
+# be there once each.  fbt kept out by an earlier version of this script
+# gets them as well.
+FBTC=$SYS/cddl/dev/fbt/fbt.c
+FBT_ARGS='^fbt_provide_module_function(linker_file_t lf, int symindx,$'
+FBT_ASK='^	if (text_claimed((uintptr_t)instr, 1))$'
+FBTC_POPS='^static dtrace_pops_t fbt_pops = {$'
+FBTC_PROVIDE='^	\.dtps_provide =		NULL,$'
+FBTC_WALK='^	(void) linker_file_function_listall(lf, fbt_provide_module_function, modname);$'
+FBTC_FREE='^	/\* Free the probe table\. \*/$'
+FBTN=none
+if [ "$FBTS" != none ]; then
+	FBTN=done
+	if ! grep -q text_claimed_func "$FBT"; then
+		FBTN=todo
+		if [ "$FBTS" = todo ]; then
+			[ "$(grep -c "$FBT_ARGS" "$FBT")" = 1 ]
+		else
+			[ "$(grep -c "$FBT_ASK" "$FBT")" = 1 ]
+		fi || die "cddl/dev/fbt/x86/fbt_isa.c is not as expected:" \
+		    "cannot note the functions fbt leaves out"
+	fi
+	if ! grep -q text_provide_left "$FBTC" 2> /dev/null; then
+		FBTN=todo
+		for a in '^#include <sys/param\.h>$' "$FBTC_POPS" \
+		    "$FBTC_PROVIDE" "$FBTC_WALK" "$FBTC_FREE"; do
+			[ "$(grep -c "$a" "$FBTC" 2> /dev/null)" = 1 ] ||
+			    die "cddl/dev/fbt/fbt.c is not as expected:" \
+			    "cannot let fbt make the probes it left out"
+		done
+	fi
+fi
+FBTR=$FBTS
+[ "$FBTS$FBTN" != donetodo ] || FBTR=older
 # NMIs that come while a switch is made (livepatch_md_nmi_enter()).
 NMI=$SYS/x86/x86/cpu_machdep.c
 NMIDIFF=$HERE/patches/cpu_machdep.c.diff
@@ -169,7 +208,7 @@ for f in amd64/amd64/exception.S amd64/amd64/trap.c kern/kern_thread.c \
 done
 if [ "$CHECK" = 1 ]; then
 	say "$1 can take the changes (linker hooks: $HOOKS; DTrace sdt:" \
-	    "$SDTS, fbt: $FBTS, kinst: $KINSTS; NMI handler: $NMIS;" \
+	    "$SDTS, fbt: $FBTR, kinst: $KINSTS; NMI handler: $NMIS;" \
 	    "machine check handler: $MCS;" \
 	    "allocators: $([ -n "$FREES" ] && echo todo || echo done);" \
 	    "breakpoints and new threads:" \
@@ -270,4 +309,41 @@ ask() {	# FILE STORE RANGE PTR
     ask "$KINST" "$KINST_STORE" "$KINST_RANGE" 'kp->kp_patchpoint'
 [ "$FBTS" != older ] || older "$FBT" '\&val' val
 [ "$KINSTS" != older ] || older "$KINST" '\&val' val
+# fbt: the functions it leaves out are noted, and their probes made when
+# their entries are given up.
+if [ "$FBTN" = todo ]; then
+	if ! grep -q text_claimed_func "$FBT"; then
+		sed -i.orig -e "/$FBT_ASK/s/text_claimed(.*)/text_claimed_func(lf, symindx, symval))/" "$FBT"
+		rm -f "$FBT.orig"
+		grep -q '^	if (text_claimed_func(lf, symindx, symval))$' "$FBT" ||
+		    die "cannot change ${FBT#"$SYS"/}"
+	fi
+	if ! grep -q text_provide_left "$FBTC"; then
+		sed -i.orig -e '/^#include <sys\/param\.h>$/a\
+#include <sys/textown.h>
+' -e "/$FBTC_POPS/i\\
+static void\\
+fbt_provide_left(void *arg __unused, dtrace_probedesc_t *desc __unused)\\
+{\\
+\\
+	text_provide_left(fbt_provide_module_function);\\
+}\\
+
+" -e "/$FBTC_PROVIDE/s/NULL,/fbt_provide_left,/" \
+		    -e "/$FBTC_WALK/s/linker_file_function_listall(/text_provide_file(/" \
+		    -e "\\#$FBTC_FREE#i\\
+	text_provide_forget(fbt_provide_module_function);\\
+
+" "$FBTC"
+		rm -f "$FBTC.orig"
+		[ "$(grep -c -e '^#include <sys/textown\.h>$' \
+		    -e '^	text_provide_left(fbt_provide_module_function);$' \
+		    -e '^	\.dtps_provide =		fbt_provide_left,$' \
+		    -e '^	(void) text_provide_file(lf, fbt_provide_module_function, modname);$' \
+		    -e '^	text_provide_forget(fbt_provide_module_function);$' \
+		    "$FBTC")" = 5 ] || die "cannot change ${FBTC#"$SYS"/}"
+	fi
+	say "cddl/dev/fbt makes the probes it left out when their entries are" \
+	    "given up"
+fi
 say "done; add 'options LIVEPATCH' to the kernel config"

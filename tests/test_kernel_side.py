@@ -173,6 +173,13 @@ class KernelSideTest(unittest.TestCase):
         # for the text.  A line is 'C LO HI ...' (the claims), 'W AT HEX'
         # (a writer asks), 'R' (the owner makes the noted writes: prints
         # them), 'B AT', 'F LO HI' or 'N' (how many are noted, and lost).
+        # And for the functions a provider leaves out: 'P FILE' (it walks
+        # file 0, the kernel, or 1, a module: prints the functions it
+        # makes probes for), 'L' (it is given the functions it left out;
+        # 'O': another provider is), 'U FILE' (the file is unloaded; 'V
+        # FILE': an unload that was refused already), 'G' (the provider
+        # goes) or 'M' (how many are noted, whether the lock is held,
+        # whether a walk is under way).
         code = read(TEXTOWN_C)
         body = code[code.index("/*\n * A write that was kept out"):]
         tmp = tempfile.mkdtemp(prefix="kpb-textown.")
@@ -180,6 +187,7 @@ class KernelSideTest(unittest.TestCase):
         src = os.path.join(tmp, "textown.c")
         with open(src, "w") as f:
             f.write("""\
+#include <assert.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -189,12 +197,64 @@ class KernelSideTest(unittest.TestCase):
 typedef unsigned int u_int;
 typedef unsigned long u_long;
 #include <sys/types.h>
+#include <sys/param.h>
+#include <sys/queue.h>
+#ifndef LIST_FOREACH_SAFE
+#define LIST_FOREACH_SAFE(var, head, field, tvar)			\\
+	for ((var) = LIST_FIRST((head));				\\
+	    (var) && ((tvar) = LIST_NEXT((var), field), 1);		\\
+	    (var) = (tvar))
+#endif
 struct mtx { int held; };
+struct sx { int held; };
 #define _KERNEL
 #include "textown.h"
+struct linker_file { char *filename; };
+typedef struct linker_symval {
+	const char *name;
+	caddr_t value;
+	size_t size;
+} linker_symval_t;
+#define __unused __attribute__((unused))
 #define MTX_SYSINIT(...) struct unused_a
 #define SYSCTL_ULONG(...) struct unused_b
 #define SYSCTL_UINT(...) struct unused_c
+#define SX_SYSINIT(...) struct unused_d
+#define MALLOC_DEFINE(type, ...) int type
+#define M_WAITOK 0
+#define malloc(size, type, flags) ((void)(type), calloc(1, (size)))
+#define free(p, type) ((void)(type), (free)(p))
+#define sx_xlock(s) ((s)->held++)
+#define sx_xunlock(s) ((s)->held--)
+#define sx_assert(s, what) assert((s)->held == 1)
+#define atomic_load_int(p) (*(p))
+static void (*unload_try)(void *, struct linker_file *, int *);
+#define EVENTHANDLER_REGISTER(name, fn, arg, pri) (unload_try = (fn))
+#define SYSINIT(name, sub, order, fn, arg) \\
+	void (*sysinit_##name)(void *) = (fn)
+/* Two files: offsets in the text, names. */
+static struct linker_file files[2] = { { "kernel" }, { "mod.ko" } };
+static const struct { int file; unsigned long off; const char *name; }
+    funcs[] = { { 0, 16, "f16" }, { 0, 100, "f100" }, { 0, 100, "g100" },
+    { 0, 200, "f200" }, { 1, 1000, "m1000" } };
+static uint8_t text[4096];
+static int
+linker_file_function_listall(struct linker_file *lf,
+    text_provide_t *provide, void *arg)
+{
+	linker_symval_t symval;
+	size_t i;
+
+	for (i = 0; i < sizeof(funcs) / sizeof(funcs[0]); i++) {
+		if (&files[funcs[i].file] != lf)
+			continue;
+		symval.name = funcs[i].name;
+		symval.value = (caddr_t)text + funcs[i].off;
+		symval.size = 16;
+		provide(lf, (int)i, &symval, arg);
+	}
+	return (0);
+}
 static int intr_off;
 static register_t intr_disable(void) { return (intr_off++); }
 static void intr_restore(register_t was) { intr_off = was; }
@@ -204,7 +264,25 @@ static void intr_restore(register_t was) { intr_off = was; }
 #define mtx_lock_spin(m) ((m)->held++)
 #define mtx_unlock_spin(m) ((m)->held--)
 %s
-static uint8_t text[4096];
+static int
+provide(struct linker_file *lf, int symindx, linker_symval_t *symval,
+    void *arg)
+{
+
+	assert(text_left_sx.held == 1 && text_walker == provide);
+	if (text_claimed_func(lf, symindx, symval))
+		return (0);
+	printf(" %%s:%%s", (const char *)arg, symval->name);
+	return (0);
+}
+static int
+other(struct linker_file *lf, int symindx, linker_symval_t *symval,
+    void *arg)
+{
+
+	printf(" other");
+	return (0);
+}
 static void put(uintptr_t addr, const uint8_t *bytes, size_t len)
 {
 	size_t i;
@@ -226,6 +304,7 @@ int main(void)
 	size_t n;
 	int used;
 
+	sysinit_text_left(NULL);
 	while (fgets(line, sizeof(line), stdin) != NULL) {
 		if (line[0] == 'C') {
 			n = 0;
@@ -258,6 +337,26 @@ int main(void)
 			printf("%%u %%lu %%lu %%d %%d\\n", text_ndeferrals,
 			    text_deferrals_lost, text_refusals, intr_off,
 			    text_deferred_mtx.held);
+		} else if (sscanf(line, "P %%lu", &lo) == 1) {
+			printf("walk");
+			text_provide_file(&files[lo], provide,
+			    lo == 0 ? "kernel" : "mod");
+			printf("\\n");
+		} else if (line[0] == 'L' || line[0] == 'O') {
+			printf("left");
+			text_provide_left(line[0] == 'L' ? provide : other);
+			printf("\\n");
+		} else if (sscanf(line, "U %%lu", &lo) == 1 ||
+		    sscanf(line, "V %%lu", &lo) == 1) {
+			used = line[0] == 'V';
+			unload_try(NULL, &files[lo], &used);
+			printf("ok\\n");
+		} else if (line[0] == 'G') {
+			text_provide_forget(provide);
+			printf("ok\\n");
+		} else if (line[0] == 'M') {
+			printf("%%u %%d %%d\\n", text_nleft, text_left_sx.held,
+			    text_walker == NULL);
 		}
 	}
 	return (0);
@@ -304,6 +403,38 @@ int main(void)
         script += [("N", "64 2 74 0 0"), ("W 1000 90", "1"),
                    ("N", "64 2 75 0 0"), ("B 1000", "144"),
                    ("B 1064", "-1"), ("C", "0")]
+        script += [
+            # A provider walks the kernel while two entries are claimed:
+            # three functions are left out (two names of one), and noted
+            # once however often it walks.
+            ("C 16 21 100 105", "2"), ("P 0", "walk kernel:f200"),
+            ("M", "3 0 1"), ("P 1", "walk mod:m1000"),
+            ("P 0", "walk kernel:f200"), ("M", "3 0 1"),
+            # Still claimed: nothing is given; nor to another provider.
+            ("L", "left"), ("O", "left"), ("M", "3 0 1"),
+            # A claim goes: the provider makes those probes then.
+            ("C 100 105", "1"), ("L", "left kernel:f16"), ("M", "2 0 1"),
+            ("C", "0"), ("L", "left kernel:f100 kernel:g100"),
+            ("M", "0 0 1"), ("L", "left"),
+            # A walk forgets what is no longer claimed.
+            ("C 16 21", "1"),
+            ("P 0", "walk kernel:f100 kernel:g100 kernel:f200"),
+            ("M", "1 0 1"), ("C", "0"),
+            ("P 0", "walk kernel:f16 kernel:f100 kernel:g100 kernel:f200"),
+            ("M", "0 0 1"), ("L", "left"),
+            # The name DTrace gives the probes of a module: no ".ko".
+            ("C 1000 1005", "1"), ("P 1", "walk"), ("C", "0"),
+            ("L", "left mod:m1000"),
+            # An unloaded file takes its notes along, unless its unload
+            # was refused before.
+            ("C 1000 1005", "1"), ("P 1", "walk"), ("M", "1 0 1"),
+            ("V 1", "ok"), ("M", "1 0 1"), ("U 1", "ok"), ("M", "0 0 1"),
+            ("C", "0"), ("L", "left"),
+            # So does a provider that goes.
+            ("C 16 21", "1"),
+            ("P 0", "walk kernel:f100 kernel:g100 kernel:f200"),
+            ("U 1", "ok"), ("M", "1 0 1"), ("G", "ok"), ("M", "0 0 1"),
+            ("C", "0"), ("L", "left")]
         q = subprocess.run([exe], input="".join(l + "\n" for l, _ in script),
                            stdout=subprocess.PIPE, universal_newlines=True)
         self.assertEqual(q.returncode, 0)
@@ -2012,6 +2143,7 @@ class ApplyTest(unittest.TestCase):
     writers of kernel text (sys/sys/textown.h)."""
 
     FBT = "sys/cddl/dev/fbt/x86/fbt_isa.c"
+    FBTC = "sys/cddl/dev/fbt/fbt.c"
     KINST = "sys/cddl/dev/kinst/amd64/kinst_isa.c"
     SDT = "sys/x86/x86/sdt_machdep.c"
     NMI = "sys/x86/x86/cpu_machdep.c"
@@ -2030,11 +2162,40 @@ patch(struct probe *%(p)s, val_t val)
 }
 
 int
-provide(linker_symval_t *symval)
+%(fn)s
 {
 	instr = (uint8_t *)symval->value;
 	limit = (uint8_t *)%(sp)ssymval->value + symval->size;
 	return (walk(instr, limit));
+}
+"""
+    # And those of fbt's file of its own (sys/cddl/dev/fbt/fbt.c).
+    FBT_C = """\
+#include <sys/param.h>
+#include <sys/systm.h>
+
+static void	fbt_provide_module(void *, modctl_t *);
+
+static dtrace_pops_t fbt_pops = {
+	.dtps_provide =		NULL,
+	.dtps_provide_module =	fbt_provide_module,
+};
+
+static void
+fbt_provide_module(void *arg, modctl_t *lf)
+{
+	(void) linker_file_function_listall(lf, fbt_provide_module_function, modname);
+}
+
+static int
+fbt_unload(void)
+{
+	if ((error = dtrace_unregister(fbt_id)) != 0)
+		return (error);
+
+	/* Free the probe table. */
+	free(fbt_probetab, M_FBT);
+	return (error);
 }
 """
 
@@ -2050,9 +2211,14 @@ provide(linker_symval_t *symval)
                  "#define\tSHN_FREEBSD_CACHED\t(SHN_LOOS + 0)\n")
         os.makedirs(os.path.join(self.tmp, "sys/amd64/amd64"))
         self.put(self.FBT, self.PROVIDER % {
-            "p": "fbt", "f": "fbtp_patchpoint", "sp": " "})
+            "p": "fbt", "f": "fbtp_patchpoint", "sp": " ",
+            "fn": "fbt_provide_module_function(linker_file_t lf, "
+                  "int symindx,\n    linker_symval_t *symval, "
+                  "void *opaque)"})
+        self.put(self.FBTC, self.FBT_C)
         self.put(self.KINST, self.PROVIDER % {
-            "p": "kp", "f": "kp_patchpoint", "sp": ""})
+            "p": "kp", "f": "kp_patchpoint", "sp": "",
+            "fn": "provide(linker_symval_t *symval)"})
         # The files the diffs were made against, as far as they show.
         for rel, diff in ((self.SDT, SDT_DIFF),
                           (self.NMI, NMI_DIFF),
@@ -2104,13 +2270,35 @@ provide(linker_symval_t *symval)
                 "sizeof(val)))\n"
                 "\t\t*%s = val;\n\tintr_restore(intr);\n" % (ptr, ptr),
                 text, rel)
-            # No probes for a function whose entry is not its own.
+            # No probes for a function whose entry is not its own; fbt
+            # has the function noted.
             self.assertRegex(
-                text, r"\tlimit = .*;\n"
-                r"\tif \(text_claimed\(\(uintptr_t\)instr, 1\)\)\n"
-                r"\t\treturn \(0\);\n\treturn \(walk", rel)
+                text, r"\tlimit = .*;\n\tif \(%s\)\n"
+                r"\t\treturn \(0\);\n\treturn \(walk" % re.escape(
+                    "text_claimed_func(lf, symindx, symval)"
+                    if rel == self.FBT else
+                    "text_claimed((uintptr_t)instr, 1)"), rel)
             self.assertFalse(os.path.exists(
                 os.path.join(self.tmp, rel + ".orig")))
+        # fbt makes their probes when DTrace asks it for probes, walks
+        # files as the notes want it, and has them forgotten when it
+        # goes.
+        fbt = self.get(self.FBTC)
+        self.assertIn("#include <sys/param.h>\n#include <sys/textown.h>\n"
+                      "#include <sys/systm.h>\n", fbt)
+        self.assertIn(
+            "\nstatic void\nfbt_provide_left(void *arg __unused, "
+            "dtrace_probedesc_t *desc __unused)\n{\n\n"
+            "\ttext_provide_left(fbt_provide_module_function);\n}\n\n"
+            "static dtrace_pops_t fbt_pops = {\n"
+            "\t.dtps_provide =\t\tfbt_provide_left,\n", fbt)
+        self.assertIn("\t(void) text_provide_file(lf, "
+                      "fbt_provide_module_function, modname);\n", fbt)
+        self.assertIn("\t\treturn (error);\n\n"
+                      "\ttext_provide_forget(fbt_provide_module_function);\n"
+                      "\n\t/* Free the probe table. */\n", fbt)
+        self.assertFalse(os.path.exists(
+            os.path.join(self.tmp, self.FBTC + ".orig")))
         sdt = self.get(self.SDT)
         self.assertEqual(sdt.count(
             "\tif (text_claimed_write(patchpoint, instr, sizeof(instr)))\n"
@@ -2168,8 +2356,8 @@ provide(linker_symval_t *symval)
             self.assertFalse(os.path.exists(
                 os.path.join(self.tmp, rel + ".orig")))
         # Again: nothing changes.
-        files = (self.FBT, self.KINST, self.SDT, self.NMI, self.MC,
-                 "sys/conf/files") + tuple(
+        files = (self.FBT, self.FBTC, self.KINST, self.SDT, self.NMI,
+                 self.MC, "sys/conf/files") + tuple(
                      rel for rel, _ in FREE_DIFFS + POKE_DIFFS)
         first = [self.get(rel) for rel in files]
         rc, out = self.apply("-n")
@@ -2196,6 +2384,19 @@ provide(linker_symval_t *symval)
         self.assertEqual(rc, 0, out)
         self.assertEqual(out.count("says what it would have written"), 3)
         self.assertEqual([self.get(rel) for rel in files], first)
+        # fbt as the version before this one left it, which did not note
+        # what it left out: it does now.
+        self.put(self.FBT, self.get(self.FBT).replace(
+            "text_claimed_func(lf, symindx, symval)",
+            "text_claimed((uintptr_t)instr, 1)"))
+        self.put(self.FBTC, self.FBT_C)
+        rc, out = self.apply("-n")
+        self.assertIn("DTrace sdt: done, fbt: older, kinst: done; ", out)
+        rc, out = self.apply()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("cddl/dev/fbt makes the probes it left out", out)
+        self.assertNotIn("asks before it writes", out)
+        self.assertEqual([self.get(rel) for rel in files], first)
 
     @unittest.skipUnless(shutil.which("patch"), "needs patch")
     def test_a_tree_that_is_different(self):
@@ -2205,7 +2406,20 @@ provide(linker_symval_t *symval)
         rc, out = self.apply("-n")
         self.assertEqual(rc, 0, out)
         self.assertIn("DTrace sdt: none, fbt: todo, kinst: none", out)
-        # fbt that writes in another way: nothing is changed at all.
+        # fbt without the file of its own that the notes need, or with
+        # one that is different: nothing is changed at all.
+        fbtc = self.get(self.FBTC)
+        for text in (None, fbtc.replace("NULL,", "fbt_provide,")):
+            if text is None:
+                os.unlink(os.path.join(self.tmp, self.FBTC))
+            else:
+                self.put(self.FBTC, text)
+            for args in (("-n",), ()):
+                rc, out = self.apply(*args)
+                self.assertEqual(rc, 1, out)
+                self.assertIn("cddl/dev/fbt/fbt.c is not as expected", out)
+        self.put(self.FBTC, fbtc)
+        # fbt that writes in another way: the same.
         self.put(self.FBT, self.get(self.FBT).replace(
             "*fbt->fbtp_patchpoint = val;", "poke(fbt, val);"))
         for args in (("-n",), ()):

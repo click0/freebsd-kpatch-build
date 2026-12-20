@@ -213,8 +213,11 @@ longer runs. `sysctl kern.text_claims` shows how many entries are kept
 that way, `kern.text_refusals` how often a provider was kept out. What
 the provider wanted to write is noted (`kern.text_deferred`) and
 written when the patch is disabled: the probe fires in the function's
-own code again. fbt loaded while a function is patched has no probes
-for it until fbt is loaded again.
+own code again. fbt loaded while a function is patched makes no probes
+for it, but notes it (`kern.text_left`) and makes them the next time
+DTrace asks it for probes after the patch is gone (`dtrace -l` will
+do); kinst makes its probes when they are asked for, and none for a
+patched function.
 
 The sdt probes compiled into a function fire in its replacement too:
 `kpatch-build` puts the records of their sites into the patch, and sdt

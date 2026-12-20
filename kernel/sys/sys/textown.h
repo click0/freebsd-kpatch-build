@@ -86,5 +86,32 @@ int	text_deferred_byte(uintptr_t addr);
 /* Forget the writes noted for [lo, hi): text that is going away. */
 void	text_deferred_forget(uintptr_t lo, uintptr_t hi);
 
+/*
+ * A provider that makes its probes for a file when the file is loaded
+ * (DTrace's fbt) makes none for a function whose entry is claimed: what
+ * it would read there is not the function's code.  It walks the file's
+ * functions with text_provide_file(), which calls provide() for each as
+ * linker_file_function_listall() does, and provide() asks
+ * text_claimed_func() first: a claimed function is noted and left out.
+ * text_provide_left() calls provide() again for the noted functions
+ * whose entries are no longer claimed, with the file's name for DTrace
+ * as the last argument; the provider calls it whenever DTrace asks it
+ * for probes (dtps_provide), and the note is forgotten.  A note is also
+ * forgotten when its function is walked again and not claimed, when its
+ * file is unloaded (before DTrace takes the file's probes away), and
+ * when the provider goes (text_provide_forget()).  These may sleep.
+ */
+struct linker_file;
+struct linker_symval;
+typedef int text_provide_t(struct linker_file *, int, struct linker_symval *,
+    void *);
+
+int	text_provide_file(struct linker_file *lf, text_provide_t *provide,
+	    void *arg);
+bool	text_claimed_func(struct linker_file *lf, int symindx,
+	    struct linker_symval *symval);
+void	text_provide_left(text_provide_t *provide);
+void	text_provide_forget(text_provide_t *provide);
+
 #endif /* _KERNEL */
 #endif /* !_SYS_TEXTOWN_H_ */
