@@ -599,7 +599,12 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   these records without sdt in the kernel, and never the probe a
   record names.
 - Patches must be compiled with the same compiler as the kernel (checked
-  against `.comment`); run `build` inside `make buildenv` of the same tree.
+  against `.comment`: its version, then the `.comment` of an empty
+  object it compiles, `build.compiler_marks()`, string for string, as
+  Linux's kpatch-build does); run `build` inside `make buildenv` of the
+  same tree. `compiler_argv()` keeps the value of a flag that selects
+  the target given as two arguments (`-target x86_64-...`, as the
+  kernel's commands have it).
 - Targets: the `kernel` object on every side; on `kernel/` also a
   module, named by its file (`cc_dctcp.ko`; docs/DESIGN.md 4.8).
   There `sympos` counts the symbols the module defines (`st_shndx`, not

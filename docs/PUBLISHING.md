@@ -37,10 +37,17 @@ make buildkernel KERNCONF=GENERIC WITH_META_MODE=yes
   directory by their full paths. A patch can only be built with both
   where they were: build releases in `/usr/src` and `/usr/obj`, or in
   a jail or image that always has them in the same place.
-- **The compiler** is not in the snapshot. `build` compares the
-  compiler it is given with the one the kernel names in `.comment` and
-  refuses another version: keep the build host, or its image, as it
-  was for as long as the kernel is patched.
+- **The compiler** is not in the snapshot, but `kernel.full` names it:
+  `build` compiles an empty object with the compiler of the commands
+  and refuses one whose `.comment` string is not the kernel's, another
+  build of the same version included. Keep the build host, or its
+  image, as it was for as long as the kernel is patched. A kernel
+  built after `buildworld` or `kernel-toolchain` was compiled by the
+  compiler in the `tmp` directory next to the kernel's build directory
+  (`/usr/obj/usr/src/amd64.amd64/tmp`, where `make buildenv` finds it):
+  keep it. `make kernel-toolchain` of the same tree makes it again;
+  `build` then tells whether it writes the kernel's string (not tried
+  on a FreeBSD host).
 - **The kernel side.** A kernel takes live patches only with a live
   patching subsystem in it: the author's (his branch; see the README
   for the option against shrink-wrapping), or the experimental

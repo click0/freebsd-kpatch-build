@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- `build` compares the compiler with the kernel's as Linux's
+  `kpatch-build` does: besides the version, an empty object it compiles
+  must carry the `.comment` string that `kernel.full` has, so another
+  build of the same version (another vendor's clang 19.1.7) is refused.
+  The flags that select the target keep their values when the compiler
+  is asked: `-target x86_64-unknown-freebsd15.0` of the kernel's
+  commands is two arguments, and `--version` was given the target
+  `--sysroot=...`.
 - The SDT probe sites that a patch carries were tested on the two
   upstream kernel sides (`tests/realkernel/sdt-upstream.vm`; the
   `KPATCH-DEBUG` config builds DTrace and sdt now): a probe enabled

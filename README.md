@@ -109,7 +109,10 @@ Checks before anything is built:
   with `sysctl kern.build_id`;
 * the compiler that compiles the patch must be the one recorded in
   `kernel.full`'s `.comment` (different inlining could leave old code in
-  place silently);
+  place silently): of the same version, and an empty object it compiles
+  must carry the same `.comment` string, as Linux's `kpatch-build`
+  checks, so another build of that version (another vendor's) is
+  refused too;
 * every target function must exist in `kernel.full` and be one the kernel
   side accepts: at least 5 bytes for `kernel/`; larger than 5 bytes for
   the code of D59491 (`kpatch-backup`); larger than 5 bytes and starting
@@ -208,7 +211,7 @@ kldunload fix_foo
 | `--module-make-arg ARG` | an argument that module's build gave its make (`VAR=value`); can be repeated. `SYSDIR=SRCDIR/sys` is added when none names `SYSDIR` |
 | `--skip-build-check` | with `--module-dir`: do not compare the module's objects with what its make compiles now (not recommended) |
 | `--check-running` | require the running kernel to have the same build-id |
-| `--skip-compiler-check` | do not compare compiler versions (not recommended) |
+| `--skip-compiler-check` | do not compare the compiler with the kernel's (not recommended) |
 | `--no-module` | stop after writing the module sources (debugging) |
 | `--make CMD` | make(1) to run; on Linux e.g. `"bmake -m /usr/src/share/mk"` |
 | `--commands auto\|meta\|make` | where the compile commands come from: the `.meta` files of a kernel built in meta mode (its own and those of the modules built with it), or `make -n` on the patched tree (default: the meta files when the build directory has them and they can tell) |

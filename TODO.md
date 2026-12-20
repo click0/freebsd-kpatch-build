@@ -151,9 +151,19 @@ here; the work on this repository's own kernel side has a section below.
       for byte those of the whole build directory; the guest's `tar`
       unpacks the same files, modes, times and links (2026-12-20;
       docs/UPSTREAM.md).
+- [x] The compiler of a published kernel: `kernel.full`, which the
+      snapshot keeps, names it, and `build` compiles an empty object
+      with the compiler of the commands and compares its `.comment`
+      with the kernel's string for string, as Linux's `kpatch-build`
+      does: another build of the same version is refused too
+      (2026-12-20; `test_compiler_identity`; docs/PUBLISHING.md 1).
+      On the way: the value of `-target x86_64-...`, two arguments in
+      the kernel's commands, was left out of what asked the compiler
+      for its version.
 - [ ] Published kernels, what is left: a run in a real `make release`
-      on a FreeBSD host; a snapshot of a kernel that was not built in
-      meta mode; the compiler of the build (not in the snapshot).
+      on a FreeBSD host (with the toolchain that `kernel-toolchain`
+      makes again); a snapshot of a kernel that was not built in meta
+      mode; the compiler itself is not in the snapshot.
 - [x] FreeBSD port (`sysutils/kpatch-build`): in the repository,
       `port/sysutils/kpatch-build`, for the last release (2026-12-09;
       `tools/vmtest/port-check.sh` stages it in the VM,
