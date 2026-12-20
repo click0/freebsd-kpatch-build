@@ -43,7 +43,7 @@ dmesg | grep 'livepatch: re_probe' | tail -1
 dmesg -c | grep -c '^kpbtest: re_probe [0-9a-f]\{4\}:[0-9a-f]\{4\}$'
 @expect (?m)^[1-9]\d*\s*$
 sysctl kern.patch.trampolines
-@expect re_probe 0x[0-9a-f]+ -> 0x[0-9a-f]+ \(re_probe\)
+@expect re_probe:0 0x[0-9a-f]+ -> 0x[0-9a-f]+ \(re_probe\)
 # One device asked again: one call, of the new code.
 devctl attach $(cat /tmp/kpbdev); dmesg -c | grep -c '^kpbtest: re_probe '
 @expect (?m)^1\s*$
