@@ -227,6 +227,10 @@ sysctl kern.patch.mod_stale.enable=1 && sysctl kern.patch.mod_stale.enable=0
 @expect-rc 0
 kldunload mod_stale && sysctl debug.kpbmod.stale_mode=0
 @expect-rc 0
+# How often an interrupt had written where a sleeper was to sleep, and
+# the module made it again (kpbmod_stale.c).
+sysctl -n debug.kpbmod.stale_again
+@expect (?m)^\d+\s*$
 kldunload kpbmod
 @expect-rc 0
 vmstat -m | awk '$1 == "livepatch" { print "livepatch=" $2 }'

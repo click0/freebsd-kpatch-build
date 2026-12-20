@@ -621,9 +621,21 @@ class TestModuleTest(unittest.TestCase):
             r"(?m)^#define\tKPBMOD_STALE_(\w+)\t+(\d+)\t", text))
         self.assertGreater(int(sizes["DEEP"]),
                            int(sizes["BUF"]) + int(sizes["PAD"]) + 256)
-        self.assertRegex(text, r"\tkpbmod_stale_clear\(\);\n\tif \(.*\n"
-                         r"\t\tv = kpbmod_stale_kern\(v\);\n\telse\n"
-                         r"\t\tv = kpbmod_stale_work\(v\);\n")
+        self.assertRegex(text, r"\t\tkpbmod_stale_clear\(\);\n\t\tif \(.*\n"
+                         r".*\n\t\t\tw = kpbmod_stale_kern\(v\);\n\t\telse\n"
+                         r"\t\t\tw = kpbmod_stale_work\(v\);\n")
+        # An interrupt between that and the sleep writes its frame where
+        # the buffer lies: the sleeper looks first, from the leaf's frame
+        # down, and is made again from the clearing on.
+        self.assertIn("\tkpbmod_stale_low = (uintptr_t)"
+                      "__builtin_frame_address(0);\n", text)
+        self.assertIn("\tKPBMOD_KEEP(buf);\n\tif (!kpbmod_stale_intact(buf))\n"
+                      "\t\treturn (KPBMOD_STALE_AGAIN);\n", text)
+        self.assertRegex(text, r"\tfor \(tries = 0;; tries\+\+\) \{\n"
+                         r"\t\tkpbmod_stale_clear\(\);\n")
+        self.assertIn("\t\tif (error != KPBMOD_STALE_AGAIN)\n"
+                      "\t\t\treturn (error);\n"
+                      "\t\tatomic_add_int(&kpbmod_stale_again, 1);\n", text)
         # The two harder sleepers: the words of a saved context in the
         # buffer, away from the address, and a call through a pointer.
         self.assertEqual((sizes["SAVED"], sizes["PTR"]), ("1", "2"))
@@ -691,8 +703,8 @@ class TestModuleTest(unittest.TestCase):
         self.assertEqual([line for line in part if line ==
                           "sysctl kern.patch.mod_stale.enable=1"],
                          ["sysctl kern.patch.mod_stale.enable=1"] * 2)
-        self.assertIn("\t\treturn (kpbmod_stale_badfp(kpbmod_stale_wait,\n"
-                      "\t\t    kpbmod_stale_ret));\n", self.read(
+        self.assertIn("\t\t\treturn (kpbmod_stale_badfp(kpbmod_stale_wait,\n"
+                      "\t\t\t    kpbmod_stale_ret));\n", self.read(
                           "kpbmod_stale.c"))
         self.assertIn('"\tmovq\t$-8,%rbp\\n"\n"\tcallq\t*%rdi\\n"\n',
                       self.read("kpbmod_stale.c"))
