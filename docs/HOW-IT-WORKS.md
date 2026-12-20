@@ -448,7 +448,7 @@ kldunload fix_foo
 ```mermaid
 flowchart TD
     U["unit tests<br/>synthetic kernel, real compiler,<br/>upstream buildpatch(8) as reference"]
-    F["fuzz tests<br/>damaged objects, images, modules,<br/>diffs, meta files"]
+    F["fuzz tests<br/>damaged objects, images, modules,<br/>diffs, meta files; C code of kernel/<br/>on random input, under sanitizers"]
     V["VM tests, QEMU<br/>real kernels: MINI, DEBUG, GENERIC"]
     VF["VM fuzz<br/>1500 damaged modules given to kldload"]
     CI["CI on every push<br/>unit and fuzz tests"]
@@ -461,6 +461,9 @@ flowchart TD
 
 - A damaged input must end in one of the tool's own error messages,
   never in a traceback.
+- C code of `kernel/` (the shadow variables, the test for left-over
+  return addresses) is compiled on the host with AddressSanitizer and
+  runs on random input against a model of what it must do.
 - The VM scripts load real patches into real kernels: switching under
   load, a thread asleep inside the patched function, cumulative
   patches, shadow variables, modules that come and go, a patch loaded

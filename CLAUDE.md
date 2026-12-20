@@ -92,9 +92,13 @@ tests/                unittest suite, fixtures (filemon/: meta files
                       test_publish: snapshots of build directories,
                       lists of patches)
 tests/fuzz/           fuzz tests (README.md there): test_fuzz_*.py, one
-                      per reader, with fuzzlib.py; and the VM run
-                      against kernel/: fuzz.vm, fuzzmod.py (damaged
-                      copies of a module), fuzz-guest.sh (loads them)
+                      per reader, with fuzzlib.py; C code of kernel/
+                      on the host under ASan and UBSan
+                      (test_fuzz_shadow.py, shadow-harness.c;
+                      test_fuzz_stale.py, stale-harness.c); and the
+                      VM run against kernel/: fuzz.vm, fuzzmod.py
+                      (damaged copies of a module), fuzz-guest.sh
+                      (loads them)
 tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       LIVEPATCH-DEBUG, LIVEPATCH-GENERIC, LIVEPATCH-NOP
                       (a nop at every function's entry,
@@ -509,7 +513,12 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   `cpu_switch()` returns to makes its frame first
   (`livepatch_md_switch_ret()`: the saved stack pointer and program
   counter must agree). `test_left_over_return_addresses` runs
-  `livepatch_stale()` on a made-up stack on the host. Every
+  `livepatch_stale()` on a made-up stack on the host, and
+  `tests/fuzz/test_fuzz_stale.py` on random ones. A link of the
+  chain can hold any value (the outermost frame keeps the program's
+  `%rbp`): compare the ends of frames without a sum, which wraps
+  (a `%rbp` of -8 had the scan read address 0 until 2026-12-19;
+  `stale.vm` sleeps under one, `KPBMOD_STALE_FP`). Every
   doubt counts as a thread inside: a new way to call a word left over
   needs an argument like the three of 4.12.
   `kern.patch.unwind=0` turns it off, `kern.patch.stale` counts.
@@ -530,7 +539,9 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   chains (`livepatch_shadow_fit()`; `livepatch_shadow_step()`, a few
   chains moved by every call that takes the mutex), and that read
   stays right by three rules, which `test_shadow_table_grows` of
-  `tests/test_kernel_side.py` holds the code to on the host: the old
+  `tests/test_kernel_side.py` holds the code to on the host
+  (`tests/fuzz/test_fuzz_shadow.py`: random operations, with frees
+  and readers of other CPUs in the middle of a step): the old
   table is the one a free reads until its last chain is moved, a
   moved chain's head is `LIVEPATCH_SHADOW_MOVED` from one store on
   and never empty, and a new variable goes into the old chain while

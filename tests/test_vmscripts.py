@@ -584,8 +584,8 @@ class TestModuleTest(unittest.TestCase):
         self.assertEqual(len(re.findall(r"\bbuf\[", text)), 3)
         # What was on the stack before is cleared, deeper than the
         # buffer reaches, before the call that leaves the address.
-        sizes = dict(re.findall(r"(?m)^#define\tKPBMOD_STALE_(\w+)\t(\d+)\t",
-                                text))
+        sizes = dict(re.findall(
+            r"(?m)^#define\tKPBMOD_STALE_(\w+)\t+(\d+)\t", text))
         self.assertGreater(int(sizes["DEEP"]),
                            int(sizes["BUF"]) + int(sizes["PAD"]) + 256)
         self.assertRegex(text, r"\tkpbmod_stale_clear\(\);\n\tif \(.*\n"
@@ -617,14 +617,15 @@ class TestModuleTest(unittest.TestCase):
         # Both ways, each first without the frame pointers.
         self.assertEqual(text.count("kern.patch.unwind=0"), 2)
         # Then the three the frames alone cannot tell: refused with
-        # them, switched with the symbols of the calling code as well.
-        self.assertEqual(text.count("kern.patch.unwind=1"), 5)
-        self.assertEqual(text.count("kern.patch.unwind=2"), 3)
+        # them, switched with the symbols of the calling code as well;
+        # and one refused both ways.
+        self.assertEqual(text.count("kern.patch.unwind=1"), 6)
+        self.assertEqual(text.count("kern.patch.unwind=2"), 5)
         lines = text.split("\n")
         modes = [i for i, line in enumerate(lines)
                  if "debug.kpbmod.stale_mode=" in line]
         self.assertEqual([lines[i].split("stale_mode=")[1][0] for i in modes],
-                         ["2", "1", "0", "5", "0"])
+                         ["2", "1", "0", "5", "0", "8", "0"])
         # The last of them is about a function of the kernel, with no
         # patch for the test module loaded.
         self.assertEqual(sizes["KERN"], "4")
@@ -637,7 +638,7 @@ class TestModuleTest(unittest.TestCase):
             self.assertIn("--- a/sys/kern/kern_priv.c\n", f.read())
         for a, b in zip(modes, modes[1:]):
             part = lines[a:b]
-            if "stale_mode=0" in lines[a]:
+            if "stale_mode=0" in lines[a] or "stale_mode=8" in lines[a]:
                 continue
             name = "priv_note" if "stale_mode=5" in lines[a] else "mod_stale"
             alone = part.index("sysctl kern.patch.unwind=1 "
@@ -650,6 +651,18 @@ class TestModuleTest(unittest.TestCase):
             self.assertLess(alone, on[0])
             self.assertLess(on[0], both)
             self.assertLess(both, on[1])
+        # Under a frame pointer of -8, as a program may leave in the
+        # outermost frame: refused both ways, nothing else read.
+        self.assertEqual(sizes["FP"], "8")
+        part = lines[modes[5]:modes[6]]
+        self.assertEqual([line for line in part if line ==
+                          "sysctl kern.patch.mod_stale.enable=1"],
+                         ["sysctl kern.patch.mod_stale.enable=1"] * 2)
+        self.assertIn("\t\treturn (kpbmod_stale_badfp(kpbmod_stale_wait,\n"
+                      "\t\t    kpbmod_stale_ret));\n", self.read(
+                          "kpbmod_stale.c"))
+        self.assertIn('"\tmovq\t$-8,%rbp\\n"\n"\tcallq\t*%rdi\\n"\n',
+                      self.read("kpbmod_stale.c"))
         # The default is the second: the sysctl of the kernel side.
         with open(os.path.join(ROOT, "kernel", "sys", "kern",
                                "kern_livepatch.c")) as f:

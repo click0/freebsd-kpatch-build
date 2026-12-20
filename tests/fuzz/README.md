@@ -28,10 +28,15 @@ input in a directory it prints.
 | `test_fuzz_bmeta.py` | damaged bmake meta files and `.depend` files | compile commands, or `MetaError` / `BuildError` |
 | `test_fuzz_publish.py` | damaged manifests of snapshots (`kpb/snapshot.py`) and lists of patches (`kpb/index.py`) | `SnapshotError` / `IndexFileError`; what is accepted can be checked, selected from and written again |
 | `test_fuzz_scripts.py` | random VM scripts for `tools/vmtest/vm.py`; damaged sources for `tools/b10-workaround.sh` | a message, no endless include, no half-done change |
+| `test_fuzz_shadow.py` | the shadow variables of `kernel/` (`kern_livepatch.c` with smaller tables, compiled into `shadow-harness.c`) under random operations: variables made, looked up and freed, objects freed, ids followed, allocations that fail without waiting, and at an unlock now and then what another CPU does, a free stopped between its two reads among it | what the model says: no variable lost, kept or freed twice, destructors called once and right, no table freed while a free may read it, no head empty where a variable is; four copies with a known mistake fail |
+| `test_fuzz_stale.py` | `livepatch_stale()` of `kernel/` with the two amd64 functions it calls, compiled into `stale-harness.c`, on random stacks: chains of frame pointers that loop, leave the stack or end in any value (-8 among them, as a program's `%rbp` may be), return addresses, contexts saved by interrupts, noise | nothing read outside the stack; the answer of each of the three arguments of docs/DESIGN.md 4.12, worked out by the harness on its own; five copies with a known mistake fail (the first fuzz run found a sum that wrapped in `livepatch_md_frame_up()`) |
 | `test_fuzz_vm.py` | the pieces of the VM run below, checked on the host | mutants are repeatable, stay loadable objects and are sorted into the right kinds; `fuzz-guest.sh` counts right |
 
 `fuzzlib.py` holds what they share: the seed, the mutation of binary
-input, and `FuzzCase`, which runs a function over generated inputs. A
+input, `FuzzCase`, which runs a function over generated inputs, and the
+build of the C harnesses that run code of `kernel/` on the host, with
+AddressSanitizer and UndefinedBehaviorSanitizer when one of the
+compilers has their libraries (the first of `$CC`, clang, gcc, cc). A
 new reader of the tool gets a target here.
 
 ## In a VM: the kernel side

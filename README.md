@@ -430,6 +430,11 @@ The suite:
   every reader ([tests/fuzz/](tests/fuzz/README.md), seeded:
   `KPB_FUZZ_SEED`, `KPB_FUZZ_N`): each must end in a one-line error;
   the x86 length decoder is compared with llvm-objdump on random bytes;
+* compiles C code of `kernel/` on the host, with AddressSanitizer and
+  UndefinedBehaviorSanitizer, and runs it on random input (the shadow
+  variables' table under random operations, the test for left-over
+  return addresses on random stacks), with known mistakes put in to
+  show that each is found;
 * fetches `buildpatch` from the author's branch (pinned commit, nothing
   vendored), compiles it, post-processes the generated module with it, and
   emulates the kernel's symbol resolution on the result. Needs network access

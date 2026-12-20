@@ -1,9 +1,11 @@
 """fuzzlib.py — what the fuzz tests share (kpatch-build)
 
 The seed and the number of inputs (KPB_FUZZ_SEED, KPB_FUZZ_N), mutation
-of binary inputs, and FuzzCase, which runs a function over generated
-inputs and keeps the one that fails.  Importing it puts the repository,
-tests/ and tools/vmtest on the module path.
+of binary inputs, FuzzCase, which runs a function over generated inputs
+and keeps the one that fails, and the build of the C harnesses that run
+code of kernel/ on the host (with sanitizers when a compiler has them).
+Importing it puts the repository, tests/ and tools/vmtest on the module
+path.
 
 Author: Vladyslav V. Prodan
 Contact: github.com/click0
@@ -13,7 +15,9 @@ Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 
 import os
 import random
+import shutil
 import signal
+import subprocess
 import sys
 import tempfile
 import traceback
@@ -94,6 +98,78 @@ def mutate(data, spans, rng):
             if max(i, j) + ent <= len(b):
                 b[i:i + ent], b[j:j + ent] = b[j:j + ent], b[i:i + ent]
     return bytes(b)
+
+
+# -- C harnesses around code of kernel/ --------------------------------------
+
+SANITIZE = ["-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+            "-fno-omit-frame-pointer"]
+# The harnesses count what is in use themselves, and keep some memory on
+# purpose.
+SANITIZE_ENV = dict(os.environ, ASAN_OPTIONS="detect_leaks=0",
+                    UBSAN_OPTIONS="print_stacktrace=1")
+
+
+def c_compilers():
+    seen = []
+    for cc in (os.environ.get("CC", "clang"), "clang", "gcc", "cc"):
+        if shutil.which(cc) and cc not in seen:
+            seen.append(cc)
+    return seen
+
+
+def c_choose(tmp):
+    """(compiler, flags) for the harnesses: with sanitizers when one of
+    the compilers has their run-time libraries; None without a
+    compiler."""
+    probe = os.path.join(tmp, "probe.c")
+    with open(probe, "w") as f:
+        f.write("#include <stdlib.h>\nint main(void) { char *p = malloc(4);"
+                " p[0] = 0; free(p); return 0; }\n")
+    exe = os.path.join(tmp, "probe")
+    for cc in c_compilers():
+        p = subprocess.run([cc] + SANITIZE + ["-o", exe, probe],
+                           stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL)
+        if p.returncode == 0 and subprocess.run(
+                [exe], env=SANITIZE_ENV, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL).returncode == 0:
+            return cc, SANITIZE
+    for cc in c_compilers():
+        return cc, []
+    return None
+
+
+def c_describe(how):
+    return "%s %s" % (how[0], " ".join(how[1]) or "without sanitizers")
+
+
+def c_build(how, harness, d, files):
+    """harness compiled as c_choose() said, in directory d, which gets
+    files ({name: text}, for its #include) first: the program."""
+    cc, extra = how
+    os.makedirs(d)
+    for name, text in files.items():
+        with open(os.path.join(d, name), "w") as f:
+            f.write(text)
+    exe = os.path.join(d, os.path.splitext(os.path.basename(harness))[0])
+    p = subprocess.run([cc, "-std=gnu11", "-O1", "-g", "-Wall", "-Werror",
+                        "-Wno-unused-function", "-I", d] + extra +
+                       ["-o", exe, harness], stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT, universal_newlines=True)
+    if p.returncode != 0:
+        raise AssertionError("%s cannot compile %s:\n%s"
+                             % (cc, harness, p.stdout))
+    return exe
+
+
+def c_run(exe, *args):
+    """(exit status, what it printed) of one run of a harness."""
+    p = subprocess.run([exe] + [str(a) for a in args],
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                       universal_newlines=True, env=SANITIZE_ENV,
+                       timeout=TIMEOUT)
+    return p.returncode, p.stdout
 
 
 class _Alarm(Exception):

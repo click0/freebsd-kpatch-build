@@ -560,9 +560,14 @@ livepatch_md_frame_up(uintptr_t fp, uintptr_t top)
 {
 	uintptr_t up;
 
+	/*
+	 * Compared without a sum, which could wrap: the outermost frame of a
+	 * thread that came from user mode keeps the program's %rbp, which
+	 * can be anything (-8 and two words end at 8).
+	 */
 	up = *(const uintptr_t *)fp;
-	if (up <= fp || (up & (sizeof(uintptr_t) - 1)) != 0 ||
-	    up + 2 * sizeof(uintptr_t) > top)
+	if (up <= fp || (up & (sizeof(uintptr_t) - 1)) != 0 || up >= top ||
+	    top - up < 2 * sizeof(uintptr_t))
 		return (0);
 	/* What a frame returns to is code of the kernel or of a module. */
 	if (((const uintptr_t *)up)[1] < KERNBASE)

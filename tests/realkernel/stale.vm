@@ -18,7 +18,8 @@
 #	debug.kpbmod.stale=N	stale_last = 3 * N + 1	+1000 mod_stale
 #	debug.kpbmod.stale_mode	1: a saved context in the buffer;
 #				2: the call through a pointer;
-#				4: a function of the kernel instead
+#				4: a function of the kernel instead;
+#				8: under a frame pointer of -8
 #
 # busy.vm is the other half: there the sleeper is in the function, and
 # every switch must be refused, with the frame pointers followed as well.
@@ -188,6 +189,43 @@ sysctl kern.patch.priv_note.enable=0 && sysctl debug.kpbmod.stale=0
 sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.stale)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n debug.kpbmod.stale'
 @expect (?m)^0\s*$
 kldunload priv_note && sysctl debug.kpbmod.stale_mode=0
+@expect-rc 0
+
+# A frame pointer that is no address: the code that enters the kernel
+# from user mode calls the first function with the %rbp of the program,
+# which keeps it as the frame of its caller, and a program may have any
+# value there.  The sleeper's function was called with -8 (the test
+# module's kpbmod_stale_badfp()), and the address of kpbmod_stale_work()
+# lies just above its frame: the frame pointers reach no further, so
+# that counts as a thread inside, and nothing outside the stack is read
+# on the way up (-8 and the two words of a frame end past the top of the
+# address space).
+kldload /mnt/mod_stale.ko && sysctl debug.kpbmod.stale_mode=8
+@expect-rc 0
+daemon -f -p /tmp/stale6.pid sysctl debug.kpbmod.stale=6
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.stale)" = 1 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n debug.kpbmod.stale debug.kpbmod.stale_last'
+@expect (?s)^1\s+19\s*$
+sysctl kern.patch.unwind=2 kern.patch.transition_tries=2
+@expect-rc 0
+sysctl kern.patch.mod_stale.enable=1
+@expect-rc 1
+@expect Device busy
+dmesg | grep 'try again later' | tail -1
+@expect livepatch: mod_stale: thread \d+ \(pid \d+, sysctl\) is in kpbmod_stale_work \(0x[0-9a-f]+\); try again later
+sysctl kern.patch.unwind=1
+@expect-rc 0
+sysctl kern.patch.mod_stale.enable=1
+@expect-rc 1
+@expect Device busy
+sysctl kern.patch.unwind=2 kern.patch.transition_tries=20 debug.kpbmod.stale=0
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.stale)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n debug.kpbmod.stale debug.kpbmod.stale_last'
+@expect (?s)^0\s+19\s*$
+# Without the sleeper the set goes on and off.
+sysctl kern.patch.mod_stale.enable=1 && sysctl kern.patch.mod_stale.enable=0
+@expect-rc 0
+kldunload mod_stale && sysctl debug.kpbmod.stale_mode=0
 @expect-rc 0
 kldunload kpbmod
 @expect-rc 0

@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- A program could panic a kernel with `kernel/` while a set was
+  switched (fixed): the outermost frame of a thread that came from
+  user mode keeps the program's `%rbp`, and `livepatch_md_frame_up()`
+  worked out the end of a frame as `up + 16`, which wraps for -8 or
+  -16; the test for left-over return addresses could then read
+  address 0. It now compares without a sum. A new fuzz target found
+  it, and a sleeper of the test module under a frame pointer of -8
+  reproduced it in `stale.vm` (`Fatal trap 12`, address 0, on
+  `LIVEPATCH-DEBUG`).
+- Fuzz targets for C code of `kernel/`, compiled on the host with
+  AddressSanitizer and UndefinedBehaviorSanitizer:
+  `tests/fuzz/test_fuzz_shadow.py` runs the shadow variables under
+  random operations, with what other CPUs do in the middle of a step,
+  against a model; `tests/fuzz/test_fuzz_stale.py` runs
+  `livepatch_stale()` on random stacks against the three arguments of
+  docs/DESIGN.md 4.12. Each also builds the code with known mistakes
+  and must find them.
 - The table of the shadow variables gets smaller again (`kernel/`),
   and the tables it is done with are freed. A table that had grown
   to 2^20 chains (8 MB) stayed when the variables were gone, and the

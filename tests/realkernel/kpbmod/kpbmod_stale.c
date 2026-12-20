@@ -20,7 +20,8 @@
  * the call was made through a pointer.  With 4 it calls
  * kpbmod_stale_kern() instead, and that priv_check_cred() of the kernel:
  * the address left over is one of the kernel then, and this module is
- * one that the patch for it does not change.
+ * one that the patch for it does not change.  With 8 it sleeps under a
+ * frame pointer of -8, as a program's %rbp may be (kpbmod_stale_badfp()).
  *
  * A file of its own, like kpbmod_nmi.c.
  *
@@ -49,6 +50,7 @@
 #define	KPBMOD_STALE_SAVED	1	/* stale_mode: a saved context */
 #define	KPBMOD_STALE_PTR	2	/* stale_mode: a call by pointer */
 #define	KPBMOD_STALE_KERN	4	/* stale_mode: of the kernel's code */
+#define	KPBMOD_STALE_FP		8	/* stale_mode: a program's %rbp */
 /* The compiler keeps a buffer as large as it is declared, and unwritten. */
 #define	KPBMOD_KEEP(buf)	__asm __volatile("" : : "r" (buf) : "memory")
 
@@ -59,14 +61,18 @@ static int kpbmod_stale_mode;
 SYSCTL_INT(_debug_kpbmod, OID_AUTO, stale_mode, CTLFLAG_RW,
     &kpbmod_stale_mode, 0,
     "the next sleeper: 1 with a saved context in its buffer, 2 after a "
-    "call through a pointer, 4 of a function of the kernel");
+    "call through a pointer, 4 of a function of the kernel, 8 under a "
+    "frame with a frame pointer of -8");
 SYSCTL_INT(_debug_kpbmod, OID_AUTO, stale_last, CTLFLAG_RD,
     &kpbmod_stale_last, 0, "what kpbmod_stale_work() returned last");
+
+static uintptr_t kpbmod_stale_ret;	/* where the leaf returns to */
 
 static __noinline int
 kpbmod_stale_leaf(int v)
 {
 
+	kpbmod_stale_ret = (uintptr_t)__builtin_return_address(0);
 	return (2 * v);
 }
 
@@ -128,6 +134,34 @@ kpbmod_stale_wait(void)
 }
 
 /*
+ * fn() called with -8 in %rbp: so the code that enters the kernel from
+ * user mode calls the first function, with the %rbp of the program,
+ * which may be anything.  fn() keeps that as the frame of its caller,
+ * and the word w lies just above fn's frame, where the frame pointers
+ * reach no further.
+ */
+int	kpbmod_stale_badfp(int (*fn)(void), uintptr_t w);
+__asm__(
+"	.text\n"
+"	.globl	kpbmod_stale_badfp\n"
+"	.type	kpbmod_stale_badfp,@function\n"
+"	.p2align 4\n"
+"kpbmod_stale_badfp:\n"
+"	pushq	%rbp\n"
+"	movq	%rsp,%rbp\n"
+"	pushq	%rbx\n"
+"	pushq	%rsi\n"
+"	movq	%rbp,%rbx\n"
+"	movq	$-8,%rbp\n"
+"	callq	*%rdi\n"
+"	movq	%rbx,%rbp\n"
+"	addq	$8,%rsp\n"
+"	popq	%rbx\n"
+"	popq	%rbp\n"
+"	retq\n"
+"	.size	kpbmod_stale_badfp,.-kpbmod_stale_badfp\n");
+
+/*
  * In the place of kpbmod_stale_work(), with the same answer: a function
  * of the kernel, which calls others from under this one's small buffer.
  */
@@ -161,6 +195,9 @@ kpbmod_stale(SYSCTL_HANDLER_ARGS)
 	else
 		v = kpbmod_stale_work(v);
 	atomic_store_int(&kpbmod_stale_last, v);
+	if ((atomic_load_int(&kpbmod_stale_mode) & KPBMOD_STALE_FP) != 0)
+		return (kpbmod_stale_badfp(kpbmod_stale_wait,
+		    kpbmod_stale_ret));
 	return (kpbmod_stale_wait());
 }
 SYSCTL_PROC(_debug_kpbmod, OID_AUTO, stale,
