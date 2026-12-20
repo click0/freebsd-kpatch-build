@@ -251,8 +251,7 @@ not a plan to replace the author's subsystem.
       `tests/realkernel/mce.vm`; docs/DESIGN.md 4.11).
 - [ ] What is left of it: a machine check that cannot be returned
       from runs its handler during the switch (it panics either way);
-      a kernel without `options SMP` holds nothing back; arm64 has no
-      counterpart; the test's NMIs and machine checks come from QEMU:
+      arm64 has no counterpart; the test's NMIs and machine checks come from QEMU:
       hwpmc(4) sampling under a switch has not been run (TCG has no
       PMU), nor a processor that reports an error of its own, nor a
       machine check that leaves an error for the handler to record

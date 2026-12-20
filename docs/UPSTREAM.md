@@ -951,7 +951,8 @@ a handler for its NMIs does not get there, and the test has one.
 Not tested: NMIs of a real source (hwpmc(4) sampling needs a PMU,
 which TCG does not have), a machine check during a switch (not held
 back), FRED entry (`trap_fred_k()`; not on this CPU model), and a
-kernel without `options SMP`.
+kernel without `options SMP`. *(2026-12-20: there is none on amd64,
+`sys/amd64/amd64/machdep.c` has `#error amd64 requires options SMP`.)*
 
 ### 2026-12-10: return addresses left over on a stack
 

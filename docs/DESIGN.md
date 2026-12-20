@@ -1352,8 +1352,8 @@ open; the branch's form has neither.
   `nmi_handle_intr()` and `mca_intr()` cannot be patched at all. A
   machine check that the interrupted code cannot be returned to after
   is not held back: its handler runs during the switch, and ends in a
-  panic. A kernel without `options SMP` does not hold NMIs back (it
-  has no way to send one again). Machine checks were tried with the
+  panic. (There is no amd64 kernel without `options SMP`:
+  `machdep.c` stops its build.) Machine checks were tried with the
   ones QEMU makes, not on a processor that reports a real error.
 - **DTrace on a patched function** (4.10). A probe in the bytes of the
   jump does not fire while the function is patched. fbt and kinst
