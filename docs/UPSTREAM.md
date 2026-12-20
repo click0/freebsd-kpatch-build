@@ -2533,3 +2533,33 @@ an object would have been made for that target.
 
 Not tried: a kernel built by FreeBSD's own clang, and a toolchain made
 again by `make kernel-toolchain` for a published kernel (TODO.md).
+
+### 2026-12-20: shadow variables that go with pages
+
+A followed variable went with memory that `free(9)`, `zfree(9)`,
+`uma_zfree(9)`, `uma_zfree_smr(9)` or `kmem_free(9)` gives back; a page
+of `vm_page_alloc(9)` and the like was not seen. Now
+`vm_page_free_prep()`, which every page goes through on its way back
+to the free pages, reports the page by its `struct vm_page`
+(`kernel/patches/vm_page.c.diff`, `LIVEPATCH_PAGE_FREED()`; not a
+fictitious page). The VM's locks may be held there: `kmem_free()`
+frees the pages of `kmem_malloc(9)` with the lock of `kernel_object`,
+and `free(9)` of a record larger than the zones of `malloc(9)` gives
+its pages back with that lock, which does not recurse. A first version
+gave such a record back later only when the thread held that lock;
+the order of that lock with the others a freer may hold (a pmap's, an
+object's) is not this code's to know, so every record of a variable
+that goes with a page now waits for a call that may sleep
+(`kern.patch.shadow_late`). The destructor runs where the page is
+freed. Kernel `LIVEPATCH-DEBUG`, 4 CPUs.
+
+| Run | Result |
+|---|---|
+| host: `python3 -m unittest discover -s tests` (the table's host test reports every other object as a page; `ApplyTest`: the diff applied to a made-up tree), `-s tests/fuzz` (one free in ten as a page, half of those with the lock of `kernel_object` held, where no record may be given back; `KPB_FUZZ_N=3000 KPB_FUZZ_SEED=7` too) | 373 tests and 44 fuzz tests, OK |
+| `follow.vm` alone | 39 checks: `debug.kpbfollow.objects=25` frees 250 variables with their memory (25 of each of ten ways), none wrong; 25 pages of `vm_page_alloc_noobj(9)` and 25 pages of `kmem_malloc()` by their `struct vm_page`, the latter with variables of 256 KiB, whose 25 destructors ran with the lock of `kernel_object` held; no record waits at the end |
+| `--suite` | 533 checks, passed, `preload.vm` with them |
+
+Not tested with a variable: the other ways pages go (the pages of an
+object that is destroyed, those the page daemon frees), which take the
+same `vm_page_free_prep()`; while `follow.vm` follows its ids they
+pass the hook and find nothing.
