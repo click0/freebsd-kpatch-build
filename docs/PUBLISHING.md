@@ -105,7 +105,8 @@ touches anything, checks that
   plain files in their place, and the compiler would then not find
   its headers (`... machine is not the symbolic link of the build
   (machine -> /usr/src/sys/amd64/include): unpack the snapshot with a
-  tar that keeps them`);
+  tar that keeps them`). FreeBSD's `tar` keeps them, and so does
+  `bsdtar` of libarchive elsewhere: it is the same program;
 - every source file of the list is there with the content the build
   read (`... is not the source tree this kernel was built from:
   sys/kern/kern_mib.c differs from what the build read; check out
@@ -115,7 +116,9 @@ Then it takes the compile commands from the meta files; make is not
 asked about the kernel (`--commands make` is refused there, since a
 snapshot has no objects for make to compare). The patch module is the
 one the whole build directory would have given: the tests build both
-and compare them byte for byte.
+and compare them byte for byte, and so did a run with the 29 patches
+of the VM suite on a real kernel, in a directory `bsdtar` unpacked
+(docs/UPSTREAM.md, 2026-12-20).
 
 A cumulative patch (`--replace`, needs `kernel/`) is the convenient
 kind to publish: each new one holds every fix so far and takes the
