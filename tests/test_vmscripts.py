@@ -362,6 +362,7 @@ class FakeGuest:
         self.answers = list(answers)
         self.match = None
         self.before = ""
+        self.closed = False
 
     def send(self, text):
         self.sent.append(text)
@@ -377,7 +378,10 @@ class FakeGuest:
         raise vm.pexpect.TIMEOUT("no answer")
 
     def isalive(self):
-        return True
+        return not self.closed
+
+    def close(self):
+        self.closed = True
 
 
 class VmConsoleTest(unittest.TestCase):
@@ -432,6 +436,35 @@ class VmConsoleTest(unittest.TestCase):
         # What the guest's console sends.
         m = vm.RC.search("__KPB_RC=0\r\r\nKPB> ")
         self.assertEqual(m.group(1), "0")
+
+    @unittest.skipIf(vm.pexpect is None, "needs python3-pexpect")
+    def test_reboot_in_a_new_qemu(self):
+        m = self.machine([vm.pexpect.EOF])
+        old, calls = m.child, []
+        m.start = lambda: calls.append("start")
+        m.login = lambda: calls.append("login")
+        m.reboot("reboot")
+        self.assertEqual("".join(old.sent), "reboot\n")
+        # The old QEMU is gone before the new one starts.
+        self.assertTrue(old.closed)
+        self.assertEqual(calls, ["start", "login"])
+        # A panic on the way down stops the run as any other does.
+        m = self.machine([vm.PANIC.pattern])
+        m.child.match = vm.PANIC.search("panic: going down")
+        m.start = m.login = lambda: self.fail("started again")
+        with self.assertRaises(vm.Panic):
+            m.reboot("reboot")
+        # A guest that does not go down is a hang.
+        m = self.machine()
+        m.start = m.login = lambda: self.fail("started again")
+        with self.assertRaisesRegex(vm.VMError, "^timeout after .* exit"):
+            m.reboot("reboot")
+
+    def test_qemu_does_not_reboot(self):
+        a = vm.argparse.Namespace(mem=2048, smp=2, kvm=False, cpu="qemu64",
+                                  image="vm.raw", xfer=None, log="vm.log")
+        m = vm.VM(a, io.StringIO())
+        self.assertIn("-no-reboot", m.qemu_argv())
 
     def test_hang_guest_answers(self):
         m = self.machine([re.escape(vm.PROMPT), vm.RC.pattern])

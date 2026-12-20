@@ -171,7 +171,11 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       boot.vm, included by all; suite*.vm: all in one boot)
 tools/vmtest/vm.py    drives a FreeBSD VM in QEMU over the serial console
                       (`@nmi N`: NMIs from QEMU while a command runs;
-                      `@mce N`: machine checks)
+                      `@mce N`: machine checks; `@reboot` boots in a
+                      new QEMU: QEMU keeps translated code across a
+                      reset, and boots hung on a kernel stack laid on a
+                      page with code of the boot before, docs/UPSTREAM.md
+                      2026-12-20)
 tools/vmtest/run-cycle.sh  kernel + live patch + VM test in one command
 tools/vmtest/relaxko.py  copies a module for the transfer disk without
                       the GOT references of the host's clang 18

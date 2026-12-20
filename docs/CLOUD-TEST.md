@@ -331,7 +331,11 @@ qemu-system-x86_64 -m 2048 -smp 2 -cpu qemu64 -nographic \
 `tools/vmtest/vm.py` does this over the serial console: it starts QEMU,
 logs in as `root`, runs a script of commands with `@expect REGEX`,
 `@expect-rc N` and `@reboot` checks, logs the console, and on a panic
-collects `bt` from ddb (exit status 3):
+collects `bt` from ddb (exit status 3). An `@reboot` boots the guest
+again in a new QEMU (`-no-reboot`): QEMU keeps the code it translated
+across a reset of the guest, and boots hung when a kernel stack lay on
+a page with code of the boot before (docs/UPSTREAM.md, 2026-12-20).
+By hand, power the guest off and start QEMU again in the same way:
 
 ```sh
 python3 $KPB/tools/vmtest/vm.py --image vm.raw --xfer xfer.img \

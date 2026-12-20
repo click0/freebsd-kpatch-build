@@ -66,14 +66,18 @@ here; the work on this repository's own kernel side has a section below.
 - [x] Detect `__LINE__`-only differences (kernels with `WITNESS` or
       `INVARIANTS`) and report them separately (`kpb/patchmap.py`; left
       out of the patch unless `--keep-line-only`).
-- [ ] Two boots of `preload.vm` (the patch from the loader) hung in
+- [x] Two boots of `preload.vm` (the patch from the loader) hung in
       QEMU on 2026-12-16, one on `LIVEPATCH-GENERIC` and one on
       `LIVEPATCH-DEBUG`: one CPU held in the timer interrupt
       (`callout_process()`), nothing of the live patch on any stack.
-      Find what keeps the timer busy, or show that it is not the
-      kernel's doing. Nine boots without a patch and the next suites
-      on `LIVEPATCH-GENERIC` and `LIVEPATCH-DEBUG` passed
-      (docs/UPSTREAM.md, 2026-12-16).
+      It was QEMU's (2026-12-20): the kernel stack of the thread under
+      that interrupt lay on a page that still held code of
+      `/lib/libc.so.7` from earlier boots, of which QEMU kept 14366
+      translations, and every write to the stack went through QEMU's
+      check for changed code. Writing the page with its own bytes made
+      QEMU drop them, and the guest went on. `vm.py` now boots every
+      `@reboot` in a new QEMU; 32 boots so passed (docs/UPSTREAM.md,
+      2026-12-20).
 
 ## Later
 

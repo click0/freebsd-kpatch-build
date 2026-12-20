@@ -8,7 +8,8 @@ console prints.  Used by the real-kernel test in docs/CLOUD-TEST.md.
 Script format (one item per line):
 
     command ...         run in the VM's shell; its exit status is recorded
-    @reboot [command]   run 'reboot' (or the command), wait for login again
+    @reboot [command]   run 'reboot' (or the command), then boot again in a
+                        new QEMU and wait for login (VM.reboot())
     @expect REGEX       the output of the previous command must match;
                         ${VAR} is replaced with the host environment's VAR
     @expect-rc N        the previous command must have exited with N
@@ -42,6 +43,8 @@ Script format (one item per line):
     # comment           ignored
 
 The run stops at the first failed @expect or @expect-rc (exit status 1).
+QEMU runs with -no-reboot: a reboot that no @reboot asked for ends the
+run ("QEMU exited", status 2).
 A kernel panic or a ddb prompt stops it as well: the driver runs 'bt'
 and 'show registers' in ddb, saves the output and exits with status 3.
 A command that does not end in its time stops the run too (status 2);
@@ -103,6 +106,8 @@ PCPU_THREAD = re.compile(r"^(curthread|idlethread)\s*=\s*(0x[0-9a-f]+):"
 # guest that hangs.
 PIECE = 96
 PAUSE = 0.05
+# How long the guest may take to go down at an @reboot.
+SHUTDOWN_TIMEOUT = 300
 
 
 class VMError(Exception):
@@ -249,10 +254,9 @@ class VM:
 
     def qemu_argv(self):
         a = self.args
+        # -no-reboot: QEMU exits when the guest resets (see reboot()).
         argv = ["qemu-system-x86_64", "-m", str(a.mem), "-smp", str(a.smp),
-                "-nographic"]
-        if a.no_reboot:
-            argv.append("-no-reboot")
+                "-nographic", "-no-reboot"]
         if a.kvm:
             argv += ["-enable-kvm", "-cpu", "host"]
         else:
@@ -299,6 +303,33 @@ class VM:
         if i == 0:
             raise Panic(self.child.match.group(0))
         return i - 1
+
+    def reboot(self, cmd):
+        """Reboot the guest by cmd, in a new QEMU.  QEMU keeps what it
+        has translated of the guest's code across a reset, by physical
+        address, and the guest's memory keeps what the boot before left
+        in it.  A kernel stack can then be laid on a page whose code QEMU
+        still has translated: a library's, which every program that maps
+        it at an address of its own has translated anew (14366
+        translations on one page on 2026-12-20).  QEMU checks every
+        write to such a page against all of them, and interrupts run on
+        that stack too; its CPU no longer came out of its timer
+        interrupt, and the boot stopped (docs/UPSTREAM.md, 2026-12-20).
+        A new QEMU starts with neither the translations nor the
+        memory."""
+        self.sendline(cmd)
+        try:
+            i = self.child.expect([PANIC, pexpect.EOF],
+                                  timeout=SHUTDOWN_TIMEOUT)
+        except pexpect.TIMEOUT:
+            raise VMError("timeout after %ds waiting for QEMU to exit after "
+                          "%r" % (SHUTDOWN_TIMEOUT, cmd))
+        if i == 0:
+            raise Panic(self.child.match.group(0))
+        self.child.close()
+        self.stop()
+        self.start()
+        self.login()
 
     def sendline(self, text):
         """Type a line into the guest, slowly enough for its console."""
@@ -530,8 +561,6 @@ def main(argv=None):
     p.add_argument("--boot-timeout", type=int, default=1200,
                    help="seconds to wait for the login prompt")
     p.add_argument("--cmd-timeout", type=int, default=600)
-    p.add_argument("--no-reboot", action="store_true",
-                   help="pass -no-reboot to QEMU (a reboot ends the run)")
     p.add_argument("--modules", action="store_true",
                    help="print the script's @module lines (NAME PATCH "
                         "[ARG...]) and exit")
@@ -568,9 +597,8 @@ def main(argv=None):
                 s = line.strip()
                 if s.startswith("@reboot"):
                     cmd = s[len("@reboot"):].strip() or "reboot"
-                    vm.note("%s: %s, then waiting for login" % (n, cmd))
-                    vm.sendline(cmd)
-                    vm.login()
+                    vm.note("%s: %s, then a new QEMU" % (n, cmd))
+                    vm.reboot(cmd)
                     continue
                 if s.startswith("@expect-rc"):
                     want = int(s.split()[1])

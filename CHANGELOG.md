@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- `tools/vmtest/vm.py` boots every `@reboot` in a new QEMU. QEMU keeps
+  the code it has translated across a reset of the guest, and the
+  guest's memory keeps what the boot before left in it: in the boots
+  of `preload.vm` that hung (2026-12-16, and again in a loop of
+  boots on 2026-12-20) a kernel stack lay on a page that still held a
+  library's code from an earlier boot, of which QEMU had 14366
+  translations; every write to that stack went through QEMU's check
+  for changed code, and its CPU no longer came out of the timer
+  interrupt. Nothing of `kernel/` was involved (docs/UPSTREAM.md,
+  2026-12-20). QEMU now always runs with `-no-reboot`, a reboot that
+  no `@reboot` asked for ends the run, and `--no-reboot` is gone.
 - A program could panic a kernel with `kernel/` while a set was
   switched (fixed): the outermost frame of a thread that came from
   user mode keeps the program's `%rbp`, and `livepatch_md_frame_up()`

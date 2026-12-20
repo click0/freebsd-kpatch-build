@@ -2186,3 +2186,90 @@ The upstream branch walks the frame pointers with `stack_save_td()`,
 whose test of a frame against the stack (`kstack_contains()` of
 `amd64/include/stack.h`) takes that wrap into account
 (`va + len >= va`).
+
+### 2026-12-20: the boots that hung were QEMU's: translations left on a page that became a kernel stack
+
+The two boots of `preload.vm` that hung on 2026-12-16 (above) came
+back in a loop of the same boots: 32 boots of `LIVEPATCH-DEBUG`,
+4 CPUs, in one run, taking turns with the patch for `cc_dctcp.ko`
+from the loader alone, nothing, the patch and `cc_dctcp.ko`, nothing.
+Eight passed (68 to 176 seconds from `reboot` to the prompt); the
+ninth, the patch alone, stopped after
+"/dev/gpt/efiboot0: FILESYSTEM CLEAN; SKIPPING CHECKS", a line before
+where the boot of `LIVEPATCH-DEBUG` had stopped then. This time the
+guest was kept past the time limit of `vm.py` and read from outside:
+its memory and registers over QMP, its CPUs through QEMU's gdb server,
+and QEMU itself with gdb.
+
+**The guest.** One CPU ran `sh` (pid 92, of `rc`), the other three
+were idle in `acpi_cpu_c1()`. The counters of `intrcnt` gave that CPU
+0.8 timer interrupts a second, the idle ones 5 to 10; `ticks` went on
+at `hz`, and the counter of the virtio disk (`irq28: virtio_pci1`)
+stood still at 538. The gdb server found the busy CPU in the timer
+interrupt in each of three samples (`hpet_get_timecount()`,
+`callout_process()`, `handleevents()`), with nothing of the live patch
+on any stack: one timer interrupt took more than a second, and the
+next was due when it ended, so the `sh` under it never went on. Later the busy CPU was
+another one: the `sh` had moved, and the interrupts with it.
+
+**QEMU.** The host thread of that virtual CPU took a whole host CPU,
+and gdb on the QEMU process found it in `tb_invalidate_phys_range_fast()`
+in each of five samples: the check that QEMU (TCG) makes when the
+guest writes to a page it holds translated code for. A breakpoint
+there gave the addresses written: words from 0x1863c60 to 0x1863d50 of
+the guest's physical memory, in the top page of the kernel stack of
+that `sh` (0x1863000 to 0x1866fff). An interrupt runs on the stack of
+the thread it interrupts. Below what the stack had used (offsets 0 to
+0xaff), the page held the code of `/lib/libc.so.7`: 2768 of those 2816
+bytes are those of a block of that file on `vm.raw`, and `grep` in the
+guest finds a piece of them in no other file. The boots before had
+left it there: a reboot in QEMU clears neither the guest's memory nor
+the code QEMU has translated, which it keeps by physical address and
+which stays valid while its bytes do not change.
+
+**The test.** Writing that page with its own bytes through the gdb
+server, which changes nothing the guest can see, made QEMU drop 14366
+translations ("TB invalidate count" of the monitor's `info jit`), and
+the guest went on at once: the disk's interrupts came again (538 to
+724 within a minute), and `rc` went on to `ifconfig`. A program that
+maps the library at an address of its own gets translations of its
+own (the reason `VM.settle()` gives too), and every write to the page
+was checked against all of them. The run then ended as a hang anyway:
+`vm.py` had been stopped to keep the guest, and the guest waited for
+its console.
+
+**Why only boots with a patch from the loader.** Nothing of the patch
+is on that page. The files of the loader end below 0x1400000 (the
+kernel to 0x13bb090, `dctcp_shift.ko` at 0x13bc000, 0x25b0 bytes, the
+entropy, the host id, the boot timestamps, the metadata at
+0x13f2000); the page is memory the kernel took later. But a file from
+the loader moves everything the kernel allocates first by its pages:
+a boot whose files differ from those of the boot before lays its
+first stacks where the boot before had other things, the code of a
+library among them, and a boot like the one before puts the same
+things where they were. The nine boots without a patch of 2026-12-16
+were all alike; in the loop every boot differed from the one before.
+That is the reading the two hangs of 2026-12-16 fit as well (on
+`LIVEPATCH-GENERIC` the thread on the busy CPU was the interrupt
+thread of the disk, for which `rcorder` waited), not something tested
+apart.
+
+**In `vm.py`.** Every `@reboot` now boots in a new QEMU: QEMU runs
+with `-no-reboot`, the reboot of the guest ends it, and the next one
+starts with empty memory and no translations (`VM.reboot()`). A
+reboot that no `@reboot` asked for now ends the run ("QEMU exited"),
+and `--no-reboot` is gone.
+
+| Run | Result |
+|---|---|
+| 32 boots of `LIVEPATCH-DEBUG`, 4 CPUs, one QEMU | 8 passed, 68 to 176 seconds each; the ninth (the patch alone) hung, as above |
+| the same 32 boots, a new QEMU for every boot (`vm.py` now) | 32 passed, 66 to 74 seconds each |
+| `preload.vm` on `LIVEPATCH-DEBUG`, 4 CPUs, `vm.py` now | passed: its two boots and that of `boot.vm`, each in a new QEMU |
+| host: `python3 -m unittest discover -s tests`, `-s tests/fuzz` | 368 and 44 tests, OK |
+
+The boots in a new QEMU were also quicker and more even, which fits
+translations of earlier boots that lie under the data of a later one
+(the boots of the run on `LIVEPATCH-GENERIC` that hung on 2026-12-16
+were slow from the start).
+
+Nothing of `kernel/` changed, and nothing was sent to QEMU's project.
