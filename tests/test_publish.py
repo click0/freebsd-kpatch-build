@@ -17,6 +17,7 @@ import contextlib
 import io
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -376,19 +377,176 @@ class SnapshotTest(tu.BuildCase):
 
 @unittest.skipUnless(tp.have(tp.CC) and tp.have(tp.LD),
                      "needs clang and ld.lld")
-class NoMetaSnapshotTest(tu.BuildCase):
+class DependSnapshotTest(tu.BuildCase):
+    """A kernel built without meta mode: the sources its .depend files
+    and its makefiles name, and a build from the snapshot that takes the
+    commands from make."""
 
-    def test_not_built_in_meta_mode(self):
-        out = os.path.join(self.tmp, "x.tar")
-        with self.assertRaisesRegex(
-                snapshot.SnapshotError, "%s was not built in meta mode "
-                r"\(WITH_META_MODE\): .* keep those instead" % self.objdir):
-            snapshot.save(self.srcdir, self.objdir, out)
-        self.assertFalse(os.path.exists(out))
-        # A build directory as ever: no manifest, nothing to check.
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        # A makefile of the tree that make reads (the commands come
+        # from the makefiles then), older than the kernel.
+        cls.kernmk = tb.write(os.path.join(cls.srcdir, "sys", "conf",
+                                           "kern.mk"), "# flags\n")
+        old = os.stat(cls.kernel).st_mtime_ns - 10 ** 9
+        os.utime(cls.kernmk, ns=(old, old))
+        cls.mkenv = mock.patch.dict(os.environ,
+                                    {"KPB_FAKE_MAKEFILES": cls.kernmk})
+        cls.mkenv.start()
+        cls.make = shlex.split(tu.FAKEMAKE)
+        cls.tar = os.path.join(cls.tmp, "GENERIC.tar.xz")
+        cls.saved = snapshot.save(cls.srcdir, cls.objdir, cls.tar,
+                                  make=cls.make)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.mkenv.stop()
+        super().tearDownClass()
+
+    def plain(self, **kw):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            return build.build(self.args(**kw)), err.getvalue()
+
+    def test_manifest(self):
+        man, count, size, left = self.saved
+        self.assertEqual((man["format"], man["commands"]), (2, "make"))
+        kern = os.path.join(self.srcdir, "sys", "kern")
+        self.assertEqual(sorted(man["sources"]), ["sys/conf/kern.mk"] + [
+            "sys/kern/" + n for n in sorted(os.listdir(kern))])
+        self.assertEqual(man["sources"]["sys/conf/kern.mk"],
+                         snapshot.sha256(self.kernmk))
+        with tarfile.open(self.tar) as tar:
+            names = tar.getnames()
+        self.assertIn(".depend.kern_demo.o", names)
+        self.assertIn("Makefile", names)
+        self.assertFalse([n for n in names if n.endswith(".o") and
+                          not n.startswith(".depend.")])
+        self.assertEqual(count, len(names) - 1)
+
+    def test_build_from_a_snapshot(self):
+        # The whole directory: no manifest, nothing to check.
         self.assertIsNone(snapshot.load(self.objdir))
-        ko, log = self.build()
+        whole, log = self.build()
         self.assertNotIn("snapshot", log)
+        mkpatch = self.write_patch("kern-mk.patch", "sys/conf/kern.mk",
+                                   "# flags\n", "# other flags\n")
+        with unpacked(self.tar, self.objdir):
+            self.assertFalse(os.path.exists(
+                os.path.join(self.objdir, "kern_demo.o")))
+            ko, log = self.plain()
+            self.assertIn("build directory from a snapshot: 6 source "
+                          "file(s) are as the build read them\n", log)
+            self.assertIn("compile commands from make, of the objects "
+                          "whose .depend files name a patched file\n", log)
+            self.assertEqual(read(ko), read(whole))
+            with self.assertRaisesRegex(
+                    build.BuildError, "--commands meta: the snapshot is of "
+                    "a kernel built without meta mode"):
+                self.plain(commands="meta")
+            # A file that no object reads, and not a C file: what the
+            # build makes from it, nothing here can tell.
+            with self.assertRaisesRegex(
+                    build.BuildError, r"no object reads .*/sys/conf/kern\.mk"
+                    r", as their \.depend files tell: .* not supported"):
+                self.plain(patches=[mkpatch])
+            self.assertEqual(read(self.kernmk), b"# flags\n")
+            # An object without its .depend file: a source it compiles
+            # itself is still known, another file is not.
+            os.unlink(os.path.join(self.objdir, ".depend.kern_aaa.o"))
+            ko, log = self.plain()
+            self.assertEqual(read(ko), read(whole))
+            with self.assertRaisesRegex(
+                    build.BuildError, r"no \.depend file for kern_aaa\.o: "
+                    r"without meta files nothing tells whether it reads "
+                    r".*/sys/conf/kern\.mk"):
+                self.plain(patches=[mkpatch])
+
+    def test_refusals(self):
+        out = os.path.join(self.tmp, "x.tar")
+        # A makefile changed after the kernel was built: make would not
+        # tell the build's commands.
+        st = os.stat(self.kernmk)
+        late = os.stat(self.kernel).st_mtime_ns + 10 ** 9
+        os.utime(self.kernmk, ns=(late, late))
+        try:
+            with self.assertRaisesRegex(
+                    snapshot.SnapshotError, r"^sys/conf/kern\.mk changed "
+                    "after the kernel was built"):
+                snapshot.save(self.srcdir, self.objdir, out, make=self.make)
+        finally:
+            os.utime(self.kernmk, ns=(st.st_atime_ns, st.st_mtime_ns))
+        # A make that does not say which makefiles it reads.
+        with self.assertRaisesRegex(
+                snapshot.SnapshotError, "'false -V .MAKE.MAKEFILES -V "
+                ".OBJDIR' does not say which makefiles it reads"):
+            snapshot.save(self.srcdir, self.objdir, out, make=["false"])
+        # Neither meta files nor .depend files.
+        bare = os.path.join(self.tmp, "bare")
+        shutil.copytree(self.objdir, bare, ignore=shutil.ignore_patterns(
+            ".depend.*"))
+        self.addCleanup(shutil.rmtree, bare)
+        with self.assertRaisesRegex(
+                snapshot.SnapshotError, "%s has neither meta files "
+                r"\(WITH_META_MODE\) nor \.depend files" % bare):
+            snapshot.save(self.srcdir, bare, out, make=self.make)
+        self.assertFalse(os.path.exists(out))
+
+    def test_command_line(self):
+        out = os.path.join(self.tmp, "cli.tar")
+        rc, text, err = run("snapshot", "-s", self.srcdir, "-d", self.objdir,
+                            "--make", tu.FAKEMAKE, "-o", out)
+        self.assertEqual((rc, err), (0, ""))
+        self.assertIn(", 6 source file(s) listed (no meta files: the "
+                      "commands will come from make, the objects that "
+                      "read a patch from the .depend files)\n", text)
+
+
+@unittest.skipUnless(tm.NEEDS, "needs clang, ld.lld, objcopy, make, patch")
+class DependModuleSnapshotTest(tm.ModuleBuildTest):
+    """The modules of a kernel built without meta mode: their .depend
+    files, and the makefiles their make reads where their sources are."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        # The module's compiler wrote no .depend files in this tree: as
+        # it would have.
+        for f in tm.UNITS:
+            obj = os.path.join(cls.moddir, f[:-2] + ".o")
+            st = os.stat(obj)
+            dep = tb.write(os.path.join(cls.moddir, ".depend." + f[:-2] +
+                                        ".o"), "%s.o: %s\n" % (
+                f[:-2], os.path.join(cls.srcdir, "sys", "dev", "demo", f)))
+            os.utime(dep, ns=(st.st_atime_ns, st.st_mtime_ns))
+
+    def test_build_from_a_snapshot(self):
+        tar = os.path.join(self.tmp, "with-modules.tar")
+        both = [os.path.join(self.tree, "fix-demo.patch"), self.patch]
+        whole, _log = self.build(patches=both)
+        make = shlex.split(tm.FAKEMAKE)
+        man = snapshot.save(self.srcdir, self.objdir, tar,
+                            build.module_dirs(self.objdir), make=make)[0]
+        self.assertEqual(man["commands"], "make")
+        self.assertIn("sys/dev/demo/mod_main.c", man["sources"])
+        self.assertIn("sys/kern/kern_demo.c", man["sources"])
+        # The makefile of the module, which make reads where the
+        # module's sources are.
+        self.assertIn("sys/modules/demo/Makefile", man["sources"])
+        with unpacked(tar, self.objdir):
+            ko, log = self.build(patches=both)
+            self.assertIn("compile commands from make, of the objects "
+                          "whose .depend files name a patched file", log)
+            self.assertEqual(read(ko), read(whole))
+        # A module whose make puts its objects elsewhere.
+        with mock.patch.dict(os.environ, {"KPB_FAKE_OBJDIR": "/elsewhere"}):
+            with self.assertRaisesRegex(
+                    snapshot.SnapshotError, "make puts the objects of the "
+                    "module in /elsewhere there, not in its build "
+                    "directory"):
+                snapshot.save(self.srcdir, self.objdir, tar,
+                              build.module_dirs(self.objdir), make=make)
 
 
 @unittest.skipUnless(tm.NEEDS, "needs clang, ld.lld, objcopy, make, patch")
@@ -522,7 +680,12 @@ class ManifestTest(tu.TmpCase):
         return snapshot.load(d)
 
     def test_good(self):
-        self.assertEqual(self.load(self.GOOD), self.GOOD)
+        self.assertEqual(self.load(self.GOOD),
+                         dict(self.GOOD, commands="meta"))
+        # A kernel built without meta mode: make tells the commands.
+        self.assertEqual(self.load(dict(self.GOOD, format=2,
+                                        commands="make"))["commands"],
+                         "make")
         self.assertEqual(self.load(dict(self.GOOD, revision="12ab+")
                                    )["revision"], "12ab+")
         # A manifest without the word on the revision has none.
@@ -540,7 +703,14 @@ class ManifestTest(tu.TmpCase):
             return {k: v for k, v in self.GOOD.items() if k != key}
         for doc, what in (
                 ([], "not a snapshot manifest"),
-                (dict(self.GOOD, format=2), "format 2, this tool reads 1"),
+                (dict(self.GOOD, format=3), "format 3, this tool reads 1 "
+                 "and 2"),
+                (dict(self.GOOD, format=2, commands="meta"), "commands "
+                 "'meta' in a manifest of format 2"),
+                (dict(self.GOOD, format=2, commands=["make"]), "commands "
+                 r"\['make'\] in a manifest of format 2"),
+                (dict(self.GOOD, commands="make"), "commands 'make' in a "
+                 "manifest of format 1"),
                 (dict(self.GOOD, format=True), "format True"),
                 (without("format"), "format None"),
                 (dict(self.GOOD, objdir="obj"), "no objdir"),

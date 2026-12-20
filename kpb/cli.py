@@ -250,9 +250,12 @@ def main(argv=None):
         "directory", description="Write an archive of the kernel build "
         "directory without what a later 'build' does not read (the "
         "kernel's objects, the split debug files), with a list of the "
-        "sources the build read.  For a kernel built in meta mode "
-        "(WITH_META_MODE).  Unpack it later where the directory was "
-        "(tar -xf ARCHIVE -C OBJDIR), with the source tree where it was.")
+        "sources the build read: from the meta files of a kernel built in "
+        "meta mode (WITH_META_MODE), else from the .depend files of the "
+        "compiler and the makefiles make reads (then run it where build "
+        "runs, in make buildenv, with build's --make).  Unpack it later "
+        "where the directory was (tar -xf ARCHIVE -C OBJDIR), with the "
+        "source tree where it was.")
     s.add_argument("-s", "--srcdir", default="/usr/src")
     s.add_argument("-k", "--kernconf", default="GENERIC")
     s.add_argument("-d", "--objdir", help="kernel build directory (default "
@@ -260,6 +263,10 @@ def main(argv=None):
     s.add_argument("--no-modules", action="store_true",
                    help="leave the modules out: for patches of the kernel "
                         "itself only")
+    s.add_argument("--make", default="make",
+                   help="make command, for a kernel built without meta "
+                        "mode (asked which makefiles it reads; default: "
+                        "make)")
     s.add_argument("-o", "--output", required=True, metavar="ARCHIVE",
                    help="NAME.tar, .tar.gz or .tar.xz")
 
@@ -572,12 +579,15 @@ def cmd_snapshot(args):
     moddirs = [] if args.no_modules else build.module_dirs(args.objdir)
     man, count, size, left = snapshot.save(
         args.srcdir, args.objdir, args.output, moddirs,
-        not args.no_modules)
+        not args.no_modules, build.make_argv(args))
     print("%s: kernel %s%s, %d file(s), %.1f MB (%.1f MB left out), "
-          "%d source file(s) listed" % (
+          "%d source file(s) listed%s" % (
               args.output, man["build_id"],
               " of revision %s" % man["revision"] if man["revision"]
-              else "", count, size / 1e6, left / 1e6, len(man["sources"])))
+              else "", count, size / 1e6, left / 1e6, len(man["sources"]),
+              "" if man.get("commands", "meta") == "meta" else
+              " (no meta files: the commands will come from make, the "
+              "objects that read a patch from the .depend files)"))
     print("unpack: mkdir -p %s && tar -xf %s -C %s" % (
         man["objdir"], os.path.basename(args.output), man["objdir"]))
     return 0

@@ -3,9 +3,12 @@
 A live patch is built against the build directory of the kernel it is
 for.  Whoever publishes kernels and wants to patch them later has to keep
 that directory for every kernel that was published, and it is large: most
-of it is the kernel's objects, which a kernel built in meta mode
-(WITH_META_MODE) does not need again, because the meta files hold the
-commands and what they read.  A snapshot is a tar archive of the rest:
+of it is the kernel's objects, which a later build does not need again.
+A kernel built in meta mode (WITH_META_MODE) has the commands and what
+they read in its meta files.  One built without has what each object
+read in the .depend files the compiler wrote (-MD); its commands are
+make's to tell, and make, which finds no object, tells all of them.  A
+snapshot is a tar archive of the rest:
 
     kernel.full, kernel          the image the patches are checked against
     *.meta, .depend.*            the commands and the files they read
@@ -15,7 +18,9 @@ commands and what they read.  A snapshot is a tar archive of the rest:
 
 and a manifest, kpb-snapshot.json, first in the archive:
 
-    format      1
+    format      1 for a kernel built in meta mode, 2 for one built
+                without
+    commands    "make" (format 2 only): where the commands come from
     objdir      the build directory, where the archive has to be
                 unpacked again (the commands name it)
     srcdir      the source tree
@@ -26,14 +31,19 @@ and a manifest, kpb-snapshot.json, first in the archive:
                 (machine, x86: into the source tree; the opt_*.h of
                 a module: to the kernel's)
     sources     {path in srcdir: SHA-256} of every source file the build
-                read, as its meta files tell
+                read, as its meta files tell; without them, of every
+                file the .depend files name and every makefile that
+                make reads in the build directory and in those of the
+                modules (make -V .MAKE.MAKEFILES), since the commands
+                come from those makefiles then
 
 Left out: the kernel's own objects (*.o in the build directory itself)
 and the split debug files (*.debug).  'build' finds the manifest in a
 build directory that was unpacked from a snapshot, takes the commands
-from the meta files, and first compares the source tree with the list:
-a tree of another revision would give a patch for other code.  It also
-looks for the links: what unpacked the archive may have left them out.
+from the meta files, or from make and the .depend files (format 2), and
+first compares the source tree with the list: a tree of another
+revision would give a patch for other code.  It also looks for the
+links: what unpacked the archive may have left them out.
 
 Author: Vladyslav V. Prodan
 Contact: github.com/click0
@@ -41,6 +51,7 @@ Version: 0.2.0
 Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 """
 
+import glob
 import hashlib
 import io
 import json
@@ -52,7 +63,10 @@ import tarfile
 from . import __version__, bmeta
 from .kernel import KernelImage
 
-FORMAT = 1
+FORMAT = 1              # a kernel built in meta mode
+FORMAT_MAKE = 2         # one built without: make tells the commands
+COMMANDS = {FORMAT: "meta", FORMAT_MAKE: "make"}
+DEPEND = ".depend."
 MANIFEST = "kpb-snapshot.json"
 MODULES_DIR = "modules"
 MAX_MANIFEST = 64 << 20
@@ -102,12 +116,100 @@ def kept(objdir, modules=True):
     return keep, size, left
 
 
-def sources(objdir, srcdir, moddirs=()):
+def depends(where):
+    """[(prerequisites, the time the object was made)] of the objects of
+    where that a .depend file of the compiler describes, as
+    bmeta.read_depend() gives them; a .depend file whose object is not
+    there any more is of no object of this build."""
+    found = []
+    try:
+        names = sorted(os.listdir(where))
+    except OSError as e:
+        raise SnapshotError("%s: %s" % (where, e.strerror or e))
+    for n in names:
+        if not n.startswith(DEPEND) or len(n) == len(DEPEND):
+            continue
+        try:
+            made = os.stat(os.path.join(where, n[len(DEPEND):])).st_mtime_ns
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            raise SnapshotError("%s: %s" % (where, e.strerror or e))
+        try:
+            deps = bmeta.read_depend(os.path.join(where, n), where)
+        except bmeta.MetaError as e:
+            raise SnapshotError(str(e))
+        found.append((deps or set(), made))
+    return found
+
+
+def commands_of(objdir):
+    """'meta' when objdir was built in meta mode, 'make' when it was not
+    and the compiler wrote .depend files; SnapshotError otherwise."""
+    try:
+        bmeta.scan(objdir)
+        return "meta"
+    except bmeta.NoMeta:
+        pass
+    except bmeta.MetaError as e:
+        raise SnapshotError(str(e))
+    if not depends(objdir):
+        raise SnapshotError(
+            "%s has neither meta files (WITH_META_MODE) nor .depend files "
+            "of the compiler: nothing tells what the build read; keep the "
+            "whole directory and the source tree with their timestamps "
+            "instead" % objdir)
+    return "make"
+
+
+def module_source(objdir, moddir):
+    """The directory of the Makefile of a module built with the kernel:
+    the kernel's build makes the modules with MAKEOBJDIRPREFIX set to
+    its 'modules', so their build directories repeat the paths of their
+    sources there."""
+    top = os.path.join(objdir, MODULES_DIR)
+    rel = os.path.relpath(moddir, top)
+    if rel.startswith(os.pardir):
+        return None, top
+    d = os.sep + rel
+    return (d if os.path.isfile(os.path.join(d, "Makefile")) else None), top
+
+
+def makefiles(where, make, env, made):
+    """[(path, the time it must not be newer than)] of the makefiles that
+    make reads in where (bmake's .MAKE.MAKEFILES); with the directory
+    make puts the objects in (.OBJDIR), to check the place."""
+    argv = list(make) + ["-V", ".MAKE.MAKEFILES", "-V", ".OBJDIR"]
+    try:
+        p = subprocess.run(argv, cwd=where, env=env, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, universal_newlines=True)
+    except OSError as e:
+        raise SnapshotError("%s: %s" % (argv[0], e.strerror or e))
+    lines = p.stdout.splitlines()
+    if p.returncode != 0 or len(lines) != 2:
+        raise SnapshotError(
+            "%s: '%s' does not say which makefiles it reads (a kernel "
+            "built without meta mode: the commands come from them; run "
+            "snapshot where build runs, with its --make)%s" % (
+                where, " ".join(argv),
+                ": " + p.stderr.strip().splitlines()[-1]
+                if p.stderr.strip() else ""))
+    return [((where, f), made) for f in lines[0].split()], \
+        os.path.normpath(os.path.join(where, lines[1].strip()))
+
+
+def sources(objdir, srcdir, moddirs=(), make=("make",), env=None,
+            how=None):
     """{path in srcdir: SHA-256} of the source files the build read: what
-    the meta files of objdir, and of the modules' directories, name."""
+    the meta files of objdir, and of the modules' directories, name.
+    Without meta files (commands_of()), what the .depend files there
+    name, and the makefiles make reads in objdir and in the directory of
+    each module's Makefile."""
     real = bmeta.Resolver()
     root = os.path.realpath(srcdir) + os.sep
     found, times, newer = set(), {}, set()
+    if (how or commands_of(objdir)) == "make":
+        return depend_sources(objdir, moddirs, make, env, real, root)
 
     def mtime(path):
         if path not in times:
@@ -150,6 +252,10 @@ def sources(objdir, srcdir, moddirs=()):
                 # the build read.
                 if mtime(r) > made:
                     newer.add(r)
+    return listed(found, newer, root)
+
+
+def listed(found, newer, root):
     if newer:
         newer = sorted(os.path.relpath(r, root) for r in newer)
         raise SnapshotError(
@@ -158,6 +264,61 @@ def sources(objdir, srcdir, moddirs=()):
             "the build" % (", ".join(newer[:3]), " and %d more" %
                            (len(newer) - 3) if len(newer) > 3 else ""))
     return {os.path.relpath(r, root): sha256(r) for r in sorted(found)}
+
+
+def depend_sources(objdir, moddirs, make, env, real, root):
+    """sources() of a kernel built without meta mode."""
+    found, newer = set(), set()
+
+    def note(pairs):
+        for d, made in pairs:
+            r = real(*d)
+            try:
+                if not r.startswith(root) or not os.path.isfile(r):
+                    continue
+                t = os.stat(r).st_mtime_ns
+            except OSError:
+                continue
+            found.add(r)
+            if t > made:
+                newer.add(r)
+
+    def kernel_made():
+        try:
+            return os.stat(os.path.join(objdir, "kernel.full")).st_mtime_ns
+        except OSError as e:
+            raise SnapshotError("%s: %s" % (objdir, e.strerror or e))
+
+    for where in [objdir] + list(moddirs):
+        dep = depends(where)
+        if not dep:
+            raise SnapshotError("the module in %s has no .depend files of "
+                                "the compiler: nothing tells what its "
+                                "build read" % where)
+        note((d, made) for deps, made in dep for d in deps)
+    # The makefiles: what make reads, and in a module's directory where
+    # it puts the objects, which has to be the module's directory here.
+    mine, _objdir = makefiles(objdir, make, env, kernel_made())
+    note(mine)
+    for moddir in moddirs:
+        src, top = module_source(objdir, moddir)
+        if src is None:
+            raise SnapshotError(
+                "%s: no Makefile of the module where its build directory "
+                "says (under %s, as the kernel's build makes them); leave "
+                "the modules out (--no-modules)" % (moddir, top))
+        ko = glob.glob(os.path.join(glob.escape(moddir), "*.ko"))
+        made = max([os.stat(k).st_mtime_ns for k in ko] or [kernel_made()])
+        mine, where = makefiles(src, make, dict(
+            env if env is not None else os.environ,
+            MAKEOBJDIRPREFIX=top), made)
+        if os.path.realpath(where) != os.path.realpath(moddir):
+            raise SnapshotError(
+                "%s: make puts the objects of the module in %s there, not "
+                "in its build directory %s; leave the modules out "
+                "(--no-modules)" % (src, where, moddir))
+        note(mine)
+    return listed(found, newer, root)
 
 
 def revision(srcdir):
@@ -180,29 +341,36 @@ def revision(srcdir):
     return rev.stdout.strip() + ("+" if dirty.stdout.strip() else "")
 
 
-def save(srcdir, objdir, out, moddirs=(), modules=True):
+def save(srcdir, objdir, out, moddirs=(), modules=True, make=("make",),
+         env=None):
     """Write the snapshot of objdir to the archive out; returns the
-    manifest and the numbers of kept()."""
+    manifest and the numbers of kept().  make and env: for a kernel built
+    without meta mode, how to ask make which makefiles it reads."""
     mode = [m for suffix, m in MODES if out.endswith(suffix)]
     if not mode:
         raise SnapshotError("%s: name the archive .tar, .tar.gz or .tar.xz"
                             % out)
     srcdir, objdir = os.path.abspath(srcdir), os.path.abspath(objdir)
     kimg = KernelImage(os.path.join(objdir, "kernel.full"))
+    how = commands_of(objdir)
     man = {
-        "format": FORMAT,
+        "format": FORMAT if how == "meta" else FORMAT_MAKE,
         "tool": "kpatch-build " + __version__,
         "objdir": objdir,
         "srcdir": srcdir,
         "build_id": kimg.build_id_hex,
         "revision": revision(srcdir),
         "modules": bool(modules),
-        "sources": sources(objdir, srcdir, moddirs if modules else ()),
+        "sources": sources(objdir, srcdir, moddirs if modules else (),
+                           make, env, how),
     }
+    if how != "meta":
+        man["commands"] = how
     if not man["sources"]:
-        raise SnapshotError("the meta files of %s name no file of %s: is "
+        raise SnapshotError("the %s files of %s name no file of %s: is "
                             "it the tree this kernel was built from?" %
-                            (objdir, srcdir))
+                            ("meta" if how == "meta" else ".depend",
+                             objdir, srcdir))
     names, size, left = kept(objdir, modules)
     try:
         man["links"] = {n: os.readlink(os.path.join(objdir, n))
@@ -250,9 +418,14 @@ def load(objdir):
         return SnapshotError("%s: %s" % (path, what))
     if not isinstance(man, dict):
         raise bad("not a snapshot manifest")
-    if man.get("format") != FORMAT or isinstance(man.get("format"), bool):
-        raise bad("format %r, this tool reads %d" %
-                  (man.get("format"), FORMAT))
+    fmt = man.get("format")
+    if isinstance(fmt, bool) or not isinstance(fmt, int) or \
+            fmt not in COMMANDS:
+        raise bad("format %r, this tool reads %s" % (
+            fmt, " and ".join(str(f) for f in sorted(COMMANDS))))
+    if man.setdefault("commands", COMMANDS[fmt]) != COMMANDS[fmt]:
+        raise bad("commands %r in a manifest of format %d" %
+                  (man["commands"], fmt))
     for key in ("objdir", "srcdir"):
         v = man.get(key)
         if not isinstance(v, str) or not os.path.isabs(v) or "\0" in v:

@@ -587,6 +587,54 @@ def discover_meta(objdir, files, modules=True, external=None, unread=None):
     return cmds
 
 
+def select_depend(cmds, objdir, files):
+    """Of the commands that make -n printed in a build directory unpacked
+    from the snapshot of a kernel built without meta mode (those of every
+    object: none is there), the commands of the objects that read one of
+    files (the files a patch touches), as the .depend files the compiler
+    wrote tell: the answer of discover_meta() without meta files.
+    BuildError where the .depend files cannot tell."""
+    objdir = os.path.normpath(objdir)
+    real = bmeta.Resolver()
+    want = {real(objdir, f): f for f in files}
+    found, used, direct, unknown = {}, set(), set(), []
+    for name in sorted(cmds):
+        c = cmds[name]
+        where = c.cwd or objdir
+        obj = os.path.normpath(os.path.join(objdir, name))
+        try:
+            deps = bmeta.read_depend(os.path.join(
+                os.path.dirname(obj), ".depend." + os.path.basename(obj)),
+                where)
+        except bmeta.MetaError as e:
+            raise BuildError(str(e))
+        src = real(where, c.src)
+        direct.add(src)
+        if deps is None:
+            unknown.append(name)
+            deps = set()
+        hit = ({src} | {real(*d) for d in deps}) & set(want)
+        if hit:
+            used |= hit
+            found[name] = c
+    if unknown and any(r not in direct for r in want):
+        raise BuildError(
+            "no .depend file for %s: without meta files nothing tells "
+            "whether it reads %s" % (unknown[0], ", ".join(
+                sorted(want[r] for r in want if r not in direct))))
+    for r in sorted(want):
+        f = want[r]
+        if r in used or not os.path.exists(f):
+            continue
+        if not f.endswith((".c", ".h")):
+            raise BuildError(
+                "no object reads %s, as their .depend files tell: the "
+                "build may make other files from it, which a snapshot "
+                "without meta files cannot tell; not supported" % f)
+        log("note: no object of the kernel or its modules reads %s" % f)
+    return found
+
+
 # -- compiler identity --------------------------------------------------------
 
 def compiler_version(cc_argv, env):
@@ -1124,6 +1172,7 @@ def build(args):
     intree = only != {KERNEL}
 
     how = khow = getattr(args, "commands", None) or "auto"
+    depend = False
     # A build directory unpacked from a snapshot (snapshot.py): the
     # kernel's objects are not there for make to look at, and nothing
     # but the manifest says whether these are the sources of the build.
@@ -1135,12 +1184,22 @@ def build(args):
                 " of revision %s" % snap["revision"]
                 if snap["revision"] else "", n,
                 "" if snap["modules"] else "; the modules are not in it"))
-        if ksp is not None:
+        if ksp is not None and snap["commands"] == "make":
+            # A kernel built without meta mode: make, which finds no
+            # object, tells the commands of all of them, and the
+            # .depend files which of those read the patch.
+            if how == "meta":
+                raise BuildError("--commands meta: the snapshot is of a "
+                                 "kernel built without meta mode; the "
+                                 "commands come from make there")
+            khow, depend = "make", True
+        elif ksp is not None:
             if how == "make":
                 raise BuildError("--commands make: a snapshot has no "
                                  "objects for make to compare; the "
                                  "commands are in its meta files")
             khow = "meta"
+        if ksp is not None:
             if not snap["modules"]:
                 mine = {os.path.basename(module_file(m))
                         for _d, m in emods or ()}
@@ -1160,6 +1219,10 @@ def build(args):
         found = kept(discover(objdir, target, env, make_argv(args)))
         if intree:
             found.update(discover_modules(objdir, env, make_argv(args)))
+        if depend:
+            log("compile commands from make, of the objects whose .depend "
+                "files name a patched file")
+            found = select_depend(found, objdir, ksp.files)
         return found
 
     def external_make():
@@ -1208,7 +1271,8 @@ def build(args):
             elif kpart.unread is not None and f in kpart.unread:
                 log("note: no object of the kernel build or the modules "
                     "reads %s" % f)
-    asked = [part for part in parts if part.cmds is None]
+    asked = [part for part in parts if part.cmds is None and
+             not (depend and part is kpart)]
     # Whatever happens, the tree gets its sources and their timestamps
     # back, so the next make(1) there rebuilds nothing because of us.
     # That holds for a signal that ends the build too (Stops), but for
