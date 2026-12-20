@@ -68,7 +68,8 @@ kernel/               kernel side: sys/ overlay, link_elf_obj.c.diff, apply.sh
                       patched entries, which other writers of kernel
                       text ask about; patches/sdt_machdep.c.diff puts
                       the question into sdt, and apply.sh inserts it
-                      into fbt and kinst; patches/cpu_machdep.c.diff:
+                      into fbt and kinst, and into fbt.c what makes
+                      the probes fbt left out; patches/cpu_machdep.c.diff:
                       the handler of an NMI asks whether a switch is
                       being made, and patches/mca.c.diff: the handler
                       of a machine check does; patches/kern_malloc.c.diff and
@@ -416,7 +417,15 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   out of a place, 64 places at most) and write nothing there; the
   stop after which the place is no longer claimed makes the noted
   write (`text_deferred_run()`; `kern.text_deferred`), and the notes
-  of a file that is unloaded are forgotten. The other way round
+  of a file that is unloaded are forgotten. fbt, which makes its
+  probes only when a file is loaded, has the functions it leaves out
+  noted (`text_claimed_func()`, `kern.text_left`) and is given them
+  by its blanket provide operation once their entries are free
+  (`text_provide_left()`); one sx lock keeps those notes and fbt's
+  walk of a file (`text_provide_file()`) apart, and is taken after
+  DTrace's and the linker's locks, never before them; the notes of a
+  file go at `kld_unload_try`, before DTrace takes its probes away,
+  and all of them when fbt goes. The other way round
   `livepatch_md_check()` refuses a function with a breakpoint where an
   instruction starts in the bytes of the jump (at bind in the whole
   16-byte window, at the write in what is replaced), and
@@ -530,7 +539,11 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   The test module clears the stack below its handler before it makes
   the sleeper (`kpbmod_stale_clear()`): an unfilled buffer otherwise
   keeps what an interrupt left there, and `unwind=1` then refuses.
-  `busy.vm` (a live address must still refuse) and `stale.vm` (a
+  An interrupt after that, before the sleeper sleeps, writes over the
+  word or next to it: the sleeper looks at its buffer first and is
+  made again then (`kpbmod_stale_intact()`,
+  `debug.kpbmod.stale_again`; two suite runs in a row failed so,
+  2026-12-20). `busy.vm` (a live address must still refuse) and `stale.vm` (a
   left-over one must not) belong together.
 - A shadow variable goes with its object when its id is followed
   (docs/DESIGN.md 4.7): `livepatch_shadow_follow(id, dtor)`, and

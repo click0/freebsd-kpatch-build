@@ -240,8 +240,14 @@ not a plan to replace the author's subsystem.
       the write that was kept out is noted and made then
       (`text_claimed_write()`, `kern.text_deferred`; 2026-12-15;
       `dtrace.vm`, `priv-check.patch`; docs/DESIGN.md 4.10).
-- [ ] What is left of it: fbt and kinst loaded while a function is
-      patched have no probes for it until they are loaded again; the
+- [x] fbt loaded while a function is patched makes its probes for it
+      once the patch is gone, without a new load: the functions it
+      leaves out are noted, and given to it when DTrace asks for probes
+      (2026-12-20; `kern.text_left`, `text_provide_left()`, lines
+      that `kernel/apply.sh` puts into fbt.c; `dtrace.vm`; docs/DESIGN.md
+      4.10). kinst makes its probes when they are asked for and had
+      them already.
+- [ ] What is left of it: the
       sites of a probe that a module defines itself are not carried
       (the build warns); the carried records on the other kernel
       sides with DTrace are not tested; arm64 and the other

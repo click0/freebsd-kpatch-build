@@ -197,6 +197,7 @@ kern.patch.poke_traps         breakpoints of those writes that a CPU met
 kern.patch.poke_wait          milliseconds those breakpoints stand (tests; default 0)
 kern.text_claims              entries DTrace is kept out of now (4.10)
 kern.text_refusals            times it was
+kern.text_left                functions fbt left out so, whose probes wait
 ```
 
 The names follow the upstream branch, so its tests and habits carry
@@ -1037,6 +1038,28 @@ Both orders are closed.
   are not instructions of its own, and the walk over them would end
   anywhere.
 
+  kinst makes its probes when a consumer asks for them, so it has them
+  again once the patch is gone. fbt makes its probes once, when a file
+  is loaded (or fbt is), and never asks again: the functions it leaves
+  out are noted in `subr_textown.c` (`text_claimed_func()`;
+  `kern.text_left`), and fbt gets the blanket provider operation that
+  DTrace calls whenever it wants probes (`dtps_provide`, which fbt
+  leaves empty): `text_provide_left()` gives it the noted functions
+  whose entries are no longer claimed, and it makes their probes then,
+  with the name it would have given them at the load. A note is
+  forgotten when its function is given, when the file is walked again
+  and the function is not claimed, when fbt is unloaded
+  (`text_provide_forget()`), and when its file is unloaded: at
+  `kld_unload_try`, before DTrace takes the probes of the file away,
+  so that no probe is made for a file that is going. One sx lock
+  keeps the notes, and keeps fbt's walk of a file
+  (`text_provide_file()`, in place of `linker_file_function_listall()`)
+  apart from the walk of the notes, which comes from another thread: it
+  is taken after DTrace's provider lock and the linker's, never before
+  them. An unload that is refused after `kld_unload_try` leaves its
+  file without notes: those functions have probes again only when fbt
+  is loaded again.
+
   They ask with `text_claimed_write()`, which says what they would have
   written. The last such write for a place is noted (64 places of at
   most 8 bytes, under a spin mutex; `kern.text_deferred`,
@@ -1076,7 +1099,8 @@ That is what the probe would do anyway: the code there no longer runs.
 Probes further into the old function are written as before and are not
 reached either. When the patch is disabled, the probe is in the entry
 and fires. fbt loaded while a function was patched has no probes for it
-until fbt is loaded again. The replacement in the patch module has fbt
+until the patch is gone and DTrace asks for probes (`dtrace -l` does).
+The replacement in the patch module has fbt
 and kinst probes of its own, under the module's name.
 
 **The sdt probes of the new code.** A probe site of `sys/sdt.h` is a
@@ -1610,7 +1634,9 @@ open; the branch's form has neither.
   - `tests/realkernel/stale.vm` (4.12): the other half. A write to a
     sysctl of `kpbmod.ko` calls a function of the module and then
     sleeps in another one whose buffer, never written, lies over the
-    return address that the first one's call left. `procstat -kk` does
+    return address that the first one's call left (the module clears
+    the stack first, and makes the sleeper again when an interrupt
+    wrote there before it slept: `debug.kpbmod.stale_again`). `procstat -kk` does
     not show the first function; with `kern.patch.unwind=0` the set
     that changes it is refused as busy all the same, and with the
     frame pointers followed it is enabled and `kern.patch.stale`
@@ -1694,7 +1720,10 @@ open; the branch's form has neither.
     is not made, an fbt probe is enabled and neither written nor
     fired, the patched function keeps working and the patch can be
     disabled under the probe; fbt loaded under the patch has no probe
-    for the function, and has one again once the patch is gone; the
+    for the function and notes it (`kern.text_left`, forgotten when fbt
+    is unloaded), and makes it once the patch is gone, without a new
+    load, as kinst does; the note of a module's function goes with the
+    module; the
     same two orders for an sdt tracepoint at the entry of
     `cache_purge()`; `kern.text_claims` follows the enabled entries
     and `kern.text_refusals` counts each write kept out; an fbt and an

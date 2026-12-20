@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- fbt loaded while a function is patched (`kernel/`) makes the probes
+  it left out for it once the patch is gone, without being loaded
+  again: `subr_textown.c` notes the functions it leaves out
+  (`kern.text_left`), and `apply.sh` gives fbt the blanket provider
+  operation that DTrace calls whenever it wants probes, which makes
+  those whose entries are no longer claimed. The notes of a module go
+  with the module, before DTrace takes its probes away, and all of
+  them with fbt. A tree that `apply.sh` changed before gets the new
+  lines (`fbt: older` with `-n`). `dtrace.vm` checks it on the kernel
+  and on a module that comes and goes with a note; kinst, which makes
+  its probes when they are asked for, had them already.
+- The sleeper of `stale.vm` is made again when an interrupt wrote where
+  it was to sleep, over its left-over word or next to it
+  (`debug.kpbmod.stale_again`): two runs of the suite in a row had
+  stopped there so.
 - A shadow variable of an object that is not the start of its memory
   goes with that memory (`kernel/`): `livepatch_shadow_within(obj, id,
   base, mflags)` names where the memory begins, the outer structure of

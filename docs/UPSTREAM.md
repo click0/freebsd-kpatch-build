@@ -2379,3 +2379,68 @@ replaces alone.
 Not tested: a snapshot of a kernel built with filemon(4) or in a
 `make release`, a kernel the size of `GENERIC` in meta mode, and a
 source tree checked out again at the revision of the manifest.
+
+### 2026-12-20: fbt makes the probes it left out; a sleeper made again
+
+fbt makes its probes for a file once, when the file is loaded (or fbt
+is), and loaded while a function was patched it had none for that
+function until it was loaded again (2026-12-10). `subr_textown.c` now
+notes the functions it leaves out (`text_claimed_func()`,
+`kern.text_left`), and `kernel/apply.sh` gives fbt the blanket provider
+operation that DTrace calls whenever it wants probes (`dtps_provide`,
+which fbt leaves empty): it makes the probes of the noted functions
+whose entries are no longer claimed (`text_provide_left()`). The notes
+of a module go at `kld_unload_try`, before DTrace takes the module's
+probes away, and all of them when fbt is unloaded. One sx lock keeps
+the notes and fbt's walk of a file apart; it is taken after DTrace's
+and the linker's locks. kinst makes its probes when they are asked for
+and had them already. Kernel `LIVEPATCH-DEBUG`, 4 CPUs, the tree of the
+entry before with this `kernel/` applied over the earlier one.
+
+| Run | Result |
+|---|---|
+| host: `python3 -m unittest discover -s tests` (`ApplyTest` on a made-up tree, stock and changed by the earlier `apply.sh`; the notes in the host harness of `subr_textown.c`), `-s tests/fuzz` | 372 tests and 44 fuzz tests, OK |
+| `dtrace.vm` | 69 checks |
+| `--suite`, twice | stopped in `stale.vm` after 270 and 273 checks (below) |
+| `stale.vm` alone, three times | 36 checks each |
+| `stale.vm` alone, with the sleeper made again where an interrupt wrote | 37 checks; `debug.kpbmod.stale_again` 1 |
+| `--suite`, with that | 532 checks, passed, `preload.vm` with them; `debug.kpbmod.stale_again` 0 |
+
+What `dtrace.vm` saw:
+
+| Step | Result |
+|---|---|
+| fbt loaded again while `sysctl_hostname()` is patched | `kern.text_left` 1, `dtrace -l` lists no probe for it |
+| fbt unloaded; loaded again | `kern.text_left` 0; 1 |
+| the patch disabled, then `dtrace -l -n fbt::sysctl_hostname:entry` | the probe is listed, `kern.text_left` 0; enabled, it fires |
+| `kinst::sysctl_hostname:` (all its instructions) | fires; at offset 0 alone it did not, because fbt, loaded after kinst, takes the breakpoint at the entry for its own probe there |
+| `cc_dctcp.ko` loaded while a patch for one of its functions is enabled | `kern.text_left` 1, no probe for the function |
+| `cc_dctcp.ko` unloaded | `kern.text_left` 0 |
+| the patch gone, `cc_dctcp.ko` loaded again | its entry and return probes |
+
+The only lock order report on the console, once a boot, is the stock
+pair of vtnet(4) and the sysctl lock.
+
+**`stale.vm` in the suite.** Two runs of the suite in a row stopped
+there, the first because the set went on with `kern.patch.unwind=0`
+(no word of the sleeper was left to keep it out), the second because
+it was refused with `unwind=1`, the sleeper named. Nothing of that path
+had changed; the script alone passed three times after. Both fit what
+the entry of 2026-12-19 supposed: an interrupt that comes after the
+test module has cleared the stack and before the sleeper sleeps writes
+its frame where the sleeper's buffer will lie, over the word (it is
+gone) or below it (the words of a saved context lie next to it, which
+the first way of 4.12 does not get past). The sleeper now looks at its
+buffer before it sleeps: the leaf's return address in its place, and
+nothing below the leaf's frame but what the module wrote itself
+(`kpbmod_stale_intact()`); if not, it is made again from the clearing
+on (`debug.kpbmod.stale_again`, at most 100 times). In the next run of
+the script alone it was made again once. Not for a sleeper in a
+function of the kernel (`stale_mode` 4), whose deeper calls write
+there anyway, nor under the frame pointer of -8, which keeps its word
+itself.
+
+Not tested: an unload that is refused after `kld_unload_try` (its
+file keeps no notes: fbt has those probes again when it is loaded
+again), `LIVEPATCH-NOP` and `LIVEPATCH-GENERIC` with these changes, and
+a function noted while a set is switched thread by thread.
