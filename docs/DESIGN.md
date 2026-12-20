@@ -1479,8 +1479,12 @@ open; the branch's form has neither.
   set of a module with several waits for threads in the others too.
   The hooks of the replaced sets do not run (4.6), so state they own
   must be taken over by the new set or is left behind.
-- **Shadow variables are not freed with their object** unless the patch
-  does it (4.7).
+- **Shadow variables go with their object only where it is given
+  back** (4.7): by `free(9)`, `zfree(9)`, `uma_zfree(9)`,
+  `uma_zfree_smr(9)` or `kmem_free(9)`, or as a page through
+  `vm_page_free_prep()`, and only while the patch follows their id.
+  An object that a subsystem keeps and hands out again without
+  freeing it keeps its variables; the patch has to free those itself.
 - **A module of another build keeps the patch out, or is kept out by
   it** (4.8): there is no way to load both and leave that module
   unpatched. A patch for a file that is part of the kernel and of
@@ -1514,9 +1518,11 @@ open; the branch's form has neither.
    kernel: `stress.vm`).
 2. Walk the frame-pointer chain where it is intact, so that a stale
    return address in an unused slot no longer blocks a switch, and keep
-   the filtered scan for the parts the walk cannot see (done: 4.12);
-   what is left: the function behind a call through a pointer, found
-   from the frame below it.
+   the filtered scan for the parts the walk cannot see (done: 4.12,
+   with the function behind a call through a pointer found from the
+   frame below it, in the kernel and in every loaded module); what is
+   left: a word in the frame of code that is not known for a function
+   with a frame (assembly).
 3. `-fpatchable-function-entry` NOPs (done: 4.9, `LIVEPATCH-NOP`) and
    scans that do not stop every CPU (done for a switch thread by
    thread), and the `int3`-first protocol (`text_poke_bp` in Linux)
@@ -1536,14 +1542,15 @@ open; the branch's form has neither.
    reference count instead of a stack check.
 5. Text ownership shared with DTrace fbt, kinst and sdt, the sdt probe
    sites of a changed function in the patch module, and probes that
-   come back by themselves when a patch goes (done: 4.10); what is
-   left: probes of fbt and kinst for a function whose patch went after
-   the provider was loaded, the sites of a module's own probes.
+   come back by themselves when a patch goes, also those fbt left out
+   when it was loaded under the patch (done: 4.10); what is left: the
+   sites of a module's own probes.
 6. Atomic replace (a cumulative patch replaces all earlier ones), shadow
    variables for new data, freed with their objects when the patch
-   asks (done: 4.6, 4.7); what is left: a table that grows with the
-   number of variables, objects that are not the start of an
-   allocation.
+   asks, in a table that grows and shrinks with their number, also
+   for objects inside other memory and for pages (done: 4.6, 4.7);
+   what is left: objects a subsystem keeps and hands out again
+   without freeing them.
 7. Functions of modules as targets (done: 4.8); arm64.
 8. NMIs and machine checks held back while a switch is made (done:
    4.11); what is left: both on real hardware (hwpmc(4) sampling, a
