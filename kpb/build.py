@@ -1125,6 +1125,9 @@ def print_report(diffs, extractions, fh=sys.stderr):
             print("    new      %s" % n, file=fh)
         for n in d.new_objects:
             print("    new data %s" % n, file=fh)
+        for n in sorted(getattr(d, "renamed", {})):
+            print("    renamed  %s, %s in the original (numbered by the "
+                  "compiler)" % (n, d.renamed[n]), file=fh)
         for w in d.warnings:
             print("    warning: %s" % w, file=fh)
         for e in d.errors:

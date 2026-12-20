@@ -841,6 +841,57 @@ RK = os.path.join(HERE, "realkernel")
 
 SDT_SRC = tp.SDT_SRC
 
+# Two statics of one name in first() and two switch tables in second(),
+# which clang numbers through the file: a string added before them
+# renumbers both ("first.seen.1" becomes "first.seen.2").  %s: what
+# first() does before them.
+NUMBERED_SRC = """
+int sink(const char *);
+
+int
+zero(void)
+{
+
+	return (sink("zero"));
+}
+
+int
+first(int v)
+{
+%s
+	if (v > 0) {
+		static int seen;
+		return (++seen);
+	}
+	{
+		static int seen;
+		return (seen += v);
+	}
+}
+
+int
+second(int v, int w)
+{
+	int a = 0, b = 0;
+
+	switch (v) {
+	case 0: a = 11; break;
+	case 1: a = 22; break;
+	case 2: a = 33; break;
+	case 3: a = 47; break;
+	case 4: a = 59; break;
+	}
+	switch (w) {
+	case 0: b = 13; break;
+	case 1: b = 27; break;
+	case 2: b = 38; break;
+	case 3: b = 41; break;
+	case 4: b = 56; break;
+	}
+	return (a + b);
+}
+"""
+
 
 class HooksTemplateTest(TmpCase):
     """kpatch-build hooks-template (kpb/hooks.py)."""
@@ -1877,6 +1928,69 @@ os.execv(sys.executable, [sys.executable, %(fakemake)r] + sys.argv[1:])
         self.assertEqual(syms["demo_unchanged"].shndx, elf.SHN_UNDEF)
         self.assertEqual(syms["ghost_public"].shndx, elf.SHN_UNDEF)
         self.assertEqual(syms["ghost_helper"].bind, elf.STB_LOCAL)
+
+    def test_names_numbered_by_the_compiler(self):
+        o, p = self.compile_pair("num", NUMBERED_SRC % "",
+                                 NUMBERED_SRC % '\tsink("first");')
+        oi, pi = diff.ObjInfo(o), diff.ObjInfo(p)
+        self.assertIn("first.seen.1", oi.objects)
+        self.assertIn("first.seen.2", pi.objects)
+        secs = sorted(s.name for s in pi.elf.sections
+                      if "switch.table" in s.name)
+        self.assertNotEqual(secs, sorted(s.name for s in oi.elf.sections
+                                         if "switch.table" in s.name))
+        d = diff.diff_objects(oi, pi)
+        # second() refers to its tables by other names, and is the same.
+        self.assertEqual(d.changed, ["first"])
+        self.assertEqual((d.new_objects, d.errors, d.warnings), ([], [], []))
+        self.assertEqual(d.renamed, {"first.seen.2": "first.seen.1"})
+        self.assertEqual(d.as_dict()["renamed"], d.renamed)
+        # The new code uses the static of the original by its name
+        # there.
+        names = []
+        real = self.kimg.find
+
+        def find(name, *a, **kw):
+            names.append(name)
+            if name.startswith("first.seen"):
+                return 7, None
+            if name == "first":
+                return real("demo_handler", want_local=False)
+            return real(name, *a, **kw)
+        with mock.patch.object(self.kimg, "find", side_effect=find):
+            ex = extract.extract(d, pi, self.kimg, 0,
+                                 os.path.join(self.tmp, "num.o"))
+        self.assertEqual(sorted((r.real_name, r.sympos) for r in ex.relocs
+                                if r.real_name.startswith("first")),
+                         [("first.seen", 7), ("first.seen.1", 7)])
+        self.assertNotIn("first.seen.2", names)
+        self.assertEqual(ex.errors, [])
+        err = io.StringIO()
+        build.print_report([d], [ex], err)
+        self.assertIn("    renamed  first.seen.2, first.seen.1 in the "
+                      "original (numbered by the compiler)", err.getvalue())
+        # One more static of the name: which is which cannot be told,
+        # and new code that uses one of them is refused.
+        o, p = self.compile_pair(
+            "num2", NUMBERED_SRC % "",
+            NUMBERED_SRC % '\tif (v == -1) {\n\t\tstatic int seen;'
+            '\n\t\treturn (seen++);\n\t}')
+        pi = diff.ObjInfo(p)
+        d = diff.diff_objects(diff.ObjInfo(o), pi)
+        self.assertEqual(d.renamed, {})
+        self.assertEqual(d.ambiguous,
+                         ["first.seen", "first.seen.1", "first.seen.2"])
+        self.assertEqual(d.changed, ["first"])
+        with mock.patch.object(self.kimg, "find", side_effect=find):
+            ex = extract.extract(d, pi, self.kimg, 0,
+                                 os.path.join(self.tmp, "num2.o"))
+        self.assertEqual(
+            sorted(e for e in ex.errors if "first.seen" in e),
+            ["static '%s' cannot be told from the others of its name: "
+             "clang numbers them in the order of the file, and the patch "
+             "adds one or takes one away (first.seen, first.seen.1, "
+             "first.seen.2); give the new one another name" % n
+             for n in d.ambiguous])
 
     def test_sdt_probe_in_a_changed_function(self):
         # The record of a probe site moves with the code of its function:

@@ -6,6 +6,9 @@ when its code bytes or its relocations differ after normalization:
 relocations are compared by what they point to (symbol name, string literal
 contents, constant bytes), not by section offsets, so adding a string or a
 function elsewhere in the file does not mark unrelated functions as changed.
+Nor do the numbers clang gives names it has to set apart in a file (a
+static of a block, the table of a switch): the patched object's are
+paired with the original's (pair_numbered()).
 
 Given the patch's LineContext of the source file (kpb/patchmap.py), a
 function whose code differs only in line numbers passed to calls
@@ -22,6 +25,7 @@ Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 """
 
 import hashlib
+import re
 
 from . import elf, x86
 
@@ -50,8 +54,21 @@ POSSIBLE_BIASES = (4, 5, 6, 8)
 LINE_ARG_WINDOW = 12
 
 
+# A name that clang has to set apart from another of the file gets a
+# number: a static of a block ("f.buf.263"), the table of a switch (in
+# section ".rodata..Lswitch.table.f.269").  The numbers count through the
+# whole file, so a patch that adds a string or a static before them
+# renumbers them all.
+NUMBERED = re.compile(r"^(.+)\.([0-9]+)$")
+
+
 class DiffError(Exception):
     pass
+
+
+def unnumbered(name):
+    m = NUMBERED.match(name)
+    return m.group(1) if m else name
 
 
 class ObjInfo:
@@ -68,6 +85,9 @@ class ObjInfo:
         self.srcfile = srcfile or (files[0] if files else None)
         self.funcs = {}      # name -> Symbol
         self.objects = {}    # name -> Symbol
+        # Of the patched object: name of a local object -> the name of
+        # the same object in the original one (pair_numbered()).
+        self.rename = {}
         self.owner = {}      # section index -> list of named symbols in it
         for sym in self.elf.symbols:
             if not sym.name or not sym.defined or sym.shndx >= elf.SHN_LORESERVE:
@@ -188,10 +208,13 @@ def describe_target(obj, rela, seen=None):
             return ("const", bytes(tsec.data[start:start + tsec.entsize]),
                     off - start)
         if owner is not None:
-            return ("sym", owner.name, rela.addend - owner.value)
-        return ("sec", tsec.name, rela.addend,
+            return ("sym", obj.rename.get(owner.name, owner.name),
+                    rela.addend - owner.value)
+        # Its name is that of what the section holds: the contents
+        # tell it, not the number clang gave it.
+        return ("sec", unnumbered(tsec.name), rela.addend,
                 section_digest(obj, tsec.index, seen))
-    return ("sym", sym.name, rela.addend)
+    return ("sym", obj.rename.get(sym.name, sym.name), rela.addend)
 
 
 def section_digest(obj, sec_index, seen=None):
@@ -364,6 +387,8 @@ class TUDiff:
         self.new_funcs = []      # only in patched
         self.removed_funcs = []  # only in orig
         self.new_objects = []    # only in patched
+        self.renamed = {}        # patched name -> original (numbers)
+        self.ambiguous = []      # patched statics that cannot be paired
         self.probe_sites = {}    # changed or new function -> SDT sites
         self.errors = []
         self.warnings = []
@@ -379,6 +404,7 @@ class TUDiff:
                 "new_functions": self.new_funcs,
                 "removed_functions": self.removed_funcs,
                 "new_objects": self.new_objects,
+                "renamed": self.renamed, "ambiguous": self.ambiguous,
                 "probe_sites": self.probe_sites, "errors": self.errors,
                 "warnings": self.warnings}
 
@@ -402,6 +428,39 @@ def sysinit_targets(obj):
     return result
 
 
+def pair_numbered(orig, patched, res):
+    """{name in patched: name in orig} of the local objects whose names
+    differ only in the numbers clang gave them.  The statics of one name
+    keep their order in the file (the first has no number), so those
+    that both objects have as many of are paired in that order.  Of a
+    name that the patch gives one more or one less nothing can be told:
+    the patched object's statics of that name go into res.ambiguous,
+    and extract refuses new code that uses one of them."""
+    def numbered(o):
+        g = {}
+        for name, sym in o.objects.items():
+            m = NUMBERED.match(name)
+            if m and sym.local:
+                g.setdefault(m.group(1), []).append((int(m.group(2)), name))
+        return g
+    go, gp = numbered(orig), numbered(patched)
+
+    def group(o, g, base):
+        first = o.objects.get(base)
+        return ([base] if first is not None and first.local else []) + \
+            [n for _num, n in sorted(g.get(base, ()))]
+    rename = {}
+    for base in sorted(set(go) | set(gp)):
+        o, p = group(orig, go, base), group(patched, gp, base)
+        if o == p:
+            continue
+        if len(o) != len(p):
+            res.ambiguous.extend(p)
+            continue
+        rename.update((b, a) for a, b in zip(o, p) if a != b)
+    return rename
+
+
 def diff_objects(orig, patched, line_ctx=None):
     """Compare two ObjInfo instances of the same TU.  line_ctx: the
     patch's LineContext of the TU's source file (kpb/patchmap.py), or None
@@ -410,6 +469,7 @@ def diff_objects(orig, patched, line_ctx=None):
         raise DiffError("source file mismatch: %s vs %s" %
                         (orig.srcfile, patched.srcfile))
     res = TUDiff(patched.srcfile, orig.path, patched.path)
+    patched.rename = res.renamed = pair_numbered(orig, patched, res)
 
     for name in sorted(patched.funcs):
         if name not in orig.funcs:
@@ -426,15 +486,16 @@ def diff_objects(orig, patched, line_ctx=None):
 
     for name in sorted(patched.objects):
         psym = patched.objects[name]
-        if name not in orig.objects:
+        oname = patched.rename.get(name, name)
+        if oname not in orig.objects:
             res.new_objects.append(name)
             continue
-        if data_signature(orig, orig.objects[name]) != \
+        if data_signature(orig, orig.objects[oname]) != \
                 data_signature(patched, psym):
             res.errors.append(
                 "static data '%s' changed (initializer, size or the "
                 "pointers it holds); live patches cannot change existing "
-                "data" % name)
+                "data" % oname)
 
     osets = {s.name: s for s in orig.elf.sections
              if s.name.startswith(LINKER_SET_PREFIX)}
