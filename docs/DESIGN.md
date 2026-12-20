@@ -51,7 +51,7 @@ fix.patch --kpatch-build--> fix.ko --kldload--> link_elf_obj.c hooks
 | build tool | `kpatch-build`, `kpb/` | diff, extraction, module writing (`kpb/module.py`), checks against `kernel.full` |
 | module format | `kernel/sys/sys/livepatch.h`, `kpb/module.py` | records the kernel reads; same layout as the upstream branch |
 | kernel side | `kernel/` | overlay for a stock source tree, `options LIVEPATCH` |
-| published kernels | `kpb/snapshot.py`, `kpb/index.py` | what later patches need of a build directory, as one archive with the list of sources the build read; a list of patch modules by the kernel's build-id ([PUBLISHING.md](PUBLISHING.md)) |
+| published kernels | `kpb/snapshot.py`, `kpb/index.py` | what later patches need of a build directory, as one archive with the list of sources the build read; a list of patch modules by the kernel's build-id, signed by openssl(1) ([PUBLISHING.md](PUBLISHING.md)) |
 
 Functions whose code differs only because the patch moved lines
 (`__LINE__` in lock and assertion macros of `WITNESS`/`INVARIANTS`
@@ -1352,8 +1352,8 @@ open; the branch's form has neither.
   `nmi_handle_intr()` and `mca_intr()` cannot be patched at all. A
   machine check that the interrupted code cannot be returned to after
   is not held back: its handler runs during the switch, and ends in a
-  panic. A kernel without `options SMP` does not hold NMIs back (it
-  has no way to send one again). Machine checks were tried with the
+  panic. (There is no amd64 kernel without `options SMP`:
+  `machdep.c` stops its build.) Machine checks were tried with the
   ones QEMU makes, not on a processor that reports a real error.
 - **DTrace on a patched function** (4.10). A probe in the bytes of the
   jump does not fire while the function is patched. fbt and kinst

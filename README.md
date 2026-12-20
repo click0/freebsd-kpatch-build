@@ -321,8 +321,10 @@ is for:
 
 ```sh
 kpatch-build snapshot -o kernel-GENERIC.tar.xz        # after buildkernel
-kpatch-build index -o patches.json --update fix_2.ko  # the list of patches
-kpatch-build index --select running patches.json      # on a machine
+kpatch-build index -o patches.json --update \
+    --sign-key patches-key.pem fix_2.ko               # the list, signed
+kpatch-build index --select running \
+    --pubkey patches-pub.pem patches.json             # on a machine
 ```
 
 `snapshot` writes an archive of the kernel build directory without the
@@ -331,8 +333,9 @@ mode, `WITH_META_MODE=yes`), with a list of the sources the build read.
 A `build` in the directory unpacked from it gives the same patch
 module, and first checks that the directory, the kernel and every
 source file are those of the build. `index` writes a list of patch
-modules (file, size, SHA-256, the kernel's build-id, sets), prints the
-entries for one kernel and compares fetched files with the list
+modules (file, size, SHA-256, the kernel's build-id, sets) and has
+openssl(1) sign it, prints the entries for one kernel once the
+signature is the publisher's, and compares fetched files with the list
 (`--verify DIR`). The steps are in
 [docs/PUBLISHING.md](docs/PUBLISHING.md).
 

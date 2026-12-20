@@ -4,7 +4,8 @@
 build reads; a build in the directory unpacked from it gives the module
 that the whole directory gave, and refuses a source tree that is not the
 one of the build.  'kpatch-build index' describes patch modules for
-whoever publishes them and picks those of one kernel.
+whoever publishes them and picks those of one kernel; a list signed by
+openssl(1) is read only when its signature is one of the publisher's.
 
 Author: Vladyslav V. Prodan
 Contact: github.com/click0
@@ -17,6 +18,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tarfile
 import unittest
@@ -68,6 +70,17 @@ def extract(archive, where):
 def read(path):
     with open(path, "rb") as fh:
         return fh.read()
+
+
+def keypair(where, name, algorithm="EC", option="ec_paramgen_curve:P-256"):
+    """A private key and its public key, made by openssl: two paths."""
+    key = os.path.join(where, name + ".pem")
+    pub = os.path.join(where, name + ".pub")
+    for argv in (["genpkey", "-algorithm", algorithm, "-pkeyopt", option,
+                  "-out", key], ["pkey", "-in", key, "-pubout", "-out", pub]):
+        subprocess.run(["openssl"] + argv, check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return key, pub
 
 
 @unittest.skipUnless(tp.have(tp.CC) and tp.have(tp.LD),
@@ -770,12 +783,130 @@ class IndexTest(tu.BuildCase):
                 (["index", "--select", "00", path, path],
                  "take one index file"),
                 (["index", "--verify", self.out, "-o", path, path],
-                 "read an index; -o, --update and --base-url write one"),
+                 "read an index; -o, --update, --base-url and --sign-key "
+                 "write one"),
+                (["index", "--select", "00", "--sign-key", "k.pem", path],
+                 "read an index; -o, --update, --base-url and --sign-key "
+                 "write one"),
+                (["index", "-o", path, "--signature", path + ".s", self.ko],
+                 "--signature without --sign-key"),
                 (["index", "-o", path, self.kernel], "no 'kpatch_info'")):
             rc, out, err = run(*argv)
             self.assertEqual((rc, out), (1, ""), argv)
             self.assertIn(what, err)
             self.assertEqual(err.count("\n"), 1)
+
+    @unittest.skipUnless(shutil.which("openssl"), "needs openssl")
+    def test_signed(self):
+        d = os.path.join(self.tmp, "signed")
+        os.mkdir(d)
+        self.addCleanup(shutil.rmtree, d)
+        key, pub = keypair(d, "publisher")
+        rsa, rsa_pub = keypair(d, "rsa", "RSA", "rsa_keygen_bits:2048")
+        other_pub = keypair(d, "other")[1]
+        path = os.path.join(d, "index.json")
+        entries = [index.entry(self.ko), index.entry(self.all)]
+        index.write(path, entries, key=key)
+        self.assertEqual(index.read(path, pub), index.read(path))
+        # A machine without the tool checks it so.
+        p = subprocess.run(["openssl", "dgst", "-sha256", "-verify", pub,
+                            "-signature", path + ".sig", path],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual((p.returncode, p.stdout.strip()),
+                         (0, b"Verified OK"))
+        with self.assertRaisesRegex(
+                index.IndexFileError, r"index.json: .*index.json.sig is not "
+                r"a signature of this list by the key .*other.pub \(another "
+                r"key, or the list was changed\)"):
+            index.read(path, other_pub)
+        # An RSA key, and a signature with a name of its own.
+        sig = os.path.join(d, "elsewhere")
+        index.write(path, entries, key=rsa, signature=sig)
+        self.assertEqual(len(index.read(path, rsa_pub, sig)), 2)
+        # One byte of the list changed (the name of a set): refused
+        # before the list is read.
+        data = read(path)
+        with open(path, "wb") as fh:
+            fh.write(data.replace(b'"fix_all"', b'"fix_alm"', 1))
+        self.assertEqual(index.read(path)[0]["sets"][0]["name"], "fix_alm")
+        with self.assertRaisesRegex(index.IndexFileError,
+                                    "is not a signature of this list"):
+            index.read(path, rsa_pub, sig)
+        with open(path, "wb") as fh:
+            fh.write(data)
+        index.read(path, rsa_pub, sig)
+        os.unlink(sig)
+        with self.assertRaisesRegex(index.IndexFileError,
+                                    "index.json: not signed: no .*elsewhere"):
+            index.read(path, rsa_pub, sig)
+        # A private key where the public one belongs, a key that is not
+        # there: openssl's own word.
+        index.write(path, entries, key=key)
+        with self.assertRaisesRegex(
+                index.IndexFileError, r"cannot check .*index.json.sig with "
+                r".*publisher.pem \(openssl: [^\n]*\)\Z"):
+            index.read(path, key)
+        with self.assertRaisesRegex(
+                index.IndexFileError,
+                r"none.pem: cannot sign with it \(openssl: [^\n]*\)\Z"):
+            index.write(path, entries[:1], key=os.path.join(d, "none.pem"))
+        self.assertEqual(len(index.read(path, pub)), 2,
+                         "a list that could not be signed is not written")
+        with mock.patch.object(index.shutil, "which", return_value=None):
+            for call in (lambda: index.read(path, pub),
+                         lambda: index.write(path, entries, key=key)):
+                with self.assertRaisesRegex(index.IndexFileError,
+                                            r"openssl\(1\) is not here"):
+                    call()
+        self.assertEqual(len(index.read(path, pub)), 2)
+
+    @unittest.skipUnless(shutil.which("openssl"), "needs openssl")
+    def test_signed_command_line(self):
+        d = os.path.join(self.tmp, "signed-cli")
+        os.mkdir(d)
+        self.addCleanup(shutil.rmtree, d)
+        key, pub = keypair(d, "publisher")
+        other_pub = keypair(d, "other")[1]
+        path = os.path.join(d, "patches.json")
+        rc, out, err = run("index", "-o", path, "--sign-key", key, self.ko)
+        self.assertEqual((rc, out, err), (0, "%s: 1 patch(es) for 1 "
+                                          "kernel(s), signed: %s.sig\n" %
+                                          (path, path), ""))
+        rc, out, err = run("index", "--pubkey", pub, path)
+        self.assertEqual((rc, err), (0, ""))
+        self.assertEqual(out, "fix_demo.ko\t%s\tfix_demo\t-\n" %
+                         snapshot.sha256(self.ko))
+        with mock.patch.object(build, "running_build_id",
+                               return_value=self.bid):
+            rc, out, err = run("index", "--select", "running", "--pubkey",
+                               pub, "--verify", self.out, path)
+        self.assertEqual((rc, out.count("\n"), err), (0, 1, ""))
+        rc, out, err = run("index", "--select", self.bid, path)
+        self.assertEqual((rc, out.count("\n")), (0, 1))
+        self.assertEqual(err, "kpatch-build: %s.sig is not checked: give "
+                         "the publisher's public key with --pubkey\n" % path)
+        rc, out, err = run("index", "--select", self.bid, "--pubkey",
+                           other_pub, path)
+        self.assertEqual((rc, out, err.count("\n")), (1, "", 1))
+        self.assertIn("is not a signature of this list", err)
+        # A list written again without the key: the signature there is
+        # not one of it, and is not taken for one.
+        rc, out, err = run("index", "-o", path, "--update", self.all)
+        self.assertEqual((rc, out), (0, "%s: 2 patch(es) for 1 kernel(s)\n"
+                                     % path))
+        self.assertEqual(err, "kpatch-build: %s.sig was not made for this "
+                         "list: sign the list (--sign-key) or remove it\n"
+                         % path)
+        rc, out, err = run("index", "--pubkey", pub, path)
+        self.assertEqual((rc, out), (1, ""))
+        self.assertIn("is not a signature of this list", err)
+        sig = os.path.join(d, "patches.sig")
+        rc, out, err = run("index", "-o", path, "--sign-key", key,
+                           "--signature", sig, "--update", self.ko)
+        self.assertEqual((rc, err), (0, ""))
+        rc, out, err = run("index", "--pubkey", pub, "--signature", sig,
+                           path)
+        self.assertEqual((rc, out.count("\n"), err), (0, 2, ""))
 
 
 if __name__ == "__main__":

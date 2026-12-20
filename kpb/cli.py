@@ -266,11 +266,12 @@ def main(argv=None):
     n = sub.add_parser(
         "index", help="describe patch modules for publishing; pick those "
         "for a kernel", description="Write a list of patch modules (file, "
-        "size, SHA-256, the kernel's build-id, sets, modules), list the "
-        "entries for one kernel, or compare downloaded files with it.")
+        "size, SHA-256, the kernel's build-id, sets, modules) and sign it, "
+        "list the entries for one kernel, or compare downloaded files with "
+        "it.  Signatures are made and checked by openssl(1).")
     n.add_argument("files", nargs="+", metavar="FILE",
-                   help="patch modules; with --select and --verify, the "
-                        "index file")
+                   help="patch modules; with --select, --verify and "
+                        "--pubkey, the index file")
     n.add_argument("-o", "--output", metavar="INDEX.json")
     n.add_argument("--update", action="store_true",
                    help="keep the entries INDEX.json already has, but for "
@@ -278,6 +279,15 @@ def main(argv=None):
     n.add_argument("--base-url", metavar="URL",
                    help="where the files are published: each entry gets "
                         "URL/FILE")
+    n.add_argument("--sign-key", metavar="KEY.pem",
+                   help="sign the list with this private key (RSA or EC): "
+                        "INDEX.json.sig")
+    n.add_argument("--pubkey", metavar="KEY.pem",
+                   help="read the list only if its signature "
+                        "(INDEX.json.sig) is one by the private key of "
+                        "this public key")
+    n.add_argument("--signature", metavar="FILE",
+                   help="the signature, where it is not INDEX.json.sig")
     n.add_argument("--select", metavar="BUILD-ID",
                    help="print the entries for the kernel with this "
                         "build-id ('running': sysctl kern.build_id), one a "
@@ -566,14 +576,21 @@ def cmd_snapshot(args):
 
 
 def cmd_index(args):
-    reading = args.select is not None or args.verify is not None
+    reading = args.select is not None or args.verify is not None or \
+        args.pubkey is not None
     if reading:
-        if args.output or args.update or args.base_url:
-            raise ValueError("--select and --verify read an index; -o, "
-                             "--update and --base-url write one")
+        if args.output or args.update or args.base_url or args.sign_key:
+            raise ValueError("--select, --verify and --pubkey read an "
+                             "index; -o, --update, --base-url and "
+                             "--sign-key write one")
         if len(args.files) != 1:
-            raise ValueError("--select and --verify take one index file")
-        entries = index.read(args.files[0])
+            raise ValueError("--select, --verify and --pubkey take one "
+                             "index file")
+        sig = args.signature or args.files[0] + index.SIG
+        if args.pubkey is None and os.path.exists(sig):
+            print("kpatch-build: %s is not checked: give the publisher's "
+                  "public key with --pubkey" % sig, file=sys.stderr)
+        entries = index.read(args.files[0], args.pubkey, args.signature)
         if args.select is not None:
             bid = args.select
             if bid == "running":
@@ -597,13 +614,22 @@ def cmd_index(args):
                              e.get("url", "-")]))
         return 0
     if not args.output:
-        raise ValueError("index: -o INDEX.json, or --select, or --verify")
+        raise ValueError("index: -o INDEX.json, or --select, --verify or "
+                         "--pubkey")
+    if args.signature and not args.sign_key:
+        raise ValueError("--signature without --sign-key: nothing signs "
+                         "the list")
     entries = index.write(
         args.output, [index.entry(f, args.base_url) for f in args.files],
-        args.update)
+        args.update, args.sign_key, args.signature)
     kernels = {e["build_id"] for e in entries}
-    print("%s: %d patch(es) for %d kernel(s)" %
-          (args.output, len(entries), len(kernels)))
+    sig = args.signature or args.output + index.SIG
+    print("%s: %d patch(es) for %d kernel(s)%s" %
+          (args.output, len(entries), len(kernels),
+           ", signed: " + sig if args.sign_key else ""))
+    if not args.sign_key and os.path.exists(sig):
+        print("kpatch-build: %s was not made for this list: sign the list "
+              "(--sign-key) or remove it" % sig, file=sys.stderr)
     return 0
 
 

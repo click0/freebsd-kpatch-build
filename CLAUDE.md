@@ -56,7 +56,7 @@ kpb/snapshot.py       what later patches need of a kernel build directory:
                       an archive with a manifest (the sources the build
                       read); build checks a directory unpacked from one
 kpb/index.py          a list of published patch modules by the kernel's
-                      build-id
+                      build-id, signed and checked by openssl(1)
 kpb/build.py          FreeBSD pipeline: patch, meta files or make -n
                       (the modules' objects: the meta files of their
                       directories, or make -n modules-all),
@@ -650,7 +650,12 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   from the meta files only. The manifest and the index are read from
   outside (`SnapshotError`, `IndexFileError`, both `ValueError`;
   `tests/fuzz/test_fuzz_publish.py`). Neither command uploads
-  anything.
+  anything. `index --sign-key` signs the bytes of the list by
+  `openssl dgst -sha256 -sign` (INDEX.json.sig) and `--pubkey`
+  checks them before they are parsed: `index.read()` reads the file
+  once and gives openssl those bytes on its standard input, so what
+  is checked is what is read; keep it so. A signature is checked by
+  openssl, never parsed here.
 - `build` leaves the source tree as it found it, timestamps included,
   however it ends (`tests/test_units.py` checks sources, objects and
   `make -n` after every build), a `SIGTERM` or `SIGHUP` included

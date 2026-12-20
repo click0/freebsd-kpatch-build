@@ -282,8 +282,10 @@ kpatch-build build -s /usr/src -d /usr/obj/usr/src/amd64.amd64/sys/GENERIC \
 
 ```sh
 kpatch-build snapshot -o kernel-GENERIC.tar.xz        # після buildkernel
-kpatch-build index -o patches.json --update fix_2.ko  # перелік патчів
-kpatch-build index --select running patches.json      # на машині
+kpatch-build index -o patches.json --update \
+    --sign-key patches-key.pem fix_2.ko               # перелік, підписаний
+kpatch-build index --select running \
+    --pubkey patches-pub.pem patches.json             # на машині
 ```
 
 `snapshot` пише архів каталогу збирання ядра без об'єктів ядра
@@ -292,8 +294,9 @@ kpatch-build index --select running patches.json      # на машині
 `build` у каталозі, розпакованому з архіву, дає той самий модуль патча,
 а спершу перевіряє, що каталог, ядро й кожен файл сирців — саме ті, що
 були під час збирання. `index` пише перелік модулів патчів (файл,
-розмір, SHA-256, build-id ядра, набори), друкує записи для одного ядра
-й порівнює завантажені файли з переліком (`--verify DIR`). Кроки
+розмір, SHA-256, build-id ядра, набори) і підписує його через
+openssl(1), друкує записи для одного ядра, коли підпис — видавця, й
+порівнює завантажені файли з переліком (`--verify DIR`). Кроки
 описано в [docs/PUBLISHING.md](docs/PUBLISHING.md) (англійською).
 
 DTrace і live-патч можуть претендувати на ті самі байти: fbt і kinst
