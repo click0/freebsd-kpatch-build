@@ -207,10 +207,31 @@ openssl dgst -sha256 -verify patches-pub.pem \
     -signature patches.json.sig patches.json     # "Verified OK"
 ```
 
-What the signature does not say: that the list is the newest one. An
-older list, signed as well, can be served in its place and leave out
-a later fix; a machine that must have the latest patch needs to learn
-of it some other way.
+**The age of the list.** A signature does not say that the list is
+the newest one: an older list, signed as well, could be served in its
+place and leave out a later fix. So the list says when it was written
+(`"issued"`, seconds since 1970, UTC; always later than the list it
+was written over, even when the publisher's clock went back), and the
+signature covers that too:
+
+```sh
+kpatch-build index --select running --pubkey patches-pub.pem \
+    --seen /var/db/kpatch-build/patches.seen --max-age 30 patches.json
+```
+
+- `--seen FILE` keeps the time of the newest list taken so far, and
+  refuses one written before it (`... before the list taken last (...):
+  an old list served again?`); the first list taken starts the record.
+- `--max-age DAYS` refuses a list written more than `DAYS` days ago.
+  It needs the publisher to sign the list again within that time,
+  with or without new patches (`index -o patches.json --update
+  --sign-key KEY` and no module writes it again as it was, with a new
+  time); in return a machine learns when the lists stop coming.
+
+Both need `--pubkey`: without a checked signature the time a list
+gives is worth nothing. A machine that never took the newest list
+cannot know of it; only `--max-age` bounds how long it can be kept
+from it.
 
 ## What this does not do
 

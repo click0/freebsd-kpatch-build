@@ -655,7 +655,10 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   checks them before they are parsed: `index.read()` reads the file
   once and gives openssl those bytes on its standard input, so what
   is checked is what is read; keep it so. A signature is checked by
-  openssl, never parsed here.
+  openssl, never parsed here. The list's `"issued"` (seconds, always
+  more than that of the list it is written over) is what `--seen`
+  and `--max-age` compare (`index.fresh()`), and only with
+  `--pubkey`.
 - `build` leaves the source tree as it found it, timestamps included,
   however it ends (`tests/test_units.py` checks sources, objects and
   `make -n` after every build), a `SIGTERM` or `SIGHUP` included

@@ -142,7 +142,9 @@ here; the work on this repository's own kernel side has a section below.
       key; the list names every module by its SHA-256 (2026-12-20;
       `tests/test_publish.py`; checked both ways against the openssl
       of FreeBSD 15.2 in the VM, docs/UPSTREAM.md; docs/PUBLISHING.md
-      4, 5).
+      4, 5). The list says when it was written (`"issued"`), and
+      `--seen FILE` refuses one older than the list taken last,
+      `--max-age DAYS` one older than that (2026-12-20).
 - [ ] Published kernels, what is left: a run in a real `make release`
       on a FreeBSD host; a build of a real kernel's patch in a
       directory FreeBSD's `tar` unpacked (its `tar` unpacks the
@@ -150,8 +152,7 @@ here; the work on this repository's own kernel side has a section below.
       out of the directory, so the build ran in the build directory
       with the rest moved away); a snapshot of a kernel that was not
       built in meta mode; the compiler of the build (not in the
-      snapshot); a signed list says nothing of its age (an older one,
-      signed as well, can be served in place of the newest).
+      snapshot).
 - [x] FreeBSD port (`sysutils/kpatch-build`): in the repository,
       `port/sysutils/kpatch-build`, for the last release (2026-12-09;
       `tools/vmtest/port-check.sh` stages it in the VM,
