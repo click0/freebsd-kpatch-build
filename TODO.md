@@ -136,6 +136,13 @@ here; the work on this repository's own kernel side has a section below.
       patches by the kernel's build-id (2026-12-10;
       docs/PUBLISHING.md; `tests/test_publish.py`; on the real tree
       `LIVEPATCH-META` 2026-12-15, docs/UPSTREAM.md).
+- [x] A signature for the list of patches: `index --sign-key KEY`
+      has openssl(1) sign the list (`INDEX.json.sig`), and `index
+      --pubkey KEY` reads it only when the signature is one by that
+      key; the list names every module by its SHA-256 (2026-12-20;
+      `tests/test_publish.py`; checked both ways against the openssl
+      of FreeBSD 15.2 in the VM, docs/UPSTREAM.md; docs/PUBLISHING.md
+      4, 5).
 - [ ] Published kernels, what is left: a run in a real `make release`
       on a FreeBSD host; a build of a real kernel's patch in a
       directory FreeBSD's `tar` unpacked (its `tar` unpacks the
@@ -143,8 +150,8 @@ here; the work on this repository's own kernel side has a section below.
       out of the directory, so the build ran in the build directory
       with the rest moved away); a snapshot of a kernel that was not
       built in meta mode; the compiler of the build (not in the
-      snapshot);
-      signatures for the list of patches (it is a description only).
+      snapshot); a signed list says nothing of its age (an older one,
+      signed as well, can be served in place of the newest).
 - [x] FreeBSD port (`sysutils/kpatch-build`): in the repository,
       `port/sysutils/kpatch-build`, for the last release (2026-12-09;
       `tools/vmtest/port-check.sh` stages it in the VM,

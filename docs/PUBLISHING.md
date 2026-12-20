@@ -9,8 +9,8 @@ say which kernel it is for. `kpatch-build` has a command for each half:
 - `kpatch-build snapshot` keeps of a kernel build directory what a
   later `build` reads, in one archive, with a list of the sources the
   build read;
-- `kpatch-build index` describes the patch modules that are published
-  and picks those for one kernel.
+- `kpatch-build index` describes the patch modules that are published,
+  signs the list, and picks those for one kernel.
 
 Nothing here publishes anything: the commands write files, and where
 those go (a release page, a web server, a package) is up to whoever
@@ -125,8 +125,12 @@ newest only.
 ## 4. Describe what is published: `index`
 
 ```sh
-kpatch-build index -o patches.json --update \
+kpatch-build index -o patches.json --update --sign-key patches-key.pem \
     --base-url https://example.org/patches fix_2.ko
+```
+
+```
+patches.json: 3 patch(es) for 2 kernel(s), signed: patches.json.sig
 ```
 
 `patches.json` lists every module with its file name, size, SHA-256,
@@ -134,45 +138,91 @@ the build-id of its kernel, its sets (cumulative or not, what it
 replaces, switched thread by thread or not) and the modules it changes.
 `--update` keeps the entries the file already has, so one list can
 serve every kernel that was published. Publish the list with the
-modules.
+modules, and `patches.json.sig` with it.
+
+**The signature.** The kernel checks that a patch module is for its
+build and that its records are sound, not where it came from; a patch
+module is kernel code. So the list is signed, and it names every
+module by its SHA-256: a machine that trusts the signature can trust
+each file it fetches by the list. `--sign-key KEY` has openssl(1) sign
+the bytes of the list (`openssl dgst -sha256 -sign KEY`, RSA or EC;
+openssl asks on the terminal for the passphrase of a key that has
+one); a key that cannot sign leaves the list as it was. A key pair,
+once, on the machine that keeps the private key:
+
+```sh
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 \
+    -out patches-key.pem
+openssl pkey -in patches-key.pem -pubout -out patches-pub.pem
+```
+
+`patches-pub.pem` goes to every machine the way its kernel came (in
+the image, with the release), not with the list. A list written again
+without `--sign-key` keeps no signature: `index` says so when an old
+`patches.json.sig` is left next to it, which no longer fits.
+`--signature FILE` names another place for the signature.
 
 ## 5. On a machine
 
 ```sh
-fetch https://example.org/patches/patches.json
-kpatch-build index --select running patches.json
+fetch https://example.org/patches/patches.json \
+    https://example.org/patches/patches.json.sig
+kpatch-build index --select running --pubkey patches-pub.pem patches.json
 ```
 
 ```
 fix_2.ko	9f2c...	fix_2	https://example.org/patches/fix_2.ko
 ```
 
-One line for each patch of the running kernel (`running` asks `sysctl
-kern.build_id`; a build-id can be given instead): file, SHA-256, sets,
-URL. After fetching the files:
+`--pubkey` reads the list only when `patches.json.sig` is a signature
+of it by the publisher's key; anything else ends with status 1 before
+a line of the list is used:
+
+```
+kpatch-build: error: patches.json: patches.json.sig is not a signature of this list by the key patches-pub.pem (another key, or the list was changed)
+```
+
+The bytes that are checked are the bytes that are read (openssl is
+given them on its standard input). Then one line for each patch of the
+running kernel (`running` asks `sysctl kern.build_id`; a build-id can
+be given instead): file, SHA-256, sets, URL. After fetching the files:
 
 ```sh
-kpatch-build index --select running --verify . patches.json &&
+kpatch-build index --select running --pubkey patches-pub.pem \
+    --verify . patches.json &&
     kldload ./fix_2.ko && sysctl kern.patch.fix_2.enable=1
 ```
 
 `--verify DIR` compares the files in `DIR` with the list (size and
 SHA-256) and ends with status 1 when one is missing or another file.
-The list is plain JSON; a machine without the tool can read it with
-whatever it has.
+Without `--pubkey` the list is read unchecked, and `index` says so
+when a signature lies next to it. `--pubkey` alone checks the list
+and prints all of it.
 
-**The list is a description, not a signature.** The kernel checks that
-a patch module is for its build and that its records are sound, not
-where it came from; a patch module is kernel code. Fetch the list over
-a channel that is trusted, or sign it with the means the kernels
-themselves are signed with.
+The list is plain JSON; a machine without the tool reads it with
+whatever it has, and checks it with the openssl of the base system:
+
+```sh
+openssl dgst -sha256 -verify patches-pub.pem \
+    -signature patches.json.sig patches.json     # "Verified OK"
+```
+
+What the signature does not say: that the list is the newest one. An
+older list, signed as well, can be served in its place and leave out
+a later fix; a machine that must have the latest patch needs to learn
+of it some other way.
 
 ## What this does not do
 
 - No kernel is built, uploaded or signed by these commands, and they
   were not run in a `make release` or on a FreeBSD build host: the
   tests run them on the trees of the test suite and on a kernel
-  cross-built in meta mode (docs/UPSTREAM.md).
+  cross-built in meta mode (docs/UPSTREAM.md). The signatures were
+  checked both ways between the host's openssl and that of FreeBSD
+  15.2 in the VM (docs/UPSTREAM.md, 2026-12-20).
+- Only the list is signed, and it vouches for the modules by their
+  SHA-256; the modules themselves carry no signature, and the kernel
+  does not ask for one.
 - A kernel that was not built in meta mode has no snapshot; its whole
   build directory and source tree have to be kept as they are.
 - The compiler and the source tree are not in the archive.

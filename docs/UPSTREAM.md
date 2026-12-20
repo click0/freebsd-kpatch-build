@@ -2274,3 +2274,26 @@ translations of earlier boots that lie under the data of a later one
 were slow from the start).
 
 Nothing of `kernel/` changed, and nothing was sent to QEMU's project.
+
+### 2026-12-20: the list of published patches, signed
+
+`kpatch-build index --sign-key KEY` has openssl(1) sign the list
+(`openssl dgst -sha256 -sign`, `INDEX.json.sig`), and `--pubkey KEY`
+reads a list only when that is a signature of its bytes by the
+publisher's key (docs/PUBLISHING.md 4, 5). The tool does no
+cryptography of its own; whether the base system's openssl takes what
+it makes, and the other way round, was tried in the VM (the stock
+kernel of the image, FreeBSD 15.2-STABLE, OpenSSL 3.5.9; the host has
+OpenSSL 3.0.13):
+
+| Check | Result |
+|---|---|
+| a list signed on the host with a P-256 key, checked in the guest by `openssl dgst -sha256 -verify` (the file, and the same bytes on standard input) | `Verified OK` |
+| the same list with one set's name changed, in the guest | `Verification failure`, status 1 |
+| the list signed in the guest with an RSA and a P-256 key, checked on the host by `index --pubkey ... --signature ...` | both read |
+| the guest's RSA signature with the P-256 public key, on the host | refused, status 1 (openssl: `Error verifying data`) |
+| host: `python3 -m unittest discover -s tests`, `-s tests/fuzz` | 370 and 44 tests, OK |
+
+The guest has no Python (as for the port, 2026-12-09), so the tool
+itself was not run there; what it gives openssl is the command of
+the first check, with the list on standard input.
