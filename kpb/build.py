@@ -790,9 +790,22 @@ def output_names(cmds):
     return names
 
 
+# __DATE__ and __TIME__ of every compile of one run, unless the build
+# was given its own: the original and the patched objects of a source
+# that uses them must not differ by the second in which each was made.
+EPOCH = str(int(time.time()))
+
+# __DATE__ and __TIME__ as the compiler writes them ("Dec 20 2026",
+# "22:14:26").
+STAMP = re.compile(rb"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) "
+                   rb"[ 123][0-9] [0-9]{4}|[0-2][0-9]:[0-5][0-9]:[0-6][0-9]")
+
+
 def compile_all(cmds, outdir, objdir, env, jobs, sections=True, stop=None):
     os.makedirs(outdir, exist_ok=True)
     names = output_names(cmds)
+    env = dict(os.environ if env is None else env)
+    env.setdefault("SOURCE_DATE_EPOCH", EPOCH)
 
     def one(c):
         if stop is not None and stop.stopping.is_set():
@@ -808,21 +821,36 @@ def compile_all(cmds, outdir, objdir, env, jobs, sections=True, stop=None):
         return dict(zip([c.obj for c in cmds], ex.map(one, cmds)))
 
 
-def same_code(a, b):
+def same_code(a, b, stamped=None):
     """The names of the sections in which two objects differ, debug
     information aside (it holds the path of the output); none for two
-    compiles of one source with one command."""
+    compiles of one source with one command.  A section that is not
+    loaded and differs only in a date and time of the build
+    (__DATE__ and __TIME__, as __FBSDID() with them puts into
+    .comment) does not count; the names of those, and of loaded
+    sections that differ only so, go into stamped."""
     ea, eb = elf.ElfFile(a), elf.ElfFile(b)
 
     def parts(e):
         return [(s.name, s.type, s.data if s.type != elf.SHT_NOBITS
-                 else s.size) for s in e.sections
+                 else s.size, s.is_alloc) for s in e.sections
                 if s.type != elf.SHT_NULL and
                 not s.name.startswith((".debug", ".rela.debug"))]
     pa, pb = parts(ea), parts(eb)
     if [x[:2] for x in pa] != [x[:2] for x in pb]:
         return ["the list of sections"]
-    return [x[0] for x, y in zip(pa, pb) if x[2] != y[2]]
+    res = []
+    for x, y in zip(pa, pb):
+        if x[2] == y[2]:
+            continue
+        if isinstance(x[2], bytes) and \
+                STAMP.sub(b"?", x[2]) == STAMP.sub(b"?", y[2]):
+            if stamped is not None:
+                stamped.append(x[0])
+            if not x[3]:
+                continue
+        res.append(x[0])
+    return res
 
 
 def check_same_build(cmds, workdir, objdir, env, jobs):
@@ -837,10 +865,18 @@ def check_same_build(cmds, workdir, objdir, env, jobs):
                         env, jobs, False)
     for c in cmds:
         built = c.obj if os.path.isabs(c.obj) else os.path.join(objdir, c.obj)
+        stamped = []
         try:
-            other = same_code(built, again[c.obj])
+            other = same_code(built, again[c.obj], stamped)
         except elf.ElfError as e:
             raise BuildError("%s: %s" % (built, e))
+        if other and set(other) <= set(stamped):
+            raise BuildError(
+                "%s differs from what its source gives with the commands "
+                "of this make only in a date and time of its build (%s, "
+                "__DATE__ or __TIME__): build the module with "
+                "SOURCE_DATE_EPOCH set, and the patch with the same "
+                "value" % (built, ", ".join(other)))
         if other:
             raise BuildError(
                 "%s is not what its source gives with the commands of "
@@ -850,6 +886,11 @@ def check_same_build(cmds, workdir, objdir, env, jobs):
                     (" and %d more" % (len(other) - 4)
                      if len(other) > 4 else ""),
                     "s" if len(other) == 1 else ""))
+        if stamped:
+            log("%s: %s differ%s only in a date and time of the build "
+                "(__DATE__, __TIME__), which no code reads" % (
+                    built, ", ".join(stamped),
+                    "s" if len(stamped) == 1 else ""))
 
 
 def finalize_command():
