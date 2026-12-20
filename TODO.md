@@ -340,9 +340,18 @@ not a plan to replace the author's subsystem.
       `kmem_malloc()` and allocations of `malloc(9)` larger than its
       zones, which `free()` and `kmem_free()` both report;
       docs/DESIGN.md 4.7).
-- [ ] What is left of it: memory given back without `free(9)`,
-      `uma_zfree(9)` or `kmem_free(9)` (pages of `vm_page_alloc(9)`,
-      objects a subsystem keeps and hands out again) is not seen.
+- [x] Pages, by their `struct vm_page`: `vm_page_free_prep()`, which
+      every page goes through on its way back to the free pages,
+      reports it (2026-12-20; `patches/vm_page.c.diff`,
+      `LIVEPATCH_PAGE_FREED()`). The VM's locks may be held there, the
+      lock of `kernel_object` for a page of `kmem_malloc(9)`, so the
+      records of what goes wait for a call that may sleep
+      (`kern.patch.shadow_late`); `follow.vm` with pages of
+      `vm_page_alloc_noobj(9)` and those of `kmem_malloc()` with
+      variables larger than the zones of `malloc(9)`; docs/DESIGN.md
+      4.7).
+- [ ] What is left of it: objects a subsystem keeps and hands out
+      again without freeing them are not seen.
 - [x] A VM test of a replace that fails as busy: a thread kept in the
       new code of the set that is replaced (2026-12-08;
       `tests/realkernel/busy.vm`, `debug.kpbmod.hold` of the test

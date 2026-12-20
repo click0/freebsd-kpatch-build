@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- A followed shadow variable (`kernel/`) also goes with a page, named by
+  its `struct vm_page`: `kernel/patches/vm_page.c.diff` has
+  `vm_page_free_prep()`, which every page goes through on its way back
+  to the free pages, report it (`LIVEPATCH_PAGE_FREED()`). The
+  destructor runs there, possibly with the VM's locks held, that of
+  `kernel_object` for a page of `kmem_malloc(9)`; the record of the
+  variable waits for a call that may sleep, because `free(9)` of one
+  larger than the zones of `malloc(9)` would take that lock again
+  (`kern.patch.shadow_late` counts them). `follow.vm` checks pages of
+  `vm_page_alloc_noobj(9)` and of `kmem_malloc(9)`.
 - `build` compares the compiler with the kernel's as Linux's
   `kpatch-build` does: besides the version, an empty object it compiles
   must carry the `.comment` string that `kernel.full` has, so another

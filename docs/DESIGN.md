@@ -459,7 +459,8 @@ void  livepatch_shadow_unfollow(uintptr_t id);
 `kmem_free(9)` report the address they are given
 (`LIVEPATCH_OBJECT_FREED()`, put there by
 `kernel/patches/kern_malloc.c.diff`, `uma_core.c.diff` and
-`vm_kern.c.diff`), and a
+`vm_kern.c.diff`), a page that is freed reports its `struct vm_page`
+(`LIVEPATCH_PAGE_FREED()`, `vm_page.c.diff`), and a
 variable of a followed id at that address is freed, after `dtor`, if
 there is one, has seen it. What that costs every free in the kernel:
 
@@ -528,9 +529,26 @@ operation; `follow.vm` does it with a member of a structure from
 `malloc(9)` and the items of a per-CPU zone.
 `kmem_free()` reports before it unmaps the memory, so the memory of
 `kmem_malloc(9)` and `kmem_alloc_contig(9)` goes with its variables as
-well (`follow.vm`). Memory that goes back another way (pages of
-`vm_page_alloc(9)` and the like, objects that a subsystem keeps and
-hands out again without freeing them) is not seen at all. In an SMR zone the variable goes when the item is handed
+well (`follow.vm`). A page is known by its `struct vm_page`, which
+`vm_page_free_prep()` reports: every page goes through it on its way
+back to the free pages (`vm_page_free(9)`, the pages of an object,
+those of `kmem_free()`); a fictitious page, which is not memory, does
+not. Its thread may hold the VM's locks there, the lock of the page's
+object, of `kernel_object` for a page of `kmem_malloc(9)`; and
+`free(9)` of a record larger than the zones of `malloc(9)` gives its
+pages back with the lock of `kernel_object`, which does not recurse,
+and whose order with the others this code cannot know. So the
+destructor runs where the page is freed, and the record of a variable
+that goes with a page waits in a list for a call that may sleep
+(`livepatch_shadow_reap()`: every call with `M_WAITOK`, `follow`,
+`unfollow`, `free_all`, the unload of a module;
+`kern.patch.shadow_late` counts what waits). A patch that makes its
+variables with `M_NOWAIT` only leaves those records there until one of
+the others. `follow.vm` frees pages of `vm_page_alloc_noobj(9)` and
+the pages of `kmem_malloc(9)` with variables larger than those zones,
+whose destructors run under the lock of `kernel_object`. Objects that
+a subsystem keeps and hands out again without freeing them are not
+seen at all. In an SMR zone the variable goes when the item is handed
 to `uma_zfree_smr()`; a reader that still sees the item finds no
 variable and must not make one.
 

@@ -76,7 +76,8 @@ kernel/               kernel side: sys/ overlay, link_elf_obj.c.diff, apply.sh
                       uma_core.c.diff and vm_kern.c.diff: free(9),
                       uma_zfree(9) and kmem_free(9) report what they
                       free while a shadow variable is
-                      followed; patches/exception.S.diff and
+                      followed, and vm_page.c.diff: a page that is
+                      freed; patches/exception.S.diff and
                       trap.c.diff: a breakpoint in kernel mode asks
                       the live-patching code first while it writes
                       jumps with the CPUs running, and
@@ -553,8 +554,15 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   (docs/DESIGN.md 4.7): `livepatch_shadow_follow(id, dtor)`, and
   `free(9)`, `zfree(9)`, `uma_zfree(9)`, `uma_zfree_smr(9)` and
   `kmem_free(9)` report the address they free
-  (`LIVEPATCH_OBJECT_FREED()`; the three allocator diffs) while
-  `livepatch_shadow_followed` is not 0.
+  (`LIVEPATCH_OBJECT_FREED()`; the three allocator diffs), and
+  `vm_page_free_prep()` a page by its `struct vm_page`
+  (`LIVEPATCH_PAGE_FREED()`, `vm_page.c.diff`), while
+  `livepatch_shadow_followed` is not 0. A page is freed with the VM's
+  locks held (`kernel_object`'s for `kmem_malloc(9)`, which does not
+  recurse, and `free(9)` of a record larger than the zones of
+  `malloc(9)` takes it): the records of what goes with a page wait in
+  `livepatch_shadow_late` for a call that may sleep
+  (`livepatch_shadow_reap()`); never give one back there.
   `livepatch_shadow_object_freed()` reads the head of the hash chain
   without the mutex first, in a critical section: keep the path of a
   free that finds nothing that short (no atomic instruction). The

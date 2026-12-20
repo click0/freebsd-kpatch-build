@@ -27,7 +27,7 @@ leave any idea from it.
 | `patches/sdt_machdep.c.diff` | `sys/x86/x86/sdt_machdep.c` | DTrace's sdt asks that question |
 | `patches/cpu_machdep.c.diff` | `sys/x86/x86/cpu_machdep.c` | the handler of an NMI asks first whether a switch is being made |
 | `patches/mca.c.diff` | `sys/x86/x86/mca.c` | the handler of a machine check asks the same |
-| `patches/kern_malloc.c.diff`, `patches/uma_core.c.diff`, `patches/vm_kern.c.diff` | `sys/kern/kern_malloc.c`, `sys/vm/uma_core.c`, `sys/vm/vm_kern.c` | `free(9)`, `uma_zfree(9)` and `kmem_free(9)` report what they are given while a patch has asked for its shadow variables to go with their objects |
+| `patches/kern_malloc.c.diff`, `patches/uma_core.c.diff`, `patches/vm_kern.c.diff`, `patches/vm_page.c.diff` | `sys/kern/kern_malloc.c`, `sys/vm/uma_core.c`, `sys/vm/vm_kern.c`, `sys/vm/vm_page.c` | `free(9)`, `uma_zfree(9)` and `kmem_free(9)` report what they are given, and a page that is freed its `struct vm_page`, while a patch has asked for its shadow variables to go with their objects |
 | `patches/exception.S.diff`, `patches/trap.c.diff` | `sys/amd64/amd64/exception.S`, `sys/amd64/amd64/trap.c` | a breakpoint in kernel mode goes to the live-patching code first while it writes jumps with the other CPUs running (`trap.c`: with FRED) |
 | `patches/kern_thread.c.diff`, `patches/kern_fork.c.diff` | `sys/kern/kern_thread.c`, `sys/kern/kern_fork.c` | a thread that is made while a switch marks the threads marks itself |
 | `apply.sh` | | puts all of the above in place |
@@ -309,7 +309,8 @@ livepatch_shadow_free_all(FIX_ID, NULL);        /* post_unpatch hook */
 
 After `livepatch_shadow_follow()` the variable of an object goes when
 the object's memory is freed with `free(9)`, `uma_zfree(9)` or
-`kmem_free(9)`, so the
+`kmem_free(9)`, and that of a `struct vm_page` when its page is freed,
+so the
 fix does not have to change the place where that happens; a function
 given in place of `NULL` sees the variable and the object first (in
 the thread that frees: it cannot sleep). A patch that does change that
@@ -346,8 +347,9 @@ BSD-2-Clause terms, the ones in `patches/cpu_machdep.c.diff`,
 `patches/exception.S.diff` and `patches/kern_fork.c.diff` under those
 files' (the 4-clause BSD license of the University of California for
 the first two, its 3-clause license for the other three), and the ones
-in `patches/vm_kern.c.diff` under BSD-3-Clause, the University's part of
-that file's terms (BSD-3-Clause AND MIT-CMU). The lines that
+in `patches/vm_kern.c.diff` and `patches/vm_page.c.diff` under
+BSD-3-Clause, the University's part of those files' terms
+(BSD-3-Clause AND MIT-CMU). The lines that
 `apply.sh` inserts into the two DTrace providers under the CDDL are
 this project's own; the files they go into stay under their license.
 
