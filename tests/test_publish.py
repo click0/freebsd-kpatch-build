@@ -14,14 +14,17 @@ Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 """
 
 import contextlib
+import glob
 import io
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import unittest
 from unittest import mock
@@ -375,6 +378,49 @@ class SnapshotTest(tu.BuildCase):
         self.assertEqual(err.count("\n"), 1)
 
 
+class SelectDependTest(unittest.TestCase):
+    """build.select_depend() on its own: what no build of the test tree
+    gets to."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="kpb-select-")
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.src = os.path.join(self.tmp, "src")
+        self.obj = os.path.join(self.tmp, "obj")
+        for f in ("a.c", "b.c", "a.h", "unread.h"):
+            tb.write(os.path.join(self.src, f), "/* %s */\n" % f)
+        tb.write(os.path.join(self.obj, ".depend.a.o"), "a.o: %s %s\n" % (
+            os.path.join(self.src, "a.c"), os.path.join(self.src, "a.h")))
+        tb.write(os.path.join(self.obj, ".depend.b.o"), "b.o: %s\n" %
+                 os.path.join(self.src, "b.c"))
+        self.cmds = {n: build.CompileCmd(os.path.join(self.src, s), n,
+                                         ["cc", "-c", s])
+                     for n, s in (("a.o", "a.c"), ("b.o", "b.c"))}
+
+    def select(self, *files):
+        out = io.StringIO()
+        with contextlib.redirect_stderr(out):
+            found = build.select_depend(self.cmds, self.obj, [
+                os.path.join(self.src, f) for f in files])
+        return sorted(found), out.getvalue()
+
+    def test_selected(self):
+        self.assertEqual(self.select("a.h")[0], ["a.o"])
+        self.assertEqual(self.select("b.c", "a.h")[0], ["a.o", "b.o"])
+        # A header that no object reads: a note, and nothing to compile.
+        found, log = self.select("unread.h")
+        self.assertEqual(found, [])
+        self.assertIn("no object of the kernel or its modules reads %s" %
+                      os.path.join(self.src, "unread.h"), log)
+
+    def test_unreadable_depend_file(self):
+        dep = os.path.join(self.obj, ".depend.b.o")
+        os.unlink(dep)
+        os.mkdir(dep)
+        with self.assertRaisesRegex(build.BuildError, re.escape(dep)):
+            self.select("a.h")
+
+
 @unittest.skipUnless(tp.have(tp.CC) and tp.have(tp.LD),
                      "needs clang and ld.lld")
 class DependSnapshotTest(tu.BuildCase):
@@ -547,6 +593,47 @@ class DependModuleSnapshotTest(tm.ModuleBuildTest):
                     "directory"):
                 snapshot.save(self.srcdir, self.objdir, tar,
                               build.module_dirs(self.objdir), make=make)
+
+    def test_snapshot_refusals(self):
+        tar = os.path.join(self.tmp, "refused.tar")
+        make = shlex.split(tm.FAKEMAKE)
+        mods = build.module_dirs(self.objdir)
+
+        def refused(pattern, make=make):
+            with self.assertRaisesRegex(snapshot.SnapshotError, pattern):
+                snapshot.save(self.srcdir, self.objdir, tar, mods,
+                              make=make)
+            self.assertFalse(os.path.exists(tar))
+
+        # No make to ask.
+        refused("/nonexistent/kpb-make: No such file or directory",
+                ["/nonexistent/kpb-make"])
+        # The module's source directory has no Makefile any more.
+        mk = os.path.join(self.srcdir, "sys", "modules", "demo", "Makefile")
+        os.rename(mk, mk + ".away")
+        try:
+            refused("no Makefile of the module where its build directory "
+                    "says")
+        finally:
+            os.rename(mk + ".away", mk)
+        # The module's compiler wrote no .depend files.
+        deps = glob.glob(os.path.join(self.moddir, ".depend.*"))
+        for d in deps:
+            os.rename(d, d + ".away")
+        try:
+            refused("the module in .* has no .depend files of the compiler")
+        finally:
+            for d in deps:
+                os.rename(d + ".away", d)
+        # A .depend file that cannot be read.
+        d = deps[0]
+        os.rename(d, d + ".away")
+        os.mkdir(d)
+        try:
+            refused(re.escape(d) + ": ")
+        finally:
+            os.rmdir(d)
+            os.rename(d + ".away", d)
 
 
 @unittest.skipUnless(tm.NEEDS, "needs clang, ld.lld, objcopy, make, patch")
