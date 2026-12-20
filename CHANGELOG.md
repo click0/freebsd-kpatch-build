@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The SDT probe sites that a patch carries were tested on the two
+  upstream kernel sides (`tests/realkernel/sdt-upstream.vm`; the
+  `KPATCH-DEBUG` config builds DTrace and sdt now): a probe enabled
+  after the patch was loaded fires in the new code, one enabled before
+  stays silent there until it is enabled again.
 - A followed shadow variable (`kernel/`) also goes with memory that
   `kmem_free(9)` gives back, that of `kmem_malloc(9)` and
   `kmem_alloc_contig(9)`: `kernel/patches/vm_kern.c.diff`, which

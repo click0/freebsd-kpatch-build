@@ -170,6 +170,9 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       patch loaded by the boot loader;
                       stress.vm: switching and load cycles under load;
                       stress-upstream.vm: the same for the upstream branch;
+                      sdt-upstream.vm: sdt probes in the new code of
+                      a patch on the upstream sides (-k KPATCH-DEBUG,
+                      which builds DTrace and sdt; not in a suite);
                       boot.vm, included by all; suite*.vm: all in one boot)
 tools/vmtest/vm.py    drives a FreeBSD VM in QEMU over the serial console
                       (`@nmi N`: NMIs from QEMU while a command runs;

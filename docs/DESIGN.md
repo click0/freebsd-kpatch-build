@@ -1134,7 +1134,10 @@ site of the same probe in the kernel is a jump (`livepatch_sites()`,
 site in a claimed entry is one. sdt puts nops back itself when the
 probe is disabled: the record is in its list by then. A probe with no site in the kernel that could
 tell (all of them in modules) is written by sdt the next time it is
-enabled.
+enabled. The upstream sides have nothing of this: there the carried
+sites are written when their probe is enabled after the patch module
+was loaded, and stay silent for one that was on before, until it is
+enabled again (`sdt-upstream.vm`, on both upstream codes).
 
 On a kernel with a nop at every entry (4.9) the jump replaces that nop
 and nothing else. fbt's entry probe and a tracepoint at the start of a
@@ -1411,7 +1414,8 @@ open; the branch's form has neither.
   ones QEMU makes, not on a processor that reports a real error.
 - **DTrace on a patched function** (4.10). A probe in the bytes of the
   jump does not fire while the function is patched. fbt and kinst
-  loaded while a function is patched have no probes for it. The sdt
+  loaded while a function is patched have no probes for it until the
+  patch is gone. The sdt
   sites of a probe that a module defines are not carried into a patch.
   Only the three
   providers of the base system ask before they write; anything else

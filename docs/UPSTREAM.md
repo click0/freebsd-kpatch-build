@@ -2467,3 +2467,46 @@ otherwise. Kernel `LIVEPATCH-DEBUG`, 4 CPUs.
 
 Not tested: `kmem_alloc_contig(9)` (the same `kmem_free()`), and memory
 that goes back another way, which is not seen (TODO.md).
+
+### 2026-12-20: SDT probes in the new code on the upstream kernel sides
+
+The tool carries the probe sites of the functions a patch changes
+(records of `set_sdt_tracepoint_set`) for every kernel side, and sdt
+reads the set of any module it loads; until now that was tested on
+`kernel/` only (2026-12-10). `tests/realkernel/sdt-upstream.vm` loads
+the patch of `priv-check.patch` on the upstream sides and counts the
+probes of `priv_check_cred()` with dtrace(1). `KPATCH-DEBUG` builds
+DTrace and sdt as modules for it (`MODULES_OVERRIDE`); it built none
+before. The build said "4 DTrace SDT probe site(s) of the new code go
+into the patch" on both trees.
+
+The probes of `priv_check_cred()` are those of
+`priv_check_cred_post()`, a static function that clang inlines there
+and into `priv_check_cred_vfs_lookup_slow()` and
+`priv_check_cred_vfs_generation_slow()`, which the patch does not
+change and which check a privilege at every lookup of a user that is
+not root. A first version of the script counted those too (18 firings
+with the probe enabled before the patch). The script counts the check
+of a write of `kern.hostname` only: the sysctl is `CTLFLAG_PRISON`, and
+`sysctl_root()` asks `priv_check()` for `PRIV_SYSCTL_WRITEJAIL` (242),
+not `PRIV_SYSCTL_WRITE` (241), which counted nothing.
+
+| Tree (`-k KPATCH-DEBUG`, 4 CPUs) | No patch | Patch, then `priv-err` on | Patch, then `priv-ok` on | `priv-err` on, then the patch | Patch gone, probe still on |
+|---|---|---|---|---|---|
+| `gsoc-livepatch` (4754573dd, B10 workaround; build-id 8877201d...) | 1 | 1 | 1 | 0 | 1 |
+| `kpatch-backup` (ff759c760, the code of D59491; build-id 4302a43b...) | 1 | 1 | 1 | 0 | 1 |
+
+Each run: 17 checks, passed; `kern.patch.trampolines` named
+`priv_check_cred` while the patch was enabled. On both sides a probe
+enabled after the patch module was loaded has its sites in the new code
+written with the others and fires there. One enabled before does not
+fire in the new code: sdt writes the sites of a file that comes while
+its probe is enabled already into the probe's list only, and nothing
+writes them until the probe is enabled again (`kernel/` does at the end
+of its stop, `livepatch_sites()`). Neither side keeps fbt or kinst out
+of the bytes its jump writes (finding A3); the script enables no probe
+at the entry of `priv_check_cred()`.
+
+Not tested: a probe of a module, or a static one, in new code (the
+tool leaves those sites out and says so), and a patch built with
+`--buildpatch`.

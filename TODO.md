@@ -247,11 +247,16 @@ not a plan to replace the author's subsystem.
       that `kernel/apply.sh` puts into fbt.c; `dtrace.vm`; docs/DESIGN.md
       4.10). kinst makes its probes when they are asked for and had
       them already.
+- [x] The carried records on the upstream kernel sides: sdt writes
+      them when their probe is enabled after the patch was loaded,
+      and the probe fires in the new code; one enabled before stays
+      silent there until it is enabled again, which these sides do
+      nothing about (2026-12-20, both branches; `sdt-upstream.vm`,
+      `KPATCH-DEBUG` builds DTrace and sdt).
 - [ ] What is left of it: the
       sites of a probe that a module defines itself are not carried
-      (the build warns); the carried records on the other kernel
-      sides with DTrace are not tested; arm64 and the other
-      providers' machine-dependent files.
+      (the build warns); arm64 and the other providers'
+      machine-dependent files.
 - [x] Scan NMI/IST stacks, or refuse functions reachable from them:
       neither; the NMIs that come while the CPUs are stopped for a
       switch are put off and sent again after it, so their stacks have
