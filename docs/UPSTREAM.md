@@ -2595,3 +2595,65 @@ names: the tool refuses it without meta files, as a unit test checks
 with a patch to a makefile. Not listed: the makefiles of `sys/modules`
 above a module's directory, which choose the directories `make -n
 modules-all` visits, not a command.
+
+### 2026-12-20: a patch for the module of a port
+
+Until now the modules built outside the kernel build were the test
+module of `tests/realkernel/extmod`, built like a port's. `port.vm`
+takes a real one: `if_re.ko` of `net/realtek-re-kmod` (1102.01), the
+Realtek driver, whose source the port fetches from
+github.com/alexdupre/rtl_bsd_drv at commit 5a108ea
+(`tests/realkernel/ports/re/SOURCE`; `run-cycle.sh` fetches that commit
+with `tools/vmtest/fetch-source.sh` and keeps nothing of it here) and
+builds with its own Makefile and `SYSDIR`, in the buildenv of
+`LIVEPATCH-DEBUG` (`kernel/`; build-id 52af6b2e...): one source of
+47,474 lines, a module of 1.5 MB with 220 functions. The patch
+(`re-probe.patch`) has `re_probe()` print the vendor and device of what
+it is asked about. QEMU has no Realtek card, but the driver probes
+every PCI device without a driver, so the new code runs and the driver
+attaches to nothing.
+
+In the guest the patch is loaded and enabled before the driver
+(`pending` 1), `kldload if_re` binds it (`if_re.ko is loaded, 1
+function(s) redirected`) and the probes of the load are the new code's
+(`kpbtest: re_probe 8086:7010`, `8086:7113`); `devctl attach` of the
+device without a driver (`pci0:0:1:1`) asks once more: one call of the
+new code, none with the set disabled, one again enabled. Unloaded under
+the enabled patch the driver leaves it pending, loaded again it is
+patched at once, and everything unloads. Passed with three changes to
+the tool, each found by a run that failed:
+
+- Found: bmake compares times in whole seconds. The module was built
+  at 22:14:33.299 and the patch applied in the same second, so its
+  source looked no newer than the object and `make -n` had nothing to
+  rebuild ("make -n reports nothing to rebuild"). The tests had never
+  built a module and patched it within one second. `SourcePatch`
+  dates the patched files a second ahead while the tree is patched;
+  they get their own times back as before.
+- Found: the driver puts the date and time of its build into
+  `.comment` (`__FBSDID("... " __DATE__ " " __TIME__ ...)`), so no
+  compile gives the module's object again, and the check that the
+  module was built with the commands of its make refused it
+  (".comment differs"). A section that is not loaded and differs only
+  in such a stamp no longer counts (a note names it); a loaded one is
+  refused with a word on `SOURCE_DATE_EPOCH`, and the compiles of one
+  run share one.
+- Found: one `printf` in `re_probe()` marked seven functions as changed
+  (`OOB_mutex_lock`, `OOB_mutex_unlock`, `re_attach`,
+  `re_disable_advanced_eee`, `re_hw_common_8125`, `re_hw_init` and
+  `re_probe`; `pending` was 7) and made a new copy of a static. clang
+  sets names apart by numbers that count through the whole file: the
+  tables of switches (`.rodata..Lswitch.table.OOB_mutex_lock.269`
+  became `.270`) and a static of a block
+  (`re_set_mac_mcu_8168fp_1.mcu_patch_code.263` became `.264`). A
+  static that the patch renumbers into the name of another of the
+  original would even have been taken for that one. Tables are now
+  told by their contents, statics of one name paired in the order of
+  their numbers (`renamed` in the report), and new code that uses a
+  static of a name the patch adds one more of is refused. The patch
+  then changed `re_probe` alone (35 functions differed in `__LINE__`
+  only and were left out; 15,920 bytes).
+
+Not tested: a port whose module has several source files, or debug
+information (`foo.ko.full`); a patch that adds a static of a name the
+file numbers already.

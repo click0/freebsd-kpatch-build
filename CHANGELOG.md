@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+- A patch for the module of a port: `tests/realkernel/port.vm` patches
+  `re_probe()` of `if_re.ko`, the driver of `net/realtek-re-kmod`,
+  built as the port builds it from its source (fetched at the commit
+  the port names, `tests/realkernel/ports/re/SOURCE`,
+  `tools/vmtest/fetch-source.sh`), on a device that QEMU has and the
+  driver does not take. Three things it found in the tool, fixed:
+  - bmake compares times in whole seconds: a file patched in the second
+    in which its object was made looked no newer, and `make -n` had
+    nothing to rebuild. The patched files are dated a second ahead
+    while the tree is patched, and get their times back.
+  - The driver writes the date and time of its build into `.comment`
+    (`__FBSDID()` with `__DATE__` and `__TIME__`), so its object never
+    compiles to the same bytes again, and the check that the module was
+    built with the commands of its make refused it. A section that is
+    not loaded and differs only so no longer counts; a loaded one asks
+    for `SOURCE_DATE_EPOCH`, and the compiles of one run share one.
+  - clang numbers names it has to set apart through the whole file (a
+    static of a block, `f.buf.263`; the table of a switch), and a
+    string that the patch adds renumbers them: one `printf` marked
+    seven functions as changed and made a new copy of a static. Tables
+    are now told by their contents and statics paired in the order of
+    their numbers (`renamed` in the report); new code that uses a
+    static of a name the patch adds one more of is refused.
 - `snapshot` keeps the build directory of a kernel built without meta
   mode too, when the compiler wrote its `.depend` files (the kernel's
   build always asks it to). The manifest (format 2, `"commands":

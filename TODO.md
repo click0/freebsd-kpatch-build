@@ -114,11 +114,20 @@ here; the work on this repository's own kernel side has a section below.
       diff for each place and one patch module with one set; the new
       code of the module may call what the kernel's diff adds
       (`ext_both` in `tests/realkernel/extmod.vm`; docs/DESIGN.md 4.8).
+- [x] A patch for the module of a real port (2026-12-20):
+      `tests/realkernel/port.vm` patches `re_probe()` of `if_re.ko`,
+      the driver of `net/realtek-re-kmod`, fetched at the commit the
+      port names (`tests/realkernel/ports/re/SOURCE`,
+      `tools/vmtest/fetch-source.sh`) and built as the port builds it;
+      the driver loads, probes a device of QEMU that it does not take,
+      and comes and goes under the patch. It found three things in the
+      tool: bmake's times in whole seconds, the date and time of the
+      build in `.comment`, and the names clang numbers through a file
+      (docs/UPSTREAM.md).
 - [ ] Module targets, what is left: a module of
       which only the binary is at hand (no objects, no sources: not a
-      target); a real port (the test module is built like one, with
-      `SYSDIR` only; none from the ports tree was tried); modules the
-      kernel loads with `link_elf.c` (shared objects: none on amd64).
+      target); modules the kernel loads with `link_elf.c` (shared
+      objects: none on amd64).
 - [x] Module targets in a real kernel: one patch that changes two
       modules; a module of several source files with statics of one
       name (2026-12-08; `tests/realkernel/twomodules.vm` with the test

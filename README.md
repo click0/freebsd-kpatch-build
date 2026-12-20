@@ -316,7 +316,10 @@ module, and says so when they cannot tell. Before it uses the
 commands of that make, it compiles the affected objects once as the
 build did and compares them with the module's: a module built with
 other arguments or from other sources stops the build
-(`--skip-build-check` leaves the comparison out).
+(`--skip-build-check` leaves the comparison out). A date and time of
+the build in `.comment` (`__FBSDID()` with `__DATE__` and `__TIME__`)
+does not count; in code or data the module and the patch need one
+`SOURCE_DATE_EPOCH`.
 
 Published kernels. Whoever builds kernels for other machines keeps of
 each build what later patches need, and says which kernel each patch
@@ -412,6 +415,11 @@ report): the patch touches none of their source lines, and their code
 differs only in line numbers that go to a call and match the line shift
 of the patch. `--keep-line-only` patches them anyway. On a debug kernel
 this took `tests/realkernel/nanosleep.patch` from 16 functions to 1.
+The numbers clang gives statics of one name (`f.buf.263`) and the tables
+of switches count through the file, and a patch that adds a string
+renumbers them: the tool pairs them with the original's in order
+(`renamed` in the report), and refuses new code that uses a static of a
+name the patch adds one more of.
 
 ## Testing
 

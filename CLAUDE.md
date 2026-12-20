@@ -146,6 +146,11 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       run-cycle.sh builds outside the kernel build,
                       as a port would, and one for it and the kernel
                       (extmod-both.patch with extmod-kernel.patch);
+                      port.vm: a patch for if_re.ko of the port
+                      net/realtek-re-kmod (re-probe.patch), whose
+                      source ports/re/SOURCE names by its commit and
+                      run-cycle.sh fetches (tools/vmtest/fetch-source.sh)
+                      and builds as the port does;
                       busy.vm: switches
                       that find a thread in the code they change;
                       stale.vm: switches past a sleeper that has only
@@ -185,6 +190,10 @@ tools/vmtest/vm.py    drives a FreeBSD VM in QEMU over the serial console
                       page with code of the boot before, docs/UPSTREAM.md
                       2026-12-20)
 tools/vmtest/run-cycle.sh  kernel + live patch + VM test in one command
+tools/vmtest/fetch-source.sh  the source of a port's module, by the
+                      repository and commit of a SOURCE file (git
+                      fetch of that commit only; nothing of it is kept
+                      in this repository)
 tools/vmtest/relaxko.py  copies a module for the transfer disk without
                       the GOT references of the host's clang 18
 tools/vmtest/port-check.sh  the port: the release file against

@@ -63,6 +63,20 @@ callee-saved register the compiler hoisted it into), and each old value
 is a line of an untouched function that the patch maps to the new value.
 Anything else counts as a change.
 
+Nor does a number clang gives a name to set it apart from another of
+the file: a static of a block (`f.buf.263`), the table of a switch (in
+section `.rodata..Lswitch.table.f.269`). The numbers count through the
+whole file, so a string that the patch adds renumbers every such name
+below it (2026-12-20: a `printf` in `re_probe()` of the driver of
+`net/realtek-re-kmod` marked six other functions as changed). A table
+is told by its contents, and the statics of one name are paired in
+the order of their numbers, the first without one, when both objects
+have as many (`diff.pair_numbered()`): the original's name stands for
+the patched object's, in the comparison and when the patch looks the
+static up in the module or the kernel (`renamed` in the report). Of a
+name that the patch gives one more static or one less, nothing can be
+told, and new code that uses one of them is refused.
+
 Which objects a patch goes into, and how each is compiled, comes from
 the build itself. A kernel built in meta mode (`WITH_META_MODE`) keeps
 for every target a `.meta` file with the commands bmake ran and, with
@@ -733,7 +747,16 @@ kernel's make knows nothing about it, so three things are different:
   section, debug information aside: a difference stops the build
   (`... is not what its source gives with the commands of this make`;
   `--skip-build-check` leaves the comparison out). Sources changed
-  since the module was built are caught the same way. Meta files of
+  since the module was built are caught the same way. A source that
+  writes the date and time of its build into the object (`__DATE__`,
+  `__TIME__`; the driver of `net/realtek-re-kmod` puts them into
+  `.comment` by `__FBSDID()`) never compiles to the same bytes again:
+  a section that is not loaded and differs only so does not count
+  (a note names it), one that is loaded is refused unless the module
+  and the patch are built with one `SOURCE_DATE_EPOCH`. Every compile
+  of one run gets the same `SOURCE_DATE_EPOCH` unless the environment
+  has its own, so the original and the patched object of such a
+  source do not differ by the second in which each was made. Meta files of
   such a module are read like those of a module built with the
   kernel, when its directory has them.
 - Such a module is usually built without debug information, and then
