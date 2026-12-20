@@ -2297,3 +2297,47 @@ OpenSSL 3.0.13):
 The guest has no Python (as for the port, 2026-12-09), so the tool
 itself was not run there; what it gives openssl is the command of
 the first check, with the list on standard input.
+
+### 2026-12-20: shadow variables of an object inside other memory
+
+`kernel/` (branch `todo-next`, `92853cf`): a variable went with its
+object only when the object was the address that is freed. A member
+of a structure is freed with the structure, and an item of a per-CPU
+zone is known to its users by an offset, while the zone frees its
+base: neither was followed. `livepatch_shadow_within(obj, id, base,
+mflags)` names the memory that `obj` lies inside of: the variable
+stays where every lookup finds it and gets a link, a record with no
+data in the hash chain of `base`, which is what a free reads; the two
+leave the table together, with `obj`'s own free, with `base`'s, or by
+`livepatch_shadow_free()`. A second call moves the link, one with
+`obj` as `base` takes it back. The upstream branch has no shadow
+variables; Linux's `klp_shadow_*()` have no such call (its variables
+are not freed with their objects at all).
+
+The fuzz target of the table (`tests/fuzz/test_fuzz_shadow.py`) now
+puts variables inside other objects, moves them and takes them back,
+also from another CPU in the middle of an operation. Its model had to
+learn one thing on the way: another CPU that frees memory with a link
+in it takes a variable of some other object along, so it leaves alone
+the objects that the variables of the operation's object are inside
+of (with only two or three objects in a run, it then sometimes leaves
+everything alone). Nothing was found in the code; the table's size
+counts the links with the variables, which the model had first left
+out. Three more copies with a known mistake are found (a link left in
+its chain when its variable goes, a walk that goes on from the
+partner that went with the variable it took, a link taken for a
+variable of the memory it is in), each within 4 runs at seeds 1 to
+3 (the four of before within 64).
+
+| Run | Result |
+|---|---|
+| fuzz, 300 seeds (default) | 507881 operations, 82434 of another CPU; 3892 variables put inside another object, 520 of them freed with it |
+| fuzz, 3000 seeds (`KPB_FUZZ_SEED=7`) | passed |
+| host: `python3 -m unittest discover -s tests`, `-s tests/fuzz` | 372 and 44 tests, OK |
+| `follow.vm` on `LIVEPATCH-DEBUG`, 4 CPUs | passed: 25 members of a structure from `malloc(9)`, each put inside another allocation first, then inside the structure: the other allocation went without the variable, the structure with it; a start of the structure without a variable gave `ENOENT`; one taken back stayed when its structure went; one freed with `livepatch_shadow_free()` took its link along; 25 items of a per-CPU zone went with their base in `uma_zfree_pcpu()`; 150 variables freed with their memory, none wrong, `kern.patch.shadow_within` 0 at the end |
+| `--suite` on `LIVEPATCH-DEBUG`, 4 CPUs | 518 checks, passed, `preload.vm` with them |
+
+Not tested: a link moved or freed while a table was being filled in
+the VM (the fuzz target does it); a variable inside memory that
+another CPU frees at the same moment (the writers of `follow.vm`
+use objects of their own).
