@@ -148,15 +148,16 @@ class KernelSideTest(unittest.TestCase):
         for name in re.findall(r"\b(livepatch_md_\w+)\(", header):
             self.assertRegex(md, r"(?m)^%s\(" % name)
         # What a patch can call: declared, defined, and not static.
-        shadow = set(re.findall(r"(?m)^void\t\*?(livepatch_shadow_\w+)\(",
-                                header))
+        shadow = set(re.findall(
+            r"(?m)^(?:void\t\*?|int\t)(livepatch_shadow_\w+)\(", header))
         self.assertEqual(shadow, {
             "livepatch_shadow_get", "livepatch_shadow_alloc",
             "livepatch_shadow_get_or_alloc", "livepatch_shadow_free",
-            "livepatch_shadow_free_all", "livepatch_shadow_follow",
-            "livepatch_shadow_unfollow", "livepatch_shadow_object_freed"})
+            "livepatch_shadow_free_all", "livepatch_shadow_within",
+            "livepatch_shadow_follow", "livepatch_shadow_unfollow",
+            "livepatch_shadow_object_freed"})
         for name in shadow:
-            self.assertRegex(mi, r"(?m)^(void|void \*)\n%s\(" % name)
+            self.assertRegex(mi, r"(?m)^(void|void \*|int)\n%s\(" % name)
         self.assertRegex(header, r"#define\tLIVEPATCH_SET_REPLACE\t0x%x\b" %
                          module.SET_REPLACE)
         self.assertIn("SHN_FREEBSD_KPATCH", diff)
@@ -312,6 +313,7 @@ int main(void)
 
     SHADOW_HARNESS = r"""
 #include <assert.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>

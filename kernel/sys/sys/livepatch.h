@@ -243,12 +243,25 @@ int	link_elf_obj_livepatch_relocate(linker_file_t lf);
  *	hook.  A second call for an id replaces the destructor.
  * livepatch_shadow_unfollow(): no longer; the variables stay.
  *
- * The object is the address that is freed: not a structure inside
- * another, not an item of a per-CPU zone, and a realloc(9) that moves the
- * object frees its variables.  The destructor runs in the thread that
- * frees, before the memory goes: it can read the object, cannot sleep,
- * and may run with that thread's locks held.  It must not call
- * livepatch_shadow_follow(), _unfollow() or _free_all() for its own id:
+ * The object is the address that is freed, and a realloc(9) that moves
+ * the object frees its variables.  For an object inside memory that
+ * begins elsewhere:
+ *
+ * livepatch_shadow_within(): the variable of obj with this id goes when
+ *	base is freed (while the id is followed, as the variables of base
+ *	do).  obj lies inside the memory that begins at base: for a
+ *	structure inside another, base is the outer one; for an item of a
+ *	per-CPU zone, zpcpu_offset_to_base() of the item, which
+ *	uma_zfree_pcpu(9) frees.  0, ENOENT when obj has no variable with
+ *	this id, or ENOMEM (mflags as above).  A second call moves the
+ *	variable to another base; obj as base takes it back to obj.  The
+ *	variable still goes when obj itself is freed, or by
+ *	livepatch_shadow_free().
+ *
+ * The destructor runs in the thread that frees, before the memory goes:
+ * it can read the object, cannot sleep, and may run with that thread's
+ * locks held.  It must not call livepatch_shadow_follow(), _unfollow()
+ * or _free_all() for its own id:
  * these three sleep until the destructors under way have returned, which
  * is what lets the module of a destructor be unloaded after them.  While
  * any id is followed every free in the kernel looks for variables of its
@@ -264,6 +277,8 @@ void	*livepatch_shadow_get_or_alloc(const void *obj, uintptr_t id,
 void	livepatch_shadow_free(const void *obj, uintptr_t id,
 	    livepatch_shadow_dtor_t *dtor);
 void	livepatch_shadow_free_all(uintptr_t id, livepatch_shadow_dtor_t *dtor);
+int	livepatch_shadow_within(const void *obj, uintptr_t id,
+	    const void *base, int mflags);
 void	livepatch_shadow_follow(uintptr_t id, livepatch_shadow_dtor_t *dtor);
 void	livepatch_shadow_unfollow(uintptr_t id);
 

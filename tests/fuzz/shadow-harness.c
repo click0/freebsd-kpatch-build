@@ -6,8 +6,10 @@
  * kernel/sys/kern/kern_livepatch.c, with smaller tables, to shadow-body.c
  * and compiles this file around it.  A run takes a seed and makes all the
  * rest of it: the objects, the ids that are followed and their
- * destructors, the operations, which allocations fail when they may not
- * wait, and what another CPU does whenever the mutex is let go: an
+ * destructors, the operations (among them variables put inside another
+ * object, whose free then takes them along), which allocations fail when
+ * they may not wait, and what another CPU does whenever the mutex is let
+ * go: an
  * operation of its own, or a free stopped between its two reads without
  * the mutex.  After every operation the tables, the counters and the
  * memory are compared with the model.  A failure prints the seed, the
@@ -19,6 +21,7 @@
  * Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
  */
 
+#include <errno.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -156,7 +159,7 @@ static bool inject = true;	/* allocations may fail */
 
 /* -- memory: a header before each block --------------------------------- */
 
-enum { K_VAR, K_FOLLOW, K_TABLE, K_GONE, K_NKINDS };
+enum { K_VAR, K_FOLLOW, K_TABLE, K_GONE, K_LINK, K_NKINDS };
 #define	MAGIC	0x6b70626dU
 struct kmhdr {
 	uint32_t	magic;
@@ -166,6 +169,7 @@ struct kmhdr {
 static long in_use[K_NKINDS];
 static int depth;		/* 1 in what another CPU does */
 static bool var_failed[2];	/* a variable was not had, by depth */
+static bool link_failed[2];	/* the same for a link */
 static u_long nfails;
 
 static void table_gone(struct livepatch_shadow_table *t);
@@ -186,12 +190,19 @@ kmalloc(size_t size, int *type, int flags)
 		kind = K_TABLE;
 	else {
 		MUST(type == &M_LIVEPATCH_SHADOW);
+		/* The variables of the run have data, a link has none. */
 		kind = size == sizeof(struct livepatch_shadow_follow) ?
-		    K_FOLLOW : K_VAR;
+		    K_FOLLOW : size == sizeof(struct livepatch_shadow) ?
+		    K_LINK : K_VAR;
 	}
 	if ((flags & M_NOWAIT) != 0 && inject) {
 		if (kind == K_VAR && chance(p_varfail)) {
 			var_failed[depth] = true;
+			nfails++;
+			return (NULL);
+		}
+		if (kind == K_LINK && chance(p_varfail)) {
+			link_failed[depth] = true;
 			nfails++;
 			return (NULL);
 		}
@@ -264,18 +275,22 @@ struct mvar {
 	u_int		allowed;	/* destructors: 1 none, 2 a, 4 b */
 	bool		dtor_called;
 	void		*data;
-	u_long		seen;
+	u_long		seen, lseen;
+	struct mobj	*within;	/* the object it is inside of, if any */
+	struct mvar	*wnext, *wprev;	/* on the list of that object */
 };
 
 struct mobj {
 	char		*p;
 	struct mvar	*v[NIDS];	/* the one of each id in the table */
 	u_int		nalive;
+	struct mvar	*whead;		/* the variables inside this object */
+	u_int		nlinks;
 };
 
 static struct mobj *objs;
 static struct mvar **vars;	/* by tag, the first word of the data */
-static u_long nvars, cvars, alive, dying;
+static u_long nvars, cvars, alive, dying, links;
 static u_long per_id[NIDS];	/* variables in the table, by id */
 static int fdtor[NIDS];		/* -1: not followed; else the destructor */
 
@@ -284,13 +299,13 @@ static void dtor_b(void *obj, void *data);
 static livepatch_shadow_dtor_t *const dtorfn[3] = { NULL, dtor_a, dtor_b };
 
 /* What another CPU must not touch while the operation runs. */
-static struct mobj *excl_obj;
+static struct mobj *excl_obj, *excl_base;
 static int excl_id = -1;
 static bool walking;		/* the operation is free_all */
 
 /* Statistics, for the test to see what the runs reached. */
 static u_long nested, dtors, rchecked, rkept, grew, shrank, maxchains,
-    ngone, begun_walking, prev_chains;
+    ngone, begun_walking, prev_chains, nwithin, nlfreed;
 
 /* -- readers: frees on other CPUs, stopped between their two reads ------ */
 
@@ -320,7 +335,7 @@ reader_begin(struct mobj *o)
 	readers[i].o = o;
 	/* What the free reads first, in its critical section. */
 	readers[i].t = livepatch_shadow_tab;
-	readers[i].kept = o->nalive > 0;
+	readers[i].kept = o->nalive + o->nlinks > 0;
 }
 
 static void
@@ -491,6 +506,35 @@ dtor_b(void *obj, void *data)
 	dtor_called(2, obj, data);
 }
 
+/* The variable is inside b from now on (NULL: inside nothing). */
+static void
+set_within(struct mvar *v, struct mobj *b)
+{
+	struct mobj *w;
+
+	if ((w = v->within) != NULL) {
+		if (v->wprev != NULL)
+			v->wprev->wnext = v->wnext;
+		else
+			w->whead = v->wnext;
+		if (v->wnext != NULL)
+			v->wnext->wprev = v->wprev;
+		v->wnext = v->wprev = NULL;
+		links--;
+		if (--w->nlinks + w->nalive == 0)
+			lost(w);
+	}
+	v->within = b;
+	if (b != NULL) {
+		v->wnext = b->whead;
+		if (b->whead != NULL)
+			b->whead->wprev = v;
+		b->whead = v;
+		b->nlinks++;
+		links++;
+	}
+}
+
 static void
 dying_now(struct mvar *v, u_int allowed)
 {
@@ -501,7 +545,8 @@ dying_now(struct mvar *v, u_int allowed)
 	alive--;
 	per_id[v->id]--;
 	dying++;
-	if (--v->o->nalive == 0)
+	set_within(v, NULL);
+	if (--v->o->nalive + v->o->nlinks == 0)
 		lost(v->o);
 }
 
@@ -511,6 +556,26 @@ pick_dtor(void)
 	return ((int)below(3));
 }
 
+/*
+ * Another CPU leaves alone the object of the operation, the one it puts a
+ * variable inside of, and every object that a variable of the first is
+ * inside of (the one it was inside of included): a free of those would
+ * take the variable along in the middle of the operation.
+ */
+static bool
+left_alone(struct mobj *o)
+{
+	struct mvar *v;
+
+	if (o == excl_obj || o == excl_base)
+		return (true);
+	for (v = o->whead; v != NULL; v = v->wnext) {
+		if (v->o == excl_obj)
+			return (true);
+	}
+	return (false);
+}
+
 static struct mobj *
 pick_obj(void)
 {
@@ -518,8 +583,20 @@ pick_obj(void)
 
 	do
 		o = &objs[below(nobj)];
-	while (depth != 0 && o == excl_obj);
+	while (depth != 0 && left_alone(o));
 	return (o);
+}
+
+static bool
+none_left(void)
+{
+	u_long i;
+
+	for (i = 0; i < nobj; i++) {
+		if (!left_alone(&objs[i]))
+			return (false);
+	}
+	return (true);
 }
 
 /* One with a variable, mostly. */
@@ -531,7 +608,7 @@ pick_live(void)
 
 	for (i = 0; i < 8; i++) {
 		o = pick_obj();
-		if (o->nalive != 0)
+		if (o->nalive + o->nlinks != 0)
 			return (o);
 	}
 	return (o);
@@ -636,7 +713,7 @@ op_alloc(struct mobj *o, int id, bool or_get, int flags, size_t size)
 	/* What was asked for before this one went in. */
 	if (depth == 0 && must_fit() && !filling)
 		MUST(livepatch_shadow_next != NULL ||
-		    fits(alive - 1, livepatch_shadow_chains));
+		    fits(alive - 1 + links, livepatch_shadow_chains));
 }
 
 static void
@@ -678,26 +755,78 @@ op_free(struct mobj *o, int id, int d)
 	MUST(v == NULL || v->state == DEAD);
 	if (depth == 0 && must_fit() && !filling && v != NULL)
 		MUST(livepatch_shadow_next != NULL ||
-		    fits(alive, livepatch_shadow_chains));
+		    fits(alive + links, livepatch_shadow_chains));
 }
 
 static void
 op_object_freed(struct mobj *o)
 {
-	struct mvar *gone[NIDS];
-	int id, n;
+	struct mvar **gone, *v, *next;
+	u_long n, inside;
+	int id;
 
-	note("%*sobject_freed obj %ld (%u variables)", depth * 2, "",
-	    (long)(o - objs), o->nalive);
+	note("%*sobject_freed obj %ld (%u variables, %u inside)", depth * 2,
+	    "", (long)(o - objs), o->nalive, o->nlinks);
+	gone = calloc(NIDS + o->nlinks, sizeof(*gone));
+	MUST(gone != NULL);
+	/* Its variables, and those of the objects inside it. */
 	for (id = n = 0; id < NIDS; id++) {
 		if (fdtor[id] >= 0 && o->v[id] != NULL) {
 			gone[n++] = o->v[id];
 			dying_now(o->v[id], 1u << fdtor[id]);
 		}
 	}
+	inside = n;
+	for (v = o->whead; v != NULL; v = next) {
+		next = v->wnext;
+		if (fdtor[v->id] >= 0) {
+			gone[n++] = v;
+			dying_now(v, 1u << fdtor[v->id]);
+		}
+	}
+	inside = n - inside;
 	livepatch_shadow_object_freed(o->p);
+	nlfreed += inside;
 	while (n > 0)
 		MUST(gone[--n]->state == DEAD);
+	(free)(gone);
+}
+
+/* The variable of o with this id goes with b from now on (b == o: not). */
+static void
+op_within(struct mobj *o, int id, struct mobj *b, int flags)
+{
+	struct mvar *v;
+	u_long n;
+	int error;
+	bool filling;
+
+	note("%*swithin obj %ld id %d base %ld %s", depth * 2, "",
+	    (long)(o - objs), id, (long)(b - objs),
+	    (flags & M_NOWAIT) != 0 ? "nowait" : "waitok");
+	v = o->v[id];
+	n = alive + links;
+	filling = livepatch_shadow_next != NULL;
+	link_failed[depth] = false;
+	error = livepatch_shadow_within(o->p, idval[id], b->p, flags);
+	MUST(o->v[id] == v);
+	if (b != o && link_failed[depth]) {
+		/* Nothing changed: a link it had stays where it was. */
+		MUST(error == ENOMEM);
+		return;
+	}
+	/* What was there before fits, as for a new variable. */
+	if (depth == 0 && must_fit() && !filling)
+		MUST(livepatch_shadow_next != NULL ||
+		    fits(n, livepatch_shadow_chains));
+	if (v == NULL) {
+		MUST(error == ENOENT);
+		return;
+	}
+	MUST(error == 0);
+	set_within(v, b != o ? b : NULL);
+	if (b != o)
+		nwithin++;
 }
 
 /* An address that is no object's: nothing changes. */
@@ -741,7 +870,7 @@ op_free_all(int id, int d)
 	if (must_fit())
 		MUST(livepatch_shadow_next == NULL &&
 		    livepatch_shadow_done == NULL &&
-		    fits(alive, livepatch_shadow_chains));
+		    fits(alive + links, livepatch_shadow_chains));
 }
 
 static void
@@ -809,8 +938,11 @@ one_nested(void)
 		op_alloc(o, pick_id(), false, pick_flags(), pick_size());
 	else if (r < 35)
 		op_alloc(o, pick_id(), true, pick_flags(), pick_size());
-	else if (r < 50)
+	else if (r < 42)
 		op_get(o, pick_id());
+	else if (r < 50)
+		op_within(o, pick_id(), chance(15) ? o : pick_obj(),
+		    pick_flags());
 	else if (r < 65)
 		op_free(o, pick_id(), pick_dtor());
 	else if (r < 80)
@@ -828,6 +960,8 @@ another(void)
 {
 	u_long gen, d;
 
+	if (none_left())
+		return;
 	gen = livepatch_shadow_gen;
 	d = dying;
 	depth = 1;
@@ -852,7 +986,8 @@ another_from_dtor(void)
 static u_long epoch;
 
 static void
-check_table(struct livepatch_shadow_table *t, bool old, u_long *n)
+check_table(struct livepatch_shadow_table *t, bool old, u_long *n,
+    u_long *nl)
 {
 	struct livepatch_shadow *sh;
 	struct mvar *v;
@@ -879,13 +1014,32 @@ check_table(struct livepatch_shadow_table *t, bool old, u_long *n)
 		    i >= livepatch_shadow_moved);
 		for (; sh != NULL; sh = LIST_NEXT(sh, link)) {
 			h = (struct kmhdr *)sh - 1;
-			MUST(h->magic == MAGIC && h->kind == K_VAR);
+			MUST(h->magic == MAGIC);
 			MUST(*sh->link.le_prev == sh);
+			MUST((livepatch_shadow_hash(sh->obj) & t->mask) == i);
+			if (sh->islink) {
+				/* In the chain of the object it is inside. */
+				MUST(h->kind == K_LINK);
+				MUST(sh->other != NULL && !sh->other->islink &&
+				    sh->other->other == sh);
+				v = var_of(sh->other->data);
+				MUST(v != NULL && v->state == ALIVE);
+				MUST(v->within != NULL &&
+				    v->within->p == sh->obj &&
+				    idval[v->id] == sh->id);
+				MUST(v->lseen != epoch);
+				v->lseen = epoch;
+				MUST(++*nl <= links);
+				continue;
+			}
+			MUST(h->kind == K_VAR);
 			v = var_of(sh->data);
 			MUST(v != NULL);
 			MUST(v->state == ALIVE);
 			MUST(v->o->p == sh->obj && idval[v->id] == sh->id);
-			MUST((livepatch_shadow_hash(sh->obj) & t->mask) == i);
+			MUST((sh->other != NULL) == (v->within != NULL));
+			MUST(sh->other == NULL || (sh->other->islink &&
+			    sh->other->other == sh));
 			MUST(v->seen != epoch);
 			v->seen = epoch;
 			MUST(++*n <= alive);
@@ -898,7 +1052,7 @@ check(void)
 {
 	struct livepatch_shadow_table *t, *nt, *d;
 	struct livepatch_shadow_follow *fl;
-	u_long i, n, chains, ndone, nfl;
+	u_long i, n, nl, chains, ndone, nfl;
 	int id;
 
 	MUST(!livepatch_shadow_mtx.held);
@@ -907,6 +1061,8 @@ check(void)
 	MUST(dying == 0);
 	MUST(livepatch_shadow_count == alive);
 	MUST(in_use[K_VAR] == (long)alive);
+	MUST(livepatch_shadow_links == links);
+	MUST(in_use[K_LINK] == (long)links);
 	t = livepatch_shadow_tab;
 	nt = livepatch_shadow_next;
 	chains = livepatch_shadow_chains;
@@ -914,16 +1070,16 @@ check(void)
 	MUST(chains == (nt != NULL ? nt->mask : t->mask) + 1);
 	MUST(nt != NULL || livepatch_shadow_moved == 0);
 	MUST(nt == NULL || livepatch_shadow_moved <= t->mask);
-	/* Every variable once, in the chain of its hash. */
+	/* Every variable and link once, in the chain of its hash. */
 	epoch++;
-	n = 0;
-	check_table(t, true, &n);
+	n = nl = 0;
+	check_table(t, true, &n, &nl);
 	if (nt != NULL)
-		check_table(nt, false, &n);
-	MUST(n == alive);
+		check_table(nt, false, &n, &nl);
+	MUST(n == alive && nl == links);
 	/* A free that reads the table now goes on to the mutex. */
 	for (i = 0; i < nobj; i++) {
-		if (objs[i].nalive != 0)
+		if (objs[i].nalive + objs[i].nlinks != 0)
 			MUST(LIST_FIRST(&t->heads[livepatch_shadow_hash(
 			    objs[i].p) & t->mask]) != NULL);
 	}
@@ -980,7 +1136,7 @@ one_op(void)
 	u_long r;
 	int d, id;
 
-	excl_obj = NULL;
+	excl_obj = excl_base = NULL;
 	excl_id = -1;
 	if (burst != 0) {
 		burst--;
@@ -1009,9 +1165,13 @@ one_op(void)
 		op_alloc(o, id, false, pick_flags(), pick_size());
 	else if (r < 320)
 		op_alloc(o, id, true, pick_flags(), pick_size());
-	else if (r < 450)
+	else if (r < 390)
 		op_get(o, id);
-	else if (r < 570)
+	else if (r < 450) {
+		/* Another CPU leaves the base alone too. */
+		excl_base = chance(15) ? o : pick_obj();
+		op_within(o, id, excl_base, pick_flags());
+	} else if (r < 570)
 		op_free(o, id, pick_dtor());
 	else if (r < 680)
 		op_object_freed(o);
@@ -1115,16 +1275,19 @@ main(int argc, char **argv)
 		check();
 	}
 	MUST(alive == 0 && livepatch_shadow_count == 0);
-	MUST(in_use[K_VAR] == 0 && in_use[K_FOLLOW] == 0);
+	MUST(links == 0 && livepatch_shadow_links == 0);
+	MUST(in_use[K_VAR] == 0 && in_use[K_FOLLOW] == 0 &&
+	    in_use[K_LINK] == 0);
 	MUST(livepatch_shadow_followed == 0);
 	MUST(livepatch_shadow_next == NULL && livepatch_shadow_done == NULL);
 	MUST(livepatch_shadow_chains == LIVEPATCH_SHADOW_HASH);
 	MUST(in_use[K_TABLE] ==
 	    (livepatch_shadow_tab != &livepatch_shadow_first));
 	printf("ok operations %lu nested %lu dtors %lu readers %lu kept %lu "
-	    "grew %lu shrank %lu chains %lu gone %lu walks %lu fails %lu\n",
+	    "grew %lu shrank %lu chains %lu gone %lu walks %lu fails %lu "
+	    "within %lu inside %lu\n",
 	    nops, nested, dtors, rchecked, rkept, grew, shrank, maxchains,
-	    ngone, begun_walking, nfails);
+	    ngone, begun_walking, nfails, nwithin, nlfreed);
 	for (i = 0; i < nobj; i++)
 		(free)(objs[i].p);
 	return (0);

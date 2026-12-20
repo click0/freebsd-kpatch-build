@@ -73,6 +73,17 @@ KNOWN = (
     ("a walk of free_all that goes on after a table was begun",
      ("for (i = 0; i < chains && livepatch_shadow_gen == gen;) {",
       "for (i = 0; i < chains && (gen != 0 || 1);) {")),
+    ("the link of a variable left in its chain when the variable goes",
+     ("\tif (sh->other != NULL) {\n\t\tLIST_REMOVE(sh->other, link);\n"
+      "\t\tlivepatch_shadow_links--;\n\t}",
+      "\tif (sh->other != NULL)\n\t\tlivepatch_shadow_links--;")),
+    ("a walk of a chain that goes on from the partner that went too",
+     ("\tif (next != NULL && next == sh->other)\n"
+      "\t\tnext = LIST_NEXT(next, link);\n",
+      "")),
+    ("a link taken for a variable of the object it is in",
+     ("if (sh->obj == obj && sh->id == id && !sh->islink)",
+      "if (sh->obj == obj && sh->id == id)")),
 )
 
 def body(mutate=None):
@@ -138,11 +149,12 @@ class ShadowFuzzTest(fuzzlib.FuzzCase):
             return
         # What the runs reached: the largest table, tables made smaller
         # and freed, another CPU in the middle of a walk that begins a
-        # table, frees on other CPUs that found their variables, and
-        # allocations that failed.
+        # table, frees on other CPUs that found their variables,
+        # allocations that failed, and variables put inside other
+        # objects and freed with them.
         self.assertEqual(most["chains"], 1 << 10, total)
         for key in ("nested", "dtors", "readers", "kept", "grew", "shrank",
-                    "gone", "walks", "fails"):
+                    "gone", "walks", "fails", "within", "inside"):
             self.assertGreater(total[key], 0, (key, total))
 
     def test_known_mistakes(self):
