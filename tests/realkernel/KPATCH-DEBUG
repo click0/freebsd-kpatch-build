@@ -5,9 +5,10 @@
 # D59491 in branch kpatch-backup).  MINIMAL includes std.debug:
 # INVARIANTS, WITNESS (lock order and sleeping with locks held), DDB.
 # Their stack walks and lock handling during a switch (docs/ANALYSIS.md,
-# A4) are what this config is for.  Built with NO_MODULES like
-# KPATCH-MINI.  Debug kernels embed __LINE__ in lock calls; kpatch-build
-# leaves functions that differ only there out of the patch.
+# A4) are what this config is for.  Of the modules it builds DTrace's
+# and sdt only (sdt-upstream.vm).  Debug kernels embed __LINE__ in lock
+# calls; kpatch-build leaves functions that differ only there out of the
+# patch.
 # Test with run-cycle.sh -k KPATCH-DEBUG --suite (SMP=4).
 #
 # Author: Vladyslav V. Prodan
@@ -21,6 +22,7 @@ ident		KPATCH-DEBUG
 
 makeoptions	CONF_CFLAGS="-mllvm -enable-shrink-wrap=false"
 nomakeoptions	WITH_CTF		# no ctfconvert pass: faster builds
+makeoptions	MODULES_OVERRIDE="opensolaris dtrace/dtrace dtrace/sdt"	# sdt-upstream.vm
 
 options 	FFS			# root of the BASIC-CI image (ufs.ko in MINIMAL)
 options 	MSDOSFS			# transfer disk with the kernel and patches

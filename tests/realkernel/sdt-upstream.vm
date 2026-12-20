@@ -1,0 +1,100 @@
+# sdt-upstream.vm — SDT probes in the new code, on the upstream kernel sides (kpatch-build)
+#
+# Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh on a
+# tree of the upstream branch (gsoc-livepatch) or of the code of D59491
+# (kpatch-backup) with -k KPATCH-DEBUG, which builds DTrace and sdt; not
+# part of a suite.  kpatch-build carries the probe sites of the functions
+# a patch changes (records of set_sdt_tracepoint_set) for every kernel
+# side, and sdt reads them when the patch module is loaded, as it does
+# for any module.  These sides have nothing of kernel/'s for DTrace: a
+# probe turned on after the patch is loaded has its sites in the new
+# code written with the others and fires there; for one that was on
+# before, nothing writes the sites of the new code (kernel/ does at the
+# end of its stop, dtrace.vm), and it does not fire there.
+#
+# The probes of priv_check_cred() are those of priv_check_cred_post(),
+# which is inlined there and into two functions the patch does not
+# change, priv_check_cred_vfs_lookup_slow() and
+# priv_check_cred_vfs_generation_slow(), which fire them for every
+# lookup of a user that is not root.  So only the check that a write of
+# kern.hostname makes is counted (arg0 242, PRIV_SYSCTL_WRITEJAIL: the
+# sysctl is CTLFLAG_PRISON): sysctl_root() asks priv_check(), and that
+# priv_check_cred().
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.2.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+
+@module priv_note priv-check.patch
+@include boot.vm
+
+kldload sdt
+@expect-rc 0
+printf '%s\n' 'BEGIN { n = 0; printf("ready\n"); }' 'END { printf("fired=%d\n", n); }' > /tmp/dt.d
+@expect-rc 0
+# dt_on PROBE: count its firings in the background; prints 1 when it is on.
+dt_on() { rm -f /tmp/dt.out; dtrace -q -s /tmp/dt.d -n "$1 { n++; }" -o /tmp/dt.out 2> /tmp/dt.err & dtp=$!; dt_wait; }
+dt_wait() { i=0; until grep -q ready /tmp/dt.out 2> /dev/null || ! kill -0 $dtp 2> /dev/null || [ $i -ge 90 ]; do sleep 1; i=$((i + 1)); done; grep -c ready /tmp/dt.out 2> /dev/null || cat /tmp/dt.err; }
+dt_off() { pkill -INT dtrace; wait; grep fired= /tmp/dt.out; }
+# A check of a privilege that fails, in priv_check_cred(); the probe
+# that counts it.
+denied() { su -m nobody -c 'sysctl kern.hostname=nobody' > /dev/null 2>&1; sysctl -n kern.hostname; }
+ERR='priv:kernel:priv_check:priv-err /arg0 == 242/'
+
+# Without a patch: the probe fires in the kernel's own code.
+@timeout 120
+dt_on "$ERR"
+@expect (?m)^1\s*$
+denied
+@expect (?m)^freebsd\s*$
+dt_off
+@expect fired=[1-9]
+
+# The patch for priv_check_cred(), then the probe: its sites are the ones
+# of the new code, which sdt read with the patch module.
+kldload /mnt/priv_note.ko && sysctl kern.patch.priv_note.enable=1
+@expect-rc 0
+sysctl kern.patch.trampolines
+@expect priv_check_cred
+@timeout 120
+dt_on "$ERR"
+@expect (?m)^1\s*$
+denied
+@expect (?m)^freebsd\s*$
+dt_off
+@expect fired=[1-9]
+@timeout 120
+dt_on 'priv:kernel:priv_check:priv-ok /arg0 == 242/'
+@expect (?m)^1\s*$
+sysctl kern.hostname=freebsd > /dev/null && sysctl -n kern.hostname
+@expect (?m)^freebsd\s*$
+dt_off
+@expect fired=[1-9]
+sysctl kern.patch.priv_note.enable=0 && kldunload priv_note
+@expect-rc 0
+
+# The probe first, then the patch: sdt writes nothing in the new code,
+# and the probe is silent while the patch runs.
+@timeout 120
+dt_on "$ERR"
+@expect (?m)^1\s*$
+kldload /mnt/priv_note.ko && sysctl kern.patch.priv_note.enable=1
+@expect-rc 0
+denied
+@expect (?m)^freebsd\s*$
+dt_off
+@expect fired=0\b
+# The patch goes while the probe is on: sdt forgets the sites of the
+# module, and the probe fires in the kernel's own code again.
+@timeout 120
+dt_on "$ERR"
+@expect (?m)^1\s*$
+sysctl kern.patch.priv_note.enable=0 && kldunload priv_note
+@expect-rc 0
+denied
+@expect (?m)^freebsd\s*$
+dt_off
+@expect fired=[1-9]
+kldstat -q -n priv_note.ko
+@expect-rc 1
