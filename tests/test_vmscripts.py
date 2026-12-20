@@ -194,7 +194,7 @@ class VmScriptsTest(unittest.TestCase):
                           "cumulative", "only_shadow", "dctcp_shift",
                           "cc_both",
                           "mod_statics", "mod_two", "ext_fix", "ext_both",
-                          "mod_hold",
+                          "re_probe", "mod_hold",
                           "hold_all", "mod_stale", "priv_note",
                           "mod_objhook", "pt_hold",
                           "pt_all",

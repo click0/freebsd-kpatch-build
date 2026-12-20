@@ -337,7 +337,7 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   code; disable checks the module's functions. Test changes there with
   `run-cycle.sh --overlay -k LIVEPATCH-DEBUG --suite` (`SMP=4`): hostname,
   nanosleep, shadow, follow, replace, replace-set, module, twomodules,
-  extmod, busy,
+  extmod, port (which fetches the source of a port once), busy,
   stale, objhooks, perthread, dtrace, nmi, mce and stress in one boot,
   then preload with two more. After a
   change to what it reads from a module (`livepatch_read()`, the link
