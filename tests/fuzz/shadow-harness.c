@@ -40,6 +40,17 @@ typedef unsigned long u_long;
 	    (var) && ((tvar) = LIST_NEXT((var), field), 1);		\
 	    (var) = (tvar))
 #endif
+#ifndef LIST_SWAP
+#define	LIST_SWAP(head1, head2, type, field) do {			\
+	struct type *swap_tmp = LIST_FIRST((head1));			\
+	LIST_FIRST((head1)) = LIST_FIRST((head2));			\
+	LIST_FIRST((head2)) = swap_tmp;					\
+	if ((swap_tmp = LIST_FIRST((head1))) != NULL)			\
+		swap_tmp->field.le_prev = &LIST_FIRST((head1));		\
+	if ((swap_tmp = LIST_FIRST((head2))) != NULL)			\
+		swap_tmp->field.le_prev = &LIST_FIRST((head2));		\
+} while (0)
+#endif
 
 /* -- what failed, and what was done before ------------------------------ */
 
@@ -108,7 +119,11 @@ chance(u_int percent)
 #define	__read_mostly
 #define	__aligned(n)	__attribute__((aligned(n)))
 #define	__DECONST(type, var)	((type)(uintptr_t)(const void *)(var))
+#ifndef __always_inline
+#define	__always_inline	inline __attribute__((always_inline))
+#endif
 #define	MIN(a, b)	((a) < (b) ? (a) : (b))
+#define	MAX(a, b)	((a) > (b) ? (a) : (b))
 #define	M_NOWAIT	0x1
 #define	M_WAITOK	0x2
 #define	M_ZERO		0x100
@@ -121,6 +136,12 @@ static void mtx_lock_spin(struct mtx *m);
 static void mtx_unlock_spin(struct mtx *m);
 #define	mtx_assert(m, what)	MUST((m)->held)
 #define	atomic_load_ptr(p)	(*(p))
+#define	atomic_load_int(p)	(*(p))
+/*
+ * Whether the thread that frees holds the lock of kernel_object, as when
+ * a page of kmem_malloc(9) is freed: no record may be given back then.
+ */
+static int kernel_object_owned;
 /*
  * The stores that frees on other CPUs may see half done: such a free may
  * read the head, or the table, just before each.
@@ -235,6 +256,11 @@ kfree(void *p, int *type)
 	MUST(h->magic == MAGIC);
 	/* A table freed twice is K_GONE by now. */
 	MUST((type == &M_LIVEPATCH_SHTAB) == (h->kind == K_TABLE));
+	/*
+	 * free(9) of a large record gives its pages back with the lock of
+	 * kernel_object, which does not recurse: none is freed under it.
+	 */
+	MUST(!kernel_object_owned || (h->kind != K_VAR && h->kind != K_LINK));
 	in_use[h->kind]--;
 	if (h->kind == K_TABLE) {
 		/* Kept, so that no later table has its address. */
@@ -265,7 +291,8 @@ table_kind(struct livepatch_shadow_table *t)
 
 #define	NIDS	4
 static const uintptr_t idval[NIDS] = { 0x10, 0x1234, 0x77, 0xdead0000 };
-enum { ALIVE = 1, DYING, DEAD };
+/* WAITING: its destructor ran, its record is in livepatch_shadow_late. */
+enum { ALIVE = 1, DYING, WAITING, DEAD };
 
 struct mobj;
 struct mvar {
@@ -290,7 +317,7 @@ struct mobj {
 
 static struct mobj *objs;
 static struct mvar **vars;	/* by tag, the first word of the data */
-static u_long nvars, cvars, alive, dying, links;
+static u_long nvars, cvars, alive, dying, waiting, links;
 static u_long per_id[NIDS];	/* variables in the table, by id */
 static int fdtor[NIDS];		/* -1: not followed; else the destructor */
 
@@ -305,7 +332,7 @@ static bool walking;		/* the operation is free_all */
 
 /* Statistics, for the test to see what the runs reached. */
 static u_long nested, dtors, rchecked, rkept, grew, shrank, maxchains,
-    ngone, begun_walking, prev_chains, nwithin, nlfreed;
+    ngone, begun_walking, prev_chains, nwithin, nlfreed, nlate_most;
 
 /* -- readers: frees on other CPUs, stopped between their two reads ------ */
 
@@ -400,12 +427,21 @@ mtx_lock_spin(struct mtx *m)
 static void
 mtx_unlock_spin(struct mtx *m)
 {
+	int owned;
+
 	MUST(m->held);
 	m->held = 0;
-	/* Between two pieces of a walk, often: the walk must begin again. */
+	/*
+	 * Between two pieces of a walk, often: the walk must begin again.
+	 * On another CPU, whose thread holds no lock of this one's.
+	 */
 	if (depth == 0 && nesting && chance(walking && p_nest != 0 ? 50 :
-	    p_nest))
+	    p_nest)) {
+		owned = kernel_object_owned;
+		kernel_object_owned = 0;
 		another();
+		kernel_object_owned = owned;
+	}
 }
 
 static u_long fences, quiesces;
@@ -468,10 +504,13 @@ var_gone(struct livepatch_shadow *sh)
 	/* None: a variable made for nothing, as one was there already. */
 	if ((v = var_of(sh->data)) == NULL)
 		return;
-	MUST(v->state == DYING);
+	MUST(v->state == DYING || v->state == WAITING);
 	MUST(v->dtor_called || (v->allowed & 1) != 0);
+	if (v->state == WAITING)
+		waiting--;
+	else
+		dying--;
 	v->state = DEAD;
-	dying--;
 }
 
 static void another_from_dtor(void);
@@ -763,7 +802,7 @@ op_object_freed(struct mobj *o)
 {
 	struct mvar **gone, *v, *next;
 	u_long n, inside;
-	int id;
+	int id, late, saved;
 
 	note("%*sobject_freed obj %ld (%u variables, %u inside)", depth * 2,
 	    "", (long)(o - objs), o->nalive, o->nlinks);
@@ -785,10 +824,36 @@ op_object_freed(struct mobj *o)
 		}
 	}
 	inside = n - inside;
-	livepatch_shadow_object_freed(o->p);
+	/*
+	 * One in ten as a page (vm_page_free_prep()), half of those by a
+	 * thread that holds the lock of kernel_object, as for a page of
+	 * kmem_malloc(9): the records wait for a call that may sleep.
+	 */
+	late = chance(10);
+	if (late) {
+		saved = kernel_object_owned;
+		kernel_object_owned = chance(50);
+		livepatch_shadow_page_freed(o->p);
+		kernel_object_owned = saved;
+	} else
+		livepatch_shadow_object_freed(o->p);
 	nlfreed += inside;
-	while (n > 0)
-		MUST(gone[--n]->state == DEAD);
+	while (n > 0) {
+		v = gone[--n];
+		/*
+		 * A call that may sleep on another CPU may have given a
+		 * waiting record back already.
+		 */
+		if (!late || v->state == DEAD) {
+			MUST(v->state == DEAD);
+			continue;
+		}
+		MUST(v->state == DYING);
+		MUST(v->dtor_called || (v->allowed & 1) != 0);
+		v->state = WAITING;
+		dying--;
+		waiting++;
+	}
 	(free)(gone);
 }
 
@@ -977,7 +1042,8 @@ another(void)
 static void
 another_from_dtor(void)
 {
-	if (depth == 0 && nesting && chance(p_nest))
+	/* A destructor under the lock of kernel_object cannot sleep. */
+	if (depth == 0 && nesting && !kernel_object_owned && chance(p_nest))
 		another();
 }
 
@@ -1052,6 +1118,7 @@ check(void)
 {
 	struct livepatch_shadow_table *t, *nt, *d;
 	struct livepatch_shadow_follow *fl;
+	struct livepatch_shadow *sh;
 	u_long i, n, nl, chains, ndone, nfl;
 	int id;
 
@@ -1060,9 +1127,23 @@ check(void)
 	MUST(depth == 0);
 	MUST(dying == 0);
 	MUST(livepatch_shadow_count == alive);
-	MUST(in_use[K_VAR] == (long)alive);
 	MUST(livepatch_shadow_links == links);
-	MUST(in_use[K_LINK] == (long)links);
+	/*
+	 * The records of variables that went with a page, with their links,
+	 * until a call that may sleep.
+	 */
+	n = nl = 0;
+	LIST_FOREACH(sh, &livepatch_shadow_late, link) {
+		MUST(!sh->islink);
+		MUST(sh->other == NULL || (sh->other->islink &&
+		    sh->other->other == sh));
+		n++;
+		nl += sh->other != NULL;
+	}
+	MUST(n == livepatch_shadow_nlate && n == waiting);
+	MUST(in_use[K_VAR] == (long)(alive + n));
+	MUST(in_use[K_LINK] == (long)(links + nl));
+	nlate_most = MAX(nlate_most, n);
 	t = livepatch_shadow_tab;
 	nt = livepatch_shadow_next;
 	chains = livepatch_shadow_chains;
@@ -1278,6 +1359,8 @@ main(int argc, char **argv)
 	MUST(links == 0 && livepatch_shadow_links == 0);
 	MUST(in_use[K_VAR] == 0 && in_use[K_FOLLOW] == 0 &&
 	    in_use[K_LINK] == 0);
+	MUST(livepatch_shadow_nlate == 0 &&
+	    LIST_EMPTY(&livepatch_shadow_late));
 	MUST(livepatch_shadow_followed == 0);
 	MUST(livepatch_shadow_next == NULL && livepatch_shadow_done == NULL);
 	MUST(livepatch_shadow_chains == LIVEPATCH_SHADOW_HASH);
@@ -1285,9 +1368,9 @@ main(int argc, char **argv)
 	    (livepatch_shadow_tab != &livepatch_shadow_first));
 	printf("ok operations %lu nested %lu dtors %lu readers %lu kept %lu "
 	    "grew %lu shrank %lu chains %lu gone %lu walks %lu fails %lu "
-	    "within %lu inside %lu\n",
+	    "within %lu inside %lu late %lu\n",
 	    nops, nested, dtors, rchecked, rkept, grew, shrank, maxchains,
-	    ngone, begun_walking, nfails, nwithin, nlfreed);
+	    ngone, begun_walking, nfails, nwithin, nlfreed, nlate_most);
 	for (i = 0; i < nobj; i++)
 		(free)(objs[i].p);
 	return (0);

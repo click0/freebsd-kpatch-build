@@ -46,7 +46,8 @@ NMI_DIFF = os.path.join(KERNEL, "patches", "cpu_machdep.c.diff")
 MC_DIFF = os.path.join(KERNEL, "patches", "mca.c.diff")
 FREE_DIFFS = tuple((rel, os.path.join(KERNEL, "patches", os.path.basename(
     rel) + ".diff")) for rel in ("sys/kern/kern_malloc.c",
-                                 "sys/vm/uma_core.c", "sys/vm/vm_kern.c"))
+                                 "sys/vm/uma_core.c", "sys/vm/vm_kern.c",
+                                 "sys/vm/vm_page.c"))
 # The trap code and the creation of threads (livepatch_md_poke()).
 POKE_DIFFS = tuple((rel, os.path.join(KERNEL, "patches", os.path.basename(
     rel) + ".diff")) for rel in ("sys/amd64/amd64/exception.S",
@@ -155,7 +156,7 @@ class KernelSideTest(unittest.TestCase):
             "livepatch_shadow_get_or_alloc", "livepatch_shadow_free",
             "livepatch_shadow_free_all", "livepatch_shadow_within",
             "livepatch_shadow_follow", "livepatch_shadow_unfollow",
-            "livepatch_shadow_object_freed"})
+            "livepatch_shadow_object_freed", "livepatch_shadow_page_freed"})
         for name in shadow:
             self.assertRegex(mi, r"(?m)^(void|void \*|int)\n%s\(" % name)
         self.assertRegex(header, r"#define\tLIVEPATCH_SET_REPLACE\t0x%x\b" %
@@ -460,6 +461,17 @@ typedef unsigned long u_long;
 	    (var) && ((tvar) = LIST_NEXT((var), field), 1);		\
 	    (var) = (tvar))
 #endif
+#ifndef LIST_SWAP
+#define LIST_SWAP(head1, head2, type, field) do {			\
+	struct type *swap_tmp = LIST_FIRST((head1));			\
+	LIST_FIRST((head1)) = LIST_FIRST((head2));			\
+	LIST_FIRST((head2)) = swap_tmp;					\
+	if ((swap_tmp = LIST_FIRST((head1))) != NULL)			\
+		swap_tmp->field.le_prev = &LIST_FIRST((head1));		\
+	if ((swap_tmp = LIST_FIRST((head2))) != NULL)			\
+		swap_tmp->field.le_prev = &LIST_FIRST((head2));		\
+} while (0)
+#endif
 #define MALLOC_DEFINE(type, name, desc)	int type
 #define MTX_SYSINIT(a, b, c, d)	struct mtx_sysinit_ ## a
 #define SYSCTL_UINT(...)	struct sysctl_none
@@ -467,6 +479,9 @@ typedef unsigned long u_long;
 #define __read_mostly
 #define __aligned(n)	__attribute__((aligned(n)))
 #define __DECONST(type, var)	((type)(uintptr_t)(const void *)(var))
+#ifndef __always_inline
+#define __always_inline	inline __attribute__((always_inline))
+#endif
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 #define M_NOWAIT 1
 #define M_WAITOK 2
@@ -495,6 +510,7 @@ mtx_unlock_spin(struct mtx *m)
 #define atomic_store_ptr(p, v)	(*(p) = (v))
 #define atomic_store_rel_ptr(p, v)	(*(p) = (v))
 #define pause(wmesg, t)	abort()
+#define atomic_load_int(p)	(*(p))
 static int critnest;
 #define critical_enter()	(critnest++)
 #define critical_exit()	(assert(critnest > 0), critnest--)
@@ -819,11 +835,16 @@ main(int argc, char **argv)
 	/*
 	 * A third goes with its object, as free(9) reports it; the first of
 	 * them, with "stop", while most chains are still in the old table.
+	 * Every other one is reported as a page is (vm_page_free_prep()):
+	 * its record waits.
 	 */
 	for (i = 0; i < n; i += 3) {
 		if (livepatch_shadow_next != NULL)
 			mid++;
-		livepatch_shadow_object_freed(objs[i]);
+		if ((i / 3) %% 2)
+			livepatch_shadow_page_freed(objs[i]);
+		else
+			livepatch_shadow_object_freed(objs[i]);
 		for (j = 0; j < nseen; j++) {
 			if (i + 1 < n && !reader_locks(seen[j], objs[i + 1]))
 				bad++;
@@ -833,8 +854,9 @@ main(int argc, char **argv)
 		if (livepatch_shadow_get(objs[i], ID) != NULL)
 			bad++;
 	}
-	printf("freed %%lu dtors %%lu left %%u bad %%lu\n",
-	    livepatch_shadow_freed, dtors, livepatch_shadow_count, bad);
+	printf("freed %%lu dtors %%lu left %%u late %%u bad %%lu\n",
+	    livepatch_shadow_freed, dtors, livepatch_shadow_count,
+	    livepatch_shadow_nlate, bad);
 	/* A third one by one, some while a table is being filled. */
 	for (i = 1; i < n; i += 3) {
 		livepatch_shadow_free(objs[i], ID, dtor);
@@ -853,8 +875,9 @@ main(int argc, char **argv)
 	livepatch_shadow_free_all(ID, dtor);
 	reader_end();
 	printf("all %%lu dtors %%lu wrong %%lu left %%u followed %%u chains %%lu "
-	    "bad %%lu\n", j, dtors, dtor_bad, livepatch_shadow_count,
-	    livepatch_shadow_followed, livepatch_shadow_chains, bad);
+	    "waiting %%u bad %%lu\n", j, dtors, dtor_bad, livepatch_shadow_count,
+	    livepatch_shadow_followed, livepatch_shadow_chains,
+	    livepatch_shadow_nlate, bad);
 	/*
 	 * What a free costs that has nothing to find, with the few variables
 	 * that are left: the times it took the mutex.  (Eight bytes into an
@@ -934,6 +957,12 @@ main(int argc, char **argv)
                                            "made"], args)
             self.assertEqual(got["made"]["bad"], 0, (args, got))
             self.assertEqual(got["freed"]["bad"], 0, (args, got))
+            # The records of the half reported as pages wait for a call
+            # that may sleep, and are given back by the end (variables
+            # 0 below).
+            self.assertEqual(got["freed"]["late"],
+                             got["freed"]["freed"] // 2, (args, got))
+            self.assertEqual(got["all"]["waiting"], 0, (args, got))
             self.assertEqual(got["all"]["bad"], 0, (args, got))
             self.assertEqual(got["all"]["wrong"], 0, (args, got))
             self.assertEqual(got["all"]["followed"], 0, (args, got))
@@ -2118,8 +2147,9 @@ int main(void)
         # Each change goes under the license of the file it changes.
         self.assertIn("BSD-3-Clause", read(FREE_DIFFS[0][1])[:1200])
         self.assertIn("BSD-2-Clause", read(FREE_DIFFS[1][1])[:1200])
-        self.assertIn("contributed under BSD-3-Clause",
-                      read(FREE_DIFFS[2][1])[:1400])
+        for _, diff in FREE_DIFFS[2:]:
+            self.assertIn("contributed under BSD-3-Clause",
+                          read(diff)[:1500])
         # The providers under the CDDL get their lines from apply.sh:
         # no text of theirs is kept here but the lines it looks for.
         for name in os.listdir(os.path.join(KERNEL, "patches")):
@@ -2334,6 +2364,13 @@ fbt_unload(void)
         self.assertIn("\tLIVEPATCH_OBJECT_FREED(addr);\n#endif\n"
                       "\tsize = round_page(size);\n",
                       self.get(FREE_DIFFS[2][0]))
+        # A page by its struct vm_page, once it is known not to be a
+        # fictitious one.
+        self.assertIn("\t\treturn (false);\n\t}\n\n#ifdef LIVEPATCH\n"
+                      "\t/* The shadow variables of a live patch that go "
+                      "with this page. */\n"
+                      "\tLIVEPATCH_PAGE_FREED(m);\n#endif\n",
+                      self.get(FREE_DIFFS[3][0]))
         for rel, _ in FREE_DIFFS:
             self.assertIn('#include "opt_livepatch.h"\n', self.get(rel))
             self.assertIn("#ifdef LIVEPATCH\n#include <sys/livepatch.h>\n"

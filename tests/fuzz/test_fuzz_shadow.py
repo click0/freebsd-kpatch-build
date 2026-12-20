@@ -84,6 +84,9 @@ KNOWN = (
     ("a link taken for a variable of the object it is in",
      ("if (sh->obj == obj && sh->id == id && !sh->islink)",
       "if (sh->obj == obj && sh->id == id)")),
+    ("the record of a variable that went with a page given back at once",
+     ("\tlivepatch_shadow_gone(m, true);",
+      "\tlivepatch_shadow_gone(m, false);")),
 )
 
 def body(mutate=None):
@@ -150,11 +153,12 @@ class ShadowFuzzTest(fuzzlib.FuzzCase):
         # What the runs reached: the largest table, tables made smaller
         # and freed, another CPU in the middle of a walk that begins a
         # table, frees on other CPUs that found their variables,
-        # allocations that failed, and variables put inside other
-        # objects and freed with them.
+        # allocations that failed, variables put inside other objects
+        # and freed with them, and records that waited because their
+        # variables went with a page.
         self.assertEqual(most["chains"], 1 << 10, total)
         for key in ("nested", "dtors", "readers", "kept", "grew", "shrank",
-                    "gone", "walks", "fails", "within", "inside"):
+                    "gone", "walks", "fails", "within", "inside", "late"):
             self.assertGreater(total[key], 0, (key, total))
 
     def test_known_mistakes(self):

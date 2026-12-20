@@ -4312,6 +4312,14 @@ static u_int livepatch_shadow_count;
 static u_int livepatch_shadow_links;
 u_int __read_mostly livepatch_shadow_followed;
 static u_long livepatch_shadow_freed;
+/*
+ * The records of variables that went with a page
+ * (livepatch_shadow_page_freed()).  They wait here for a call that may
+ * sleep (livepatch_shadow_reap()).
+ */
+static struct livepatch_shadow_head livepatch_shadow_late =
+    LIST_HEAD_INITIALIZER(livepatch_shadow_late);
+static u_int livepatch_shadow_nlate;
 
 SYSCTL_UINT(_kern_patch, OID_AUTO, shadow_count, CTLFLAG_RD,
     &livepatch_shadow_count, 0, "Shadow variables in use");
@@ -4326,6 +4334,10 @@ SYSCTL_UINT(_kern_patch, OID_AUTO, shadow_followed, CTLFLAG_RD,
     "Ids of shadow variables that are freed with their objects");
 SYSCTL_ULONG(_kern_patch, OID_AUTO, shadow_freed, CTLFLAG_RD,
     &livepatch_shadow_freed, 0, "Shadow variables freed with their objects");
+SYSCTL_UINT(_kern_patch, OID_AUTO, shadow_late, CTLFLAG_RD,
+    &livepatch_shadow_nlate, 0,
+    "Records of shadow variables freed with their objects that wait to be "
+    "given back");
 
 static uintptr_t
 livepatch_shadow_hash(const void *obj)
@@ -4482,20 +4494,35 @@ livepatch_shadow_try(int mflags)
 	return (begun);
 }
 
+static void	livepatch_shadow_release(struct livepatch_shadow *sh);
+
 /*
  * Free the tables that are done with.  None of them is the one a free
  * reads any more, but a free may have read the pointer to one just
  * before, and still read one of its heads: it does both in a critical
  * section (livepatch_shadow_object_freed()).  A fence on every CPU makes
  * that section seen, and quiesce_all_critical() waits for its end, the
- * way lock profiling frees its records (subr_lock.c).  For the calls
- * that may sleep; it costs a read when there is nothing to free.
+ * way lock profiling frees its records (subr_lock.c).  The records that
+ * wait in livepatch_shadow_late go first.  For the calls that may sleep;
+ * it costs two reads when there is nothing to free.
  */
 static void
 livepatch_shadow_reap(void)
 {
 	struct livepatch_shadow_table *t, *older;
+	struct livepatch_shadow_head late;
+	struct livepatch_shadow *sh, *next;
 
+	if (atomic_load_int(&livepatch_shadow_nlate) != 0) {
+		LIST_INIT(&late);
+		mtx_lock_spin(&livepatch_shadow_mtx);
+		LIST_SWAP(&late, &livepatch_shadow_late, livepatch_shadow,
+		    link);
+		livepatch_shadow_nlate = 0;
+		mtx_unlock_spin(&livepatch_shadow_mtx);
+		LIST_FOREACH_SAFE(sh, &late, link, next)
+			livepatch_shadow_release(sh);
+	}
 	if (atomic_load_ptr(&livepatch_shadow_done) == NULL)
 		return;
 	mtx_lock_spin(&livepatch_shadow_mtx);
@@ -4700,10 +4727,12 @@ livepatch_shadow_unload(linker_file_t lf)
  * every free while an id is followed, so the common case, no variable at
  * this hash, takes no lock.  A variable that an id's following covers is
  * freed here, after its destructor; one made for the object while it is
- * freed is the patch's mistake, with or without the unlocked read.
+ * freed is the patch's mistake, with or without the unlocked read.  The
+ * record of the variable is given back here too, or, when late, put into
+ * livepatch_shadow_late.
  */
-void
-livepatch_shadow_object_freed(const void *obj)
+static __always_inline void
+livepatch_shadow_gone(const void *obj, bool late)
 {
 	struct livepatch_shadow_table *t;
 	struct livepatch_shadow_head *head, gone;
@@ -4751,10 +4780,38 @@ livepatch_shadow_object_freed(const void *obj)
 			fl->dtor(__DECONST(void *, sh->obj), sh->data);
 		mtx_lock_spin(&livepatch_shadow_mtx);
 		fl->running--;
+		if (late) {
+			LIST_INSERT_HEAD(&livepatch_shadow_late, sh, link);
+			livepatch_shadow_nlate++;
+		}
 		mtx_unlock_spin(&livepatch_shadow_mtx);
 		/* Comes back here, and finds nothing at these addresses. */
-		livepatch_shadow_release(sh);
+		if (!late)
+			livepatch_shadow_release(sh);
 	}
+}
+
+void
+livepatch_shadow_object_freed(const void *obj)
+{
+
+	livepatch_shadow_gone(obj, false);
+}
+
+/*
+ * A page is given back, known by its struct vm_page (vm_page_free_prep(),
+ * vm_page.c.diff).  Its thread may hold the VM's locks: the lock of the
+ * page's object, of kernel_object for a page of kmem_malloc(9).  free(9)
+ * of a record larger than the zones of malloc(9) gives its pages back
+ * with the lock of kernel_object, which does not recurse, and whose order
+ * with the others this code cannot know; so the records of the variables
+ * that go here wait for a call that may sleep, whatever the thread holds.
+ */
+void
+livepatch_shadow_page_freed(const void *m)
+{
+
+	livepatch_shadow_gone(m, true);
 }
 
 void *

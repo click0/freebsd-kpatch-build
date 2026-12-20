@@ -29,10 +29,11 @@
 # whether a switch is being made (sys/x86/x86/cpu_machdep.c);
 # patches/mca.c.diff: the handler of a machine check asks the same
 # (sys/x86/x86/mca.c); and
-# patches/kern_malloc.c.diff, patches/uma_core.c.diff and
-# patches/vm_kern.c.diff: free(9), uma_zfree(9) and kmem_free(9) report
-# what they are given while a patch asked for its shadow variables to be
-# freed with their objects.
+# patches/kern_malloc.c.diff, patches/uma_core.c.diff,
+# patches/vm_kern.c.diff and patches/vm_page.c.diff: free(9),
+# uma_zfree(9), kmem_free(9) and a page that is freed report what they
+# are given while a patch asked for its shadow variables to be freed
+# with their objects.
 #
 # A switch thread by thread may write its jumps while the CPUs run, a
 # breakpoint first: patches/exception.S.diff and patches/trap.c.diff
@@ -180,11 +181,12 @@ else
 	(cd "$1" && patch -p1 -N -s --dry-run < "$MCDIFF") > /dev/null ||
 	    die "patches/mca.c.diff does not apply to $1"
 fi
-# Memory that is freed (LIVEPATCH_OBJECT_FREED(), sys/sys/livepatch.h).
+# Memory that is freed (LIVEPATCH_OBJECT_FREED(), LIVEPATCH_PAGE_FREED(),
+# sys/sys/livepatch.h).
 FREES=
-for f in kern/kern_malloc.c vm/uma_core.c vm/vm_kern.c; do
+for f in kern/kern_malloc.c vm/uma_core.c vm/vm_kern.c vm/vm_page.c; do
 	[ -f "$SYS/$f" ] || die "no sys/$f in $1"
-	if grep -q LIVEPATCH_OBJECT_FREED "$SYS/$f"; then
+	if grep -Eq 'LIVEPATCH_(OBJECT|PAGE)_FREED' "$SYS/$f"; then
 		continue
 	fi
 	FREES="$FREES $f"
