@@ -2716,3 +2716,33 @@ checks, passed, on `gsoc-livepatch` (with the B10 workaround) and on
 the code of D59491. The callout takes two of the 64 set ids a boot has
 (B5): on `gsoc-livepatch` the 62nd enable of `stress-upstream.vm` is
 the first that fails.
+
+### 2026-12-21: the probes a module defines
+
+First the runs that the review above did not make, on its code
+(`main`, be9a8da):
+
+| Run | Result |
+|---|---|
+| `--suite` on `LIVEPATCH-NOP`, 4 CPUs | 552 checks, passed |
+| `nop.vm` on `LIVEPATCH-NOP` | 116 checks, passed |
+| `--suite` on `LIVEPATCH-GENERIC` | 50 checks, then `follow.vm` failed: one variable more than before (`count=1` for 0) |
+
+That one was the script's. It counts the shadow variables before and
+after it makes and frees objects, and the patch it runs makes a variable
+for a prison the first time a program reads `kern.hostname` in it. The
+script itself had not read it on the host, so any program of the guest
+that did in the middle of the count added one. The script reads the name
+once before it counts now.
+
+Then the sites of the probes that a module defines (docs/DESIGN.md
+4.10). sdt keeps them in a list of the probe and lets no module go
+whose list has a site of another file, so the site of a patch is not
+given to it; `kernel/` writes that site when sdt writes one of the same
+probe in the module.
+
+| Run | Result |
+|---|---|
+| `dtrace.vm` on `LIVEPATCH-DEBUG`, with two probes of the test module (`kpbmod_sdt.c`, `module-sdt.patch`) | 95 checks, passed: they fire in the new code with the probe first and with the patch first, one of them with its only site in the bytes of the patch's jump; the patch is disabled under an enabled probe; the module goes and comes with the patch enabled |
+| `fuzz.vm` on `LIVEPATCH-DEBUG`, with a sixth module, the patch with these sites | 1800 damaged modules (47, 48, 30, 36, 84 and 78 of each 300 meant to enable; 19, 5, 17, 18, 2 and 8 to be refused), those of the two patches for a module twice: none bad, nothing left allocated |
+| a module of FreeBSD: a patch for `ext2_valloc()` of `ext2fs.ko`, which has a site of `ext2fs::alloc:trace` (not in the repository) | on a mounted file system out of inodes the new code returns its own error and the probe fires in it (`kern.patch.probe_follows` 1), then in the old code once the set is disabled under the probe; the file system unmounted, the module goes with the set enabled, and after the next mount its probe fires in the new code again |
