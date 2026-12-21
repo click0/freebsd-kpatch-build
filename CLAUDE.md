@@ -111,6 +111,7 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       (hostname, nanosleep, shadow, cumulative, module,
                       module-kernel, module-two, module-statics,
                       module-hold, module-hold-all, module-hold-two,
+                      callout: loadav(), which sets its callout again;
                       cache-purge: a function with SDT probes;
                       priv-check: one with four probe sites;
                       entry-forms: functions whose first
@@ -131,8 +132,10 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       and a sixth with six such functions
                       (kpbmod_entry.c, module-entry), which run-cycle.sh
                       copies to sys/modules/kpbmod of the tree
-                      + .vm scripts (shadow.vm: shadow variables and a
-                      callback, shadow-hooks.c; follow.vm: variables
+                      + .vm scripts (callout.vm: a function that gives
+                      the kernel its own address; shadow.vm: shadow
+                      variables and a callback, shadow-hooks.c;
+                      follow.vm: variables
                       that go with their objects, follow-hooks.c: a
                       destructor for them; replace.vm: a cumulative
                       patch; replace-set.vm: one that names the set
@@ -336,10 +339,10 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   return addresses (call-preceded) and trap-frame PCs in the affected
   code; disable checks the module's functions. Test changes there with
   `run-cycle.sh --overlay -k LIVEPATCH-DEBUG --suite` (`SMP=4`): hostname,
-  nanosleep, shadow, follow, replace, replace-set, module, twomodules,
-  extmod, port (which fetches the source of a port once), busy,
-  stale, objhooks, perthread, dtrace, nmi, mce and stress in one boot,
-  then preload with two more. After a
+  nanosleep, callout, shadow, follow, replace, replace-set, module,
+  twomodules, extmod, port (which fetches the source of a port once),
+  busy, stale, objhooks, perthread, dtrace, nmi, mce and stress in one
+  boot, then preload with two more. After a
   change to what it reads from a module (`livepatch_read()`, the link
   hooks), also run
   `-s tests/fuzz/fuzz.vm`: 1500 damaged modules (those of the module
@@ -617,6 +620,12 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   what the assembler makes of sys/sdt.h's `nopw`). `fuzz.vm` damages
   these records without sdt in the kernel, and never the probe a
   record names.
+- The address of a changed function is the original's in the patch's
+  code and data, its new code is only branched to
+  (`extract.takes_address()`, `func_at()`): the kernel keeps such
+  addresses after the patch is gone. What names a place inside the
+  function (the table of a switch, the records of `carry_sites()`)
+  stays with the new code.
 - Patches must be compiled with the same compiler as the kernel (checked
   against `.comment`: its version, then the `.comment` of an empty
   object it compiles, `build.compiler_marks()`, string for string, as

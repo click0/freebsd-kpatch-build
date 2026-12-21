@@ -845,6 +845,78 @@ SDT_SRC = tp.SDT_SRC
 # which clang numbers through the file: a string added before them
 # renumbers both ("first.seen.1" becomes "first.seen.2").  %s: what
 # first() does before them.
+ADDRESS_SRC = """
+struct callout { void (*func)(void *); void *arg; };
+struct ops { void (*run)(void *); int kind; };
+void callout_reset(struct callout *, int, void (*)(void *), void *);
+void take(const struct ops *);
+void demo_put(int);
+static struct callout tick_co;
+void again(void *);
+#ifdef PATCHED
+static __attribute__((noinline)) void
+fresh(void *arg)
+{
+
+	demo_put(77);
+}
+static __attribute__((noinline)) void
+called(int v)
+{
+
+	demo_put(v + 78);
+}
+#endif
+
+/* Stores its own address, and compares one with it. */
+static __attribute__((used, noinline)) void
+tick(void *arg)
+{
+
+	demo_put(%d);
+	if (tick_co.func == tick)
+		demo_put(5);
+	callout_reset(&tick_co, 1, tick, arg);
+#ifdef PATCHED
+	callout_reset(&tick_co, 2, fresh, arg);
+	called(3);
+#endif
+}
+
+/* The same for a global function; the calls are direct ones, the last
+ * of them a jump. */
+void
+again(void *arg)
+{
+#ifdef PATCHED
+	static const struct ops tbl[2] = { { again, 1 }, { tick, 2 } };
+
+	take(tbl);
+#endif
+	demo_put(%d);
+	callout_reset(&tick_co, 3, again, arg);
+	tick(arg);
+	demo_put(6);
+	tick(0);
+}
+
+/* Changed, with a table of addresses inside itself. */
+int
+table(int v)
+{
+
+	switch (v) {
+	case 0: demo_put(%d); break;
+	case 1: demo_put(21); return (3);
+	case 2: demo_put(32); demo_put(1); break;
+	case 3: demo_put(43); return (9);
+	case 4: demo_put(54); demo_put(2); break;
+	case 5: demo_put(65); return (11);
+	}
+	return (v);
+}
+"""
+
 NUMBERED_SRC = """
 int sink(const char *);
 
@@ -1991,6 +2063,126 @@ os.execv(sys.executable, [sys.executable, %(fakemake)r] + sys.argv[1:])
              "adds one or takes one away (first.seen, first.seen.1, "
              "first.seen.2); give the new one another name" % n
              for n in d.ambiguous])
+
+    @contextlib.contextmanager
+    def everything_found(self):
+        """The kernel has every symbol, and every function of it can be
+        patched."""
+        with mock.patch.object(self.kimg, "find",
+                               return_value=(3, None)), \
+                mock.patch.object(self.kimg, "matches",
+                                  return_value=[1]), \
+                mock.patch.object(self.kimg, "check_patchable",
+                                  return_value=[]), \
+                mock.patch.object(self.kimg, "per_thread_problem",
+                                  return_value=None):
+            yield
+
+    def extract_pair(self, name, orig, patched, target=None):
+        """(diff, extraction, {function: [(offset, type, symbol, addend)]}
+        of the patch object) of two sources; every symbol of theirs is
+        found in the kernel, or in the module target."""
+        o, p = self.compile_pair(name, orig, patched)
+        pi = diff.ObjInfo(p)
+        d = diff.diff_objects(diff.ObjInfo(o), pi)
+        out = os.path.join(self.tmp, name + ".o")
+        with self.everything_found():
+            ex = extract.extract(d, pi, self.kimg, 0, out, target)
+        relas = {}
+        if os.path.exists(out):
+            new = elf.ElfFile(out)
+            self.addCleanup(new.close)
+            for sec in new.sections:
+                for r in new.relas_for(sec.index):
+                    sym = new.symbols[r.sym]
+                    relas.setdefault(sec.name, []).append(
+                        (r.offset, r.type, sym.name or
+                         new.sec(sym.shndx).name, r.addend))
+        return d, ex, relas
+
+    def test_address_of_a_changed_function(self):
+        orig = ADDRESS_SRC % (1, 2, 10)
+        patched = "#define PATCHED\n" + ADDRESS_SRC % (7, 8, 11)
+        module = mock.Mock()
+        module.name = "demo.ko"
+        module.find.return_value = (4, None)
+        module.check_patchable.return_value = []
+        module.per_thread_problem.return_value = None
+        for name, target in (("addr", None), ("addrmod", module)):
+            d, ex, relas = self.extract_pair(name, orig, patched, target)
+            self.assertEqual(d.changed, ["again", "table", "tick"])
+            self.assertEqual(ex.errors, [])
+            self.assertEqual(d.new_objects, ["again.tbl"])
+            tick = relas[".text.__kpb_new_0_tick"]
+            # What the kernel is given, and what is compared with what it
+            # holds, is the original: static, so reached by position.
+            self.assertEqual([r[1:] for r in tick
+                              if r[2].endswith("_tick")],
+                             [(elf.R_X86_64_32S, "__kpb_0_tick", 0)] * 2)
+            # A global one: by its name, a module's by position too.
+            kagain = "again" if target is None else "__kpb_0_again"
+            again = relas[".text.__kpb_new_0_again"]
+            self.assertIn((elf.R_X86_64_32S, kagain, 0),
+                          [r[1:] for r in again])
+            self.assertEqual([r[1:] for r in relas[".rodata.again.tbl"]],
+                             [(elf.R_X86_64_64, kagain, 0),
+                              (elf.R_X86_64_64, "__kpb_0_tick", 0)])
+            # Calls and jumps go to the new code at once.
+            self.assertEqual([r[1:3] for r in again
+                              if r[2] == "__kpb_new_0_tick"],
+                             [(elf.R_X86_64_PLT32, "__kpb_new_0_tick")] * 2)
+            # The table of a switch: places inside the new function.
+            jumps = relas[".rodata.table"]
+            self.assertEqual(({r[1:3] for r in jumps}, len(jumps)),
+                             ({(elf.R_X86_64_64, "__kpb_new_0_table")}, 6))
+            self.assertTrue(all(r[3] > 0 for r in jumps))
+            where = "kernel" if target is None else "demo.ko"
+            self.assertIn(("__kpb_0_tick", "tick", where),
+                          [(r.local_name, r.real_name, r.obj)
+                           for r in ex.relocs])
+            # A function that only the patch has: nothing but a warning
+            # can be done about its address; a call takes none.
+            self.assertEqual(ex.addressed, ["fresh"])
+            self.assertEqual(
+                [w for w in ex.warnings if "address of" in w],
+                ["the address of 'fresh' is taken, and only the patch has "
+                 "that function: if the kernel keeps the address (a "
+                 "callout, a handler), disabling the patch does not take it "
+                 "back, and the patch must not be unloaded before it is "
+                 "dropped"])
+
+    def test_address_or_branch(self):
+        pc32, plt32 = elf.R_X86_64_PC32, elf.R_X86_64_PLT32
+        for code, rtype, expected in (
+                ("e8", plt32, False), ("e9", plt32, False),
+                ("e8", pc32, False), ("0f84", pc32, False),
+                ("0f85", plt32, False), ("67e8", pc32, False),
+                ("488d05", pc32, True), ("4c8d3d", pc32, True),
+                ("48c7c2", elf.R_X86_64_32S, True),
+                ("48ba", elf.R_X86_64_64, True),
+                ("", pc32, False)):
+            data = bytes.fromhex(code) + bytes(8)
+            self.assertIs(extract.takes_address(
+                data, len(data) - 8, rtype, True), expected, code)
+        # Data: a pointer, or a distance.
+        self.assertTrue(extract.takes_address(bytes(8), 0,
+                                              elf.R_X86_64_64, False))
+        for rtype in (pc32, elf.R_X86_64_PC64):
+            self.assertFalse(extract.takes_address(b"\x05" * 8, 4, rtype,
+                                                   False))
+
+    def test_address_read_through_the_got(self):
+        # The same source as -fPIC makes it: mov again@GOTPCREL(%rip)
+        # becomes a lea, and that is the address of the function too.
+        with mock.patch.object(tp, "KFLAGS", [
+                f for f in tp.KFLAGS if f != "-mcmodel=kernel"] + ["-fPIC"]):
+            d, ex, relas = self.extract_pair(
+                "addrpic", ADDRESS_SRC % (1, 2, 10), ADDRESS_SRC % (1, 8, 10))
+        self.assertEqual((d.changed, ex.errors), (["again"], []))
+        self.assertGreater(ex.relaxed, 0)
+        self.assertEqual([r[1:] for r in relas[".text.__kpb_new_0_again"]
+                          if r[2].endswith("again")],
+                         [(elf.R_X86_64_PC32, "again", -4)])
 
     def test_sdt_probe_in_a_changed_function(self):
         # The record of a probe site moves with the code of its function:

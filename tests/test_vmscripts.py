@@ -189,7 +189,8 @@ class VmScriptsTest(unittest.TestCase):
     def test_suites(self):
         _, mods = vm.parse_script(os.path.join(RK, "suite.vm"))
         self.assertEqual([m[0] for m in mods],
-                         ["hostname_tag", "nanosleep_edom", "shadow_reads",
+                         ["hostname_tag", "nanosleep_edom", "loadav_often",
+                          "shadow_reads",
                           "shadow_follow", "shadow_dtor",
                           "cumulative", "only_shadow", "dctcp_shift",
                           "cc_both",

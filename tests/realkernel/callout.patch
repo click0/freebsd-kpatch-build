@@ -1,0 +1,11 @@
+--- a/sys/kern/kern_synch.c
++++ b/sys/kern/kern_synch.c
+@@ -592,7 +592,7 @@
+ 	 * run at regular intervals.
+ 	 */
+ 	callout_reset_sbt(&loadav_callout,
+-	    SBT_1US * (4000000 + (int)(random() % 2000001)), SBT_1US,
++	    SBT_1US * (1000000 + (int)(random() % 2000001)), SBT_1US,
+ 	    loadav, NULL, C_DIRECT_EXEC | C_PREL(32));
+ }
+ 

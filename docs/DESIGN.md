@@ -77,6 +77,23 @@ static up in the module or the kernel (`renamed` in the report). Of a
 name that the patch gives one more static or one less, nothing can be
 told, and new code that uses one of them is refused.
 
+A changed function has two addresses while its patch is loaded: that
+of the original, where the jump is, and that of the new code. The
+patch's code calls the new code directly, but where it takes the
+*address* of a changed function (an immediate, a `lea`, a pointer in
+its data) `extract` gives it the original's (`takes_address()`,
+`func_at()`): a static one by its position, like any static of the
+kernel. The kernel may keep such an address (46 functions of an amd64
+kernel store their own: `loadav()` sets its callout again with it) and
+use it after the patch has been disabled and unloaded; and it compares
+one with those it keeps (`c->c_func == foo`), which are the original's.
+Until 2026-12-21 the new code's address was used, and a patch for
+`loadav()` ended in a page fault two seconds after its `kldunload`;
+`callout.vm` holds the tool to it. Addresses inside a function (the
+table of a switch, an SDT site) stay with the new code. A function
+new in the patch has no other address, so the report warns when it is
+taken.
+
 Which objects a patch goes into, and how each is compiled, comes from
 the build itself. A kernel built in meta mode (`WITH_META_MODE`) keeps
 for every target a `.meta` file with the commands bmake ran and, with
@@ -1529,6 +1546,12 @@ open; the branch's form has neither.
   made from a diff for each (`--kernel-patch`); one diff cannot name
   files of both, because they have no directory in common. A binary
   module without its objects cannot be a target.
+- **Pointers to what only the patch has.** A function or variable that a
+  patch adds goes away with its module. If the kernel keeps a pointer
+  to it (a callout, a handler, an item of a list), disabling the set
+  does not take it back; that is a hook's work (`pre_unpatch`), as in
+  Linux. The tool warns about functions whose address the new code
+  takes, not about variables.
 - **A vetoed unload.** If an unload is refused after the `kld_unload_try`
   event (a module in the file vetoes it), the sets stay unusable until the
   file is unloaded.
@@ -1607,6 +1630,9 @@ open; the branch's form has neither.
     a thread sleeps in the old function and succeeds once it is gone;
     the new code returns `EDOM` and writes a kernel static with an
     immediate store; unloading is refused while enabled;
+  - `tests/realkernel/callout.vm`: a patch for `loadav()`, a callout
+    that sets itself again, is disabled and unloaded while the callout
+    is pending, and the callout still runs (section 2);
   - `tests/realkernel/stress.vm` on `LIVEPATCH-DEBUG` (`WITNESS`,
     `INVARIANTS`) with `SMP=4`: 200 switches while two processes read the
     patched sysctl, then 30 load-enable-disable-unload cycles; no report

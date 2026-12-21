@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- A review of the whole tool on 2026-12-21 found defects that a patch
+  could meet, all fixed here:
+  - New code that takes the address of a changed function gets the
+    address of the function in the kernel, not of its new copy. The
+    kernel keeps such an address (a callout that sets itself again),
+    and jumped into the unloaded module: a patch for `loadav()` was a
+    page fault two seconds after its `kldunload`. Comparisons with an
+    address the kernel holds were wrong too. Calls still go to the new
+    code directly. The report warns about functions that only the patch
+    has when their address is taken. `tests/realkernel/callout.vm`.
 - A patch for the module of a port: `tests/realkernel/port.vm` patches
   `re_probe()` of `if_re.ko`, the driver of `net/realtek-re-kmod`,
   built as the port builds it from its source (fetched at the commit

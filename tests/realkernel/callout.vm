@@ -1,0 +1,39 @@
+# callout.vm — a patched function that gives the kernel its own address (kpatch-build)
+#
+# Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh (also
+# part of --suite).  loadav() is a callout that sets itself again, every 5
+# seconds or so; callout.patch makes that 2.  The new code must give the
+# callout the address of the function in the kernel: the kernel holds it
+# when the patch is disabled and unloaded, and the callout still runs once
+# more.  With the address of the new code in it (the tool until
+# 2026-12-21) the kernel jumped into the unloaded module two seconds after
+# the kldunload.  Nothing here needs kernel/.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.2.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+
+@module loadav_often callout.patch
+@include boot.vm
+kldload /mnt/loadav_often.ko
+@expect-rc 0
+sysctl kern.patch.loadav_often.enable=1
+@expect-rc 0
+sysctl kern.patch.trampolines
+@expect loadav
+# The new code has run and set the callout.
+sleep 10
+sysctl kern.patch.loadav_often.enable=0
+@expect-rc 0
+kldunload loadav_often
+@expect-rc 0
+# The callout comes due.
+sleep 8
+sysctl vm.loadavg
+@expect-rc 0
+# Once more, with what the function in the kernel has set.
+kldload /mnt/loadav_often.ko && sysctl kern.patch.loadav_often.enable=1 && sleep 7 && sysctl kern.patch.loadav_often.enable=0 && kldunload loadav_often && sleep 7
+@expect-rc 0
+kldstat | grep loadav_often
+@expect-rc 1

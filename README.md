@@ -376,6 +376,17 @@ kpatch-build inspect --kernel kernel.full fix.ko             # records, checked
   before `kernel/` can hold it back (`trap()`, `nmi_handle_intr()`,
   `mca_intr()`; [docs/DESIGN.md](docs/DESIGN.md#6-limitations)).
 
+A function that gives the kernel its own address (a callout that sets
+itself again, a handler) can be patched like any other: where the new
+code takes the address of a changed function, it gets that of the
+function in the kernel, which stays valid when the patch is disabled and
+unloaded. The address of a function that only the patch has is another
+matter: when the kernel keeps it, disabling the patch does not take it
+back, and unloading the module leaves a pointer to nothing. The report
+warns about each function whose address is taken so; have a
+`pre_unpatch` hook drain the callout or remove the handler, or leave
+the module loaded.
+
 DTrace and a live patch can want the same bytes: fbt and kinst put a
 breakpoint over an instruction, sdt a jump over a tracepoint. `kernel/`
 keeps them apart: it does not patch over a probe, and a probe in the
