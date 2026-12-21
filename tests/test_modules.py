@@ -822,14 +822,15 @@ class ModuleMetaBuildTest(ModuleBuildTest):
             restore()
 
 
-def external_module(d, name, sub="", sysdir="/kpb/sys", header=None):
+def external_module(d, name, sub="", sysdir="/kpb/sys", header=None,
+                    margs=()):
     """A module built outside the kernel build, in place: the sources of
     the test module in d/sub, a Makefile in d that wants the SYSDIR its
     build was given, and NAME.ko as bsd.kmod.mk leaves it where nothing
     asks for debug data (no NAME.ko.full, and NAME.ko without its file
     symbols).  header: a file of SYSDIR that one more source file of
-    the module reads (KPB_SCALE), as its Makefile knows.  Returns the
-    module."""
+    the module reads (KPB_SCALE), as its Makefile knows.  margs: more
+    arguments of its make.  Returns the module."""
     src = os.path.join(d, sub)
     os.makedirs(src, exist_ok=True)
     for f in UNITS:
@@ -863,7 +864,7 @@ def external_module(d, name, sub="", sysdir="/kpb/sys", header=None):
                "\t$(CC) -c $(CFLAGS) -Werror %s" % os.path.join(sub, f)]
     with open(os.path.join(d, "Makefile"), "w") as fh:
         fh.write("\n".join(mk) + "\n")
-    tp.sh(["make", "SYSDIR=" + sysdir], cwd=d)
+    tp.sh(["make", "SYSDIR=" + sysdir] + list(margs), cwd=d)
     return os.path.join(d, name + ".ko")
 
 
@@ -1060,6 +1061,52 @@ class ExternalModuleTest(ModuleCase):
         self.assertIn("changes:   extdemo.ko (8 functions, id %08x)" %
                       ident[1], out)
         self.assertRegex(out, r"func  mod_helper #0 = extdemo\.ko\+0x")
+
+    def test_a_date_of_its_build(self):
+        """A source that writes the date and time of its build into its
+        object (__FBSDID() with __DATE__ and __TIME__, as the driver of
+        net/realtek-re-kmod does) is never compiled to the same bytes
+        again.  In .comment, which nothing loads, that does not count;
+        in what is loaded the build must give the compiles one
+        SOURCE_DATE_EPOCH."""
+        def dated(name, text, epoch):
+            h = os.path.join(self.tmp, name + ".h")
+            with open(h, "w") as fh:
+                fh.write(text)
+            margs = ["KPB_EXT_FLAGS=-include " + h]
+            d = os.path.join(self.tmp, "port", "work", name + "-1.0")
+            with mock.patch.dict(os.environ, {"SOURCE_DATE_EPOCH": epoch}):
+                external_module(d, name, margs=margs)
+            return d, self.margs + margs
+
+        d, margs = dated("ident", '__asm__(".ident \\"$Id: " __DATE__ '
+                         '" " __TIME__ " $\\"");\n', "86400")
+        ko, log = self.ext_build(module_dir=[d], module_make_arg=margs)
+        self.assertTrue(os.path.isfile(ko))
+        self.assertIn("%s: .comment differs only in a date and time of "
+                      "the build (__DATE__, __TIME__), which no code "
+                      "reads" % os.path.join(d, "mod_main.o"), log)
+
+        text = ("static const char kpb_stamp[] __attribute__((used)) = "
+                "__DATE__ \" \" __TIME__;\n")
+        d, margs = dated("rodata", text, "86400")
+        with self.assertRaisesRegex(
+                build.BuildError, r"mod_main\.o differs from what its "
+                r"source gives with the commands of this make only in a "
+                r"date and time of its build \(\.rodata\S*, __DATE__ or "
+                r"__TIME__\): build the module with SOURCE_DATE_EPOCH "
+                r"set, and the patch with the same value"):
+            self.ext_build(module_dir=[d], module_make_arg=margs)
+        with mock.patch.dict(os.environ, {"SOURCE_DATE_EPOCH": "86400"}):
+            ko, log = self.ext_build(module_dir=[d], module_make_arg=margs)
+        self.assertNotIn("date and time", log)
+        # Without one of its own, every compile of a run has the same.
+        d, margs = dated("epoch", text, build.EPOCH)
+        ko, log = self.ext_build(module_dir=[d], module_make_arg=margs)
+        self.assertNotIn("date and time", log)
+        self.assertEqual(
+            sorted(f["name"] for f in self.report(ko)["patched_functions"]),
+            ["mod_helper", "mod_run"])
 
     def test_sysdir_is_given(self):
         # No argument for the module's make: it gets the tree's sys.

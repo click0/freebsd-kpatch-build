@@ -33,9 +33,10 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 
 from . import bmeta, diff, elf, extract, meta, module, patchmap, snapshot
-from .kernel import KernelError, KernelImage, ModuleImage
+from .kernel import KernelError, KernelImage, ModuleImage, comment_strings
 
 COMPILERS = re.compile(r"(^|/)(cc|c\+\+|clang(\+\+)?(-\d+)?|gcc\d*|"
                        r"x86_64-[\w.-]+-(cc|gcc|clang))$")
@@ -216,6 +217,20 @@ class SourcePatch:
             with held():
                 self._patch(p)
                 self.applied.append(p)
+        # bmake compares times in whole seconds: a file patched in the
+        # second in which its object was made would look no newer than
+        # the object, and make -n would leave it out (a module built
+        # right before the patch).  The patched files are dated in the
+        # next second; restore_times() gives them their own times back.
+        ahead = int(time.time()) + 1
+        with held():
+            for f in self.files:
+                try:
+                    st = os.stat(f)
+                except FileNotFoundError:
+                    continue
+                if st.st_mtime < ahead:
+                    os.utime(f, ns=(st.st_atime_ns, ahead * 10 ** 9))
 
     def revert(self):
         while self.applied:
@@ -587,6 +602,54 @@ def discover_meta(objdir, files, modules=True, external=None, unread=None):
     return cmds
 
 
+def select_depend(cmds, objdir, files):
+    """Of the commands that make -n printed in a build directory unpacked
+    from the snapshot of a kernel built without meta mode (those of every
+    object: none is there), the commands of the objects that read one of
+    files (the files a patch touches), as the .depend files the compiler
+    wrote tell: the answer of discover_meta() without meta files.
+    BuildError where the .depend files cannot tell."""
+    objdir = os.path.normpath(objdir)
+    real = bmeta.Resolver()
+    want = {real(objdir, f): f for f in files}
+    found, used, direct, unknown = {}, set(), set(), []
+    for name in sorted(cmds):
+        c = cmds[name]
+        where = c.cwd or objdir
+        obj = os.path.normpath(os.path.join(objdir, name))
+        try:
+            deps = bmeta.read_depend(os.path.join(
+                os.path.dirname(obj), ".depend." + os.path.basename(obj)),
+                where)
+        except bmeta.MetaError as e:
+            raise BuildError(str(e))
+        src = real(where, c.src)
+        direct.add(src)
+        if deps is None:
+            unknown.append(name)
+            deps = set()
+        hit = ({src} | {real(*d) for d in deps}) & set(want)
+        if hit:
+            used |= hit
+            found[name] = c
+    if unknown and any(r not in direct for r in want):
+        raise BuildError(
+            "no .depend file for %s: without meta files nothing tells "
+            "whether it reads %s" % (unknown[0], ", ".join(
+                sorted(want[r] for r in want if r not in direct))))
+    for r in sorted(want):
+        f = want[r]
+        if r in used or not os.path.exists(f):
+            continue
+        if not f.endswith((".c", ".h")):
+            raise BuildError(
+                "no object reads %s, as their .depend files tell: the "
+                "build may make other files from it, which a snapshot "
+                "without meta files cannot tell; not supported" % f)
+        log("note: no object of the kernel or its modules reads %s" % f)
+    return found
+
+
 # -- compiler identity --------------------------------------------------------
 
 def compiler_version(cc_argv, env):
@@ -599,31 +662,91 @@ def compiler_version(cc_argv, env):
     return (("gcc", m.group(1)) if m else None), first
 
 
+# Flags that select the compiler and its target, which come along for
+# --version and for the object of compiler_marks().  Each also comes as
+# two arguments: the kernel's commands say '-target x86_64-...'.
+SELECTING = ("-target", "--target", "--sysroot", "-B")
+
+
 def compiler_argv(cmd):
     """Compiler part of a compile command (keeps ccache/target flags)."""
     argv = list(cmd.argv)
     i = 1 if os.path.basename(argv[0]) == "ccache" else 0
     cc = argv[i:i + 1]
-    # Flags that select the compiler/target must come along for --version.
-    for a in argv[i + 1:]:
-        if a.startswith(("-target", "--target", "--sysroot", "-B")):
+    rest = argv[i + 1:]
+    k = 0
+    while k < len(rest):
+        a = rest[k]
+        if a in SELECTING and k + 1 < len(rest):
+            cc += rest[k:k + 2]
+            k += 2
+            continue
+        if a.startswith(SELECTING):
             cc.append(a)
+        k += 1
     return cc
 
 
-def check_compiler(kimg, cmd, env):
-    ver, line = compiler_version(compiler_argv(cmd), env)
+IDENT_SOURCE = "int kpb_ident;\n"
+
+
+def compiler_marks(cc_argv, env, workdir):
+    """What the compiler writes into the .comment of an object it makes:
+    the strings the .comment of a kernel holds of the compiler that
+    built it.  Linux's kpatch-build compares the two the same way."""
+    os.makedirs(workdir, exist_ok=True)
+    src = os.path.join(workdir, "kpb-ident.c")
+    obj = os.path.join(workdir, "kpb-ident.o")
+    with open(src, "w") as fh:
+        fh.write(IDENT_SOURCE)
+    run(cc_argv + ["-c", "-o", obj, src], cwd=workdir, env=env,
+        capture=True)
+    try:
+        return comment_strings(elf.ElfFile(obj))
+    except elf.ElfError as e:
+        raise BuildError("%s: %s" % (obj, e))
+
+
+def check_compiler(kimg, cmd, env, workdir):
+    """The compiler of cmd must be the one that built the kernel: of its
+    version, and writing what the kernel's .comment has of its compiler.
+    Another build of the same version (another vendor's, another
+    revision) can make other code from the same source."""
+    cc = compiler_argv(cmd)
+    ver, line = compiler_version(cc, env)
     kvers = kimg.compiler_versions()
     if not kvers:
         log("warning: kernel image has no .comment; compiler not verified")
         return
+    advice = ("Different inlining decisions can silently leave old code "
+              "in place.  Build inside 'make buildenv' of the same tree, "
+              "or pass --skip-compiler-check if you know what you are "
+              "doing.")
     if ver not in kvers:
         raise BuildError(
             "compiler mismatch: kernel built with %s, current compiler is "
-            "'%s'.  Different inlining decisions can silently leave old code "
-            "in place.  Build inside 'make buildenv' of the same tree, or "
-            "pass --skip-compiler-check if you know what you are doing." %
-            (", ".join("%s %s" % v for v in sorted(kvers)), line))
+            "'%s'.  %s" % (", ".join("%s %s" % v for v in sorted(kvers)),
+                           line, advice))
+    try:
+        marks = compiler_marks(cc, env, workdir)
+    except BuildError as e:
+        raise BuildError("the compiler '%s' made no object that tells "
+                         "what it writes into .comment (%s); pass "
+                         "--skip-compiler-check to compare its version "
+                         "only" % (line, str(e).strip()))
+    if not marks:
+        log("warning: the compiler writes no .comment; only its version "
+            "was compared")
+        return
+    kids = kimg.compiler_ids
+    other = [m for m in marks if m not in kids]
+    if other:
+        raise BuildError(
+            "compiler mismatch: the kernel was built by %s, the current "
+            "compiler writes '%s': %s %s of another build.  %s" % (
+                " and ".join("'%s'" % k for k in kids
+                             if KernelImage.ident_version(k) == ver)
+                or "another compiler", other[0], ver[0], ver[1], advice))
 
 
 def running_build_id():
@@ -667,9 +790,22 @@ def output_names(cmds):
     return names
 
 
+# __DATE__ and __TIME__ of every compile of one run, unless the build
+# was given its own: the original and the patched objects of a source
+# that uses them must not differ by the second in which each was made.
+EPOCH = str(int(time.time()))
+
+# __DATE__ and __TIME__ as the compiler writes them ("Dec 20 2026",
+# "22:14:26").
+STAMP = re.compile(rb"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) "
+                   rb"[ 123][0-9] [0-9]{4}|[0-2][0-9]:[0-5][0-9]:[0-6][0-9]")
+
+
 def compile_all(cmds, outdir, objdir, env, jobs, sections=True, stop=None):
     os.makedirs(outdir, exist_ok=True)
     names = output_names(cmds)
+    env = dict(os.environ if env is None else env)
+    env.setdefault("SOURCE_DATE_EPOCH", EPOCH)
 
     def one(c):
         if stop is not None and stop.stopping.is_set():
@@ -685,21 +821,36 @@ def compile_all(cmds, outdir, objdir, env, jobs, sections=True, stop=None):
         return dict(zip([c.obj for c in cmds], ex.map(one, cmds)))
 
 
-def same_code(a, b):
+def same_code(a, b, stamped=None):
     """The names of the sections in which two objects differ, debug
     information aside (it holds the path of the output); none for two
-    compiles of one source with one command."""
+    compiles of one source with one command.  A section that is not
+    loaded and differs only in a date and time of the build
+    (__DATE__ and __TIME__, as __FBSDID() with them puts into
+    .comment) does not count; the names of those, and of loaded
+    sections that differ only so, go into stamped."""
     ea, eb = elf.ElfFile(a), elf.ElfFile(b)
 
     def parts(e):
         return [(s.name, s.type, s.data if s.type != elf.SHT_NOBITS
-                 else s.size) for s in e.sections
+                 else s.size, s.is_alloc) for s in e.sections
                 if s.type != elf.SHT_NULL and
                 not s.name.startswith((".debug", ".rela.debug"))]
     pa, pb = parts(ea), parts(eb)
     if [x[:2] for x in pa] != [x[:2] for x in pb]:
         return ["the list of sections"]
-    return [x[0] for x, y in zip(pa, pb) if x[2] != y[2]]
+    res = []
+    for x, y in zip(pa, pb):
+        if x[2] == y[2]:
+            continue
+        if isinstance(x[2], bytes) and \
+                STAMP.sub(b"?", x[2]) == STAMP.sub(b"?", y[2]):
+            if stamped is not None:
+                stamped.append(x[0])
+            if not x[3]:
+                continue
+        res.append(x[0])
+    return res
 
 
 def check_same_build(cmds, workdir, objdir, env, jobs):
@@ -714,10 +865,18 @@ def check_same_build(cmds, workdir, objdir, env, jobs):
                         env, jobs, False)
     for c in cmds:
         built = c.obj if os.path.isabs(c.obj) else os.path.join(objdir, c.obj)
+        stamped = []
         try:
-            other = same_code(built, again[c.obj])
+            other = same_code(built, again[c.obj], stamped)
         except elf.ElfError as e:
             raise BuildError("%s: %s" % (built, e))
+        if other and set(other) <= set(stamped):
+            raise BuildError(
+                "%s differs from what its source gives with the commands "
+                "of this make only in a date and time of its build (%s, "
+                "__DATE__ or __TIME__): build the module with "
+                "SOURCE_DATE_EPOCH set, and the patch with the same "
+                "value" % (built, ", ".join(other)))
         if other:
             raise BuildError(
                 "%s is not what its source gives with the commands of "
@@ -727,6 +886,11 @@ def check_same_build(cmds, workdir, objdir, env, jobs):
                     (" and %d more" % (len(other) - 4)
                      if len(other) > 4 else ""),
                     "s" if len(other) == 1 else ""))
+        if stamped:
+            log("%s: %s differ%s only in a date and time of the build "
+                "(__DATE__, __TIME__), which no code reads" % (
+                    built, ", ".join(stamped),
+                    "s" if len(stamped) == 1 else ""))
 
 
 def finalize_command():
@@ -961,6 +1125,9 @@ def print_report(diffs, extractions, fh=sys.stderr):
             print("    new      %s" % n, file=fh)
         for n in d.new_objects:
             print("    new data %s" % n, file=fh)
+        for n in sorted(getattr(d, "renamed", {})):
+            print("    renamed  %s, %s in the original (numbered by the "
+                  "compiler)" % (n, d.renamed[n]), file=fh)
         for w in d.warnings:
             print("    warning: %s" % w, file=fh)
         for e in d.errors:
@@ -1064,6 +1231,7 @@ def build(args):
     intree = only != {KERNEL}
 
     how = khow = getattr(args, "commands", None) or "auto"
+    depend = False
     # A build directory unpacked from a snapshot (snapshot.py): the
     # kernel's objects are not there for make to look at, and nothing
     # but the manifest says whether these are the sources of the build.
@@ -1075,12 +1243,22 @@ def build(args):
                 " of revision %s" % snap["revision"]
                 if snap["revision"] else "", n,
                 "" if snap["modules"] else "; the modules are not in it"))
-        if ksp is not None:
+        if ksp is not None and snap["commands"] == "make":
+            # A kernel built without meta mode: make, which finds no
+            # object, tells the commands of all of them, and the
+            # .depend files which of those read the patch.
+            if how == "meta":
+                raise BuildError("--commands meta: the snapshot is of a "
+                                 "kernel built without meta mode; the "
+                                 "commands come from make there")
+            khow, depend = "make", True
+        elif ksp is not None:
             if how == "make":
                 raise BuildError("--commands make: a snapshot has no "
                                  "objects for make to compare; the "
                                  "commands are in its meta files")
             khow = "meta"
+        if ksp is not None:
             if not snap["modules"]:
                 mine = {os.path.basename(module_file(m))
                         for _d, m in emods or ()}
@@ -1100,6 +1278,10 @@ def build(args):
         found = kept(discover(objdir, target, env, make_argv(args)))
         if intree:
             found.update(discover_modules(objdir, env, make_argv(args)))
+        if depend:
+            log("compile commands from make, of the objects whose .depend "
+                "files name a patched file")
+            found = select_depend(found, objdir, ksp.files)
         return found
 
     def external_make():
@@ -1148,7 +1330,8 @@ def build(args):
             elif kpart.unread is not None and f in kpart.unread:
                 log("note: no object of the kernel build or the modules "
                     "reads %s" % f)
-    asked = [part for part in parts if part.cmds is None]
+    asked = [part for part in parts if part.cmds is None and
+             not (depend and part is kpart)]
     # Whatever happens, the tree gets its sources and their timestamps
     # back, so the next make(1) there rebuilds nothing because of us.
     # That holds for a signal that ends the build too (Stops), but for
@@ -1213,7 +1396,8 @@ def build(args):
                     log("module %s: %d function(s), id %08x" % ((
                         c.module,) + images[c.module].func_id()))
             if not args.skip_compiler_check:
-                check_compiler(kimg, clist[0], env)
+                check_compiler(kimg, clist[0], env,
+                               os.path.join(workdir, "ident"))
             log("%d object(s) affected; compiling patched sources" %
                 len(clist))
             patched = compile_all(clist, os.path.join(workdir, "patched"),

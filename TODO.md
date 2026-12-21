@@ -63,6 +63,11 @@ here; the work on this repository's own kernel side has a section below.
 - [ ] Run `build` on a FreeBSD host with a whole kernel built in meta
       mode with filemon(4): the cross-build on Linux has no filemon, and
       a kernel build in the VM (QEMU without KVM) takes hours.
+      *(Not in a cloud session: the owner will run the items that need
+      a FreeBSD host or hardware later, from a Linux host with ssh
+      access to a FreeBSD machine (2026-12-21). So also the run in a
+      real `make release` and the hardware items of the kernel side
+      below.)*
 - [x] Detect `__LINE__`-only differences (kernels with `WITNESS` or
       `INVARIANTS`) and report them separately (`kpb/patchmap.py`; left
       out of the patch unless `--keep-line-only`).
@@ -114,11 +119,21 @@ here; the work on this repository's own kernel side has a section below.
       diff for each place and one patch module with one set; the new
       code of the module may call what the kernel's diff adds
       (`ext_both` in `tests/realkernel/extmod.vm`; docs/DESIGN.md 4.8).
-- [ ] Module targets, what is left: a module of
-      which only the binary is at hand (no objects, no sources: not a
-      target); a real port (the test module is built like one, with
-      `SYSDIR` only; none from the ports tree was tried); modules the
-      kernel loads with `link_elf.c` (shared objects: none on amd64).
+- [x] A patch for the module of a real port (2026-12-20):
+      `tests/realkernel/port.vm` patches `re_probe()` of `if_re.ko`,
+      the driver of `net/realtek-re-kmod`, fetched at the commit the
+      port names (`tests/realkernel/ports/re/SOURCE`,
+      `tools/vmtest/fetch-source.sh`) and built as the port builds it;
+      the driver loads, probes a device of QEMU that it does not take,
+      and comes and goes under the patch. It found three things in the
+      tool: bmake's times in whole seconds, the date and time of the
+      build in `.comment`, and the names clang numbers through a file
+      (docs/UPSTREAM.md).
+- [x] Module targets, what was left (2026-12-21): nothing on amd64.
+      A module of which only the binary is at hand (no objects, no
+      sources) cannot be a target: the tool needs both (docs/DESIGN.md
+      6). The modules `link_elf.c` loads (shared objects) are those of
+      the other architectures, and go with arm64 below.
 - [x] Module targets in a real kernel: one patch that changes two
       modules; a module of several source files with statics of one
       name (2026-12-08; `tests/realkernel/twomodules.vm` with the test
@@ -142,16 +157,36 @@ here; the work on this repository's own kernel side has a section below.
       key; the list names every module by its SHA-256 (2026-12-20;
       `tests/test_publish.py`; checked both ways against the openssl
       of FreeBSD 15.2 in the VM, docs/UPSTREAM.md; docs/PUBLISHING.md
-      4, 5).
+      4, 5). The list says when it was written (`"issued"`), and
+      `--seen FILE` refuses one older than the list taken last,
+      `--max-age DAYS` one older than that (2026-12-20).
+- [x] The patches of a real kernel built in a directory unpacked
+      from its snapshot by the `tar` FreeBSD has (libarchive's
+      `bsdtar`): the 29 modules of the suite on `LIVEPATCH-META`, byte
+      for byte those of the whole build directory; the guest's `tar`
+      unpacks the same files, modes, times and links (2026-12-20;
+      docs/UPSTREAM.md).
+- [x] The compiler of a published kernel: `kernel.full`, which the
+      snapshot keeps, names it, and `build` compiles an empty object
+      with the compiler of the commands and compares its `.comment`
+      with the kernel's string for string, as Linux's `kpatch-build`
+      does: another build of the same version is refused too
+      (2026-12-20; `test_compiler_identity`; docs/PUBLISHING.md 1).
+      On the way: the value of `-target x86_64-...`, two arguments in
+      the kernel's commands, was left out of what asked the compiler
+      for its version.
+- [x] A snapshot of a kernel built without meta mode: the sources
+      from the compiler's `.depend` files and the makefiles make reads
+      (manifest format 2); a build in the unpacked directory takes the
+      commands from `make -n` and the objects that read the patch from
+      the `.depend` files (2026-12-20; `tests/test_publish.py`; the 29
+      modules of the suite on `LIVEPATCH-DEBUG`, byte for byte those
+      of the whole build directory, docs/UPSTREAM.md). A patch to a
+      file the build makes other files from (`vnode_if.src`, a `.m`
+      file) needs meta mode.
 - [ ] Published kernels, what is left: a run in a real `make release`
-      on a FreeBSD host; a build of a real kernel's patch in a
-      directory FreeBSD's `tar` unpacked (its `tar` unpacks the
-      archive right, links included; the cloud host's makes no links
-      out of the directory, so the build ran in the build directory
-      with the rest moved away); a snapshot of a kernel that was not
-      built in meta mode; the compiler of the build (not in the
-      snapshot); a signed list says nothing of its age (an older one,
-      signed as well, can be served in place of the newest).
+      on a FreeBSD host (with the toolchain that `kernel-toolchain`
+      makes again); the compiler itself is not in the snapshot.
 - [x] FreeBSD port (`sysutils/kpatch-build`): in the repository,
       `port/sysutils/kpatch-build`, for the last release (2026-12-09;
       `tools/vmtest/port-check.sh` stages it in the VM,
@@ -238,12 +273,23 @@ not a plan to replace the author's subsystem.
       the write that was kept out is noted and made then
       (`text_claimed_write()`, `kern.text_deferred`; 2026-12-15;
       `dtrace.vm`, `priv-check.patch`; docs/DESIGN.md 4.10).
-- [ ] What is left of it: fbt and kinst loaded while a function is
-      patched have no probes for it until they are loaded again; the
+- [x] fbt loaded while a function is patched makes its probes for it
+      once the patch is gone, without a new load: the functions it
+      leaves out are noted, and given to it when DTrace asks for probes
+      (2026-12-20; `kern.text_left`, `text_provide_left()`, lines
+      that `kernel/apply.sh` puts into fbt.c; `dtrace.vm`; docs/DESIGN.md
+      4.10). kinst makes its probes when they are asked for and had
+      them already.
+- [x] The carried records on the upstream kernel sides: sdt writes
+      them when their probe is enabled after the patch was loaded,
+      and the probe fires in the new code; one enabled before stays
+      silent there until it is enabled again, which these sides do
+      nothing about (2026-12-20, both branches; `sdt-upstream.vm`,
+      `KPATCH-DEBUG` builds DTrace and sdt).
+- [ ] What is left of it: the
       sites of a probe that a module defines itself are not carried
-      (the build warns); the carried records on the other kernel
-      sides with DTrace are not tested; arm64 and the other
-      providers' machine-dependent files.
+      (the build warns); arm64 and the other providers'
+      machine-dependent files.
 - [x] Scan NMI/IST stacks, or refuse functions reachable from them:
       neither; the NMIs that come while the CPUs are stopped for a
       switch are put off and sent again after it, so their stacks have
@@ -304,10 +350,31 @@ not a plan to replace the author's subsystem.
       was seen outside one; the host test stops a free between its two
       reads, and `follow.vm` sees 1024 chains and one table after its
       120000 variables; docs/DESIGN.md 4.7).
-- [ ] What is left of it: an object that is not the start of an
-      allocation (a structure inside another, an item of a per-CPU
-      zone) is not followed; memory given back without `free(9)` or
-      `uma_zfree(9)` is not seen.
+- [x] An object that is not the start of its allocation (a member of
+      a structure, an item of a per-CPU zone):
+      `livepatch_shadow_within(obj, id, base, mflags)` has its variable
+      go with the memory that begins at `base` (2026-12-20; a link in
+      the chain of `base`; the fuzz test of the table, and `follow.vm`
+      with a member of a structure and the items of a per-CPU zone;
+      docs/DESIGN.md 4.7).
+- [x] Memory given back by `kmem_free(9)` (`kmem_malloc(9)`,
+      `kmem_alloc_contig(9)`): its variables go with it (2026-12-20;
+      `patches/vm_kern.c.diff`; `follow.vm` with pages of
+      `kmem_malloc()` and allocations of `malloc(9)` larger than its
+      zones, which `free()` and `kmem_free()` both report;
+      docs/DESIGN.md 4.7).
+- [x] Pages, by their `struct vm_page`: `vm_page_free_prep()`, which
+      every page goes through on its way back to the free pages,
+      reports it (2026-12-20; `patches/vm_page.c.diff`,
+      `LIVEPATCH_PAGE_FREED()`). The VM's locks may be held there, the
+      lock of `kernel_object` for a page of `kmem_malloc(9)`, so the
+      records of what goes wait for a call that may sleep
+      (`kern.patch.shadow_late`); `follow.vm` with pages of
+      `vm_page_alloc_noobj(9)` and those of `kmem_malloc()` with
+      variables larger than the zones of `malloc(9)`; docs/DESIGN.md
+      4.7).
+- [ ] What is left of it: objects a subsystem keeps and hands out
+      again without freeing them are not seen.
 - [x] A VM test of a replace that fails as busy: a thread kept in the
       new code of the set that is replaced (2026-12-08;
       `tests/realkernel/busy.vm`, `debug.kpbmod.hold` of the test
@@ -318,7 +385,9 @@ not a plan to replace the author's subsystem.
       `livepatch_objhooks` in the module (2026-12-09;
       `tests/realkernel/objhooks.vm`; docs/DESIGN.md 4.8). They
       cannot refuse a module's load (docs/DESIGN.md 6).
-- [ ] arm64.
+- [ ] arm64. Its modules are shared objects, which `link_elf.c`
+      loads: the hooks of `kernel/` are in `link_elf_obj.c` only, so
+      module targets there need them in that linker too.
 
 ## Upstream items worth tracking
 

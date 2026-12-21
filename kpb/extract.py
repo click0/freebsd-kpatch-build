@@ -271,6 +271,15 @@ class _Extractor:
                                (name, sym.shndx))
         if sym.type == elf.STT_FUNC and name in self.included_funcs:
             return self.define_included_func(sym)
+        if sym.type == elf.STT_OBJECT and name in self.d.ambiguous and \
+                ("ambiguous", name) not in self.symmap:
+            self.symmap[("ambiguous", name)] = None
+            self.res.errors.append(
+                "static '%s' cannot be told from the others of its name: "
+                "clang numbers them in the order of the file, and the "
+                "patch adds one or takes one away (%s); give the new "
+                "one another name" % (
+                    name, ", ".join(self.d.ambiguous)))
         if sym.type == elf.STT_OBJECT and name in self.new_objects:
             return self.define(sym, name, sym.bind)
         if not sym.local:
@@ -323,15 +332,19 @@ class _Extractor:
         key = ("local", sym.index)
         if key in self.symmap:
             return self.symmap[key]
+        # Its name in the original, where clang numbered it otherwise
+        # (diff.pair_numbered()).
+        name = self.d.renamed.get(sym.name, sym.name) \
+            if sym.type == elf.STT_OBJECT else sym.name
         try:
-            pos, _ksym = self.t.find(sym.name, self.obj.srcfile,
+            pos, _ksym = self.t.find(name, self.obj.srcfile,
                                      want_local=True)
         except KernelError as e:
             return self.copy_missing_local(sym, str(e))
         lname = self.prefix + _ident(sym.name)
         wsym = self.undef(lname)
         self.symmap[key] = wsym
-        self.res.relocs.append(LocalReloc(lname, sym.name, pos,
+        self.res.relocs.append(LocalReloc(lname, name, pos,
                                           self.obj.srcfile, self.objname))
         return wsym
 

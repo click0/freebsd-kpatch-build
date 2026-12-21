@@ -2,6 +2,96 @@
 
 ## Unreleased
 
+- A patch for the module of a port: `tests/realkernel/port.vm` patches
+  `re_probe()` of `if_re.ko`, the driver of `net/realtek-re-kmod`,
+  built as the port builds it from its source (fetched at the commit
+  the port names, `tests/realkernel/ports/re/SOURCE`,
+  `tools/vmtest/fetch-source.sh`), on a device that QEMU has and the
+  driver does not take. Three things it found in the tool, fixed:
+  - bmake compares times in whole seconds: a file patched in the second
+    in which its object was made looked no newer, and `make -n` had
+    nothing to rebuild. The patched files are dated a second ahead
+    while the tree is patched, and get their times back.
+  - The driver writes the date and time of its build into `.comment`
+    (`__FBSDID()` with `__DATE__` and `__TIME__`), so its object never
+    compiles to the same bytes again, and the check that the module was
+    built with the commands of its make refused it. A section that is
+    not loaded and differs only so no longer counts; a loaded one asks
+    for `SOURCE_DATE_EPOCH`, and the compiles of one run share one.
+  - clang numbers names it has to set apart through the whole file (a
+    static of a block, `f.buf.263`; the table of a switch), and a
+    string that the patch adds renumbers them: one `printf` marked
+    seven functions as changed and made a new copy of a static. Tables
+    are now told by their contents and statics paired in the order of
+    their numbers (`renamed` in the report); new code that uses a
+    static of a name the patch adds one more of is refused.
+- `snapshot` keeps the build directory of a kernel built without meta
+  mode too, when the compiler wrote its `.depend` files (the kernel's
+  build always asks it to). The manifest (format 2, `"commands":
+  "make"`) lists the sources those files name and the makefiles make
+  reads (`make -V .MAKE.MAKEFILES`, `--make` names the make), each
+  held to the time of what was built from it. A `build` in the
+  directory unpacked from it takes the commands from `make -n` and
+  keeps those of the objects whose `.depend` files name a patched
+  file; a patched file that no object reads is refused unless it is a
+  C source or header. On `LIVEPATCH-DEBUG` the 29 patch modules of the
+  VM suite built in the unpacked directory were those of the whole
+  one, byte for byte.
+- A followed shadow variable (`kernel/`) also goes with a page, named by
+  its `struct vm_page`: `kernel/patches/vm_page.c.diff` has
+  `vm_page_free_prep()`, which every page goes through on its way back
+  to the free pages, report it (`LIVEPATCH_PAGE_FREED()`). The
+  destructor runs there, possibly with the VM's locks held, that of
+  `kernel_object` for a page of `kmem_malloc(9)`; the record of the
+  variable waits for a call that may sleep, because `free(9)` of one
+  larger than the zones of `malloc(9)` would take that lock again
+  (`kern.patch.shadow_late` counts them). `follow.vm` checks pages of
+  `vm_page_alloc_noobj(9)` and of `kmem_malloc(9)`.
+- `build` compares the compiler with the kernel's as Linux's
+  `kpatch-build` does: besides the version, an empty object it compiles
+  must carry the `.comment` string that `kernel.full` has, so another
+  build of the same version (another vendor's clang 19.1.7) is refused.
+  The flags that select the target keep their values when the compiler
+  is asked: `-target x86_64-unknown-freebsd15.0` of the kernel's
+  commands is two arguments, and `--version` was given the target
+  `--sysroot=...`.
+- The SDT probe sites that a patch carries were tested on the two
+  upstream kernel sides (`tests/realkernel/sdt-upstream.vm`; the
+  `KPATCH-DEBUG` config builds DTrace and sdt now): a probe enabled
+  after the patch was loaded fires in the new code, one enabled before
+  stays silent there until it is enabled again.
+- A followed shadow variable (`kernel/`) also goes with memory that
+  `kmem_free(9)` gives back, that of `kmem_malloc(9)` and
+  `kmem_alloc_contig(9)`: `kernel/patches/vm_kern.c.diff`, which
+  `apply.sh` applies with the other two allocator diffs. An
+  allocation of `malloc(9)` larger than its zones is reported by
+  `free(9)` and again by `kmem_free(9)`, which finds nothing then.
+  `follow.vm` checks both.
+- fbt loaded while a function is patched (`kernel/`) makes the probes
+  it left out for it once the patch is gone, without being loaded
+  again: `subr_textown.c` notes the functions it leaves out
+  (`kern.text_left`), and `apply.sh` gives fbt the blanket provider
+  operation that DTrace calls whenever it wants probes, which makes
+  those whose entries are no longer claimed. The notes of a module go
+  with the module, before DTrace takes its probes away, and all of
+  them with fbt. A tree that `apply.sh` changed before gets the new
+  lines (`fbt: older` with `-n`). `dtrace.vm` checks it on the kernel
+  and on a module that comes and goes with a note; kinst, which makes
+  its probes when they are asked for, had them already.
+- The sleeper of `stale.vm` is made again when an interrupt wrote where
+  it was to sleep, over its left-over word or next to it
+  (`debug.kpbmod.stale_again`): two runs of the suite in a row had
+  stopped there so.
+- A shadow variable of an object that is not the start of its memory
+  goes with that memory (`kernel/`): `livepatch_shadow_within(obj, id,
+  base, mflags)` names where the memory begins, the outer structure of
+  a member or the base of an item of a per-CPU zone
+  (`zpcpu_offset_to_base()`), and the variable goes when `base` is
+  freed while its id is followed. A second call moves it, one with
+  `obj` as `base` takes it back; `kern.patch.shadow_within` counts
+  them. The fuzz test of the table does it under random operations
+  (three more mistakes it must find), and `follow.vm` with a member of
+  a structure and the items of a per-CPU zone.
 - `kpatch-build index` signs the list of published patches:
   `--sign-key KEY` has openssl(1) sign the list (`openssl dgst -sha256
   -sign`, RSA or EC keys) into `INDEX.json.sig`, and `--pubkey KEY`
@@ -11,6 +101,13 @@
   it describes. A machine without the tool checks it with `openssl dgst
   -sha256 -verify` of the base system; signatures were checked both
   ways against FreeBSD 15.2's openssl in the VM (docs/PUBLISHING.md).
+- The list of `index` says when it was written (`"issued"`, seconds
+  since 1970, always later than the list it was written over), so that
+  an older signed list cannot be served for the newest: with
+  `--pubkey`, `--seen FILE` refuses a list written before the one
+  taken last (whose time `FILE` records), and `--max-age DAYS` one
+  written more than that many days ago. Lists written before have no
+  time of issue; they read as before, but not with these two options.
 - `tools/vmtest/vm.py` boots every `@reboot` in a new QEMU. QEMU keeps
   the code it has translated across a reset of the guest, and the
   guest's memory keeps what the boot before left in it: in the boots

@@ -21,6 +21,7 @@
 @include module.vm
 @include twomodules.vm
 @include extmod.vm
+@include port.vm
 @include busy.vm
 @include stale.vm
 @include objhooks.vm

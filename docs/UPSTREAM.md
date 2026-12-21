@@ -2297,3 +2297,370 @@ OpenSSL 3.0.13):
 The guest has no Python (as for the port, 2026-12-09), so the tool
 itself was not run there; what it gives openssl is the command of
 the first check, with the list on standard input.
+
+### 2026-12-20: shadow variables of an object inside other memory
+
+`kernel/` (branch `todo-next`, `92853cf`): a variable went with its
+object only when the object was the address that is freed. A member
+of a structure is freed with the structure, and an item of a per-CPU
+zone is known to its users by an offset, while the zone frees its
+base: neither was followed. `livepatch_shadow_within(obj, id, base,
+mflags)` names the memory that `obj` lies inside of: the variable
+stays where every lookup finds it and gets a link, a record with no
+data in the hash chain of `base`, which is what a free reads; the two
+leave the table together, with `obj`'s own free, with `base`'s, or by
+`livepatch_shadow_free()`. A second call moves the link, one with
+`obj` as `base` takes it back. The upstream branch has no shadow
+variables; Linux's `klp_shadow_*()` have no such call (its variables
+are not freed with their objects at all).
+
+The fuzz target of the table (`tests/fuzz/test_fuzz_shadow.py`) now
+puts variables inside other objects, moves them and takes them back,
+also from another CPU in the middle of an operation. Its model had to
+learn one thing on the way: another CPU that frees memory with a link
+in it takes a variable of some other object along, so it leaves alone
+the objects that the variables of the operation's object are inside
+of (with only two or three objects in a run, it then sometimes leaves
+everything alone). Nothing was found in the code; the table's size
+counts the links with the variables, which the model had first left
+out. Three more copies with a known mistake are found (a link left in
+its chain when its variable goes, a walk that goes on from the
+partner that went with the variable it took, a link taken for a
+variable of the memory it is in), each within 4 runs at seeds 1 to
+3 (the four of before within 64).
+
+| Run | Result |
+|---|---|
+| fuzz, 300 seeds (default) | 507881 operations, 82434 of another CPU; 3892 variables put inside another object, 520 of them freed with it |
+| fuzz, 3000 seeds (`KPB_FUZZ_SEED=7`) | passed |
+| host: `python3 -m unittest discover -s tests`, `-s tests/fuzz` | 372 and 44 tests, OK |
+| `follow.vm` on `LIVEPATCH-DEBUG`, 4 CPUs | passed: 25 members of a structure from `malloc(9)`, each put inside another allocation first, then inside the structure: the other allocation went without the variable, the structure with it; a start of the structure without a variable gave `ENOENT`; one taken back stayed when its structure went; one freed with `livepatch_shadow_free()` took its link along; 25 items of a per-CPU zone went with their base in `uma_zfree_pcpu()`; 150 variables freed with their memory, none wrong, `kern.patch.shadow_within` 0 at the end |
+| `--suite` on `LIVEPATCH-DEBUG`, 4 CPUs | 518 checks, passed, `preload.vm` with them |
+
+Not tested: a link moved or freed while a table was being filled in
+the VM (the fuzz target does it); a variable inside memory that
+another CPU frees at the same moment (the writers of `follow.vm`
+use objects of their own).
+
+### 2026-12-20: patches built where FreeBSD's `tar` unpacked a snapshot; the suite on `LIVEPATCH-META`
+
+The snapshot of a real build directory (2026-12-15) had been unpacked
+right by the `tar` of FreeBSD 15.2 in the guest, but a build had run
+only in the build directory itself with everything else moved away:
+the `tar` of the cloud host made no links out of the directory. The
+host now has `bsdtar` (libarchive 3.7.2, Ubuntu's `libarchive-tools`),
+the program that FreeBSD's `tar` is (libarchive 3.8.11 in the guest).
+On `LIVEPATCH-META` (`LIVEPATCH-MINI` in meta mode without filemon,
+the tree with `kernel/` at `92853cf`, build-id `89dace52…`):
+
+| Step | Result |
+|---|---|
+| `run-cycle.sh --overlay -k LIVEPATCH-META --suite` | 518 checks, passed, `preload.vm` with them; 29 patch modules, those of the kernel and its modules built from the meta files |
+| `snapshot` | 2797 files, 87.4 MB (168.4 MB left out), 2258 sources listed; `.tar.xz` 19 MB, 48 seconds, 139 MB of memory |
+| the build directory moved away, the archive unpacked in its place by the host's `bsdtar` | 2766 files, 32 links (`machine` and the others into the source tree) |
+| the same archive unpacked by `tar` in the guest | every file with the SHA-256, the mode and the time of the host's, the same 32 links with the same targets |
+| `run-cycle.sh --no-kernel --no-vm` there: the 29 modules again | "build directory from a snapshot of revision 16c6a7d5…+: 2258 source file(s) are as the build read them"; all 29 byte for byte the ones of the whole directory |
+
+**Found: a test that wanted one kept-out place where the kernel had
+two.** The suite had last run on `LIVEPATCH-META` before `dtrace.vm`
+counted the writes sdt is kept from (`kern.text_deferred`). On this
+kernel, without `INVARIANTS`, clang inlines `cache_purge()` into
+`cache_vop_rename()` and `cache_vop_rmdir()`, so `cache-purge.patch`
+changes all three (four probe sites of the new code instead of one),
+and `cache_vop_rmdir()` starts with the inlined site of
+`vfs:namecache:purge:done`: two places kept out, where the script
+wanted one. The kernel was right; the script now wants at least one
+(none on `LIVEPATCH-NOP`) and prints the count. `LIVEPATCH-DEBUG`
+and `-GENERIC` have `INVARIANTS`, whose assertions keep
+`cache_purge()` out of line; `LIVEPATCH-NOP` has none, but there the
+inlined site comes after the five bytes of nop, which the jump
+replaces alone.
+
+Not tested: a snapshot of a kernel built with filemon(4) or in a
+`make release`, a kernel the size of `GENERIC` in meta mode, and a
+source tree checked out again at the revision of the manifest.
+
+### 2026-12-20: fbt makes the probes it left out; a sleeper made again
+
+fbt makes its probes for a file once, when the file is loaded (or fbt
+is), and loaded while a function was patched it had none for that
+function until it was loaded again (2026-12-10). `subr_textown.c` now
+notes the functions it leaves out (`text_claimed_func()`,
+`kern.text_left`), and `kernel/apply.sh` gives fbt the blanket provider
+operation that DTrace calls whenever it wants probes (`dtps_provide`,
+which fbt leaves empty): it makes the probes of the noted functions
+whose entries are no longer claimed (`text_provide_left()`). The notes
+of a module go at `kld_unload_try`, before DTrace takes the module's
+probes away, and all of them when fbt is unloaded. One sx lock keeps
+the notes and fbt's walk of a file apart; it is taken after DTrace's
+and the linker's locks. kinst makes its probes when they are asked for
+and had them already. Kernel `LIVEPATCH-DEBUG`, 4 CPUs, the tree of the
+entry before with this `kernel/` applied over the earlier one.
+
+| Run | Result |
+|---|---|
+| host: `python3 -m unittest discover -s tests` (`ApplyTest` on a made-up tree, stock and changed by the earlier `apply.sh`; the notes in the host harness of `subr_textown.c`), `-s tests/fuzz` | 372 tests and 44 fuzz tests, OK |
+| `dtrace.vm` | 69 checks |
+| `--suite`, twice | stopped in `stale.vm` after 270 and 273 checks (below) |
+| `stale.vm` alone, three times | 36 checks each |
+| `stale.vm` alone, with the sleeper made again where an interrupt wrote | 37 checks; `debug.kpbmod.stale_again` 1 |
+| `--suite`, with that | 532 checks, passed, `preload.vm` with them; `debug.kpbmod.stale_again` 0 |
+
+What `dtrace.vm` saw:
+
+| Step | Result |
+|---|---|
+| fbt loaded again while `sysctl_hostname()` is patched | `kern.text_left` 1, `dtrace -l` lists no probe for it |
+| fbt unloaded; loaded again | `kern.text_left` 0; 1 |
+| the patch disabled, then `dtrace -l -n fbt::sysctl_hostname:entry` | the probe is listed, `kern.text_left` 0; enabled, it fires |
+| `kinst::sysctl_hostname:` (all its instructions) | fires; at offset 0 alone it did not, because fbt, loaded after kinst, takes the breakpoint at the entry for its own probe there |
+| `cc_dctcp.ko` loaded while a patch for one of its functions is enabled | `kern.text_left` 1, no probe for the function |
+| `cc_dctcp.ko` unloaded | `kern.text_left` 0 |
+| the patch gone, `cc_dctcp.ko` loaded again | its entry and return probes |
+
+The only lock order report on the console, once a boot, is the stock
+pair of vtnet(4) and the sysctl lock.
+
+**`stale.vm` in the suite.** Two runs of the suite in a row stopped
+there, the first because the set went on with `kern.patch.unwind=0`
+(no word of the sleeper was left to keep it out), the second because
+it was refused with `unwind=1`, the sleeper named. Nothing of that path
+had changed; the script alone passed three times after. Both fit what
+the entry of 2026-12-19 supposed: an interrupt that comes after the
+test module has cleared the stack and before the sleeper sleeps writes
+its frame where the sleeper's buffer will lie, over the word (it is
+gone) or below it (the words of a saved context lie next to it, which
+the first way of 4.12 does not get past). The sleeper now looks at its
+buffer before it sleeps: the leaf's return address in its place, and
+nothing below the leaf's frame but what the module wrote itself
+(`kpbmod_stale_intact()`); if not, it is made again from the clearing
+on (`debug.kpbmod.stale_again`, at most 100 times). In the next run of
+the script alone it was made again once. Not for a sleeper in a
+function of the kernel (`stale_mode` 4), whose deeper calls write
+there anyway, nor under the frame pointer of -8, which keeps its word
+itself.
+
+Not tested: an unload that is refused after `kld_unload_try` (its
+file keeps no notes: fbt has those probes again when it is loaded
+again), `LIVEPATCH-NOP` and `LIVEPATCH-GENERIC` with these changes, and
+a function noted while a set is switched thread by thread.
+
+### 2026-12-20: shadow variables of memory that `kmem_free(9)` gives back
+
+A followed variable (2026-12-15) went with memory that `free(9)`,
+`zfree(9)`, `uma_zfree(9)` or `uma_zfree_smr(9)` gives back. Memory of
+`kmem_malloc(9)` and `kmem_alloc_contig(9)` goes by `kmem_free(9)`,
+which reported nothing. `kernel/patches/vm_kern.c.diff` has it report
+the address it is given, before it unmaps the memory, and `apply.sh`
+applies it with the other two. An allocation of `malloc(9)` larger
+than its zones is now reported twice, by `free()` and by
+`kmem_free()`, which gives its pages back; so are the slabs of uma(9)
+zones whose items `uma_zfree()` reported. The second report finds
+nothing: one more read of a hash chain while an id is followed, none
+otherwise. Kernel `LIVEPATCH-DEBUG`, 4 CPUs.
+
+| Run | Result |
+|---|---|
+| host: `python3 -m unittest discover -s tests` (`ApplyTest`: the diff applied to a made-up tree), `-s tests/fuzz` | 372 tests and 44 fuzz tests, OK |
+| `follow.vm` | 38 checks: `debug.kpbfollow.objects=25` frees 200 variables with their memory (25 of each of eight ways), none wrong; 25 pages of `kmem_malloc()` given back by `kmem_free()`, 25 allocations of 256 KiB by `malloc()`, each variable's destructor called once |
+| `--suite` | 532 checks, passed, `preload.vm` with them |
+
+Not tested: `kmem_alloc_contig(9)` (the same `kmem_free()`), and memory
+that goes back another way, which is not seen (TODO.md).
+
+### 2026-12-20: SDT probes in the new code on the upstream kernel sides
+
+The tool carries the probe sites of the functions a patch changes
+(records of `set_sdt_tracepoint_set`) for every kernel side, and sdt
+reads the set of any module it loads; until now that was tested on
+`kernel/` only (2026-12-10). `tests/realkernel/sdt-upstream.vm` loads
+the patch of `priv-check.patch` on the upstream sides and counts the
+probes of `priv_check_cred()` with dtrace(1). `KPATCH-DEBUG` builds
+DTrace and sdt as modules for it (`MODULES_OVERRIDE`); it built none
+before. The build said "4 DTrace SDT probe site(s) of the new code go
+into the patch" on both trees.
+
+The probes of `priv_check_cred()` are those of
+`priv_check_cred_post()`, a static function that clang inlines there
+and into `priv_check_cred_vfs_lookup_slow()` and
+`priv_check_cred_vfs_generation_slow()`, which the patch does not
+change and which check a privilege at every lookup of a user that is
+not root. A first version of the script counted those too (18 firings
+with the probe enabled before the patch). The script counts the check
+of a write of `kern.hostname` only: the sysctl is `CTLFLAG_PRISON`, and
+`sysctl_root()` asks `priv_check()` for `PRIV_SYSCTL_WRITEJAIL` (242),
+not `PRIV_SYSCTL_WRITE` (241), which counted nothing.
+
+| Tree (`-k KPATCH-DEBUG`, 4 CPUs) | No patch | Patch, then `priv-err` on | Patch, then `priv-ok` on | `priv-err` on, then the patch | Patch gone, probe still on |
+|---|---|---|---|---|---|
+| `gsoc-livepatch` (4754573dd, B10 workaround; build-id 8877201d...) | 1 | 1 | 1 | 0 | 1 |
+| `kpatch-backup` (ff759c760, the code of D59491; build-id 4302a43b...) | 1 | 1 | 1 | 0 | 1 |
+
+Each run: 17 checks, passed; `kern.patch.trampolines` named
+`priv_check_cred` while the patch was enabled. On both sides a probe
+enabled after the patch module was loaded has its sites in the new code
+written with the others and fires there. One enabled before does not
+fire in the new code: sdt writes the sites of a file that comes while
+its probe is enabled already into the probe's list only, and nothing
+writes them until the probe is enabled again (`kernel/` does at the end
+of its stop, `livepatch_sites()`). Neither side keeps fbt or kinst out
+of the bytes its jump writes (finding A3); the script enables no probe
+at the entry of `priv_check_cred()`.
+
+Not tested: a probe of a module, or a static one, in new code (the
+tool leaves those sites out and says so), and a patch built with
+`--buildpatch`.
+
+### 2026-12-20: the compiler compared string for string
+
+`build` compared the compiler of the commands with the one
+`kernel.full` names by its version only (clang 18.1.3). It now also
+compiles an empty object with it and wants each string of that
+object's `.comment` among the kernel's, as Linux's `kpatch-build`
+does: another build of the same version, another vendor's, is refused.
+On the way: the kernel's commands give the target as two arguments
+(`-target x86_64-unknown-freebsd16.0`), and the part of the command
+that asked the compiler for its version kept `-target` without its
+value, so that clang was asked with the target `--sysroot=...`
+(`Target: unknown-unknown-sysroot=...`); `--version` does not care,
+an object would have been made for that target.
+
+| Run | Result |
+|---|---|
+| host: `python3 -m unittest discover -s tests` (`test_compiler_identity`: compilers that say the kernel's version and write the kernel's string, another string, none, or make no object), `-s tests/fuzz` | 373 tests and 44 fuzz tests, OK |
+| the command of `kern_priv.o` from the meta file of `LIVEPATCH-META` | `Ubuntu clang version 18.1.3 (1ubuntu1)`, the kernel's string; the target kept |
+| `sdt-upstream.vm` on `gsoc-livepatch`, `-k KPATCH-DEBUG` | the patch built with the check, 17 checks, passed |
+
+Not tried: a kernel built by FreeBSD's own clang, and a toolchain made
+again by `make kernel-toolchain` for a published kernel (TODO.md).
+
+### 2026-12-20: shadow variables that go with pages
+
+A followed variable went with memory that `free(9)`, `zfree(9)`,
+`uma_zfree(9)`, `uma_zfree_smr(9)` or `kmem_free(9)` gives back; a page
+of `vm_page_alloc(9)` and the like was not seen. Now
+`vm_page_free_prep()`, which every page goes through on its way back
+to the free pages, reports the page by its `struct vm_page`
+(`kernel/patches/vm_page.c.diff`, `LIVEPATCH_PAGE_FREED()`; not a
+fictitious page). The VM's locks may be held there: `kmem_free()`
+frees the pages of `kmem_malloc(9)` with the lock of `kernel_object`,
+and `free(9)` of a record larger than the zones of `malloc(9)` gives
+its pages back with that lock, which does not recurse. A first version
+gave such a record back later only when the thread held that lock;
+the order of that lock with the others a freer may hold (a pmap's, an
+object's) is not this code's to know, so every record of a variable
+that goes with a page now waits for a call that may sleep
+(`kern.patch.shadow_late`). The destructor runs where the page is
+freed. Kernel `LIVEPATCH-DEBUG`, 4 CPUs.
+
+| Run | Result |
+|---|---|
+| host: `python3 -m unittest discover -s tests` (the table's host test reports every other object as a page; `ApplyTest`: the diff applied to a made-up tree), `-s tests/fuzz` (one free in ten as a page, half of those with the lock of `kernel_object` held, where no record may be given back; `KPB_FUZZ_N=3000 KPB_FUZZ_SEED=7` too) | 373 tests and 44 fuzz tests, OK |
+| `follow.vm` alone | 39 checks: `debug.kpbfollow.objects=25` frees 250 variables with their memory (25 of each of ten ways), none wrong; 25 pages of `vm_page_alloc_noobj(9)` and 25 pages of `kmem_malloc()` by their `struct vm_page`, the latter with variables of 256 KiB, whose 25 destructors ran with the lock of `kernel_object` held; no record waits at the end |
+| `--suite` | 533 checks, passed, `preload.vm` with them |
+
+Not tested with a variable: the other ways pages go (the pages of an
+object that is destroyed, those the page daemon frees), which take the
+same `vm_page_free_prep()`; while `follow.vm` follows its ids they
+pass the hook and find nothing.
+
+### 2026-12-20: a snapshot of a kernel built without meta mode
+
+`snapshot` refused a build directory without meta files: nothing but
+the meta files told a later build the commands and the objects a
+patch goes into once the objects are gone. Now the `.depend` files,
+which the compiler writes next to every object of the kernel and its
+modules in any mode, name the sources and headers each object read,
+and `make -V .MAKE.MAKEFILES` (in the build directory, and in the
+source directory of each module with the `MAKEOBJDIRPREFIX` of its
+build directory) the makefiles. The manifest (format 2, `"commands":
+"make"`) lists both, each held to the time of what was built from it.
+A `build` in the directory unpacked from it has make print the
+commands, which it does for every object since none is there, and
+keeps those of the objects whose `.depend` files name a patched file
+(`build.select_depend()`). On `LIVEPATCH-DEBUG` (not in meta mode, the
+tree with `kernel/` at `c3f6194`, build-id `02a87862…`), `snapshot`
+in buildenv with the build's bmake (`--make`):
+
+| Step | Result |
+|---|---|
+| the 29 patch modules of the suite in the whole build directory (`run-cycle.sh --no-kernel --no-vm --suite`) | 52 seconds, the commands from `make -n` on the patched tree |
+| `snapshot` | 1526 files, 88.1 MB (169.2 MB left out), 2253 sources listed, 41 of them makefiles (`share/mk`, `sys/conf`, the modules' `Makefile`s); `.tar.xz` 19 MB, 42 seconds, 148 MB of memory |
+| the build directory moved away, the archive unpacked in its place by `bsdtar` | 1494 files with the bytes and times of the build directory's, 32 links with the same targets |
+| the 29 modules there | "build directory from a snapshot of revision 16c6a7d5…+: 2253 source file(s) are as the build read them", the commands of 28 (all but the one for the module built outside the kernel build) from make filtered by the `.depend` files; 76 seconds; all 29 byte for byte the ones of the whole directory |
+
+Not tested on the real tree: a patch to a file that the build makes
+others from (`vnode_if.src`, a `.m` file), which no `.depend` file
+names: the tool refuses it without meta files, as a unit test checks
+with a patch to a makefile. Not listed: the makefiles of `sys/modules`
+above a module's directory, which choose the directories `make -n
+modules-all` visits, not a command.
+
+### 2026-12-20: a patch for the module of a port
+
+Until now the modules built outside the kernel build were the test
+module of `tests/realkernel/extmod`, built like a port's. `port.vm`
+takes a real one: `if_re.ko` of `net/realtek-re-kmod` (1102.01), the
+Realtek driver, whose source the port fetches from
+github.com/alexdupre/rtl_bsd_drv at commit 5a108ea
+(`tests/realkernel/ports/re/SOURCE`; `run-cycle.sh` fetches that commit
+with `tools/vmtest/fetch-source.sh` and keeps nothing of it here) and
+builds with its own Makefile and `SYSDIR`, in the buildenv of
+`LIVEPATCH-DEBUG` (`kernel/`; build-id 52af6b2e...): one source of
+47,474 lines, a module of 1.5 MB with 220 functions. The patch
+(`re-probe.patch`) has `re_probe()` print the vendor and device of what
+it is asked about. QEMU has no Realtek card, but the driver probes
+every PCI device without a driver, so the new code runs and the driver
+attaches to nothing.
+
+In the guest the patch is loaded and enabled before the driver
+(`pending` 1), `kldload if_re` binds it (`if_re.ko is loaded, 1
+function(s) redirected`) and the probes of the load are the new code's
+(`kpbtest: re_probe 8086:7010`, `8086:7113`); `devctl attach` of the
+device without a driver (`pci0:0:1:1`) asks once more: one call of the
+new code, none with the set disabled, one again enabled. Unloaded under
+the enabled patch the driver leaves it pending, loaded again it is
+patched at once, and everything unloads. Passed with three changes to
+the tool, each found by a run that failed:
+
+- Found: bmake compares times in whole seconds. The module was built
+  at 22:14:33.299 and the patch applied in the same second, so its
+  source looked no newer than the object and `make -n` had nothing to
+  rebuild ("make -n reports nothing to rebuild"). The tests had never
+  built a module and patched it within one second. `SourcePatch`
+  dates the patched files a second ahead while the tree is patched;
+  they get their own times back as before.
+- Found: the driver puts the date and time of its build into
+  `.comment` (`__FBSDID("... " __DATE__ " " __TIME__ ...)`), so no
+  compile gives the module's object again, and the check that the
+  module was built with the commands of its make refused it
+  (".comment differs"). A section that is not loaded and differs only
+  in such a stamp no longer counts (a note names it); a loaded one is
+  refused with a word on `SOURCE_DATE_EPOCH`, and the compiles of one
+  run share one.
+- Found: one `printf` in `re_probe()` marked seven functions as changed
+  (`OOB_mutex_lock`, `OOB_mutex_unlock`, `re_attach`,
+  `re_disable_advanced_eee`, `re_hw_common_8125`, `re_hw_init` and
+  `re_probe`; `pending` was 7) and made a new copy of a static. clang
+  sets names apart by numbers that count through the whole file: the
+  tables of switches (`.rodata..Lswitch.table.OOB_mutex_lock.269`
+  became `.270`) and a static of a block
+  (`re_set_mac_mcu_8168fp_1.mcu_patch_code.263` became `.264`). A
+  static that the patch renumbers into the name of another of the
+  original would even have been taken for that one. Tables are now
+  told by their contents, statics of one name paired in the order of
+  their numbers (`renamed` in the report), and new code that uses a
+  static of a name the patch adds one more of is refused. The patch
+  then changed `re_probe` alone (35 functions differed in `__LINE__`
+  only and were left out; 15,920 bytes).
+
+`port.vm` is in the suite now, after `extmod.vm`. `--suite` on
+`LIVEPATCH-DEBUG`, 4 CPUs, with these changes: 546 checks (the 533 of
+before and 13 of `port.vm`), passed, `preload.vm` with them; the
+reports of the other 29 patches are those of the run before, line for
+line, and none has a renamed static; the only lock order report is the
+stock pair of vtnet(4) and the sysctl lock.
+
+Not tested: a port whose module has several source files, or debug
+information (`foo.ko.full`); a patch that adds a static of a name the
+file numbers already.

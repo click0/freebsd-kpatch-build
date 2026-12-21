@@ -54,7 +54,9 @@ kpb/bmeta.py          bmake meta files (META_MODE): commands, files read
 kpb/hooks.py          template of a hooks file (callbacks, shadow variable)
 kpb/snapshot.py       what later patches need of a kernel build directory:
                       an archive with a manifest (the sources the build
-                      read); build checks a directory unpacked from one
+                      read, from the meta files or, without meta mode,
+                      the .depend files and the makefiles make reads);
+                      build checks a directory unpacked from one
 kpb/index.py          a list of published patch modules by the kernel's
                       build-id, signed and checked by openssl(1)
 kpb/build.py          FreeBSD pipeline: patch, meta files or make -n
@@ -68,13 +70,16 @@ kernel/               kernel side: sys/ overlay, link_elf_obj.c.diff, apply.sh
                       patched entries, which other writers of kernel
                       text ask about; patches/sdt_machdep.c.diff puts
                       the question into sdt, and apply.sh inserts it
-                      into fbt and kinst; patches/cpu_machdep.c.diff:
+                      into fbt and kinst, and into fbt.c what makes
+                      the probes fbt left out; patches/cpu_machdep.c.diff:
                       the handler of an NMI asks whether a switch is
                       being made, and patches/mca.c.diff: the handler
-                      of a machine check does; patches/kern_malloc.c.diff and
-                      uma_core.c.diff: free(9) and uma_zfree(9) report
-                      what they free while a shadow variable is
-                      followed; patches/exception.S.diff and
+                      of a machine check does; patches/kern_malloc.c.diff,
+                      uma_core.c.diff and vm_kern.c.diff: free(9),
+                      uma_zfree(9) and kmem_free(9) report what they
+                      free while a shadow variable is
+                      followed, and vm_page.c.diff: a page that is
+                      freed; patches/exception.S.diff and
                       trap.c.diff: a breakpoint in kernel mode asks
                       the live-patching code first while it writes
                       jumps with the CPUs running, and
@@ -141,6 +146,11 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       run-cycle.sh builds outside the kernel build,
                       as a port would, and one for it and the kernel
                       (extmod-both.patch with extmod-kernel.patch);
+                      port.vm: a patch for if_re.ko of the port
+                      net/realtek-re-kmod (re-probe.patch), whose
+                      source ports/re/SOURCE names by its commit and
+                      run-cycle.sh fetches (tools/vmtest/fetch-source.sh)
+                      and builds as the port does;
                       busy.vm: switches
                       that find a thread in the code they change;
                       stale.vm: switches past a sleeper that has only
@@ -168,6 +178,9 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       patch loaded by the boot loader;
                       stress.vm: switching and load cycles under load;
                       stress-upstream.vm: the same for the upstream branch;
+                      sdt-upstream.vm: sdt probes in the new code of
+                      a patch on the upstream sides (-k KPATCH-DEBUG,
+                      which builds DTrace and sdt; not in a suite);
                       boot.vm, included by all; suite*.vm: all in one boot)
 tools/vmtest/vm.py    drives a FreeBSD VM in QEMU over the serial console
                       (`@nmi N`: NMIs from QEMU while a command runs;
@@ -177,6 +190,10 @@ tools/vmtest/vm.py    drives a FreeBSD VM in QEMU over the serial console
                       page with code of the boot before, docs/UPSTREAM.md
                       2026-12-20)
 tools/vmtest/run-cycle.sh  kernel + live patch + VM test in one command
+tools/vmtest/fetch-source.sh  the source of a port's module, by the
+                      repository and commit of a SOURCE file (git
+                      fetch of that commit only; nothing of it is kept
+                      in this repository)
 tools/vmtest/relaxko.py  copies a module for the transfer disk without
                       the GOT references of the host's clang 18
 tools/vmtest/port-check.sh  the port: the release file against
@@ -320,7 +337,7 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   code; disable checks the module's functions. Test changes there with
   `run-cycle.sh --overlay -k LIVEPATCH-DEBUG --suite` (`SMP=4`): hostname,
   nanosleep, shadow, follow, replace, replace-set, module, twomodules,
-  extmod, busy,
+  extmod, port (which fetches the source of a port once), busy,
   stale, objhooks, perthread, dtrace, nmi, mce and stress in one boot,
   then preload with two more. After a
   change to what it reads from a module (`livepatch_read()`, the link
@@ -416,7 +433,15 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   out of a place, 64 places at most) and write nothing there; the
   stop after which the place is no longer claimed makes the noted
   write (`text_deferred_run()`; `kern.text_deferred`), and the notes
-  of a file that is unloaded are forgotten. The other way round
+  of a file that is unloaded are forgotten. fbt, which makes its
+  probes only when a file is loaded, has the functions it leaves out
+  noted (`text_claimed_func()`, `kern.text_left`) and is given them
+  by its blanket provide operation once their entries are free
+  (`text_provide_left()`); one sx lock keeps those notes and fbt's
+  walk of a file (`text_provide_file()`) apart, and is taken after
+  DTrace's and the linker's locks, never before them; the notes of a
+  file go at `kld_unload_try`, before DTrace takes its probes away,
+  and all of them when fbt goes. The other way round
   `livepatch_md_check()` refuses a function with a breakpoint where an
   instruction starts in the bytes of the jump (at bind in the whole
   16-byte window, at the write in what is replaced), and
@@ -530,13 +555,25 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   The test module clears the stack below its handler before it makes
   the sleeper (`kpbmod_stale_clear()`): an unfilled buffer otherwise
   keeps what an interrupt left there, and `unwind=1` then refuses.
-  `busy.vm` (a live address must still refuse) and `stale.vm` (a
+  An interrupt after that, before the sleeper sleeps, writes over the
+  word or next to it: the sleeper looks at its buffer first and is
+  made again then (`kpbmod_stale_intact()`,
+  `debug.kpbmod.stale_again`; two suite runs in a row failed so,
+  2026-12-20). `busy.vm` (a live address must still refuse) and `stale.vm` (a
   left-over one must not) belong together.
 - A shadow variable goes with its object when its id is followed
   (docs/DESIGN.md 4.7): `livepatch_shadow_follow(id, dtor)`, and
-  `free(9)`, `zfree(9)`, `uma_zfree(9)`, `uma_zfree_smr(9)` report the
-  address they free (`LIVEPATCH_OBJECT_FREED()`; the two allocator
-  diffs) while `livepatch_shadow_followed` is not 0.
+  `free(9)`, `zfree(9)`, `uma_zfree(9)`, `uma_zfree_smr(9)` and
+  `kmem_free(9)` report the address they free
+  (`LIVEPATCH_OBJECT_FREED()`; the three allocator diffs), and
+  `vm_page_free_prep()` a page by its `struct vm_page`
+  (`LIVEPATCH_PAGE_FREED()`, `vm_page.c.diff`), while
+  `livepatch_shadow_followed` is not 0. A page is freed with the VM's
+  locks held (`kernel_object`'s for `kmem_malloc(9)`, which does not
+  recurse, and `free(9)` of a record larger than the zones of
+  `malloc(9)` takes it): the records of what goes with a page wait in
+  `livepatch_shadow_late` for a call that may sleep
+  (`livepatch_shadow_reap()`); never give one back there.
   `livepatch_shadow_object_freed()` reads the head of the hash chain
   without the mutex first, in a critical section: keep the path of a
   free that finds nothing that short (no atomic instruction). The
@@ -558,7 +595,13 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   unload of that module (`livepatch_shadow_unload()`, for a replaced
   set, whose hooks do not run) wait for the calls under way
   (`running`). The template's `pre_patch` follows its id; `follow.vm`
-  runs it.
+  runs it. An object inside other memory (a member, an item of a
+  per-CPU zone) is named with that memory by
+  `livepatch_shadow_within()`: its variable gets a link, a record
+  with `islink` in the chain of the base, and the two leave the table
+  together (`livepatch_shadow_take()`); a walk that takes one steps
+  over its partner (`livepatch_shadow_after()`), and `find()` never
+  returns a link.
 - A changed function's SDT probe sites are records of
   `set_sdt_tracepoint_set` (32 bytes, the site's address at offset 8)
   that move with its code. `diff.diff_tracepoints()` compares that set
@@ -575,7 +618,12 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   these records without sdt in the kernel, and never the probe a
   record names.
 - Patches must be compiled with the same compiler as the kernel (checked
-  against `.comment`); run `build` inside `make buildenv` of the same tree.
+  against `.comment`: its version, then the `.comment` of an empty
+  object it compiles, `build.compiler_marks()`, string for string, as
+  Linux's kpatch-build does); run `build` inside `make buildenv` of the
+  same tree. `compiler_argv()` keeps the value of a flag that selects
+  the target given as two arguments (`-target x86_64-...`, as the
+  kernel's commands have it).
 - Targets: the `kernel` object on every side; on `kernel/` also a
   module, named by its file (`cc_dctcp.ko`; docs/DESIGN.md 4.8).
   There `sympos` counts the symbols the module defines (`st_shndx`, not
@@ -638,16 +686,24 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   filemon: its records are tested on the meta files a FreeBSD bmake
   wrote for the test trees (`tests/fixtures/filemon`, `regen.sh` there
   writes them again in the VM after a change to those trees or flags).
-- Published kernels (docs/PUBLISHING.md): `snapshot` is for a kernel
-  built in meta mode only, because nothing else lets a later build do
-  without the objects and the timestamps; it refuses sources changed
-  after the target that read them was made. A build directory with
+- Published kernels (docs/PUBLISHING.md): `snapshot` takes what the
+  build read from the meta files of a kernel built in meta mode
+  (manifest format 1, `"commands": "meta"`), else from the `.depend`
+  files of the compiler and the makefiles that `make -V
+  .MAKE.MAKEFILES` names (format 2, `"make"`; run it in buildenv with
+  `--make`, as `build`); it refuses sources changed after the target
+  that read them was made. A build directory with
   `kpb-snapshot.json` in it is one unpacked from a snapshot:
   `snapshot.check()` compares the place, the build-id, the listed
   links (`machine`, `x86`: absolute, into the source tree; not every
   unpacker makes them) and every listed source before the tree is
-  touched, and the commands come
-  from the meta files only. The manifest and the index are read from
+  touched, and the commands come from the meta files, or for format
+  2 from `make -n`, which finds no object and prints every command,
+  filtered by the `.depend` files (`build.select_depend()`: a patched
+  file that no object reads must be a C source or header, and an
+  object without a `.depend` file refuses a patched file it may
+  read); never the one way for the kernel and the other for its
+  modules. The manifest and the index are read from
   outside (`SnapshotError`, `IndexFileError`, both `ValueError`;
   `tests/fuzz/test_fuzz_publish.py`). Neither command uploads
   anything. `index --sign-key` signs the bytes of the list by
@@ -655,7 +711,10 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   checks them before they are parsed: `index.read()` reads the file
   once and gives openssl those bytes on its standard input, so what
   is checked is what is read; keep it so. A signature is checked by
-  openssl, never parsed here.
+  openssl, never parsed here. The list's `"issued"` (seconds, always
+  more than that of the list it is written over) is what `--seen`
+  and `--max-age` compare (`index.fresh()`), and only with
+  `--pubkey`.
 - `build` leaves the source tree as it found it, timestamps included,
   however it ends (`tests/test_units.py` checks sources, objects and
   `make -n` after every build), a `SIGTERM` or `SIGHUP` included

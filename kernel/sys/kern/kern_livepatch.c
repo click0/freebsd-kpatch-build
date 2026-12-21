@@ -4260,11 +4260,20 @@ struct livepatch_shadow_follow {
 	u_int		running;	/* variables on their way out */
 };
 
+/*
+ * A variable, or the link of a variable whose object lies inside memory
+ * that begins elsewhere (livepatch_shadow_within()): the link is in the
+ * chain of that address, which is what a free reports, and has no data.
+ * A variable and its link point at each other, and leave the table
+ * together (livepatch_shadow_take()).
+ */
 struct livepatch_shadow {
 	LIST_ENTRY(livepatch_shadow) link;
-	const void	*obj;
+	const void	*obj;		/* of a link: where the memory begins */
 	uintptr_t	id;
+	struct livepatch_shadow *other;	/* its link; of a link, its variable */
 	struct livepatch_shadow_follow *fl;	/* once its object is freed */
+	bool		islink;
 	char		data[] __aligned(sizeof(uintmax_t) * 2);
 };
 LIST_HEAD(livepatch_shadow_head, livepatch_shadow);
@@ -4300,11 +4309,23 @@ static struct mtx livepatch_shadow_mtx;
 MTX_SYSINIT(livepatch_shadow, &livepatch_shadow_mtx, "livepatch shadow",
     MTX_SPIN);
 static u_int livepatch_shadow_count;
+static u_int livepatch_shadow_links;
 u_int __read_mostly livepatch_shadow_followed;
 static u_long livepatch_shadow_freed;
+/*
+ * The records of variables that went with a page
+ * (livepatch_shadow_page_freed()).  They wait here for a call that may
+ * sleep (livepatch_shadow_reap()).
+ */
+static struct livepatch_shadow_head livepatch_shadow_late =
+    LIST_HEAD_INITIALIZER(livepatch_shadow_late);
+static u_int livepatch_shadow_nlate;
 
 SYSCTL_UINT(_kern_patch, OID_AUTO, shadow_count, CTLFLAG_RD,
     &livepatch_shadow_count, 0, "Shadow variables in use");
+SYSCTL_UINT(_kern_patch, OID_AUTO, shadow_within, CTLFLAG_RD,
+    &livepatch_shadow_links, 0,
+    "Shadow variables that go with the memory their object is inside of");
 SYSCTL_ULONG(_kern_patch, OID_AUTO, shadow_chains, CTLFLAG_RD,
     &livepatch_shadow_chains, 0,
     "Chains of the hash table of the shadow variables");
@@ -4313,6 +4334,10 @@ SYSCTL_UINT(_kern_patch, OID_AUTO, shadow_followed, CTLFLAG_RD,
     "Ids of shadow variables that are freed with their objects");
 SYSCTL_ULONG(_kern_patch, OID_AUTO, shadow_freed, CTLFLAG_RD,
     &livepatch_shadow_freed, 0, "Shadow variables freed with their objects");
+SYSCTL_UINT(_kern_patch, OID_AUTO, shadow_late, CTLFLAG_RD,
+    &livepatch_shadow_nlate, 0,
+    "Records of shadow variables freed with their objects that wait to be "
+    "given back");
 
 static uintptr_t
 livepatch_shadow_hash(const void *obj)
@@ -4393,8 +4418,8 @@ livepatch_shadow_lock(void)
 }
 
 /*
- * The chains for n variables in a table that has these: more when they
- * are many, fewer when they are few, else as many.
+ * The chains for n variables and links in a table that has these: more
+ * when they are many, fewer when they are few, else as many.
  */
 static u_long
 livepatch_shadow_fit(u_long n, u_long chains)
@@ -4420,7 +4445,8 @@ livepatch_shadow_resized(int mflags)
 	u_long chains, fit;
 
 	chains = livepatch_shadow_chains;
-	fit = livepatch_shadow_fit(livepatch_shadow_count, chains);
+	fit = livepatch_shadow_fit(livepatch_shadow_count +
+	    livepatch_shadow_links, chains);
 	if (fit == chains || livepatch_shadow_next != NULL)
 		return (NULL);
 	nt = malloc(sizeof(*nt) + fit * sizeof(nt->heads[0]),
@@ -4441,8 +4467,8 @@ livepatch_shadow_begin(struct livepatch_shadow_table *nt)
 {
 	mtx_assert(&livepatch_shadow_mtx, MA_OWNED);
 	if (nt == NULL || livepatch_shadow_next != NULL ||
-	    livepatch_shadow_fit(livepatch_shadow_count,
-	    livepatch_shadow_chains) != nt->mask + 1)
+	    livepatch_shadow_fit(livepatch_shadow_count +
+	    livepatch_shadow_links, livepatch_shadow_chains) != nt->mask + 1)
 		return (false);
 	livepatch_shadow_next = nt;
 	livepatch_shadow_chains = nt->mask + 1;
@@ -4468,20 +4494,35 @@ livepatch_shadow_try(int mflags)
 	return (begun);
 }
 
+static void	livepatch_shadow_release(struct livepatch_shadow *sh);
+
 /*
  * Free the tables that are done with.  None of them is the one a free
  * reads any more, but a free may have read the pointer to one just
  * before, and still read one of its heads: it does both in a critical
  * section (livepatch_shadow_object_freed()).  A fence on every CPU makes
  * that section seen, and quiesce_all_critical() waits for its end, the
- * way lock profiling frees its records (subr_lock.c).  For the calls
- * that may sleep; it costs a read when there is nothing to free.
+ * way lock profiling frees its records (subr_lock.c).  The records that
+ * wait in livepatch_shadow_late go first.  For the calls that may sleep;
+ * it costs two reads when there is nothing to free.
  */
 static void
 livepatch_shadow_reap(void)
 {
 	struct livepatch_shadow_table *t, *older;
+	struct livepatch_shadow_head late;
+	struct livepatch_shadow *sh, *next;
 
+	if (atomic_load_int(&livepatch_shadow_nlate) != 0) {
+		LIST_INIT(&late);
+		mtx_lock_spin(&livepatch_shadow_mtx);
+		LIST_SWAP(&late, &livepatch_shadow_late, livepatch_shadow,
+		    link);
+		livepatch_shadow_nlate = 0;
+		mtx_unlock_spin(&livepatch_shadow_mtx);
+		LIST_FOREACH_SAFE(sh, &late, link, next)
+			livepatch_shadow_release(sh);
+	}
 	if (atomic_load_ptr(&livepatch_shadow_done) == NULL)
 		return;
 	mtx_lock_spin(&livepatch_shadow_mtx);
@@ -4532,10 +4573,53 @@ livepatch_shadow_find(const void *obj, uintptr_t id)
 
 	mtx_assert(&livepatch_shadow_mtx, MA_OWNED);
 	LIST_FOREACH(sh, livepatch_shadow_chain(obj), link) {
-		if (sh->obj == obj && sh->id == id)
+		if (sh->obj == obj && sh->id == id && !sh->islink)
 			return (sh);
 	}
 	return (NULL);
+}
+
+/*
+ * Take a variable out of the table with its link, if it has one, or a
+ * link with its variable: the variable, whose link (sh->other) goes with
+ * it.  Their memory is freed by livepatch_shadow_release(), without the
+ * mutex.
+ */
+static struct livepatch_shadow *
+livepatch_shadow_take(struct livepatch_shadow *sh)
+{
+	mtx_assert(&livepatch_shadow_mtx, MA_OWNED);
+	if (sh->islink)
+		sh = sh->other;
+	LIST_REMOVE(sh, link);
+	livepatch_shadow_count--;
+	if (sh->other != NULL) {
+		LIST_REMOVE(sh->other, link);
+		livepatch_shadow_links--;
+	}
+	return (sh);
+}
+
+/*
+ * The one after sh in its chain once livepatch_shadow_take(sh) is done:
+ * the next but one when the next is its partner, which goes too.
+ */
+static struct livepatch_shadow *
+livepatch_shadow_after(struct livepatch_shadow *sh)
+{
+	struct livepatch_shadow *next;
+
+	next = LIST_NEXT(sh, link);
+	if (next != NULL && next == sh->other)
+		next = LIST_NEXT(next, link);
+	return (next);
+}
+
+static void
+livepatch_shadow_release(struct livepatch_shadow *sh)
+{
+	free(sh->other, M_LIVEPATCH_SHADOW);
+	free(sh, M_LIVEPATCH_SHADOW);
 }
 
 static struct livepatch_shadow_follow *
@@ -4643,10 +4727,12 @@ livepatch_shadow_unload(linker_file_t lf)
  * every free while an id is followed, so the common case, no variable at
  * this hash, takes no lock.  A variable that an id's following covers is
  * freed here, after its destructor; one made for the object while it is
- * freed is the patch's mistake, with or without the unlocked read.
+ * freed is the patch's mistake, with or without the unlocked read.  The
+ * record of the variable is given back here too, or, when late, put into
+ * livepatch_shadow_late.
  */
-void
-livepatch_shadow_object_freed(const void *obj)
+static __always_inline void
+livepatch_shadow_gone(const void *obj, bool late)
 {
 	struct livepatch_shadow_table *t;
 	struct livepatch_shadow_head *head, gone;
@@ -4666,17 +4752,22 @@ livepatch_shadow_object_freed(const void *obj)
 		return;
 	LIST_INIT(&gone);
 	livepatch_shadow_lock();
-	/* The table may be another by now, and the chain moved. */
+	/*
+	 * The table may be another by now, and the chain moved.  What goes
+	 * is the variables of the object, and those of the links here: of
+	 * objects inside this memory.
+	 */
 	head = livepatch_shadow_chain(obj);
-	LIST_FOREACH_SAFE(sh, head, link, next) {
+	for (sh = LIST_FIRST(head); sh != NULL; sh = next) {
+		next = LIST_NEXT(sh, link);
 		if (sh->obj != obj)
 			continue;
 		fl = livepatch_shadow_follow_find(sh->id);
 		if (fl == NULL)
 			continue;
-		LIST_REMOVE(sh, link);
+		next = livepatch_shadow_after(sh);
+		sh = livepatch_shadow_take(sh);
 		LIST_INSERT_HEAD(&gone, sh, link);
-		livepatch_shadow_count--;
 		livepatch_shadow_freed++;
 		/* Keeps the destructor's module until it has returned. */
 		fl->running++;
@@ -4686,13 +4777,41 @@ livepatch_shadow_object_freed(const void *obj)
 	LIST_FOREACH_SAFE(sh, &gone, link, next) {
 		fl = sh->fl;
 		if (fl->dtor != NULL)
-			fl->dtor(__DECONST(void *, obj), sh->data);
+			fl->dtor(__DECONST(void *, sh->obj), sh->data);
 		mtx_lock_spin(&livepatch_shadow_mtx);
 		fl->running--;
+		if (late) {
+			LIST_INSERT_HEAD(&livepatch_shadow_late, sh, link);
+			livepatch_shadow_nlate++;
+		}
 		mtx_unlock_spin(&livepatch_shadow_mtx);
-		/* Comes back here, and finds nothing at this address. */
-		free(sh, M_LIVEPATCH_SHADOW);
+		/* Comes back here, and finds nothing at these addresses. */
+		if (!late)
+			livepatch_shadow_release(sh);
 	}
+}
+
+void
+livepatch_shadow_object_freed(const void *obj)
+{
+
+	livepatch_shadow_gone(obj, false);
+}
+
+/*
+ * A page is given back, known by its struct vm_page (vm_page_free_prep(),
+ * vm_page.c.diff).  Its thread may hold the VM's locks: the lock of the
+ * page's object, of kernel_object for a page of kmem_malloc(9).  free(9)
+ * of a record larger than the zones of malloc(9) gives its pages back
+ * with the lock of kernel_object, which does not recurse, and whose order
+ * with the others this code cannot know; so the records of the variables
+ * that go here wait for a call that may sleep, whatever the thread holds.
+ */
+void
+livepatch_shadow_page_freed(const void *m)
+{
+
+	livepatch_shadow_gone(m, true);
 }
 
 void *
@@ -4760,6 +4879,54 @@ livepatch_shadow_get_or_alloc(const void *obj, uintptr_t id, size_t size,
 	return (livepatch_shadow_new(obj, id, size, mflags, true));
 }
 
+int
+livepatch_shadow_within(const void *obj, uintptr_t id, const void *base,
+    int mflags)
+{
+	struct livepatch_shadow_table *nt;
+	struct livepatch_shadow *sh, *ln, *old;
+
+	ln = NULL;
+	if (base != obj) {
+		ln = malloc(sizeof(*ln), M_LIVEPATCH_SHADOW, mflags | M_ZERO);
+		if (ln == NULL)
+			return (ENOMEM);
+		ln->obj = base;
+		ln->id = id;
+		ln->islink = true;
+	}
+	nt = livepatch_shadow_resized(mflags);
+	livepatch_shadow_lock();
+	if (livepatch_shadow_begin(nt))
+		nt = NULL;
+	old = NULL;
+	sh = livepatch_shadow_find(obj, id);
+	if (sh != NULL) {
+		/* A second call moves the link; one with obj as base drops it. */
+		old = sh->other;
+		if (old != NULL) {
+			LIST_REMOVE(old, link);
+			livepatch_shadow_links--;
+		}
+		sh->other = ln;
+		if (ln != NULL) {
+			ln->other = sh;
+			LIST_INSERT_HEAD(livepatch_shadow_chain(base), ln, link);
+			livepatch_shadow_links++;
+		}
+	}
+	mtx_unlock_spin(&livepatch_shadow_mtx);
+	free(nt, M_LIVEPATCH_SHTAB);
+	if (sh == NULL) {
+		free(ln, M_LIVEPATCH_SHADOW);
+		return (ENOENT);
+	}
+	free(old, M_LIVEPATCH_SHADOW);
+	if ((mflags & M_WAITOK) != 0)
+		livepatch_shadow_reap();
+	return (0);
+}
+
 void
 livepatch_shadow_free(const void *obj, uintptr_t id,
     livepatch_shadow_dtor_t *dtor)
@@ -4768,16 +4935,14 @@ livepatch_shadow_free(const void *obj, uintptr_t id,
 
 	livepatch_shadow_lock();
 	sh = livepatch_shadow_find(obj, id);
-	if (sh != NULL) {
-		LIST_REMOVE(sh, link);
-		livepatch_shadow_count--;
-	}
+	if (sh != NULL)
+		(void)livepatch_shadow_take(sh);
 	mtx_unlock_spin(&livepatch_shadow_mtx);
 	if (sh == NULL)
 		return;
 	if (dtor != NULL)
 		dtor(__DECONST(void *, sh->obj), sh->data);
-	free(sh, M_LIVEPATCH_SHADOW);
+	livepatch_shadow_release(sh);
 	/* Fewer chains when they have become too many; it does not wait. */
 	(void)livepatch_shadow_try(M_NOWAIT);
 }
@@ -4816,13 +4981,14 @@ livepatch_shadow_free_all(uintptr_t id, livepatch_shadow_dtor_t *dtor)
 		for (i = 0; i < chains && livepatch_shadow_gen == gen;) {
 			end = MIN(i + LIVEPATCH_SHADOW_PIECE, chains);
 			for (; i < end; i++) {
-				LIST_FOREACH_SAFE(sh, &t->heads[i], link,
-				    next) {
+				for (sh = LIST_FIRST(&t->heads[i]); sh != NULL;
+				    sh = next) {
+					next = LIST_NEXT(sh, link);
 					if (sh->id != id)
 						continue;
-					LIST_REMOVE(sh, link);
+					next = livepatch_shadow_after(sh);
+					sh = livepatch_shadow_take(sh);
 					LIST_INSERT_HEAD(&gone, sh, link);
-					livepatch_shadow_count--;
 				}
 			}
 			mtx_unlock_spin(&livepatch_shadow_mtx);
@@ -4841,7 +5007,7 @@ livepatch_shadow_free_all(uintptr_t id, livepatch_shadow_dtor_t *dtor)
 	LIST_FOREACH_SAFE(sh, &gone, link, next) {
 		if (dtor != NULL)
 			dtor(__DECONST(void *, sh->obj), sh->data);
-		free(sh, M_LIVEPATCH_SHADOW);
+		livepatch_shadow_release(sh);
 	}
 	if (fl != NULL)
 		livepatch_shadow_follow_end(fl);

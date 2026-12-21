@@ -14,7 +14,8 @@
  *	debug.kpbmod.stale=N	stale_last = 3 * N + 1
  *
  * What the stack held before is cleared first, so that the buffer keeps
- * that one address and nothing an interrupt left there.  The next
+ * that one address and nothing an interrupt left there, and the sleeper
+ * is made again if one came after (debug.kpbmod.stale_again).  The next
  * sleeper can be made harder to tell (debug.kpbmod.stale_mode): with 1
  * its buffer holds what reads as a context saved by an interrupt, with 2
  * the call was made through a pointer.  With 4 it calls
@@ -51,6 +52,8 @@
 #define	KPBMOD_STALE_PTR	2	/* stale_mode: a call by pointer */
 #define	KPBMOD_STALE_KERN	4	/* stale_mode: of the kernel's code */
 #define	KPBMOD_STALE_FP		8	/* stale_mode: a program's %rbp */
+#define	KPBMOD_STALE_AGAIN	(-64)	/* from _wait(): make the sleeper again */
+#define	KPBMOD_STALE_TRIES	100
 /* The compiler keeps a buffer as large as it is declared, and unwritten. */
 #define	KPBMOD_KEEP(buf)	__asm __volatile("" : : "r" (buf) : "memory")
 
@@ -65,14 +68,20 @@ SYSCTL_INT(_debug_kpbmod, OID_AUTO, stale_mode, CTLFLAG_RW,
     "frame with a frame pointer of -8");
 SYSCTL_INT(_debug_kpbmod, OID_AUTO, stale_last, CTLFLAG_RD,
     &kpbmod_stale_last, 0, "what kpbmod_stale_work() returned last");
+static int kpbmod_stale_again;
+SYSCTL_INT(_debug_kpbmod, OID_AUTO, stale_again, CTLFLAG_RD,
+    &kpbmod_stale_again, 0,
+    "sleepers made again: an interrupt had written where they would sleep");
 
 static uintptr_t kpbmod_stale_ret;	/* where the leaf returns to */
+static uintptr_t kpbmod_stale_low;	/* and its frame */
 
 static __noinline int
 kpbmod_stale_leaf(int v)
 {
 
 	kpbmod_stale_ret = (uintptr_t)__builtin_return_address(0);
+	kpbmod_stale_low = (uintptr_t)__builtin_frame_address(0);
 	return (2 * v);
 }
 
@@ -100,6 +109,34 @@ kpbmod_stale_clear(void)
 	KPBMOD_KEEP(deep);
 }
 
+/*
+ * Whether the buffer of kpbmod_stale_wait() holds what the calls left
+ * there and nothing else: the leaf's return address, and nothing below
+ * the leaf's frame but the words _wait() writes at the low end.  Not
+ * known of a function of the kernel, and not looked at under a frame
+ * pointer of -8, whose sleeper keeps its word itself.
+ */
+static bool
+kpbmod_stale_intact(const char *buf)
+{
+	const uintptr_t *slot, *w;
+
+	if ((atomic_load_int(&kpbmod_stale_mode) &
+	    (KPBMOD_STALE_KERN | KPBMOD_STALE_FP)) != 0)
+		return (true);
+	slot = (const uintptr_t *)kpbmod_stale_low + 1;
+	if ((const char *)slot < buf ||
+	    (const char *)(slot + 1) > buf + KPBMOD_STALE_BUF)
+		return (true);	/* not under the buffer: stale.vm says so */
+	if (*slot != kpbmod_stale_ret)
+		return (false);
+	for (w = (const uintptr_t *)roundup2((uintptr_t)buf, sizeof(*w)) + 3;
+	    w < slot - 1; w++)
+		if (*w != 0)
+			return (false);
+	return (true);
+}
+
 static __noinline int
 kpbmod_stale_wait(void)
 {
@@ -121,6 +158,8 @@ kpbmod_stale_wait(void)
 		saved[2] = PSL_KERNEL | PSL_I;
 	}
 	KPBMOD_KEEP(buf);
+	if (!kpbmod_stale_intact(buf))
+		return (KPBMOD_STALE_AGAIN);
 	error = buf[0];
 	gen = atomic_load_int(&kpbmod_stale_gen);
 	atomic_add_int(&kpbmod_stale_n, 1);
@@ -178,7 +217,7 @@ kpbmod_stale_kern(int v)
 static int
 kpbmod_stale(SYSCTL_HANDLER_ARGS)
 {
-	int error, v;
+	int error, tries, v, w;
 
 	v = atomic_load_int(&kpbmod_stale_n);
 	error = sysctl_handle_int(oidp, &v, 0, req);
@@ -189,16 +228,25 @@ kpbmod_stale(SYSCTL_HANDLER_ARGS)
 		wakeup(&kpbmod_stale_gen);
 		return (0);
 	}
-	kpbmod_stale_clear();
-	if ((atomic_load_int(&kpbmod_stale_mode) & KPBMOD_STALE_KERN) != 0)
-		v = kpbmod_stale_kern(v);
-	else
-		v = kpbmod_stale_work(v);
-	atomic_store_int(&kpbmod_stale_last, v);
-	if ((atomic_load_int(&kpbmod_stale_mode) & KPBMOD_STALE_FP) != 0)
-		return (kpbmod_stale_badfp(kpbmod_stale_wait,
-		    kpbmod_stale_ret));
-	return (kpbmod_stale_wait());
+	for (tries = 0;; tries++) {
+		kpbmod_stale_clear();
+		if ((atomic_load_int(&kpbmod_stale_mode) &
+		    KPBMOD_STALE_KERN) != 0)
+			w = kpbmod_stale_kern(v);
+		else
+			w = kpbmod_stale_work(v);
+		atomic_store_int(&kpbmod_stale_last, w);
+		if ((atomic_load_int(&kpbmod_stale_mode) &
+		    KPBMOD_STALE_FP) != 0)
+			return (kpbmod_stale_badfp(kpbmod_stale_wait,
+			    kpbmod_stale_ret));
+		error = kpbmod_stale_wait();
+		if (error != KPBMOD_STALE_AGAIN)
+			return (error);
+		atomic_add_int(&kpbmod_stale_again, 1);
+		if (tries == KPBMOD_STALE_TRIES)
+			return (EAGAIN);
+	}
 }
 SYSCTL_PROC(_debug_kpbmod, OID_AUTO, stale,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, NULL, 0, kpbmod_stale, "I",

@@ -1,0 +1,55 @@
+# vm_kern.c.diff — kmem_free(9) tells the live-patching code (kpatch-build)
+#
+# Applied by kernel/apply.sh to sys/vm/vm_kern.c of a FreeBSD source tree
+# (made against main, 2026).  A live patch can keep data of its own for an
+# object of the kernel (a shadow variable, sys/sys/livepatch.h) and ask
+# that it be freed with the object.  kmem_free(9) now reports the address
+# it is given, before the memory is unmapped, while such a request stands:
+# one read of a variable otherwise.  So the memory of kmem_malloc(9) and
+# kmem_alloc_contig(9) goes with its variables too.  An allocation of
+# malloc(9) larger than its zones comes this way a second time, after
+# free(9) reported it, and so do the slabs uma(9) gives back after
+# uma_zfree(9) reported their items: nothing is found then.  All of it is
+# inside #ifdef LIVEPATCH.
+#
+# License: the changed file is BSD-3-Clause AND MIT-CMU (the University of
+# California and Carnegie-Mellon University); these changes are
+# contributed under BSD-3-Clause, as the FreeBSD license guide expects for
+# changes to an existing file, without a copyright line of their own.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.2.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+#
+--- a/sys/vm/vm_kern.c
++++ b/sys/vm/vm_kern.c
+@@ -63,6 +63,7 @@
+  */
+ 
+ #include <sys/cdefs.h>
++#include "opt_livepatch.h"
+ #include "opt_vm.h"
+ 
+ #include <sys/param.h>
+@@ -71,6 +72,9 @@
+ #include <sys/domainset.h>
+ #include <sys/eventhandler.h>
+ #include <sys/kernel.h>
++#ifdef LIVEPATCH
++#include <sys/livepatch.h>
++#endif
+ #include <sys/lock.h>
+ #include <sys/malloc.h>
+ #include <sys/msan.h>
+@@ -717,6 +721,10 @@
+ {
+ 	struct vmem *arena;
+ 
++#ifdef LIVEPATCH
++	/* The shadow variables of a live patch that go with this memory. */
++	LIVEPATCH_OBJECT_FREED(addr);
++#endif
+ 	size = round_page(size);
+ 	kasan_mark(addr, size, size, 0);
+ 	arena = _kmem_unback(kernel_object, (uintptr_t)addr, size);

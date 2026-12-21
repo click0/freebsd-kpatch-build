@@ -14,13 +14,18 @@ Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 """
 
 import contextlib
+import glob
 import io
 import json
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -373,21 +378,262 @@ class SnapshotTest(tu.BuildCase):
         self.assertEqual(err.count("\n"), 1)
 
 
+class SelectDependTest(unittest.TestCase):
+    """build.select_depend() on its own: what no build of the test tree
+    gets to."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="kpb-select-")
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.src = os.path.join(self.tmp, "src")
+        self.obj = os.path.join(self.tmp, "obj")
+        for f in ("a.c", "b.c", "a.h", "unread.h"):
+            tb.write(os.path.join(self.src, f), "/* %s */\n" % f)
+        tb.write(os.path.join(self.obj, ".depend.a.o"), "a.o: %s %s\n" % (
+            os.path.join(self.src, "a.c"), os.path.join(self.src, "a.h")))
+        tb.write(os.path.join(self.obj, ".depend.b.o"), "b.o: %s\n" %
+                 os.path.join(self.src, "b.c"))
+        self.cmds = {n: build.CompileCmd(os.path.join(self.src, s), n,
+                                         ["cc", "-c", s])
+                     for n, s in (("a.o", "a.c"), ("b.o", "b.c"))}
+
+    def select(self, *files):
+        out = io.StringIO()
+        with contextlib.redirect_stderr(out):
+            found = build.select_depend(self.cmds, self.obj, [
+                os.path.join(self.src, f) for f in files])
+        return sorted(found), out.getvalue()
+
+    def test_selected(self):
+        self.assertEqual(self.select("a.h")[0], ["a.o"])
+        self.assertEqual(self.select("b.c", "a.h")[0], ["a.o", "b.o"])
+        # A header that no object reads: a note, and nothing to compile.
+        found, log = self.select("unread.h")
+        self.assertEqual(found, [])
+        self.assertIn("no object of the kernel or its modules reads %s" %
+                      os.path.join(self.src, "unread.h"), log)
+
+    def test_unreadable_depend_file(self):
+        dep = os.path.join(self.obj, ".depend.b.o")
+        os.unlink(dep)
+        os.mkdir(dep)
+        with self.assertRaisesRegex(build.BuildError, re.escape(dep)):
+            self.select("a.h")
+
+
 @unittest.skipUnless(tp.have(tp.CC) and tp.have(tp.LD),
                      "needs clang and ld.lld")
-class NoMetaSnapshotTest(tu.BuildCase):
+class DependSnapshotTest(tu.BuildCase):
+    """A kernel built without meta mode: the sources its .depend files
+    and its makefiles name, and a build from the snapshot that takes the
+    commands from make."""
 
-    def test_not_built_in_meta_mode(self):
-        out = os.path.join(self.tmp, "x.tar")
-        with self.assertRaisesRegex(
-                snapshot.SnapshotError, "%s was not built in meta mode "
-                r"\(WITH_META_MODE\): .* keep those instead" % self.objdir):
-            snapshot.save(self.srcdir, self.objdir, out)
-        self.assertFalse(os.path.exists(out))
-        # A build directory as ever: no manifest, nothing to check.
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        # A makefile of the tree that make reads (the commands come
+        # from the makefiles then), older than the kernel.
+        cls.kernmk = tb.write(os.path.join(cls.srcdir, "sys", "conf",
+                                           "kern.mk"), "# flags\n")
+        old = os.stat(cls.kernel).st_mtime_ns - 10 ** 9
+        os.utime(cls.kernmk, ns=(old, old))
+        cls.mkenv = mock.patch.dict(os.environ,
+                                    {"KPB_FAKE_MAKEFILES": cls.kernmk})
+        cls.mkenv.start()
+        cls.make = shlex.split(tu.FAKEMAKE)
+        cls.tar = os.path.join(cls.tmp, "GENERIC.tar.xz")
+        cls.saved = snapshot.save(cls.srcdir, cls.objdir, cls.tar,
+                                  make=cls.make)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.mkenv.stop()
+        super().tearDownClass()
+
+    def plain(self, **kw):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            return build.build(self.args(**kw)), err.getvalue()
+
+    def test_manifest(self):
+        man, count, size, left = self.saved
+        self.assertEqual((man["format"], man["commands"]), (2, "make"))
+        kern = os.path.join(self.srcdir, "sys", "kern")
+        self.assertEqual(sorted(man["sources"]), ["sys/conf/kern.mk"] + [
+            "sys/kern/" + n for n in sorted(os.listdir(kern))])
+        self.assertEqual(man["sources"]["sys/conf/kern.mk"],
+                         snapshot.sha256(self.kernmk))
+        with tarfile.open(self.tar) as tar:
+            names = tar.getnames()
+        self.assertIn(".depend.kern_demo.o", names)
+        self.assertIn("Makefile", names)
+        self.assertFalse([n for n in names if n.endswith(".o") and
+                          not n.startswith(".depend.")])
+        self.assertEqual(count, len(names) - 1)
+
+    def test_build_from_a_snapshot(self):
+        # The whole directory: no manifest, nothing to check.
         self.assertIsNone(snapshot.load(self.objdir))
-        ko, log = self.build()
+        whole, log = self.build()
         self.assertNotIn("snapshot", log)
+        mkpatch = self.write_patch("kern-mk.patch", "sys/conf/kern.mk",
+                                   "# flags\n", "# other flags\n")
+        with unpacked(self.tar, self.objdir):
+            self.assertFalse(os.path.exists(
+                os.path.join(self.objdir, "kern_demo.o")))
+            ko, log = self.plain()
+            self.assertIn("build directory from a snapshot: 6 source "
+                          "file(s) are as the build read them\n", log)
+            self.assertIn("compile commands from make, of the objects "
+                          "whose .depend files name a patched file\n", log)
+            self.assertEqual(read(ko), read(whole))
+            with self.assertRaisesRegex(
+                    build.BuildError, "--commands meta: the snapshot is of "
+                    "a kernel built without meta mode"):
+                self.plain(commands="meta")
+            # A file that no object reads, and not a C file: what the
+            # build makes from it, nothing here can tell.
+            with self.assertRaisesRegex(
+                    build.BuildError, r"no object reads .*/sys/conf/kern\.mk"
+                    r", as their \.depend files tell: .* not supported"):
+                self.plain(patches=[mkpatch])
+            self.assertEqual(read(self.kernmk), b"# flags\n")
+            # An object without its .depend file: a source it compiles
+            # itself is still known, another file is not.
+            os.unlink(os.path.join(self.objdir, ".depend.kern_aaa.o"))
+            ko, log = self.plain()
+            self.assertEqual(read(ko), read(whole))
+            with self.assertRaisesRegex(
+                    build.BuildError, r"no \.depend file for kern_aaa\.o: "
+                    r"without meta files nothing tells whether it reads "
+                    r".*/sys/conf/kern\.mk"):
+                self.plain(patches=[mkpatch])
+
+    def test_refusals(self):
+        out = os.path.join(self.tmp, "x.tar")
+        # A makefile changed after the kernel was built: make would not
+        # tell the build's commands.
+        st = os.stat(self.kernmk)
+        late = os.stat(self.kernel).st_mtime_ns + 10 ** 9
+        os.utime(self.kernmk, ns=(late, late))
+        try:
+            with self.assertRaisesRegex(
+                    snapshot.SnapshotError, r"^sys/conf/kern\.mk changed "
+                    "after the kernel was built"):
+                snapshot.save(self.srcdir, self.objdir, out, make=self.make)
+        finally:
+            os.utime(self.kernmk, ns=(st.st_atime_ns, st.st_mtime_ns))
+        # A make that does not say which makefiles it reads.
+        with self.assertRaisesRegex(
+                snapshot.SnapshotError, "'false -V .MAKE.MAKEFILES -V "
+                ".OBJDIR' does not say which makefiles it reads"):
+            snapshot.save(self.srcdir, self.objdir, out, make=["false"])
+        # Neither meta files nor .depend files.
+        bare = os.path.join(self.tmp, "bare")
+        shutil.copytree(self.objdir, bare, ignore=shutil.ignore_patterns(
+            ".depend.*"))
+        self.addCleanup(shutil.rmtree, bare)
+        with self.assertRaisesRegex(
+                snapshot.SnapshotError, "%s has neither meta files "
+                r"\(WITH_META_MODE\) nor \.depend files" % bare):
+            snapshot.save(self.srcdir, bare, out, make=self.make)
+        self.assertFalse(os.path.exists(out))
+
+    def test_command_line(self):
+        out = os.path.join(self.tmp, "cli.tar")
+        rc, text, err = run("snapshot", "-s", self.srcdir, "-d", self.objdir,
+                            "--make", tu.FAKEMAKE, "-o", out)
+        self.assertEqual((rc, err), (0, ""))
+        self.assertIn(", 6 source file(s) listed (no meta files: the "
+                      "commands will come from make, the objects that "
+                      "read a patch from the .depend files)\n", text)
+
+
+@unittest.skipUnless(tm.NEEDS, "needs clang, ld.lld, objcopy, make, patch")
+class DependModuleSnapshotTest(tm.ModuleBuildTest):
+    """The modules of a kernel built without meta mode: their .depend
+    files, and the makefiles their make reads where their sources are."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        # The module's compiler wrote no .depend files in this tree: as
+        # it would have.
+        for f in tm.UNITS:
+            obj = os.path.join(cls.moddir, f[:-2] + ".o")
+            st = os.stat(obj)
+            dep = tb.write(os.path.join(cls.moddir, ".depend." + f[:-2] +
+                                        ".o"), "%s.o: %s\n" % (
+                f[:-2], os.path.join(cls.srcdir, "sys", "dev", "demo", f)))
+            os.utime(dep, ns=(st.st_atime_ns, st.st_mtime_ns))
+
+    def test_build_from_a_snapshot(self):
+        tar = os.path.join(self.tmp, "with-modules.tar")
+        both = [os.path.join(self.tree, "fix-demo.patch"), self.patch]
+        whole, _log = self.build(patches=both)
+        make = shlex.split(tm.FAKEMAKE)
+        man = snapshot.save(self.srcdir, self.objdir, tar,
+                            build.module_dirs(self.objdir), make=make)[0]
+        self.assertEqual(man["commands"], "make")
+        self.assertIn("sys/dev/demo/mod_main.c", man["sources"])
+        self.assertIn("sys/kern/kern_demo.c", man["sources"])
+        # The makefile of the module, which make reads where the
+        # module's sources are.
+        self.assertIn("sys/modules/demo/Makefile", man["sources"])
+        with unpacked(tar, self.objdir):
+            ko, log = self.build(patches=both)
+            self.assertIn("compile commands from make, of the objects "
+                          "whose .depend files name a patched file", log)
+            self.assertEqual(read(ko), read(whole))
+        # A module whose make puts its objects elsewhere.
+        with mock.patch.dict(os.environ, {"KPB_FAKE_OBJDIR": "/elsewhere"}):
+            with self.assertRaisesRegex(
+                    snapshot.SnapshotError, "make puts the objects of the "
+                    "module in /elsewhere there, not in its build "
+                    "directory"):
+                snapshot.save(self.srcdir, self.objdir, tar,
+                              build.module_dirs(self.objdir), make=make)
+
+    def test_snapshot_refusals(self):
+        tar = os.path.join(self.tmp, "refused.tar")
+        make = shlex.split(tm.FAKEMAKE)
+        mods = build.module_dirs(self.objdir)
+
+        def refused(pattern, make=make):
+            with self.assertRaisesRegex(snapshot.SnapshotError, pattern):
+                snapshot.save(self.srcdir, self.objdir, tar, mods,
+                              make=make)
+            self.assertFalse(os.path.exists(tar))
+
+        # No make to ask.
+        refused("/nonexistent/kpb-make: No such file or directory",
+                ["/nonexistent/kpb-make"])
+        # The module's source directory has no Makefile any more.
+        mk = os.path.join(self.srcdir, "sys", "modules", "demo", "Makefile")
+        os.rename(mk, mk + ".away")
+        try:
+            refused("no Makefile of the module where its build directory "
+                    "says")
+        finally:
+            os.rename(mk + ".away", mk)
+        # The module's compiler wrote no .depend files.
+        deps = glob.glob(os.path.join(self.moddir, ".depend.*"))
+        for d in deps:
+            os.rename(d, d + ".away")
+        try:
+            refused("the module in .* has no .depend files of the compiler")
+        finally:
+            for d in deps:
+                os.rename(d + ".away", d)
+        # A .depend file that cannot be read.
+        d = deps[0]
+        os.rename(d, d + ".away")
+        os.mkdir(d)
+        try:
+            refused(re.escape(d) + ": ")
+        finally:
+            os.rmdir(d)
+            os.rename(d + ".away", d)
 
 
 @unittest.skipUnless(tm.NEEDS, "needs clang, ld.lld, objcopy, make, patch")
@@ -521,7 +767,12 @@ class ManifestTest(tu.TmpCase):
         return snapshot.load(d)
 
     def test_good(self):
-        self.assertEqual(self.load(self.GOOD), self.GOOD)
+        self.assertEqual(self.load(self.GOOD),
+                         dict(self.GOOD, commands="meta"))
+        # A kernel built without meta mode: make tells the commands.
+        self.assertEqual(self.load(dict(self.GOOD, format=2,
+                                        commands="make"))["commands"],
+                         "make")
         self.assertEqual(self.load(dict(self.GOOD, revision="12ab+")
                                    )["revision"], "12ab+")
         # A manifest without the word on the revision has none.
@@ -539,7 +790,14 @@ class ManifestTest(tu.TmpCase):
             return {k: v for k, v in self.GOOD.items() if k != key}
         for doc, what in (
                 ([], "not a snapshot manifest"),
-                (dict(self.GOOD, format=2), "format 2, this tool reads 1"),
+                (dict(self.GOOD, format=3), "format 3, this tool reads 1 "
+                 "and 2"),
+                (dict(self.GOOD, format=2, commands="meta"), "commands "
+                 "'meta' in a manifest of format 2"),
+                (dict(self.GOOD, format=2, commands=["make"]), "commands "
+                 r"\['make'\] in a manifest of format 2"),
+                (dict(self.GOOD, commands="make"), "commands 'make' in a "
+                 "manifest of format 1"),
                 (dict(self.GOOD, format=True), "format True"),
                 (without("format"), "format None"),
                 (dict(self.GOOD, objdir="obj"), "no objdir"),
@@ -675,6 +933,72 @@ class IndexTest(tu.BuildCase):
         with self.assertRaisesRegex(index.IndexFileError, "nodir/i.json"):
             index.write(os.path.join(self.tmp, "nodir", "i.json"), [other])
 
+    def test_time_of_issue(self):
+        path = os.path.join(self.tmp, "issued.json")
+        self.addCleanup(os.unlink, path)
+        e = index.entry(self.ko)
+
+        def write_at(t, **kw):
+            with mock.patch.object(index.time, "time", return_value=t):
+                index.write(path, [e], **kw)
+            return index.read_doc(path)["issued"]
+        self.assertEqual(write_at(1000.7), 1000)
+        # Always later than the list it is written over, even when the
+        # clock went back, with --update or not.
+        self.assertEqual(write_at(1000), 1001)
+        self.assertEqual(write_at(500, update=True), 1002)
+        self.assertEqual(write_at(2000), 2000)
+        # A file there that is not a list is written over (but not
+        # with update, which keeps its entries).
+        tb.write(path, "{")
+        self.assertEqual(write_at(1500), 1500)
+        tb.write(path, "{")
+        with self.assertRaisesRegex(index.IndexFileError,
+                                    "not an index of patches"):
+            write_at(1500, update=True)
+        # A list of before the time of issue reads; it has none.
+        tb.write(path, json.dumps({"format": 1, "patches": [e]}))
+        self.assertEqual(index.read_doc(path), {"issued": None,
+                                                "patches": [e]})
+        self.assertEqual(write_at(7), 7)
+        self.assertIn('"issued": 7,', read(path).decode())
+
+    def test_fresh(self):
+        d = os.path.join(self.tmp, "fresh")
+        os.mkdir(d)
+        self.addCleanup(shutil.rmtree, d)
+        seen = os.path.join(d, "patches.seen")
+        day = 86400
+        index.fresh(10 * day, "l.json", max_age=3 * day, now=12 * day)
+        with self.assertRaisesRegex(
+                index.IndexFileError, r"l.json: issued 1970-01-11 00:00:00 "
+                r"UTC, more than 1.5 day\(s\) ago"):
+            index.fresh(10 * day, "l.json", max_age=1.5 * day, now=12 * day)
+        with self.assertRaisesRegex(index.IndexFileError,
+                                    "l.json: the list does not say when"):
+            index.fresh(None, "l.json", seen)
+        # The first list taken is recorded; a later one moves the
+        # record on; the same one again is taken; an older one is not.
+        index.fresh(200, "l.json", seen)
+        self.assertEqual(read(seen), b"200\n")
+        index.fresh(300, "l.json", seen)
+        index.fresh(300, "l.json", seen)
+        self.assertEqual(read(seen), b"300\n")
+        with self.assertRaisesRegex(
+                index.IndexFileError, r"l.json: issued 1970-01-01 00:03:20 "
+                r"UTC, before the list taken last \(1970-01-01 00:05:00 "
+                r"UTC, .*patches.seen\): an old list served again\?"):
+            index.fresh(200, "l.json", seen)
+        self.assertEqual(read(seen), b"300\n")
+        for bad in ("", "x", "-1", "1.5", "9" * 70, "\xff"):
+            tb.write(seen, bad)
+            with self.assertRaisesRegex(index.IndexFileError,
+                                        "not a time of issue that"):
+                index.fresh(400, "l.json", seen)
+        with self.assertRaisesRegex(index.IndexFileError, "nodir/s"):
+            index.fresh(400, "l.json", os.path.join(d, "nodir", "s"))
+        self.assertEqual(index.when(10 ** 30), "at %d" % 10 ** 30)
+
     def test_verify(self):
         entries = [index.entry(self.ko), index.entry(self.all)]
         self.assertEqual(index.verify(entries, self.out), [])
@@ -709,6 +1033,14 @@ class IndexTest(tu.BuildCase):
                 ({"format": True}, "not an index of patches"),
                 ({"format": 2, "patches": []}, "format 2, this tool reads"),
                 ({"format": 1}, "no list of patches"),
+                ({"format": 1, "issued": "1", "patches": []},
+                 "bad time of issue"),
+                ({"format": 1, "issued": True, "patches": []},
+                 "bad time of issue"),
+                ({"format": 1, "issued": -1, "patches": []},
+                 "bad time of issue"),
+                ({"format": 1, "issued": 1.5, "patches": []},
+                 "bad time of issue"),
                 ({"format": 1, "patches": [5]}, "an entry is not an object"),
                 ({"format": 1, "patches": [good, good]},
                  "fix_demo.ko is listed twice"),
@@ -782,6 +1114,8 @@ class IndexTest(tu.BuildCase):
                 (["index", self.ko], "-o INDEX.json, or --select"),
                 (["index", "--select", "00", path, path],
                  "take one index file"),
+                (["index", "--select", "00"], "take one index file"),
+                (["index", "-o", path], "no patch module to list"),
                 (["index", "--verify", self.out, "-o", path, path],
                  "read an index; -o, --update, --base-url and --sign-key "
                  "write one"),
@@ -907,6 +1241,48 @@ class IndexTest(tu.BuildCase):
         rc, out, err = run("index", "--pubkey", pub, "--signature", sig,
                            path)
         self.assertEqual((rc, out.count("\n"), err), (0, 2, ""))
+        # The time of issue: the list taken last is recorded, and an
+        # older one, signed as well, is refused.
+        older = os.path.join(d, "older.json")
+        shutil.copy(path, older)
+        shutil.copy(sig, older + ".sig")
+        rc, out, err = run("index", "-o", path, "--sign-key", key,
+                           "--update", self.ko)
+        self.assertEqual((rc, err), (0, ""))
+        seen = os.path.join(d, "seen")
+        for p in (older, path, path):
+            rc, out, err = run("index", "--pubkey", pub, "--seen", seen,
+                               "--max-age", "1", p)
+            self.assertEqual((rc, out.count("\n"), err), (0, 2, ""))
+        self.assertEqual(int(read(seen)), index.read_doc(path)["issued"])
+        rc, out, err = run("index", "--pubkey", pub, "--seen", seen, older)
+        self.assertEqual((rc, out, err.count("\n")), (1, "", 1))
+        self.assertIn("an old list served again?", err)
+        # Signed again with no module: the same entries, a new time.
+        before = index.read_doc(path)
+        rc, out, err = run("index", "-o", path, "--update", "--sign-key",
+                           key)
+        self.assertEqual((rc, err), (0, ""))
+        after = index.read_doc(path, pub)
+        self.assertEqual(after["patches"], before["patches"])
+        self.assertGreater(after["issued"], before["issued"])
+        with mock.patch.object(index.time, "time",
+                               return_value=time.time() + 3 * 86400):
+            rc, out, err = run("index", "--pubkey", pub, "--max-age", "2",
+                               path)
+        self.assertEqual((rc, out), (1, ""))
+        self.assertIn("more than 2 day(s) ago", err)
+        for argv, what in (
+                (["index", "--seen", seen, path], "need --pubkey"),
+                (["index", "--select", "00", "--max-age", "1", path],
+                 "need --pubkey"),
+                (["index", "--pubkey", pub, "--max-age", "0", path],
+                 "a number of days above 0"),
+                (["index", "--pubkey", pub, "--max-age", "nan", path],
+                 "a number of days above 0")):
+            rc, out, err = run(*argv)
+            self.assertEqual((rc, out, err.count("\n")), (1, "", 1), argv)
+            self.assertIn(what, err)
 
 
 if __name__ == "__main__":

@@ -238,21 +238,39 @@ int	link_elf_obj_livepatch_relocate(linker_file_t lf);
  *
  * livepatch_shadow_follow(): from now on a variable with this id is freed
  *	when the memory of its object is given back with free(9), zfree(9),
- *	uma_zfree(9) or uma_zfree_smr(9); dtor, if not NULL, sees it first.
+ *	uma_zfree(9), uma_zfree_smr(9) or kmem_free(9), or, for a struct
+ *	vm_page, when its page is freed (vm_page_free(9) and the rest);
+ *	dtor, if not NULL, sees it first.  The record of a variable of a
+ *	page is given back later, by a call that may sleep.
  *	Call it before the first variable is made, e.g. in a pre_patch
  *	hook.  A second call for an id replaces the destructor.
  * livepatch_shadow_unfollow(): no longer; the variables stay.
  *
- * The object is the address that is freed: not a structure inside
- * another, not an item of a per-CPU zone, and a realloc(9) that moves the
- * object frees its variables.  The destructor runs in the thread that
- * frees, before the memory goes: it can read the object, cannot sleep,
- * and may run with that thread's locks held.  It must not call
- * livepatch_shadow_follow(), _unfollow() or _free_all() for its own id:
+ * The object is the address that is freed, and a realloc(9) that moves
+ * the object frees its variables.  For an object inside memory that
+ * begins elsewhere:
+ *
+ * livepatch_shadow_within(): the variable of obj with this id goes when
+ *	base is freed (while the id is followed, as the variables of base
+ *	do).  obj lies inside the memory that begins at base: for a
+ *	structure inside another, base is the outer one; for an item of a
+ *	per-CPU zone, zpcpu_offset_to_base() of the item, which
+ *	uma_zfree_pcpu(9) frees.  0, ENOENT when obj has no variable with
+ *	this id, or ENOMEM (mflags as above).  A second call moves the
+ *	variable to another base; obj as base takes it back to obj.  The
+ *	variable still goes when obj itself is freed, or by
+ *	livepatch_shadow_free().
+ *
+ * The destructor runs in the thread that frees, before the memory goes:
+ * it can read the object, cannot sleep, and may run with that thread's
+ * locks held.  It must not call livepatch_shadow_follow(), _unfollow()
+ * or _free_all() for its own id:
  * these three sleep until the destructors under way have returned, which
  * is what lets the module of a destructor be unloaded after them.  While
  * any id is followed every free in the kernel looks for variables of its
- * address (kern.patch.shadow_followed, kern.patch.shadow_freed).
+ * address, and every page that is freed for those of its struct vm_page
+ * (kern.patch.shadow_followed, kern.patch.shadow_freed,
+ * kern.patch.shadow_late).
  */
 typedef void livepatch_shadow_dtor_t(void *obj, void *data);
 
@@ -264,21 +282,33 @@ void	*livepatch_shadow_get_or_alloc(const void *obj, uintptr_t id,
 void	livepatch_shadow_free(const void *obj, uintptr_t id,
 	    livepatch_shadow_dtor_t *dtor);
 void	livepatch_shadow_free_all(uintptr_t id, livepatch_shadow_dtor_t *dtor);
+int	livepatch_shadow_within(const void *obj, uintptr_t id,
+	    const void *base, int mflags);
 void	livepatch_shadow_follow(uintptr_t id, livepatch_shadow_dtor_t *dtor);
 void	livepatch_shadow_unfollow(uintptr_t id);
 
 /*
- * For the allocators (kernel/patches/kern_malloc.c.diff, uma_core.c.diff):
- * the memory at an address is given back.  One read of a variable that
- * hardly ever changes while no id is followed.
+ * For the allocators (kernel/patches/kern_malloc.c.diff, uma_core.c.diff,
+ * vm_kern.c.diff):
+ * the memory at an address is given back; and for vm_page_free_prep()
+ * (vm_page.c.diff): a page, by its struct vm_page, with the records of
+ * its variables kept until a call that may sleep (kern.patch.shadow_late).
+ * One read of a variable that hardly ever changes while no id is
+ * followed.
  */
 extern u_int	livepatch_shadow_followed;
 void	livepatch_shadow_object_freed(const void *obj);
+void	livepatch_shadow_page_freed(const void *m);
 
 #define	LIVEPATCH_OBJECT_FREED(obj) do {				\
 	if (__predict_false(livepatch_shadow_followed != 0) &&		\
 	    (obj) != NULL)						\
 		livepatch_shadow_object_freed(obj);			\
+} while (0)
+
+#define	LIVEPATCH_PAGE_FREED(m) do {					\
+	if (__predict_false(livepatch_shadow_followed != 0))		\
+		livepatch_shadow_page_freed(m);				\
 } while (0)
 
 /*

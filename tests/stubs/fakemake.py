@@ -5,8 +5,10 @@ Given to 'kpatch-build build' as --make by tests/test_units.py.  With
 '-C DIR' and a module Makefile written by kpb/module.py in DIR it does
 what bsd.kmod.mk and the Makefile's finalize rule do: compile SRCS, link
 them with OBJS into KMOD.ko (ld -r), run KPB_FINALIZE.  '-V .OBJDIR'
-answers as bmake would where nothing sets an object directory: with the
-directory it runs in.  Every other invocation ('make -n kernel.full' in
+answers as bmake would: MAKEOBJDIRPREFIX and the directory it runs in
+when that directory exists, else the directory it runs in;
+'-V .MAKE.MAKEFILES' with the Makefile there and the files of
+KPB_FAKE_MAKEFILES.  Every other invocation ('make -n kernel.full' in
 the kernel build directory) goes to the real make.
 
 Environment: CC, LD, KPB_TEST_CFLAGS (compiler flags), and
@@ -38,10 +40,23 @@ def variables(path):
 
 def main(argv):
     if "-V" in argv:
-        if argv[argv.index("-V") + 1:] != [".OBJDIR"]:
-            sys.stderr.write("fakemake: -V %s\n" % argv[-1])
+        names = argv[argv.index("-V"):]
+        if names[::2] != ["-V"] * (len(names) // 2) or len(names) % 2:
+            sys.stderr.write("fakemake: %s\n" % " ".join(names))
             return 1
-        print(os.environ.get("KPB_FAKE_OBJDIR") or os.getcwd())
+        for name in names[1::2]:
+            if name == ".OBJDIR":
+                prefix = os.environ.get("MAKEOBJDIRPREFIX")
+                there = prefix + os.getcwd() if prefix else None
+                print(os.environ.get("KPB_FAKE_OBJDIR") or (
+                    there if there and os.path.isdir(there)
+                    else os.getcwd()))
+            elif name == ".MAKE.MAKEFILES":
+                print(" ".join(["Makefile"] + os.environ.get(
+                    "KPB_FAKE_MAKEFILES", "").split()))
+            else:
+                sys.stderr.write("fakemake: -V %s\n" % name)
+                return 1
         return 0
     if "-C" not in argv:
         os.execvp("make", ["make"] + argv)

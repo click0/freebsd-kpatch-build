@@ -27,7 +27,7 @@ leave any idea from it.
 | `patches/sdt_machdep.c.diff` | `sys/x86/x86/sdt_machdep.c` | DTrace's sdt asks that question |
 | `patches/cpu_machdep.c.diff` | `sys/x86/x86/cpu_machdep.c` | the handler of an NMI asks first whether a switch is being made |
 | `patches/mca.c.diff` | `sys/x86/x86/mca.c` | the handler of a machine check asks the same |
-| `patches/kern_malloc.c.diff`, `patches/uma_core.c.diff` | `sys/kern/kern_malloc.c`, `sys/vm/uma_core.c` | `free(9)` and `uma_zfree(9)` report what they are given while a patch has asked for its shadow variables to go with their objects |
+| `patches/kern_malloc.c.diff`, `patches/uma_core.c.diff`, `patches/vm_kern.c.diff`, `patches/vm_page.c.diff` | `sys/kern/kern_malloc.c`, `sys/vm/uma_core.c`, `sys/vm/vm_kern.c`, `sys/vm/vm_page.c` | `free(9)`, `uma_zfree(9)` and `kmem_free(9)` report what they are given, and a page that is freed its `struct vm_page`, while a patch has asked for its shadow variables to go with their objects |
 | `patches/exception.S.diff`, `patches/trap.c.diff` | `sys/amd64/amd64/exception.S`, `sys/amd64/amd64/trap.c` | a breakpoint in kernel mode goes to the live-patching code first while it writes jumps with the other CPUs running (`trap.c`: with FRED) |
 | `patches/kern_thread.c.diff`, `patches/kern_fork.c.diff` | `sys/kern/kern_thread.c`, `sys/kern/kern_fork.c` | a thread that is made while a switch marks the threads marks itself |
 | `apply.sh` | | puts all of the above in place |
@@ -213,8 +213,11 @@ longer runs. `sysctl kern.text_claims` shows how many entries are kept
 that way, `kern.text_refusals` how often a provider was kept out. What
 the provider wanted to write is noted (`kern.text_deferred`) and
 written when the patch is disabled: the probe fires in the function's
-own code again. fbt loaded while a function is patched has no probes
-for it until fbt is loaded again.
+own code again. fbt loaded while a function is patched makes no probes
+for it, but notes it (`kern.text_left`) and makes them the next time
+DTrace asks it for probes after the patch is gone (`dtrace -l` will
+do); kinst makes its probes when they are asked for, and none for a
+patched function.
 
 The sdt probes compiled into a function fire in its replacement too:
 `kpatch-build` puts the records of their sites into the patch, and sdt
@@ -305,13 +308,19 @@ livepatch_shadow_free_all(FIX_ID, NULL);        /* post_unpatch hook */
 ```
 
 After `livepatch_shadow_follow()` the variable of an object goes when
-the object's memory is freed with `free(9)` or `uma_zfree(9)`, so the
+the object's memory is freed with `free(9)`, `uma_zfree(9)` or
+`kmem_free(9)`, and that of a `struct vm_page` when its page is freed,
+so the
 fix does not have to change the place where that happens; a function
 given in place of `NULL` sees the variable and the object first (in
 the thread that frees: it cannot sleep). A patch that does change that
 place can free the variable there itself, with
 `livepatch_shadow_free(pr, FIX_ID, NULL)`, and leave the first call
-out.
+out. An object that is not the start of its memory (a member of a
+larger structure, an item of a per-CPU zone) is not what is freed;
+`livepatch_shadow_within(obj, FIX_ID, base, M_NOWAIT)` has its variable
+go with the memory that begins at `base` instead (for a per-CPU item,
+`zpcpu_offset_to_base(obj)`).
 
 `kpatch-build hooks-template --shadow -n fix_foo` writes the hooks file
 with the id and these hooks; `sysctl kern.patch.shadow_count` and
@@ -319,7 +328,8 @@ with the id and these hooks; `sysctl kern.patch.shadow_count` and
 (`kern.patch.shadow_chains`: the size of the hash table, which grows
 with the variables and gets smaller again when they are gone),
 `kern.patch.shadow_followed` and `kern.patch.shadow_freed` what is
-followed and what went that way. Details: ../docs/DESIGN.md, 4.6 and
+followed and what went that way, `kern.patch.shadow_within` how many
+variables go with other memory. Details: ../docs/DESIGN.md, 4.6 and
 4.7.
 
 ## License
@@ -336,7 +346,10 @@ BSD-2-Clause terms, the ones in `patches/cpu_machdep.c.diff`,
 `patches/trap.c.diff`, `patches/kern_malloc.c.diff`,
 `patches/exception.S.diff` and `patches/kern_fork.c.diff` under those
 files' (the 4-clause BSD license of the University of California for
-the first two, its 3-clause license for the other three). The lines that
+the first two, its 3-clause license for the other three), and the ones
+in `patches/vm_kern.c.diff` and `patches/vm_page.c.diff` under
+BSD-3-Clause, the University's part of those files' terms
+(BSD-3-Clause AND MIT-CMU). The lines that
 `apply.sh` inserts into the two DTrace providers under the CDDL are
 this project's own; the files they go into stay under their license.
 

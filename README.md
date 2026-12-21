@@ -109,7 +109,10 @@ Checks before anything is built:
   with `sysctl kern.build_id`;
 * the compiler that compiles the patch must be the one recorded in
   `kernel.full`'s `.comment` (different inlining could leave old code in
-  place silently);
+  place silently): of the same version, and an empty object it compiles
+  must carry the same `.comment` string, as Linux's `kpatch-build`
+  checks, so another build of that version (another vendor's) is
+  refused too;
 * every target function must exist in `kernel.full` and be one the kernel
   side accepts: at least 5 bytes for `kernel/`; larger than 5 bytes for
   the code of D59491 (`kpatch-backup`); larger than 5 bytes and starting
@@ -208,7 +211,7 @@ kldunload fix_foo
 | `--module-make-arg ARG` | an argument that module's build gave its make (`VAR=value`); can be repeated. `SYSDIR=SRCDIR/sys` is added when none names `SYSDIR` |
 | `--skip-build-check` | with `--module-dir`: do not compare the module's objects with what its make compiles now (not recommended) |
 | `--check-running` | require the running kernel to have the same build-id |
-| `--skip-compiler-check` | do not compare compiler versions (not recommended) |
+| `--skip-compiler-check` | do not compare the compiler with the kernel's (not recommended) |
 | `--no-module` | stop after writing the module sources (debugging) |
 | `--make CMD` | make(1) to run; on Linux e.g. `"bmake -m /usr/src/share/mk"` |
 | `--commands auto\|meta\|make` | where the compile commands come from: the `.meta` files of a kernel built in meta mode (its own and those of the modules built with it), or `make -n` on the patched tree (default: the meta files when the build directory has them and they can tell) |
@@ -313,7 +316,10 @@ module, and says so when they cannot tell. Before it uses the
 commands of that make, it compiles the affected objects once as the
 build did and compares them with the module's: a module built with
 other arguments or from other sources stops the build
-(`--skip-build-check` leaves the comparison out).
+(`--skip-build-check` leaves the comparison out). A date and time of
+the build in `.comment` (`__FBSDID()` with `__DATE__` and `__TIME__`)
+does not count; in code or data the module and the patch need one
+`SOURCE_DATE_EPOCH`.
 
 Published kernels. Whoever builds kernels for other machines keeps of
 each build what later patches need, and says which kernel each patch
@@ -328,8 +334,11 @@ kpatch-build index --select running \
 ```
 
 `snapshot` writes an archive of the kernel build directory without the
-kernel's objects and debug files (the kernel has to be built in meta
-mode, `WITH_META_MODE=yes`), with a list of the sources the build read.
+kernel's objects and debug files, with a list of the sources the build
+read: from the meta files of a kernel built in meta mode
+(`WITH_META_MODE=yes`, best), else from the compiler's `.depend` files
+and the makefiles make reads (then later builds take the commands
+from `make -n`).
 A `build` in the directory unpacked from it gives the same patch
 module, and first checks that the directory, the kernel and every
 source file are those of the build. `index` writes a list of patch
@@ -406,6 +415,11 @@ report): the patch touches none of their source lines, and their code
 differs only in line numbers that go to a call and match the line shift
 of the patch. `--keep-line-only` patches them anyway. On a debug kernel
 this took `tests/realkernel/nanosleep.patch` from 16 functions to 1.
+The numbers clang gives statics of one name (`f.buf.263`) and the tables
+of switches count through the file, and a patch that adds a string
+renumbers them: the tool pairs them with the original's in order
+(`renamed` in the report), and refuses new code that uses a static of a
+name the patch adds one more of.
 
 ## Testing
 

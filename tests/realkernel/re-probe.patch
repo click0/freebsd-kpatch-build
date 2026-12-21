@@ -1,0 +1,12 @@
+--- a/if_re.c
++++ b/if_re.c
+@@ -1013,6 +1013,9 @@
+ {
+         struct re_type		*t;
+         t = re_devs;
++        /* kpatch-build test: the module of a port (net/realtek-re-kmod). */
++        printf("kpbtest: re_probe %04x:%04x\n", pci_get_vendor(dev),
++            pci_get_device(dev));
+         while (t->re_name != NULL) {
+                 if ((pci_get_vendor(dev) == t->re_vid) &&
+                     (pci_get_device(dev) == t->re_did)) {

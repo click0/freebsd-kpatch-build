@@ -134,8 +134,11 @@ class VmScriptsTest(unittest.TestCase):
                     if flag == "--hooks":
                         self.assertTrue(os.path.isfile(arg), (name, arg))
                     if flag == "--module-dir":
-                        self.assertTrue(os.path.isfile(
-                            os.path.join(arg, "Makefile")), (name, arg))
+                        # The module's sources, or a SOURCE file that
+                        # says where those of a port's module are.
+                        self.assertTrue(any(os.path.isfile(
+                            os.path.join(arg, f))
+                            for f in ("Makefile", "SOURCE")), (name, arg))
             loaded = set()
             for _, line in items:
                 loaded.update(re.findall(r"/mnt/(\w+)\.ko", line))
@@ -191,7 +194,7 @@ class VmScriptsTest(unittest.TestCase):
                           "cumulative", "only_shadow", "dctcp_shift",
                           "cc_both",
                           "mod_statics", "mod_two", "ext_fix", "ext_both",
-                          "mod_hold",
+                          "re_probe", "mod_hold",
                           "hold_all", "mod_stale", "priv_note",
                           "mod_objhook", "pt_hold",
                           "pt_all",
@@ -621,9 +624,21 @@ class TestModuleTest(unittest.TestCase):
             r"(?m)^#define\tKPBMOD_STALE_(\w+)\t+(\d+)\t", text))
         self.assertGreater(int(sizes["DEEP"]),
                            int(sizes["BUF"]) + int(sizes["PAD"]) + 256)
-        self.assertRegex(text, r"\tkpbmod_stale_clear\(\);\n\tif \(.*\n"
-                         r"\t\tv = kpbmod_stale_kern\(v\);\n\telse\n"
-                         r"\t\tv = kpbmod_stale_work\(v\);\n")
+        self.assertRegex(text, r"\t\tkpbmod_stale_clear\(\);\n\t\tif \(.*\n"
+                         r".*\n\t\t\tw = kpbmod_stale_kern\(v\);\n\t\telse\n"
+                         r"\t\t\tw = kpbmod_stale_work\(v\);\n")
+        # An interrupt between that and the sleep writes its frame where
+        # the buffer lies: the sleeper looks first, from the leaf's frame
+        # down, and is made again from the clearing on.
+        self.assertIn("\tkpbmod_stale_low = (uintptr_t)"
+                      "__builtin_frame_address(0);\n", text)
+        self.assertIn("\tKPBMOD_KEEP(buf);\n\tif (!kpbmod_stale_intact(buf))\n"
+                      "\t\treturn (KPBMOD_STALE_AGAIN);\n", text)
+        self.assertRegex(text, r"\tfor \(tries = 0;; tries\+\+\) \{\n"
+                         r"\t\tkpbmod_stale_clear\(\);\n")
+        self.assertIn("\t\tif (error != KPBMOD_STALE_AGAIN)\n"
+                      "\t\t\treturn (error);\n"
+                      "\t\tatomic_add_int(&kpbmod_stale_again, 1);\n", text)
         # The two harder sleepers: the words of a saved context in the
         # buffer, away from the address, and a call through a pointer.
         self.assertEqual((sizes["SAVED"], sizes["PTR"]), ("1", "2"))
@@ -691,8 +706,8 @@ class TestModuleTest(unittest.TestCase):
         self.assertEqual([line for line in part if line ==
                           "sysctl kern.patch.mod_stale.enable=1"],
                          ["sysctl kern.patch.mod_stale.enable=1"] * 2)
-        self.assertIn("\t\treturn (kpbmod_stale_badfp(kpbmod_stale_wait,\n"
-                      "\t\t    kpbmod_stale_ret));\n", self.read(
+        self.assertIn("\t\t\treturn (kpbmod_stale_badfp(kpbmod_stale_wait,\n"
+                      "\t\t\t    kpbmod_stale_ret));\n", self.read(
                           "kpbmod_stale.c"))
         self.assertIn('"\tmovq\t$-8,%rbp\\n"\n"\tcallq\t*%rdi\\n"\n',
                       self.read("kpbmod_stale.c"))
@@ -729,14 +744,30 @@ class TestModuleTest(unittest.TestCase):
         self.assertNotIn("unfollow(KPBFOLLOW_ID", text)
         self.assertNotIn("free_all(KPBFOLLOW_ID", text)
         # The objects the file makes itself have an id of their own,
-        # one object for every way memory is given back, and the
-        # script asks for the five counts.
+        # one object for every way memory is given back (two of them
+        # inside another allocation, one given back by kmem_free(9)
+        # alone, one by free(9) and kmem_free(9), and two pages by
+        # their struct vm_page), and the script asks for the eleven
+        # counts.
         oid = re.search(r"#define\tKPBFOLLOW_OBJ_ID (0x[0-9a-f]+)\b",
                         text).group(1)
         self.assertNotEqual(int(oid, 16), int(sid, 16))
         for call in ("zfree(obj, M_TEMP)", "uma_zfree(zone, obj)",
                      "uma_zfree_smr(zone, obj)",
                      "realloc(obj, 8192, M_TEMP, M_WAITOK)",
+                     "kpbfollow_within(obj, s, 0)",
+                     "kpbfollow_within(&s->head, s, ENOENT)",
+                     "kpbfollow_within(obj, obj, 0)",
+                     "kpbfollow_within(obj, zpcpu_offset_to_base(obj), 0)",
+                     "uma_zfree_pcpu(zone, obj)",
+                     "kmem_malloc(PAGE_SIZE, M_WAITOK)",
+                     "kmem_free(obj, PAGE_SIZE)",
+                     "malloc(KPBFOLLOW_LARGE_SIZE, M_TEMP, M_WAITOK)",
+                     "vm_page_alloc_noobj(VM_ALLOC_WIRED | VM_ALLOC_WAITOK)",
+                     "vm_page_free(m)",
+                     "kpbfollow_tag_size(m, KPBFOLLOW_KPAGE, "
+                     "KPBFOLLOW_LARGE_SIZE)",
+                     "VM_OBJECT_WOWNED(kernel_object)",
                      "livepatch_shadow_unfollow(KPBFOLLOW_OBJ_ID)"):
             self.assertIn(call, text)
         with open(os.path.join(RK, "follow.vm")) as f:
@@ -744,7 +775,17 @@ class TestModuleTest(unittest.TestCase):
         self.assertIn("sysctl debug.kpbfollow.objects=25 ", script)
         self.assertIn("sysctl -n debug.kpbfollow.zfree debug.kpbfollow.zone "
                       "debug.kpbfollow.smr debug.kpbfollow.moved "
+                      "debug.kpbfollow.inside debug.kpbfollow.pcpu "
+                      "debug.kpbfollow.kmem debug.kpbfollow.large "
+                      "debug.kpbfollow.page debug.kpbfollow.kpage "
                       "debug.kpbfollow.left debug.kpbfollow.wrong\n", script)
+        self.assertIn("@expect rc=0 freed=250 count=0 within=0\\b\n",
+                      script)
+        # The destructors of the pages of kmem_malloc(9) ran under the
+        # lock of kernel_object, and no record waits at the end.
+        self.assertIn("sysctl -n debug.kpbfollow.locked "
+                      "kern.patch.shadow_late\n@expect (?m)^25\\s+0\\s*$\n",
+                      script)
         # Many at a time: more than the first table and the two after it
         # take at two variables a chain, fewer than the fourth would.
         # The few that are left afterwards fit the first size again.
@@ -1110,6 +1151,118 @@ class ExternalTestModuleTest(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("clang"), "needs clang")
+class PortModuleTest(unittest.TestCase):
+    """port.vm: the module of a port, whose source run-cycle.sh fetches
+    at the commit tests/realkernel/ports/re/SOURCE names."""
+
+    PORT = os.path.join(RK, "ports", "re")
+    FETCH = os.path.join(ROOT, "tools", "vmtest", "fetch-source.sh")
+
+    def test_source(self):
+        with open(os.path.join(self.PORT, "SOURCE")) as f:
+            text = f.read()
+        for field in ("Author: Vladyslav V. Prodan",
+                      "Contact: github.com/click0", "Version: ",
+                      "Idea: Federico Angelilli", "net/realtek-re-kmod"):
+            self.assertIn(field, text)
+        self.assertRegex(text, r"(?m)^REPO=https://github\.com/"
+                         r"alexdupre/rtl_bsd_drv$")
+        self.assertRegex(text, r"(?m)^REF=[0-9a-f]{40}$")
+        # Nothing of the driver is kept here.
+        self.assertEqual(os.listdir(self.PORT), ["SOURCE"])
+        _items, mods = vm.parse_script(os.path.join(RK, "port.vm"))
+        self.assertEqual(mods, [("re_probe", os.path.join(
+            RK, "re-probe.patch"), "--module-dir", self.PORT)])
+        with open(os.path.join(ROOT, "tools", "vmtest", "run-cycle.sh")) as f:
+            sh = f.read()
+        self.assertIn('if [ -f "$d/SOURCE" ]', sh)
+        self.assertIn("fetch-source.sh", sh)
+
+    def fetch(self, source, dest):
+        d = os.path.dirname(source)
+        return subprocess.run(["sh", self.FETCH, d, dest],
+                              stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT,
+                              universal_newlines=True)
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_fetch_source(self):
+        tmp = tempfile.mkdtemp(prefix="kpb-fetch.")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        repo = os.path.join(tmp, "repo")
+        os.makedirs(repo)
+        env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
+                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+
+        def git(*args):
+            return subprocess.run(["git", "-C", repo] + list(args), env=env,
+                                  check=True, stdout=subprocess.PIPE,
+                                  universal_newlines=True).stdout.strip()
+        git("init", "-q")
+        with open(os.path.join(repo, "Makefile"), "w") as f:
+            f.write("KMOD= m\n")
+        git("add", "Makefile")
+        git("commit", "-q", "-m", "one")
+        first = git("rev-parse", "HEAD")
+        with open(os.path.join(repo, "Makefile"), "w") as f:
+            f.write("KMOD= m2\n")
+        git("commit", "-q", "-a", "-m", "two")
+        src = os.path.join(tmp, "port", "SOURCE")
+        os.makedirs(os.path.dirname(src))
+        dest = os.path.join(tmp, "dest")
+
+        def source(repo_, ref):
+            with open(src, "w") as f:
+                f.write("# a port\nREPO=%s\nREF=%s\n" % (repo_, ref))
+        # Not an https address, not a full commit id: nothing is fetched.
+        source("http://example.org/x", first)
+        res = self.fetch(src, dest)
+        self.assertEqual(res.returncode, 1, res.stdout)
+        self.assertIn("REPO is not an https:// address", res.stdout)
+        source("https://example.org/x", first[:12])
+        res = self.fetch(src, dest)
+        self.assertIn("REF is not a full commit id", res.stdout)
+        source("https://example.org/x", "main")
+        self.assertIn("REF is not a commit id", self.fetch(src, dest).stdout)
+        self.assertFalse(os.path.exists(dest))
+        # The first commit, not the newest: a file:// repository stands
+        # for the https one here.
+        with open(self.FETCH) as f:
+            script = f.read().replace("https://*) ;;", "https://*|file://*) ;;")
+        self.FETCH = os.path.join(tmp, "fetch-source.sh")
+        with open(self.FETCH, "w") as f:
+            f.write(script)
+        source("file://" + repo, first)
+        res = self.fetch(src, dest)
+        self.assertEqual(res.returncode, 0, res.stdout)
+        with open(os.path.join(dest, "Makefile")) as f:
+            self.assertEqual(f.read(), "KMOD= m\n")
+        self.assertNotIn(".git", os.listdir(dest))
+        # A second time it leaves the files as they are: a build there
+        # keeps its timestamps.
+        old = os.stat(os.path.join(dest, "Makefile")).st_mtime_ns
+        os.utime(os.path.join(dest, "Makefile"), ns=(old - 10 ** 9,) * 2)
+        res = self.fetch(src, dest)
+        self.assertEqual((res.returncode, res.stdout), (0, ""))
+        self.assertEqual(os.stat(os.path.join(dest, "Makefile")).st_mtime_ns,
+                         old - 10 ** 9)
+        # Another commit: the directory is made again.
+        source("file://" + repo, git("rev-parse", "HEAD"))
+        self.assertEqual(self.fetch(src, dest).returncode, 0)
+        with open(os.path.join(dest, "Makefile")) as f:
+            self.assertEqual(f.read(), "KMOD= m2\n")
+
+    def test_patch_names_the_driver(self):
+        """The patch names its file from the module's directory, and
+        adds a line to re_probe() that says it was called."""
+        with open(os.path.join(RK, "re-probe.patch")) as f:
+            text = f.read()
+        self.assertTrue(text.startswith("--- a/if_re.c\n+++ b/if_re.c\n"))
+        self.assertIn('+        printf("kpbtest: re_probe %04x:%04x\\n"',
+                      text)
+        self.assertIn("kpatch-build test", text)
+
+
 class RelaxModuleTest(unittest.TestCase):
     """tools/vmtest/relaxko.py: a module the kernel loads, from one with
     GOT references."""

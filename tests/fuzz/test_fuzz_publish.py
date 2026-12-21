@@ -106,14 +106,19 @@ class PublishFuzzTest(fuzzlib.FuzzCase):
         os.symlink(os.path.join(src, "sys"), os.path.join(obj, "machine"))
         path = os.path.join(obj, snapshot.MANIFEST)
 
+        # The manifest of a kernel built without meta mode, too.
+        made = dict(good, format=2, commands="make")
+
         def generate(rng):
-            return text_of(damage(good, rng), rng)
+            return text_of(damage(rng.choice((good, made)), rng), rng)
 
         def run(data):
             with open(path, "wb") as fh:
                 fh.write(data)
             man = snapshot.load(obj)
             self.assertIsInstance(man["sources"], dict)
+            self.assertEqual(man["commands"],
+                             snapshot.COMMANDS[man["format"]])
             snapshot.check(man, src, obj, "ab" * 20)
         self.campaign("snapshot manifest", generate, run,
                       (snapshot.SnapshotError,))
@@ -126,7 +131,7 @@ class PublishFuzzTest(fuzzlib.FuzzCase):
                            "per_thread": False}],
                  "modules": [{"name": "m.ko", "functions": 2,
                               "id": "0000beef"}]}
-        good = {"format": 1, "patches": [
+        good = {"format": 1, "issued": 1797768000, "patches": [
             entry, dict(entry, file="other.ko", build_id="cd" * 20)]}
         path = os.path.join(self.tmp, "index.json")
         with open(os.path.join(self.tmp, "fix.ko"), "w") as fh:

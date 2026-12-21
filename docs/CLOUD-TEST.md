@@ -108,7 +108,13 @@ SRC=$WORK/src-kb SMP=4 tools/vmtest/run-cycle.sh -k KPATCH-DEBUG --suite
 ```
 
 `KPATCH-DEBUG` (`WITNESS`, `INVARIANTS`) is for both upstream trees what
-`LIVEPATCH-DEBUG` is for `kernel/`.
+`LIVEPATCH-DEBUG` is for `kernel/`. It builds DTrace and sdt as modules,
+for the SDT probes of new code on these sides:
+
+```sh
+SRC=$WORK/src SMP=4 tools/vmtest/run-cycle.sh -k KPATCH-DEBUG \
+    -s tests/realkernel/sdt-upstream.vm
+```
 
 The VM image is not reset between runs; scripts that leave files behind
 should remove them first (`stress.vm` does).

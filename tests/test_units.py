@@ -24,6 +24,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import shutil
 import signal
 import struct
@@ -684,6 +685,41 @@ class BuildPiecesTest(TmpCase):
                          ["sys/kern/a.c", "sys/kern/gone.c",
                           "sys/kern/new.c"])
 
+    @unittest.skipUnless(shutil.which("patch"), "needs patch")
+    def test_patched_in_the_second_of_the_object(self):
+        """bmake compares whole seconds: a file patched in the second in
+        which its object was made has to be dated after it, and gets its
+        time back afterwards."""
+        src = os.path.join(self.tmp, "src")
+        os.makedirs(src)
+        c, o = os.path.join(src, "a.c"), os.path.join(src, "a.o")
+        with open(c, "w") as fh:
+            fh.write("a\n")
+        with open(o, "w") as fh:
+            fh.write("object\n")
+        old = 1700000000 * 10 ** 9 + 123
+        os.utime(c, ns=(old, old))
+        p = self.path("x.patch")
+        with open(p, "w") as fh:
+            fh.write("--- a/a.c\n+++ b/a.c\n@@ -1 +1 @@\n-a\n+b\n")
+        sp = build.SourcePatch(src, [p], 1)
+        # The object is made, and the patch applied, in one second.
+        while time.time() % 1 > 0.5:
+            time.sleep(0.05)
+        os.utime(o, None)
+        sp.apply()
+        try:
+            self.assertGreater(int(os.stat(c).st_mtime),
+                               int(os.stat(o).st_mtime))
+            with open(c) as fh:
+                self.assertEqual(fh.read(), "b\n")
+        finally:
+            sp.revert()
+            sp.restore_times()
+        self.assertEqual(os.stat(c).st_mtime_ns, old)
+        with open(c) as fh:
+            self.assertEqual(fh.read(), "a\n")
+
     def test_make_n_lines(self):
         out = "\n".join([
             "cc -c -O2 'unbalanced.c",                  # not a shell line
@@ -804,6 +840,57 @@ RK = os.path.join(HERE, "realkernel")
 
 
 SDT_SRC = tp.SDT_SRC
+
+# Two statics of one name in first() and two switch tables in second(),
+# which clang numbers through the file: a string added before them
+# renumbers both ("first.seen.1" becomes "first.seen.2").  %s: what
+# first() does before them.
+NUMBERED_SRC = """
+int sink(const char *);
+
+int
+zero(void)
+{
+
+	return (sink("zero"));
+}
+
+int
+first(int v)
+{
+%s
+	if (v > 0) {
+		static int seen;
+		return (++seen);
+	}
+	{
+		static int seen;
+		return (seen += v);
+	}
+}
+
+int
+second(int v, int w)
+{
+	int a = 0, b = 0;
+
+	switch (v) {
+	case 0: a = 11; break;
+	case 1: a = 22; break;
+	case 2: a = 33; break;
+	case 3: a = 47; break;
+	case 4: a = 59; break;
+	}
+	switch (w) {
+	case 0: b = 13; break;
+	case 1: b = 27; break;
+	case 2: b = 38; break;
+	case 3: b = 41; break;
+	case 4: b = 56; break;
+	}
+	return (a + b);
+}
+"""
 
 
 class HooksTemplateTest(TmpCase):
@@ -1635,24 +1722,106 @@ os.execv(sys.executable, [sys.executable, %(fakemake)r] + sys.argv[1:])
                          (("gcc", "13.2.0"), "gcc (GCC) 13.2.0"))
         self.assertEqual(build.compiler_version([odd], None),
                          (None, "some compiler"))
+        # The kernel's commands give the target as two arguments; its
+        # value comes along (until 2026-12-20 it did not, and --version
+        # was asked for the target '--sysroot=/x').
         cmd = build.CompileCmd("x.c", "x.o", [
             "/usr/bin/ccache", gcc, "-target", "x86_64-unknown-freebsd15.0",
             "--sysroot=/x", "-B/y", "-c", "-O2", "x.c"])
-        self.assertEqual(build.compiler_argv(cmd),
-                         [gcc, "-target", "--sysroot=/x", "-B/y"])
+        self.assertEqual(build.compiler_argv(cmd), [
+            gcc, "-target", "x86_64-unknown-freebsd15.0", "--sysroot=/x",
+            "-B/y"])
+        cmd = build.CompileCmd("x.c", "x.o", [
+            gcc, "--target=x86_64-unknown-freebsd15.0", "-c", "--sysroot",
+            "/x", "-B", "/y", "-Bz", "-O2", "x.c", "-target"])
+        self.assertEqual(build.compiler_argv(cmd), [
+            gcc, "--target=x86_64-unknown-freebsd15.0", "--sysroot", "/x",
+            "-B", "/y", "-Bz", "-target"])
+        ident = os.path.join(self.tmp, "ident")
         with self.assertRaisesRegex(
                 build.BuildError, "compiler mismatch: kernel built with "
                 r"clang \d+\.\d+\.\d+, current compiler is "
                 r"'gcc \(GCC\) 13.2.0'"):
             build.check_compiler(self.kimg,
-                                 build.CompileCmd("x.c", "x.o", [gcc]), None)
+                                 build.CompileCmd("x.c", "x.o", [gcc]), None,
+                                 ident)
         bare = KernelImage(image(os.path.join(self.tmp, "bare"),
                                  [("f", 16, 8, FUNC, GLOBAL)]))
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             build.check_compiler(bare, build.CompileCmd("x.c", "x.o", [gcc]),
-                                 None)
+                                 None, ident)
         self.assertIn("compiler not verified", err.getvalue())
+
+    def fake_clang(self, name, version, mark):
+        """A compiler that says it is version and writes mark into the
+        .comment of the object it makes (none for None; no object for
+        False)."""
+        path = os.path.join(self.tmp, name)
+        with open(path, "w") as fh:
+            fh.write(
+                "#!%s\nimport sys\nsys.path.insert(0, %r)\n"
+                "from kpb import elf\n"
+                "a = sys.argv[1:]\n"
+                "if '--version' in a:\n"
+                "    print(%r)\n"
+                "    sys.exit(0)\n"
+                "mark = %r\n"
+                "if mark is False:\n"
+                "    sys.exit('cannot compile')\n"
+                "w = elf.ElfWriter()\n"
+                "if mark is not None:\n"
+                "    w.add_section('.comment', elf.SHT_PROGBITS, 0,\n"
+                "                  b'\\0' + mark.encode() + b'\\0')\n"
+                "w.write(a[a.index('-o') + 1])\n" %
+                (sys.executable, ROOT, version, mark))
+        os.chmod(path, 0o755)
+        return path
+
+    def test_compiler_identity(self):
+        # The same version is not enough: what the compiler writes into
+        # an object's .comment must be what the kernel's has.
+        line = [c for c in self.kimg.compiler_ids
+                if KernelImage.ident_version(c)][0]
+        ver = KernelImage.ident_version(line)
+        ident = os.path.join(self.tmp, "ident2")
+        same = self.fake_clang("cc-same", line, line)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            build.check_compiler(self.kimg, build.CompileCmd(
+                "x.c", "x.o", [same, "-target", "x86_64-unknown-freebsd15.0",
+                               "-c", "x.c"]), None, ident)
+        self.assertEqual(err.getvalue(), "")
+        with open(os.path.join(ident, "kpb-ident.c")) as fh:
+            self.assertEqual(fh.read(), build.IDENT_SOURCE)
+        other = self.fake_clang("cc-other", line,
+                                "Vendor clang version %s (other)" % ver[1])
+        with self.assertRaisesRegex(
+                build.BuildError,
+                r"compiler mismatch: the kernel was built by '%s', the "
+                r"current compiler writes 'Vendor clang version %s "
+                r"\(other\)': clang %s of another build" % (
+                    re.escape(line), re.escape(ver[1]), re.escape(ver[1]))):
+            build.check_compiler(self.kimg, build.CompileCmd(
+                "x.c", "x.o", [other]), None, ident)
+        broken = self.fake_clang("cc-broken", line, False)
+        with self.assertRaisesRegex(
+                build.BuildError, r"the compiler '%s' made no object that "
+                r"tells what it writes into \.comment \(command failed "
+                r"\(1\): [^\n]*\ncannot compile\); pass "
+                r"--skip-compiler-check" %
+                re.escape(line)):
+            build.check_compiler(self.kimg, build.CompileCmd(
+                "x.c", "x.o", [broken]), None, ident)
+        silent = self.fake_clang("cc-silent", line, None)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            build.check_compiler(self.kimg, build.CompileCmd(
+                "x.c", "x.o", [silent]), None, ident)
+        self.assertIn("writes no .comment; only its version", err.getvalue())
+        # The real one, which built the fake kernel.
+        build.check_compiler(self.kimg, build.CompileCmd(
+            "x.c", "x.o", [tp.CC, "-c", "x.c"]), None, ident)
 
     def test_find_buildpatch(self):
         w = self.work()
@@ -1759,6 +1928,69 @@ os.execv(sys.executable, [sys.executable, %(fakemake)r] + sys.argv[1:])
         self.assertEqual(syms["demo_unchanged"].shndx, elf.SHN_UNDEF)
         self.assertEqual(syms["ghost_public"].shndx, elf.SHN_UNDEF)
         self.assertEqual(syms["ghost_helper"].bind, elf.STB_LOCAL)
+
+    def test_names_numbered_by_the_compiler(self):
+        o, p = self.compile_pair("num", NUMBERED_SRC % "",
+                                 NUMBERED_SRC % '\tsink("first");')
+        oi, pi = diff.ObjInfo(o), diff.ObjInfo(p)
+        self.assertIn("first.seen.1", oi.objects)
+        self.assertIn("first.seen.2", pi.objects)
+        secs = sorted(s.name for s in pi.elf.sections
+                      if "switch.table" in s.name)
+        self.assertNotEqual(secs, sorted(s.name for s in oi.elf.sections
+                                         if "switch.table" in s.name))
+        d = diff.diff_objects(oi, pi)
+        # second() refers to its tables by other names, and is the same.
+        self.assertEqual(d.changed, ["first"])
+        self.assertEqual((d.new_objects, d.errors, d.warnings), ([], [], []))
+        self.assertEqual(d.renamed, {"first.seen.2": "first.seen.1"})
+        self.assertEqual(d.as_dict()["renamed"], d.renamed)
+        # The new code uses the static of the original by its name
+        # there.
+        names = []
+        real = self.kimg.find
+
+        def find(name, *a, **kw):
+            names.append(name)
+            if name.startswith("first.seen"):
+                return 7, None
+            if name == "first":
+                return real("demo_handler", want_local=False)
+            return real(name, *a, **kw)
+        with mock.patch.object(self.kimg, "find", side_effect=find):
+            ex = extract.extract(d, pi, self.kimg, 0,
+                                 os.path.join(self.tmp, "num.o"))
+        self.assertEqual(sorted((r.real_name, r.sympos) for r in ex.relocs
+                                if r.real_name.startswith("first")),
+                         [("first.seen", 7), ("first.seen.1", 7)])
+        self.assertNotIn("first.seen.2", names)
+        self.assertEqual(ex.errors, [])
+        err = io.StringIO()
+        build.print_report([d], [ex], err)
+        self.assertIn("    renamed  first.seen.2, first.seen.1 in the "
+                      "original (numbered by the compiler)", err.getvalue())
+        # One more static of the name: which is which cannot be told,
+        # and new code that uses one of them is refused.
+        o, p = self.compile_pair(
+            "num2", NUMBERED_SRC % "",
+            NUMBERED_SRC % '\tif (v == -1) {\n\t\tstatic int seen;'
+            '\n\t\treturn (seen++);\n\t}')
+        pi = diff.ObjInfo(p)
+        d = diff.diff_objects(diff.ObjInfo(o), pi)
+        self.assertEqual(d.renamed, {})
+        self.assertEqual(d.ambiguous,
+                         ["first.seen", "first.seen.1", "first.seen.2"])
+        self.assertEqual(d.changed, ["first"])
+        with mock.patch.object(self.kimg, "find", side_effect=find):
+            ex = extract.extract(d, pi, self.kimg, 0,
+                                 os.path.join(self.tmp, "num2.o"))
+        self.assertEqual(
+            sorted(e for e in ex.errors if "first.seen" in e),
+            ["static '%s' cannot be told from the others of its name: "
+             "clang numbers them in the order of the file, and the patch "
+             "adds one or takes one away (first.seen, first.seen.1, "
+             "first.seen.2); give the new one another name" % n
+             for n in d.ambiguous])
 
     def test_sdt_probe_in_a_changed_function(self):
         # The record of a probe site moves with the code of its function:

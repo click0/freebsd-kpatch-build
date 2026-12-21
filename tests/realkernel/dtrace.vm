@@ -13,7 +13,9 @@
 #
 # What a provider was kept from writing is written when the patch goes
 # (kern.text_deferred), and the probe sites of the new code come with
-# the patch (kern.patch.probe_sites; priv-check.patch).
+# the patch (kern.patch.probe_sites; priv-check.patch).  fbt makes the
+# probes it left out then too (kern.text_left; module.patch for a module
+# that goes with such a note).
 #
 # On a kernel built with a nop at every entry (LIVEPATCH-NOP) the jump
 # replaces that nop alone: the entry probe of fbt and the tracepoint come
@@ -28,6 +30,7 @@
 @module hostname_tag hostname.patch
 @module purge_null cache-purge.patch
 @module priv_note priv-check.patch
+@module dctcp_shift module.patch
 @include boot.vm
 
 kldload fbt && kldload kinst && kldload sdt
@@ -120,20 +123,33 @@ sysctl kern.patch.hostname_tag.enable=1
 @expect-rc 0
 
 # fbt loaded while the function is patched makes no probes for it: its
-# entry is not its own code.  They come with the next load of fbt.
+# entry is not its own code.  The function is noted (kern.text_left), and
+# fbt makes them when DTrace asks it for probes after the patch is gone;
+# the notes go with fbt.  kinst makes its probes when they are asked for:
+# all of the function's this time, because fbt, loaded after kinst now,
+# takes the breakpoint at the entry for its own probe there.
 kldunload fbt && kldload fbt
 @expect-rc 0
+sysctl -n kern.text_left
+@expect (?m)^1\s*$
 @timeout 120
 dtrace -l -n 'fbt::sysctl_hostname:entry' 2>&1
 @expect No probe matches description
+kldunload fbt && sysctl -n kern.text_left
+@expect (?m)^0\s*$
+kldload fbt && sysctl -n kern.text_left
+@expect (?m)^1\s*$
 sysctl kern.patch.hostname_tag.enable=0
 @expect-rc 0
 sysctl -n kern.hostname
 @expect (?m)^freebsd\s*$
 sysctl -n kern.text_claims
 @expect (?m)^0\s*$
-kldunload fbt && kldload fbt
-@expect-rc 0
+@timeout 120
+dtrace -l -n 'fbt::sysctl_hostname:entry' 2>&1
+@expect (?m)^\s*\d+\s+fbt\s+kernel\s+sysctl_hostname\s+entry\s*$
+sysctl -n kern.text_left
+@expect (?m)^0\s*$
 @timeout 120
 dt_on 'fbt::sysctl_hostname:entry'
 @expect (?m)^1\s*$
@@ -141,7 +157,36 @@ sysctl -n kern.hostname
 @expect (?m)^freebsd\s*$
 dt_off
 @expect fired=[1-9]
+@timeout 120
+dt_on 'kinst::sysctl_hostname:'
+@expect (?m)^1\s*$
+sysctl -n kern.hostname
+@expect (?m)^freebsd\s*$
+dt_off
+@expect fired=[1-9]
 kldunload hostname_tag
+@expect-rc 0
+
+# A module whose function is patched is linked while fbt is loaded: fbt
+# leaves the function out.  The module goes with the note, before DTrace
+# takes its probes away, and nothing makes probes for it later.
+kldstat -q -n cc_dctcp.ko && kldunload cc_dctcp; kldload /mnt/dctcp_shift.ko && sysctl kern.patch.dctcp_shift.enable=1
+@expect-rc 0
+kldload cc_dctcp && sysctl -n kern.text_left
+@expect (?m)^1\s*$
+dtrace -l -m cc_dctcp | grep -c dctcp_shift_g_handler
+@expect (?m)^0\s*$
+kldunload cc_dctcp && sysctl -n kern.text_left
+@expect (?m)^0\s*$
+sysctl kern.patch.dctcp_shift.enable=0 && kldunload dctcp_shift
+@expect-rc 0
+@timeout 120
+dtrace -l -n 'fbt:::entry' | grep -c 'fbt .*kernel'
+@expect (?m)^[1-9]\d*\s*$
+# The module comes again with nothing claimed: its probes as before.
+kldload cc_dctcp && dtrace -l -m cc_dctcp | grep -c dctcp_shift_g_handler
+@expect (?m)^2\s*$
+kldunload cc_dctcp
 @expect-rc 0
 
 # fbt's entry probe first: on push %rbp, the first byte of the function
@@ -180,11 +225,14 @@ r=$(sysctl -n kern.text_refusals); echo "kept_out=$((r - r0 >= 2)) want=$((1 - n
 # at the entry is written then, and the probe fires in the old code (a
 # second dtrace counts, for which sdt writes nothing).  With that jump in
 # the bytes the patch would save, the set is not enabled again until the
-# probe is off.
+# probe is off.  A kernel without INVARIANTS inlines cache_purge() into
+# cache_vop_rename() and cache_vop_rmdir(), which the patch then changes
+# too, and cache_vop_rmdir() starts with the inlined site: a second
+# place kept out there.
 @timeout 120
 dt_on 'vfs:namecache:purge:done'
 @expect (?m)^1\s*$
-echo "deferred=$(sysctl -n kern.text_deferred) want=$((1 - nop))"
+d=$(sysctl -n kern.text_deferred); echo "deferred=$((d > 0)) want=$((1 - nop)) ($d)"
 @expect deferred=(\d) want=\1\b
 sysctl kern.patch.purge_null.enable=0
 @expect-rc 0

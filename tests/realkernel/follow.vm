@@ -93,13 +93,25 @@ dmesg | grep 'kpbfollow:' | tail -1
 @expect kpbfollow: prison kpbtwo is freed after 3 reads
 
 # The other ways memory goes back, with objects the hooks file makes: 25
-# each for zfree(9), a zone of its own, a zone with SMR and a realloc(9)
-# that moves, every one with a variable; and 25 that are freed when
-# their id is followed no longer, whose variables stay behind.
-c0=$(sysctl -n kern.patch.shadow_count); f1=$(sysctl -n kern.patch.shadow_freed); sysctl debug.kpbfollow.objects=25 > /dev/null; echo "rc=$? freed=$(( $(sysctl -n kern.patch.shadow_freed) - f1 )) count=$(( $(sysctl -n kern.patch.shadow_count) - c0 ))"
-@expect rc=0 freed=100 count=0\b
-sysctl -n debug.kpbfollow.zfree debug.kpbfollow.zone debug.kpbfollow.smr debug.kpbfollow.moved debug.kpbfollow.left debug.kpbfollow.wrong
-@expect (?m)^25\s+25\s+25\s+25\s+25\s+0\s*$
+# each for zfree(9), a zone of its own, a zone with SMR, a realloc(9)
+# that moves, a member of a structure that goes with the structure, an
+# item of a per-CPU zone that goes with its base
+# (livepatch_shadow_within()), a page of kmem_malloc(9), an
+# allocation of malloc(9) larger than its zones, which free(9) and
+# kmem_free(9) both report, a page that vm_page_free(9) gives back and
+# the page of kmem_malloc(9) by its struct vm_page, with a variable
+# larger than the zones of malloc(9), every one with a variable; and 25
+# that are freed when their id is followed no longer, whose variables
+# stay behind.  No variable is left inside another object then.  The
+# destructors of the last kind ran with the lock of kernel_object held,
+# and the records of the variables of pages were given back later, by
+# a call that may sleep: none waits at the end.
+c0=$(sysctl -n kern.patch.shadow_count); f1=$(sysctl -n kern.patch.shadow_freed); sysctl debug.kpbfollow.objects=25 > /dev/null; echo "rc=$? freed=$(( $(sysctl -n kern.patch.shadow_freed) - f1 )) count=$(( $(sysctl -n kern.patch.shadow_count) - c0 )) within=$(sysctl -n kern.patch.shadow_within)"
+@expect rc=0 freed=250 count=0 within=0\b
+sysctl -n debug.kpbfollow.zfree debug.kpbfollow.zone debug.kpbfollow.smr debug.kpbfollow.moved debug.kpbfollow.inside debug.kpbfollow.pcpu debug.kpbfollow.kmem debug.kpbfollow.large debug.kpbfollow.page debug.kpbfollow.kpage debug.kpbfollow.left debug.kpbfollow.wrong
+@expect (?m)^25\s+25\s+25\s+25\s+25\s+25\s+25\s+25\s+25\s+25\s+25\s+0\s*$
+sysctl -n debug.kpbfollow.locked kern.patch.shadow_late
+@expect (?m)^25\s+0\s*$
 sysctl -n kern.patch.shadow_followed
 @expect (?m)^1\s*$
 

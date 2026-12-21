@@ -18,9 +18,14 @@
 
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/eventhandler.h>
 #include <sys/kernel.h>
+#include <sys/linker.h>
 #include <sys/lock.h>
+#include <sys/malloc.h>
 #include <sys/mutex.h>
+#include <sys/queue.h>
+#include <sys/sx.h>
 #include <sys/sysctl.h>
 #include <sys/textown.h>
 
@@ -190,3 +195,171 @@ text_claims_set(struct text_claim *v, size_t n)
 	text_nclaims = n;
 	return (old);
 }
+
+/*
+ * A function that a provider made no probes for because its entry was
+ * claimed, and the provider's function that makes them.  The notes are
+ * changed only under text_left_sx, which also keeps a provider's walk of
+ * a file (text_provide_file()) and its walk of the notes
+ * (text_provide_left()) apart: the second may come from another thread,
+ * and the provider must make a function's probes only once.
+ */
+struct text_left {
+	LIST_ENTRY(text_left) link;
+	text_provide_t	*provide;
+	struct linker_file *lf;
+	int		symindx;
+	linker_symval_t	symval;
+};
+
+static MALLOC_DEFINE(M_TEXTOWN, "textown",
+    "Functions left without probes of a provider");
+static LIST_HEAD(, text_left) text_lefts =
+    LIST_HEAD_INITIALIZER(text_lefts);
+static u_int text_nleft;
+static text_provide_t *text_walker;
+static struct sx text_left_sx;
+SX_SYSINIT(text_left, &text_left_sx, "text left");
+
+SYSCTL_UINT(_kern, OID_AUTO, text_left, CTLFLAG_RD, &text_nleft, 0,
+    "Functions a provider made no probes for while their entry was "
+    "claimed");
+
+static void
+text_left_free(struct text_left *t)
+{
+
+	LIST_REMOVE(t, link);
+	text_nleft--;
+	free(t, M_TEXTOWN);
+}
+
+int
+text_provide_file(struct linker_file *lf, text_provide_t *provide,
+    void *arg)
+{
+	int error;
+
+	sx_xlock(&text_left_sx);
+	text_walker = provide;
+	error = linker_file_function_listall(lf, provide, arg);
+	text_walker = NULL;
+	sx_xunlock(&text_left_sx);
+	return (error);
+}
+
+bool
+text_claimed_func(struct linker_file *lf, int symindx,
+    struct linker_symval *symval)
+{
+	struct text_left *t;
+	bool claimed;
+
+	sx_assert(&text_left_sx, SA_XLOCKED);
+	claimed = text_claimed((uintptr_t)symval->value, 1);
+	if (!claimed && text_nleft == 0)
+		return (false);
+	LIST_FOREACH(t, &text_lefts, link) {
+		if (t->lf == lf && t->symindx == symindx &&
+		    t->provide == text_walker)
+			break;
+	}
+	if (!claimed) {
+		if (t != NULL)
+			text_left_free(t);
+		return (false);
+	}
+	if (t == NULL) {
+		t = malloc(sizeof(*t), M_TEXTOWN, M_WAITOK);
+		t->provide = text_walker;
+		t->lf = lf;
+		t->symindx = symindx;
+		LIST_INSERT_HEAD(&text_lefts, t, link);
+		text_nleft++;
+	}
+	t->symval = *symval;
+	return (true);
+}
+
+/*
+ * The provider gets the name DTrace gives the file's probes: its file
+ * name without ".ko", as for the probes it made when it walked the file.
+ */
+void
+text_provide_left(text_provide_t *provide)
+{
+	LIST_HEAD(, text_left) now;
+	struct text_left *t, *next;
+	char *name;
+	size_t len;
+
+	if (atomic_load_int(&text_nleft) == 0)
+		return;
+	LIST_INIT(&now);
+	name = malloc(MAXPATHLEN, M_TEXTOWN, M_WAITOK);
+	sx_xlock(&text_left_sx);
+	LIST_FOREACH_SAFE(t, &text_lefts, link, next) {
+		if (t->provide != provide ||
+		    text_in_claims((uintptr_t)t->symval.value, 1))
+			continue;
+		LIST_REMOVE(t, link);
+		text_nleft--;
+		LIST_INSERT_HEAD(&now, t, link);
+	}
+	text_walker = provide;
+	while ((t = LIST_FIRST(&now)) != NULL) {
+		LIST_REMOVE(t, link);
+		strlcpy(name, t->lf->filename, MAXPATHLEN);
+		len = strlen(name);
+		if (len > 3 && strcmp(name + len - 3, ".ko") == 0)
+			name[len - 3] = '\0';
+		(void)provide(t->lf, t->symindx, &t->symval, name);
+		free(t, M_TEXTOWN);
+	}
+	text_walker = NULL;
+	sx_xunlock(&text_left_sx);
+	free(name, M_TEXTOWN);
+}
+
+void
+text_provide_forget(text_provide_t *provide)
+{
+	struct text_left *t, *next;
+
+	sx_xlock(&text_left_sx);
+	LIST_FOREACH_SAFE(t, &text_lefts, link, next) {
+		if (t->provide == provide)
+			text_left_free(t);
+	}
+	sx_xunlock(&text_left_sx);
+}
+
+/*
+ * Before DTrace takes the probes of a file that is unloaded away: from
+ * then on no provider is given a function of it.  An unload that is
+ * refused later leaves the file without its notes, and the functions
+ * without probes until the provider is loaded again.
+ */
+static void
+text_left_unload(void *arg __unused, struct linker_file *lf, int *error)
+{
+	struct text_left *t, *next;
+
+	if (*error != 0)
+		return;
+	sx_xlock(&text_left_sx);
+	LIST_FOREACH_SAFE(t, &text_lefts, link, next) {
+		if (t->lf == lf)
+			text_left_free(t);
+	}
+	sx_xunlock(&text_left_sx);
+}
+
+static void
+text_left_init(void *arg __unused)
+{
+
+	EVENTHANDLER_REGISTER(kld_unload_try, text_left_unload, NULL,
+	    EVENTHANDLER_PRI_FIRST);
+}
+SYSINIT(text_left, SI_SUB_KLD, SI_ORDER_ANY, text_left_init, NULL);

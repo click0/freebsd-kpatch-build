@@ -1,0 +1,58 @@
+# vm_page.c.diff — a page that is freed tells the live-patching code (kpatch-build)
+#
+# Applied by kernel/apply.sh to sys/vm/vm_page.c of a FreeBSD source tree
+# (made against main, 2026).  A live patch can keep data of its own for an
+# object of the kernel (a shadow variable, sys/sys/livepatch.h) and ask
+# that it be freed with the object.  vm_page_free_prep(), which every
+# page goes through on its way back to the free pages (vm_page_free(9),
+# the frees of an object's pages, the pages of kmem_free(9)), now reports
+# the page by its struct vm_page while such a request stands: one read of
+# a variable otherwise.  A fictitious page, which is not memory, is not
+# reported.  A page of a per-CPU cache comes a second time from
+# uma_zfree(9), which finds nothing then.  The caller may hold the lock of
+# the page's object (kernel_object's for kmem_malloc(9)), so the records
+# of what goes with a page are given back later, by a call that may sleep
+# (LIVEPATCH_PAGE_FREED()).  All of it is inside #ifdef LIVEPATCH.
+#
+# License: the changed file is BSD-3-Clause AND MIT-CMU (the University of
+# California and Carnegie-Mellon University); these changes are
+# contributed under BSD-3-Clause, as the FreeBSD license guide expects for
+# changes to an existing file, without a copyright line of their own.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.2.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+#
+--- a/sys/vm/vm_page.c
++++ b/sys/vm/vm_page.c
+@@ -65,6 +65,7 @@
+  */
+ 
+ #include <sys/cdefs.h>
++#include "opt_livepatch.h"
+ #include "opt_vm.h"
+ 
+ #include <sys/param.h>
+@@ -74,6 +75,9 @@
+ #include <sys/kernel.h>
+ #include <sys/limits.h>
+ #include <sys/linker.h>
++#ifdef LIVEPATCH
++#include <sys/livepatch.h>
++#endif
+ #include <sys/lock.h>
+ #include <sys/malloc.h>
+ #include <sys/mman.h>
+@@ -4148,6 +4152,11 @@
+ 		return (false);
+ 	}
+ 
++#ifdef LIVEPATCH
++	/* The shadow variables of a live patch that go with this page. */
++	LIVEPATCH_PAGE_FREED(m);
++#endif
++
+ 	/*
+ 	 * Pages need not be dequeued before they are returned to the physical
+ 	 * memory allocator, but they must at least be marked for a deferred

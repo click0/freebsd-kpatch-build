@@ -63,6 +63,20 @@ callee-saved register the compiler hoisted it into), and each old value
 is a line of an untouched function that the patch maps to the new value.
 Anything else counts as a change.
 
+Nor does a number clang gives a name to set it apart from another of
+the file: a static of a block (`f.buf.263`), the table of a switch (in
+section `.rodata..Lswitch.table.f.269`). The numbers count through the
+whole file, so a string that the patch adds renumbers every such name
+below it (2026-12-20: a `printf` in `re_probe()` of the driver of
+`net/realtek-re-kmod` marked six other functions as changed). A table
+is told by its contents, and the statics of one name are paired in
+the order of their numbers, the first without one, when both objects
+have as many (`diff.pair_numbered()`): the original's name stands for
+the patched object's, in the comparison and when the patch looks the
+static up in the module or the kernel (`renamed` in the report). Of a
+name that the patch gives one more static or one less, nothing can be
+told, and new code that uses one of them is refused.
+
 Which objects a patch goes into, and how each is compiled, comes from
 the build itself. A kernel built in meta mode (`WITH_META_MODE`) keeps
 for every target a `.meta` file with the commands bmake ran and, with
@@ -181,6 +195,7 @@ kern.patch.shadow_count       shadow variables in use (4.7)
 kern.patch.shadow_chains      chains of their hash table
 kern.patch.shadow_followed    ids whose variables are freed with their objects
 kern.patch.shadow_freed       variables that were
+kern.patch.shadow_within      variables that go with other memory
 kern.patch.<set>.per_thread   1: the set is switched thread by thread (4.9)
 kern.patch.<set>.transition   1: such a switch of the set is under way
 kern.patch.transition         that switch: direction, scans, who is left
@@ -196,6 +211,7 @@ kern.patch.poke_traps         breakpoints of those writes that a CPU met
 kern.patch.poke_wait          milliseconds those breakpoints stand (tests; default 0)
 kern.text_claims              entries DTrace is kept out of now (4.10)
 kern.text_refusals            times it was
+kern.text_left                functions fbt left out so, whose probes wait
 ```
 
 The names follow the upstream branch, so its tests and habits carry
@@ -453,9 +469,12 @@ void  livepatch_shadow_follow(uintptr_t id, livepatch_shadow_dtor_t *dtor);
 void  livepatch_shadow_unfollow(uintptr_t id);
 ```
 
-`free(9)`, `zfree(9)`, `uma_zfree(9)` and `uma_zfree_smr(9)` report
-the address they are given (`LIVEPATCH_OBJECT_FREED()`, put there by
-`kernel/patches/kern_malloc.c.diff` and `uma_core.c.diff`), and a
+`free(9)`, `zfree(9)`, `uma_zfree(9)`, `uma_zfree_smr(9)` and
+`kmem_free(9)` report the address they are given
+(`LIVEPATCH_OBJECT_FREED()`, put there by
+`kernel/patches/kern_malloc.c.diff`, `uma_core.c.diff` and
+`vm_kern.c.diff`), a page that is freed reports its `struct vm_page`
+(`LIVEPATCH_PAGE_FREED()`, `vm_page.c.diff`), and a
 variable of a followed id at that address is freed, after `dtor`, if
 there is one, has seen it. What that costs every free in the kernel:
 
@@ -470,7 +489,9 @@ there is one, has seen it. What that costs every free in the kernel:
   item of a malloc(9)
   zone is looked up twice, by `free()` under the address its caller
   knows (a debugging allocator may hand another one on) and by
-  `uma_zfree()`.
+  `uma_zfree()`; an allocation larger than those zones by `free()`
+  and by `kmem_free()`, which gives its pages back, as it does the
+  slabs of uma(9) zones whose items went by `uma_zfree()`.
 
 That read is of a table that may be on its way out, and three rules
 keep it right for a variable that is there for the whole of the free
@@ -493,12 +514,54 @@ atomic instruction. The host test stops a free on another CPU between
 its two reads, around the calls that fill and free tables, and empties
 the heads of a table when it is freed.
 
-What "its object" means here is the address that is freed. A structure
-inside another is not freed by itself, an item of a per-CPU zone is
-known to its users by another address, and a `realloc(9)` that moves
-an object frees its variables: none of these is followed usefully.
-Memory that goes back another way (`kmem_free()`, pages, objects that
-a subsystem keeps and hands out again without freeing them) is not
+What "its object" means here is the address that is freed, and a
+`realloc(9)` that moves an object frees its variables. An object that
+is not the start of its memory is named with that memory:
+
+```c
+int   livepatch_shadow_within(const void *obj, uintptr_t id,
+          const void *base, int mflags);
+```
+
+A member of a structure goes when the structure does (`base` is the
+outer one), and an item of a per-CPU zone, which its users know by an
+offset, when the zone frees its base (`zpcpu_offset_to_base()` of the
+item: `uma_zfree_pcpu()` hands that to `uma_zfree()`). The variable
+stays in the chain of `obj`, where every lookup finds it, and gets a
+*link*, a record with no data in the chain of `base`, which is what a
+free reads; the two point at each other and leave the table together
+(`livepatch_shadow_take()`), so the variable goes with `base`, with
+`obj` if that is ever freed itself, or by `livepatch_shadow_free()`,
+whichever comes first, and its link with it. A second call moves the
+link, one with `obj` as `base` drops it; `kern.patch.shadow_within`
+counts the links, and the table's size counts them with the
+variables. A walk of a chain that takes a variable steps over its
+partner when that is the next record (`livepatch_shadow_after()`). The
+fuzz test of the table puts variables inside other objects, moves
+them and frees them every way, also on other CPUs in the middle of an
+operation; `follow.vm` does it with a member of a structure from
+`malloc(9)` and the items of a per-CPU zone.
+`kmem_free()` reports before it unmaps the memory, so the memory of
+`kmem_malloc(9)` and `kmem_alloc_contig(9)` goes with its variables as
+well (`follow.vm`). A page is known by its `struct vm_page`, which
+`vm_page_free_prep()` reports: every page goes through it on its way
+back to the free pages (`vm_page_free(9)`, the pages of an object,
+those of `kmem_free()`); a fictitious page, which is not memory, does
+not. Its thread may hold the VM's locks there, the lock of the page's
+object, of `kernel_object` for a page of `kmem_malloc(9)`; and
+`free(9)` of a record larger than the zones of `malloc(9)` gives its
+pages back with the lock of `kernel_object`, which does not recurse,
+and whose order with the others this code cannot know. So the
+destructor runs where the page is freed, and the record of a variable
+that goes with a page waits in a list for a call that may sleep
+(`livepatch_shadow_reap()`: every call with `M_WAITOK`, `follow`,
+`unfollow`, `free_all`, the unload of a module;
+`kern.patch.shadow_late` counts what waits). A patch that makes its
+variables with `M_NOWAIT` only leaves those records there until one of
+the others. `follow.vm` frees pages of `vm_page_alloc_noobj(9)` and
+the pages of `kmem_malloc(9)` with variables larger than those zones,
+whose destructors run under the lock of `kernel_object`. Objects that
+a subsystem keeps and hands out again without freeing them are not
 seen at all. In an SMR zone the variable goes when the item is handed
 to `uma_zfree_smr()`; a reader that still sees the item finds no
 variable and must not make one.
@@ -684,7 +747,16 @@ kernel's make knows nothing about it, so three things are different:
   section, debug information aside: a difference stops the build
   (`... is not what its source gives with the commands of this make`;
   `--skip-build-check` leaves the comparison out). Sources changed
-  since the module was built are caught the same way. Meta files of
+  since the module was built are caught the same way. A source that
+  writes the date and time of its build into the object (`__DATE__`,
+  `__TIME__`; the driver of `net/realtek-re-kmod` puts them into
+  `.comment` by `__FBSDID()`) never compiles to the same bytes again:
+  a section that is not loaded and differs only so does not count
+  (a note names it), one that is loaded is refused unless the module
+  and the patch are built with one `SOURCE_DATE_EPOCH`. Every compile
+  of one run gets the same `SOURCE_DATE_EPOCH` unless the environment
+  has its own, so the original and the patched object of such a
+  source do not differ by the second in which each was made. Meta files of
   such a module are read like those of a module built with the
   kernel, when its directory has them.
 - Such a module is usually built without debug information, and then
@@ -1013,6 +1085,28 @@ Both orders are closed.
   are not instructions of its own, and the walk over them would end
   anywhere.
 
+  kinst makes its probes when a consumer asks for them, so it has them
+  again once the patch is gone. fbt makes its probes once, when a file
+  is loaded (or fbt is), and never asks again: the functions it leaves
+  out are noted in `subr_textown.c` (`text_claimed_func()`;
+  `kern.text_left`), and fbt gets the blanket provider operation that
+  DTrace calls whenever it wants probes (`dtps_provide`, which fbt
+  leaves empty): `text_provide_left()` gives it the noted functions
+  whose entries are no longer claimed, and it makes their probes then,
+  with the name it would have given them at the load. A note is
+  forgotten when its function is given, when the file is walked again
+  and the function is not claimed, when fbt is unloaded
+  (`text_provide_forget()`), and when its file is unloaded: at
+  `kld_unload_try`, before DTrace takes the probes of the file away,
+  so that no probe is made for a file that is going. One sx lock
+  keeps the notes, and keeps fbt's walk of a file
+  (`text_provide_file()`, in place of `linker_file_function_listall()`)
+  apart from the walk of the notes, which comes from another thread: it
+  is taken after DTrace's provider lock and the linker's, never before
+  them. An unload that is refused after `kld_unload_try` leaves its
+  file without notes: those functions have probes again only when fbt
+  is loaded again.
+
   They ask with `text_claimed_write()`, which says what they would have
   written. The last such write for a place is noted (64 places of at
   most 8 bytes, under a spin mutex; `kern.text_deferred`,
@@ -1052,7 +1146,8 @@ That is what the probe would do anyway: the code there no longer runs.
 Probes further into the old function are written as before and are not
 reached either. When the patch is disabled, the probe is in the entry
 and fires. fbt loaded while a function was patched has no probes for it
-until fbt is loaded again. The replacement in the patch module has fbt
+until the patch is gone and DTrace asks for probes (`dtrace -l` does).
+The replacement in the patch module has fbt
 and kinst probes of its own, under the module's name.
 
 **The sdt probes of the new code.** A probe site of `sys/sdt.h` is a
@@ -1080,7 +1175,10 @@ site of the same probe in the kernel is a jump (`livepatch_sites()`,
 site in a claimed entry is one. sdt puts nops back itself when the
 probe is disabled: the record is in its list by then. A probe with no site in the kernel that could
 tell (all of them in modules) is written by sdt the next time it is
-enabled.
+enabled. The upstream sides have nothing of this: there the carried
+sites are written when their probe is enabled after the patch module
+was loaded, and stay silent for one that was on before, until it is
+enabled again (`sdt-upstream.vm`, on both upstream codes).
 
 On a kernel with a nop at every entry (4.9) the jump replaces that nop
 and nothing else. fbt's entry probe and a tracepoint at the start of a
@@ -1357,7 +1455,8 @@ open; the branch's form has neither.
   ones QEMU makes, not on a processor that reports a real error.
 - **DTrace on a patched function** (4.10). A probe in the bytes of the
   jump does not fire while the function is patched. fbt and kinst
-  loaded while a function is patched have no probes for it. The sdt
+  loaded while a function is patched have no probes for it until the
+  patch is gone. The sdt
   sites of a probe that a module defines are not carried into a patch.
   Only the three
   providers of the base system ask before they write; anything else
@@ -1403,8 +1502,12 @@ open; the branch's form has neither.
   set of a module with several waits for threads in the others too.
   The hooks of the replaced sets do not run (4.6), so state they own
   must be taken over by the new set or is left behind.
-- **Shadow variables are not freed with their object** unless the patch
-  does it (4.7).
+- **Shadow variables go with their object only where it is given
+  back** (4.7): by `free(9)`, `zfree(9)`, `uma_zfree(9)`,
+  `uma_zfree_smr(9)` or `kmem_free(9)`, or as a page through
+  `vm_page_free_prep()`, and only while the patch follows their id.
+  An object that a subsystem keeps and hands out again without
+  freeing it keeps its variables; the patch has to free those itself.
 - **A module of another build keeps the patch out, or is kept out by
   it** (4.8): there is no way to load both and leave that module
   unpatched. A patch for a file that is part of the kernel and of
@@ -1438,9 +1541,11 @@ open; the branch's form has neither.
    kernel: `stress.vm`).
 2. Walk the frame-pointer chain where it is intact, so that a stale
    return address in an unused slot no longer blocks a switch, and keep
-   the filtered scan for the parts the walk cannot see (done: 4.12);
-   what is left: the function behind a call through a pointer, found
-   from the frame below it.
+   the filtered scan for the parts the walk cannot see (done: 4.12,
+   with the function behind a call through a pointer found from the
+   frame below it, in the kernel and in every loaded module); what is
+   left: a word in the frame of code that is not known for a function
+   with a frame (assembly).
 3. `-fpatchable-function-entry` NOPs (done: 4.9, `LIVEPATCH-NOP`) and
    scans that do not stop every CPU (done for a switch thread by
    thread), and the `int3`-first protocol (`text_poke_bp` in Linux)
@@ -1460,14 +1565,15 @@ open; the branch's form has neither.
    reference count instead of a stack check.
 5. Text ownership shared with DTrace fbt, kinst and sdt, the sdt probe
    sites of a changed function in the patch module, and probes that
-   come back by themselves when a patch goes (done: 4.10); what is
-   left: probes of fbt and kinst for a function whose patch went after
-   the provider was loaded, the sites of a module's own probes.
+   come back by themselves when a patch goes, also those fbt left out
+   when it was loaded under the patch (done: 4.10); what is left: the
+   sites of a module's own probes.
 6. Atomic replace (a cumulative patch replaces all earlier ones), shadow
    variables for new data, freed with their objects when the patch
-   asks (done: 4.6, 4.7); what is left: a table that grows with the
-   number of variables, objects that are not the start of an
-   allocation.
+   asks, in a table that grows and shrinks with their number, also
+   for objects inside other memory and for pages (done: 4.6, 4.7);
+   what is left: objects a subsystem keeps and hands out again
+   without freeing them.
 7. Functions of modules as targets (done: 4.8); arm64.
 8. NMIs and machine checks held back while a switch is made (done:
    4.11); what is left: both on real hardware (hwpmc(4) sampling, a
@@ -1586,7 +1692,9 @@ open; the branch's form has neither.
   - `tests/realkernel/stale.vm` (4.12): the other half. A write to a
     sysctl of `kpbmod.ko` calls a function of the module and then
     sleeps in another one whose buffer, never written, lies over the
-    return address that the first one's call left. `procstat -kk` does
+    return address that the first one's call left (the module clears
+    the stack first, and makes the sleeper again when an interrupt
+    wrote there before it slept: `debug.kpbmod.stale_again`). `procstat -kk` does
     not show the first function; with `kern.patch.unwind=0` the set
     that changes it is refused as busy all the same, and with the
     frame pointers followed it is enabled and `kern.patch.stale`
@@ -1670,7 +1778,10 @@ open; the branch's form has neither.
     is not made, an fbt probe is enabled and neither written nor
     fired, the patched function keeps working and the patch can be
     disabled under the probe; fbt loaded under the patch has no probe
-    for the function, and has one again once the patch is gone; the
+    for the function and notes it (`kern.text_left`, forgotten when fbt
+    is unloaded), and makes it once the patch is gone, without a new
+    load, as kinst does; the note of a module's function goes with the
+    module; the
     same two orders for an sdt tracepoint at the entry of
     `cache_purge()`; `kern.text_claims` follows the enabled entries
     and `kern.text_refusals` counts each write kept out; an fbt and an

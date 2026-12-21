@@ -250,9 +250,12 @@ def main(argv=None):
         "directory", description="Write an archive of the kernel build "
         "directory without what a later 'build' does not read (the "
         "kernel's objects, the split debug files), with a list of the "
-        "sources the build read.  For a kernel built in meta mode "
-        "(WITH_META_MODE).  Unpack it later where the directory was "
-        "(tar -xf ARCHIVE -C OBJDIR), with the source tree where it was.")
+        "sources the build read: from the meta files of a kernel built in "
+        "meta mode (WITH_META_MODE), else from the .depend files of the "
+        "compiler and the makefiles make reads (then run it where build "
+        "runs, in make buildenv, with build's --make).  Unpack it later "
+        "where the directory was (tar -xf ARCHIVE -C OBJDIR), with the "
+        "source tree where it was.")
     s.add_argument("-s", "--srcdir", default="/usr/src")
     s.add_argument("-k", "--kernconf", default="GENERIC")
     s.add_argument("-d", "--objdir", help="kernel build directory (default "
@@ -260,6 +263,10 @@ def main(argv=None):
     s.add_argument("--no-modules", action="store_true",
                    help="leave the modules out: for patches of the kernel "
                         "itself only")
+    s.add_argument("--make", default="make",
+                   help="make command, for a kernel built without meta "
+                        "mode (asked which makefiles it reads; default: "
+                        "make)")
     s.add_argument("-o", "--output", required=True, metavar="ARCHIVE",
                    help="NAME.tar, .tar.gz or .tar.xz")
 
@@ -269,9 +276,10 @@ def main(argv=None):
         "size, SHA-256, the kernel's build-id, sets, modules) and sign it, "
         "list the entries for one kernel, or compare downloaded files with "
         "it.  Signatures are made and checked by openssl(1).")
-    n.add_argument("files", nargs="+", metavar="FILE",
-                   help="patch modules; with --select, --verify and "
-                        "--pubkey, the index file")
+    n.add_argument("files", nargs="*", metavar="FILE",
+                   help="patch modules (none with --update: the list "
+                        "written again as it is, with a new time); with "
+                        "--select, --verify and --pubkey, the index file")
     n.add_argument("-o", "--output", metavar="INDEX.json")
     n.add_argument("--update", action="store_true",
                    help="keep the entries INDEX.json already has, but for "
@@ -288,6 +296,13 @@ def main(argv=None):
                         "this public key")
     n.add_argument("--signature", metavar="FILE",
                    help="the signature, where it is not INDEX.json.sig")
+    n.add_argument("--seen", metavar="FILE",
+                   help="with --pubkey: refuse a list written before the "
+                        "one taken last, whose time FILE records (and "
+                        "record this one's)")
+    n.add_argument("--max-age", metavar="DAYS", type=float,
+                   help="with --pubkey: refuse a list written more than "
+                        "DAYS days ago")
     n.add_argument("--select", metavar="BUILD-ID",
                    help="print the entries for the kernel with this "
                         "build-id ('running': sysctl kern.build_id), one a "
@@ -564,18 +579,27 @@ def cmd_snapshot(args):
     moddirs = [] if args.no_modules else build.module_dirs(args.objdir)
     man, count, size, left = snapshot.save(
         args.srcdir, args.objdir, args.output, moddirs,
-        not args.no_modules)
+        not args.no_modules, build.make_argv(args))
     print("%s: kernel %s%s, %d file(s), %.1f MB (%.1f MB left out), "
-          "%d source file(s) listed" % (
+          "%d source file(s) listed%s" % (
               args.output, man["build_id"],
               " of revision %s" % man["revision"] if man["revision"]
-              else "", count, size / 1e6, left / 1e6, len(man["sources"])))
+              else "", count, size / 1e6, left / 1e6, len(man["sources"]),
+              "" if man.get("commands", "meta") == "meta" else
+              " (no meta files: the commands will come from make, the "
+              "objects that read a patch from the .depend files)"))
     print("unpack: mkdir -p %s && tar -xf %s -C %s" % (
         man["objdir"], os.path.basename(args.output), man["objdir"]))
     return 0
 
 
 def cmd_index(args):
+    if (args.seen or args.max_age is not None) and args.pubkey is None:
+        raise ValueError("--seen and --max-age need --pubkey: the time a "
+                         "list says it was written is worth what its "
+                         "signature is")
+    if args.max_age is not None and not args.max_age > 0:
+        raise ValueError("--max-age: a number of days above 0")
     reading = args.select is not None or args.verify is not None or \
         args.pubkey is not None
     if reading:
@@ -590,7 +614,12 @@ def cmd_index(args):
         if args.pubkey is None and os.path.exists(sig):
             print("kpatch-build: %s is not checked: give the publisher's "
                   "public key with --pubkey" % sig, file=sys.stderr)
-        entries = index.read(args.files[0], args.pubkey, args.signature)
+        doc = index.read_doc(args.files[0], args.pubkey, args.signature)
+        if args.seen or args.max_age is not None:
+            index.fresh(doc["issued"], args.files[0], args.seen,
+                        None if args.max_age is None
+                        else args.max_age * 86400)
+        entries = doc["patches"]
         if args.select is not None:
             bid = args.select
             if bid == "running":
@@ -619,6 +648,9 @@ def cmd_index(args):
     if args.signature and not args.sign_key:
         raise ValueError("--signature without --sign-key: nothing signs "
                          "the list")
+    if not args.files and not args.update:
+        raise ValueError("index: no patch module to list (with --update "
+                         "and none, the list is written again)")
     entries = index.write(
         args.output, [index.entry(f, args.base_url) for f in args.files],
         args.update, args.sign_key, args.signature)
