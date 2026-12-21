@@ -344,9 +344,13 @@ class _Extractor:
         self.res.warnings.append(
             "static '%s' is one of %d that the compiler tells apart by a "
             "number (%s); they are taken for the original's in that order, "
-            "which is wrong if the patch adds one and takes another away "
-            "or changes their order, through a macro for example" % (
-                name, len(group), ", ".join(group)))
+            "which is wrong if %s" % (
+                name, len(group), ", ".join(group),
+                "they are parts of a structure and the patch uses a field "
+                "that the file did not use, and no longer uses another"
+                if group[0].endswith(".0") else
+                "the patch adds one and takes another away or changes "
+                "their order, through a macro for example"))
 
     def define_included_func(self, sym):
         if sym.name in self.d.changed:

@@ -1673,6 +1673,9 @@ open; the branch's form has neither.
   - `tests/realkernel/callout.vm`: a patch for `loadav()`, a callout
     that sets itself again, is disabled and unloaded while the callout
     is pending, and the callout still runs (section 2);
+  - `tests/realkernel/veto.vm`: a module in the patch refuses the
+    unload that `kernel/` had agreed to; the set cannot be enabled any
+    more, the console says why, and loaded again it works (section 6);
   - `tests/realkernel/stress.vm` on `LIVEPATCH-DEBUG` (`WITNESS`,
     `INVARIANTS`) with `SMP=4`: 200 switches while two processes read the
     patched sysctl, then 30 load-enable-disable-unload cycles; no report

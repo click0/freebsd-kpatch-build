@@ -2374,6 +2374,7 @@ os.execv(sys.executable, [sys.executable, %(fakemake)r] + sys.argv[1:])
             warned = [w for w in ex.warnings if "by a number" in w]
             self.assertEqual(len(warned), 1, name)
             self.assertIn("is one of 2 that the compiler", warned[0])
+            self.assertIn("through a macro", warned[0])
         # The parts of a structure: which there are depends on the lines
         # that name it.
         parts = """
@@ -2391,7 +2392,8 @@ os.execv(sys.executable, [sys.executable, %(fakemake)r] + sys.argv[1:])
             self.assertEqual({r.real_name for r in ex.relocs},
                              {"go.st.0", "go.st.1"})
             self.assertEqual(len([w for w in ex.warnings
-                                  if "by a number" in w]), warned, name)
+                                  if "parts of a structure" in w]), warned,
+                             name)
         # One static of a name: nothing to confuse, and nothing to say.
         d, ex = run("single", up, up.replace("v > 0", "v > 1"))
         self.assertEqual((d.numbered, d.ambiguous, ex.errors, ex.warnings),

@@ -204,9 +204,10 @@ class VmScriptsTest(unittest.TestCase):
                           "purge_null",
                           "nmi_step", "mca_quiet"])
         items, mods = vm.parse_script(os.path.join(RK, "suite-upstream.vm"))
-        self.assertEqual([m[0] for m in mods], ["hostname_tag"])
+        self.assertEqual([m[0] for m in mods],
+                         ["hostname_tag", "loadav_often"])
         files = {label.split(":")[0] for label, _ in items}
-        self.assertEqual(files, {"boot.vm", "hostname.vm",
+        self.assertEqual(files, {"boot.vm", "hostname.vm", "callout.vm",
                                  "stress-upstream.vm"})
 
 

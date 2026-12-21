@@ -43,7 +43,8 @@
     away and added another, was built with the new code using the
     variable of the wrong block. Such a patch is refused now, and one
     whose new code uses statics that only their order tells apart gets
-    a warning.
+    a warning; so do the parts that clang makes of a static structure
+    (`x.0`, `x.1`) when the patch names the structure.
   - `kernel/` says why a set cannot be enabled after a module in its
     file has refused the unload (`tests/realkernel/veto.vm`); there was
     only "No such file or directory".
