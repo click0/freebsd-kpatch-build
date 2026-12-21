@@ -1088,6 +1088,276 @@ main(int argc, char **argv)
         self.assertEqual(bytes(text.data), made)
         self.assertEqual(len(made), 5)
 
+    SITES_HARNESS = r"""
+#include <sys/queue.h>
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#define	KASSERT(c, m)	assert(c)
+#define	__XSTRING(x)	#x
+#define	LIVEPATCH_TEXT_MAX	16
+#define	LIVEPATCH_JMP		0xe9
+#define	LIVEPATCH_JMP_LEN	5
+#define	smp_started	1
+#define	mtx_owned(m)	((void)(m), inside)
+
+struct sdt_probe { char name[8]; };
+struct sdt_tracepoint {
+	struct sdt_probe *probe;
+	uintptr_t patchpoint;
+	uintptr_t target;
+	void *next;
+};
+struct text_claim { uintptr_t lo, hi; };
+struct file { uint8_t *address; size_t size; struct sdt_tracepoint *set, *end; };
+typedef struct file *linker_file_t;
+struct livepatch_file {
+	TAILQ_ENTRY(livepatch_file) link;
+	uintptr_t code_lo, code_hi;
+	const void *sites, *sites_end, *modsites;
+	uintptr_t *modsite_own;
+	size_t nmodsites;
+};
+static TAILQ_HEAD(, livepatch_file) livepatch_files =
+    TAILQ_HEAD_INITIALIZER(livepatch_files);
+static const struct sdt_tracepoint *livepatch_ksites, *livepatch_ksites_end;
+static unsigned long livepatch_sites_followed, livepatch_sites_written;
+static bool inside;
+static int smp_ipi_mtx;
+
+/* The write that sdt was kept from. */
+static uintptr_t kept;
+static int keptbyte;
+
+static int
+text_deferred_byte(uintptr_t addr)
+{
+	return (addr == kept ? keptbyte : -1);
+}
+static void
+le32enc(void *p, uint32_t v)
+{
+	memcpy(p, &v, 4);
+}
+static void
+livepatch_md_write(uintptr_t addr, const uint8_t *bytes, size_t len)
+{
+	assert(inside);
+	memcpy((void *)addr, bytes, len);
+}
+/* As in sys/x86/x86/sdt_machdep.c, less the check of the distance. */
+static bool
+sdt_tracepoint_valid(uintptr_t patchpoint, uintptr_t target)
+{
+	return (patchpoint != 0 && target != 0);
+}
+static int
+linker_file_lookup_set(linker_file_t lf, const char *name,
+    struct sdt_tracepoint **start, struct sdt_tracepoint **stop, int *count)
+{
+	(void)name;
+	(void)count;
+	if (lf->set == NULL)
+		return (1);
+	*start = lf->set;
+	*stop = lf->end;
+	return (0);
+}
+
+%(body)s
+
+/* A module with two probes, a patch with a site of each and one more. */
+static union { uint8_t text[256]; struct sdt_probe probes[2]; } mod;
+static uint8_t patch[256], other[16];
+#define	A(p)	((uintptr_t)(p))
+
+static struct sdt_tracepoint modset[] = {
+	/* One that sdt cannot write is not the one to follow. */
+	{ &mod.probes[0], 0, 0, NULL },
+	{ &mod.probes[0], A(mod.text + 32), A(mod.text + 60), NULL },
+	{ &mod.probes[0], A(mod.text + 70), A(mod.text + 90), NULL },
+};
+static struct sdt_tracepoint ours[] = {
+	{ &mod.probes[0], A(patch + 16), A(patch + 100), NULL },
+	{ &mod.probes[1], A(patch + 32), A(patch + 110), NULL },
+	{ &mod.probes[0], A(patch + 48), A(patch + 120), NULL },
+	/* Damaged: a site and a target outside the code of the patch. */
+	{ &mod.probes[0], A(other), A(patch + 120), NULL },
+	{ &mod.probes[0], A(patch + 64), A(other), NULL },
+};
+#define	NOURS	(sizeof(ours) / sizeof(ours[0]))
+
+/* sdt's write at a site of the module. */
+static void
+sdt(size_t at, bool on)
+{
+	uint8_t b[5];
+
+	if (on)
+		livepatch_md_redirect(b, A(mod.text + at), A(mod.text + 60));
+	else
+		memset(b, 0x90, 5);
+	inside = true;
+	livepatch_write_seen(A(mod.text + at), b, 5);
+	inside = false;
+	memcpy(mod.text + at, b, 5);
+}
+
+/* The end of a stop. */
+static void
+stop(const struct text_claim *c, size_t n)
+{
+	inside = true;
+	livepatch_sites(c, n);
+	inside = false;
+}
+
+/* n: the nop, j: the jump of this site, x: anything else. */
+static void
+show(const char *what)
+{
+	uint8_t jump[16];
+	size_t i;
+
+	printf("%%s ", what);
+	for (i = 0; i < NOURS; i++) {
+		livepatch_md_redirect(jump, ours[i].patchpoint, ours[i].target);
+		putchar(livepatch_md_tracepoint_made(ours[i].patchpoint) ? 'n' :
+		    memcmp((void *)ours[i].patchpoint, jump, 5) == 0 ? 'j' :
+		    'x');
+	}
+	printf(" %%lu %%lu\n", livepatch_sites_followed,
+	    livepatch_sites_written);
+}
+
+int
+main(void)
+{
+	struct file lf = { mod.text, sizeof(mod.text), modset, modset + 3 };
+	struct livepatch_file f = { .code_lo = A(patch),
+	    .code_hi = A(patch) + sizeof(patch), .modsites = ours };
+	struct text_claim claim = { A(mod.text + 32), A(mod.text + 37) };
+	uintptr_t own[NOURS] = { 0 };
+	uint8_t trap = 0xcc;
+	size_t i;
+
+	for (i = 0; i < NOURS; i++)
+		(void)livepatch_md_tracepoint_nop((void *)ours[i].patchpoint);
+	(void)livepatch_md_tracepoint_nop(mod.text + 32);
+	(void)livepatch_md_tracepoint_nop(mod.text + 70);
+	f.modsite_own = own;
+	f.nmodsites = NOURS;
+	TAILQ_INSERT_TAIL(&livepatch_files, &f, link);
+
+	sdt(32, true);
+	show("unbound");
+	sdt(32, false);
+	livepatch_modsites(&f, &lf, true);
+	printf("own %%d %%d %%d\n", own[0] == A(mod.text + 32), own[1] == 0,
+	    own[2] == own[0]);
+	sdt(70, true);			/* the probe's other site */
+	sdt(70, false);
+	livepatch_write_seen(A(mod.text + 32), &trap, 1);	/* fbt */
+	show("others");
+	sdt(32, true);
+	show("on");
+	sdt(32, true);
+	stop(NULL, 0);
+	show("again");
+	sdt(32, false);
+	show("off");
+	sdt(32, false);
+	show("off2");
+
+	/* Enabled before the patch: at the end of the stop. */
+	memcpy(mod.text + 32, "\xe9\0\0\0\0", 5);
+	stop(NULL, 0);
+	show("stop");
+	sdt(32, false);
+	show("off");
+	/* The place in the bytes of our own jump tells nothing... */
+	memcpy(mod.text + 32, "\xe9\0\0\0\0", 5);
+	stop(&claim, 1);
+	show("claimed");
+	/* ...but by the write that was kept out of it. */
+	kept = A(mod.text + 32);
+	keptbyte = 0x90;
+	stop(&claim, 1);
+	show("kept-off");
+	keptbyte = 0xe9;
+	stop(&claim, 1);
+	show("kept-on");
+	sdt(32, false);
+	kept = 0;
+
+	/* The module goes, and one without probes comes. */
+	livepatch_modsites(&f, &lf, false);
+	sdt(32, true);
+	stop(NULL, 0);
+	show("gone");
+	lf.set = NULL;
+	livepatch_modsites(&f, &lf, true);
+	stop(NULL, 0);
+	show("bare");
+	return (0);
+}
+"""
+
+    @unittest.skipUnless(shutil.which(CC), "needs clang")
+    def test_sites_of_a_module_s_probes(self):
+        # livepatch_modsites(), livepatch_write_seen() and
+        # livepatch_sites() as they are in the kernel: the sites of the
+        # patch follow the one of their probe in the module.
+        def body(path, name):
+            code = read(path)
+            m = re.search(r"^(static )?[a-z_ ]+\n%s\(" % name, code, re.M)
+            return code[m.start():code.index("\n}\n", m.start()) + 3]
+
+        md = read(MD)
+        i = md.index("static const uint8_t livepatch_md_made[")
+        parts = [md[i:md.index(";\n", i) + 2]]
+        parts += [body(MD, n) for n in (
+            "livepatch_md_tracepoint_on", "livepatch_md_tracepoint_made",
+            "livepatch_md_tracepoint_nop", "livepatch_md_jump",
+            "livepatch_md_redirect")]
+        parts += [body(MI, n) for n in (
+            "livepatch_in_file", "livepatch_modsites", "livepatch_site_jump",
+            "livepatch_write_seen", "livepatch_site_on",
+            "livepatch_probe_on", "livepatch_sites")]
+        tmp = tempfile.mkdtemp(prefix="kpb-sites.")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        src = os.path.join(tmp, "sites.c")
+        with open(src, "w") as f:
+            f.write(self.SITES_HARNESS % {"body": "\n".join(parts)})
+        exe = os.path.join(tmp, "sites")
+        p = subprocess.run([CC, "-std=gnu11", "-O1", "-Wall", "-Werror",
+                            "-o", exe, src], stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, universal_newlines=True)
+        self.assertEqual(p.returncode, 0, p.stdout)
+        p = subprocess.run([exe], stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, universal_newlines=True,
+                           timeout=60)
+        self.assertEqual(p.returncode, 0, p.stdout)
+        # what, the five sites, writes that followed, writes by a stop
+        self.assertEqual(p.stdout.splitlines(), [
+            "unbound nnnnn 0 0",
+            "own 1 1 1",
+            "others nnnnn 0 0",
+            "on jnjnn 2 0",
+            "again jnjnn 2 0",
+            "off nnnnn 4 0",
+            "off2 nnnnn 4 0",
+            "stop jnjnn 4 2",
+            "off nnnnn 6 2",
+            "claimed nnnnn 6 2",
+            "kept-off nnnnn 6 2",
+            "kept-on jnjnn 6 4",
+            "gone nnnnn 8 4",
+            "bare nnnnn 8 4"])
+
     # -- the machine-dependent part of a switch thread by thread -------------
 
     TD_FLAGS = 0x10c            # offsetof(struct thread, td_flags), here
