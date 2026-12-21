@@ -44,6 +44,9 @@ class ExtractError(Exception):
 
 KERNEL = "kernel"           # the object name of the kernel in a record
 MAX_ALIGN = 1 << 21         # more than any section of a kernel asks for
+# The records of the tracepoints whose probe is one of the module that the
+# patch changes (LIVEPATCH_SITES_SET of kernel/, with the linker's prefix).
+LIVEPATCH_SITES_SET = "set_livepatch_sites"
 
 
 class PatchedFunc:
@@ -224,7 +227,7 @@ class _Extractor:
         self.queue = []
         self.prefix = "__kpb_%d_" % tu_id
         self.names = set()    # what made_name() has given out
-        self.tpsec = None     # writer section of the tracepoint records
+        self.tpsecs = {}      # name -> writer section of tracepoint records
         self.tpdone = {}      # (section, record) -> None, or why left out
 
     # -- sections ------------------------------------------------------------
@@ -529,11 +532,12 @@ class _Extractor:
 
     def probe_of(self, rela):
         """(name, None) of the probe a record names when the patch can
-        reach it, else (name, why not).  A probe is a variable; the
-        kernel's are global, and the linker of the kernel binds the
-        record to one by its name when the patch is loaded.  A module's
-        own would have to be found by position when the module comes,
-        which is after sdt has read the record."""
+        reach it, else (name, why not).  A probe is a global variable, of
+        the kernel, whose linker binds the record to it by its name when
+        the patch is loaded, or of the module the patch changes, where it
+        is found by position like any other variable of the module.  The
+        kernel side has sdt's word for one of those only through a site
+        in the module's own code."""
         sym = self.obj.elf.symbols[rela.sym]
         if sym.type == elf.STT_SECTION:
             try:
@@ -545,18 +549,37 @@ class _Extractor:
         name = sym.name
         if sym.local:
             return name, "the probe '%s' is static" % name
-        if self.t is not self.k and self.module_has_global(name):
-            return name, "the probe '%s' is the module's own" % name
+        if self.own_probe(name):
+            if not self.t.has_probe_site(name):
+                return name, ("the module that defines the probe '%s' has "
+                              "no site of it" % name)
+            return name, None
         try:
             self.k.find(name, want_local=False)
         except KernelError:
             return name, "the probe '%s' is not a symbol of the kernel" % name
         return name, None
 
+    def own_probe(self, name):
+        """Whether the module the patch changes defines the probe."""
+        return self.t is not self.k and self.module_has_global(name)
+
+    def site_section(self, sec, name):
+        """The section of the patch for the records of the sites: sdt's
+        set, or the one of kernel/ (LIVEPATCH_SITES_SET)."""
+        if name not in self.tpsecs:
+            self.check_align(sec)
+            self.tpsecs[name] = self.w.add_section(
+                name, sec.type, sec.flags, b"", sec.addralign, sec.entsize)
+        return self.tpsecs[name]
+
     def carry_sites(self):
         """Copy the tracepoint records of the functions the patch
         defines: sdt reads the set of every file that is loaded, the
         patch module's too, and then its probes fire in the new code.
+        The probes of a module come and go with it, and sdt lets no
+        module go while a site of its probes is left elsewhere: kernel/
+        looks after those, in a set that sdt does not read.
         True when a record was added (which may ask for more code)."""
         size = SDT_TRACEPOINT_SIZE
         added = False
@@ -592,19 +615,20 @@ class _Extractor:
                 self.tpdone[(sec.index, k)] = (owner[0].name, why)
                 if why is not None:
                     continue
-                if self.tpsec is None:
-                    self.check_align(sec)
-                    self.tpsec = self.w.add_section(
-                        SDT_TRACEPOINT_SET, sec.type, sec.flags, b"",
-                        sec.addralign, sec.entsize)
-                at = len(self.tpsec.data)
-                self.tpsec.data += data[k * size:(k + 1) * size]
-                self.tpsec.size = len(self.tpsec.data)
-                self.w.add_rela(self.tpsec, at, self.undef(probe),
-                                elf.R_X86_64_64, recs[0].addend)
+                if self.own_probe(probe):
+                    out = self.site_section(sec, LIVEPATCH_SITES_SET)
+                    psym = self.module_global(probe)
+                else:
+                    out = self.site_section(sec, SDT_TRACEPOINT_SET)
+                    psym = self.undef(probe)
+                at = len(out.data)
+                out.data += data[k * size:(k + 1) * size]
+                out.size = len(out.data)
+                self.w.add_rela(out, at, psym, elf.R_X86_64_64,
+                                recs[0].addend)
                 for r in (place, target):
                     wsym, addend = self.target_of(r)
-                    self.w.add_rela(self.tpsec, at + r.offset % size, wsym,
+                    self.w.add_rela(out, at + r.offset % size, wsym,
                                     r.type, addend)
                 self.res.probe_sites += 1
                 added = True

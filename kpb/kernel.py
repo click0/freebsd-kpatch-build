@@ -26,6 +26,7 @@ import struct
 import zlib
 
 from . import elf, x86
+from .diff import SDT_TRACEPOINT_SET, SDT_TRACEPOINT_SIZE
 
 AMD64_JMP_LEN = 5
 AMD64_PUSH_RBP = 0x55
@@ -311,6 +312,7 @@ class ModuleImage:
         for sym in self._defined(self.elf):
             self._by_name.setdefault(sym.name, []).append(sym)
         self._globals = None
+        self._probes = None
         self._files = self._file_names()
 
     @staticmethod
@@ -497,6 +499,21 @@ class ModuleImage:
         if not sym.local or self._files is None or self._was_global(sym):
             return None
         return self._files.get(sym.index)
+
+    def has_probe_site(self, name):
+        """Whether the global variable name is a DTrace SDT probe with a
+        tracepoint in the module's own code."""
+        if self._probes is None:
+            self._probes = set()
+            for sec in self.elf.sections:
+                if sec.name != SDT_TRACEPOINT_SET:
+                    continue
+                for r in self.elf.relas_for(sec.index):
+                    if r.offset % SDT_TRACEPOINT_SIZE == 0:
+                        sym = self.elf.symbols[r.sym]
+                        self._probes.add((sym.shndx, sym.value + r.addend))
+        _pos, sym = self.find(name, want_local=False)
+        return (sym.shndx, sym.value) in self._probes
 
     def problems(self, sym, side=None):
         """Like KernelImage.problems(); only kernel/ patches modules."""
