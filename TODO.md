@@ -124,10 +124,11 @@ here; the work on this repository's own kernel side has a section below.
       tool: bmake's times in whole seconds, the date and time of the
       build in `.comment`, and the names clang numbers through a file
       (docs/UPSTREAM.md).
-- [ ] Module targets, what is left: a module of
-      which only the binary is at hand (no objects, no sources: not a
-      target); modules the kernel loads with `link_elf.c` (shared
-      objects: none on amd64).
+- [x] Module targets, what was left (2026-12-21): nothing on amd64.
+      A module of which only the binary is at hand (no objects, no
+      sources) cannot be a target: the tool needs both (docs/DESIGN.md
+      6). The modules `link_elf.c` loads (shared objects) are those of
+      the other architectures, and go with arm64 below.
 - [x] Module targets in a real kernel: one patch that changes two
       modules; a module of several source files with statics of one
       name (2026-12-08; `tests/realkernel/twomodules.vm` with the test
@@ -379,7 +380,9 @@ not a plan to replace the author's subsystem.
       `livepatch_objhooks` in the module (2026-12-09;
       `tests/realkernel/objhooks.vm`; docs/DESIGN.md 4.8). They
       cannot refuse a module's load (docs/DESIGN.md 6).
-- [ ] arm64.
+- [ ] arm64. Its modules are shared objects, which `link_elf.c`
+      loads: the hooks of `kernel/` are in `link_elf_obj.c` only, so
+      module targets there need them in that linker too.
 
 ## Upstream items worth tracking
 
