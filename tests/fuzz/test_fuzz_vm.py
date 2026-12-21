@@ -369,10 +369,17 @@ class ModuleMutantTest(unittest.TestCase):
         for k in "eklr":
             self.assertGreater(kinds.count(k), 0, k)
         self.assertIn("(a hook, marked)", "\n".join(lines))
+        # One change alone is a 'k' when it is a hook's symbol, now a marked
+        # one, whether m_hook() or m_symbol() made it.
         for line in lines:
             name, k, what = line.split(" ", 2)
-            self.assertEqual(k == "k", what.endswith("(a hook, marked)") and
-                             ";" not in what, line)
+            if ";" in what:
+                continue
+            m = re.match(r"relocation at (0x[0-9a-f]+): symbol \d+ -> (\d+)"
+                         r"( \(a hook, marked\))?$", what)
+            self.assertEqual(k == "k", m is not None and
+                             int(m.group(1), 16) in seed.hook_relas and
+                             int(m.group(2)) in seed.marked, line)
 
     def test_room_for_stubs(self):
         # The symbol of the room is damaged in a module that has one;
