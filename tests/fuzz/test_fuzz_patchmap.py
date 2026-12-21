@@ -129,10 +129,16 @@ class PatchMapFuzzTest(fuzzlib.FuzzCase):
                     for line in (0, 1, 2, 17, 10 ** 9):
                         m(line)
                     patchmap.LineContext(m, text).in_untouched_function(3)
+            names = patchmap.Touched([text])
+            self.assertLessEqual(names.declared, names.words | set(
+                patchmap.WORD.findall(text)))
+            for first, last, _names in patchmap.static_declarations(text):
+                self.assertTrue(0 <= first <= last <= text.count("\n"))
             for name, (first, last) in patchmap.function_extents(
                     text).items():
                 self.assertTrue(1 <= first <= last <=
-                                len(text.splitlines()), (name, first, last))
+                                len(patchmap.split_lines(text)),
+                                (name, first, last))
         self.campaign("damaged diff", generate, run, (ValueError,))
 
 

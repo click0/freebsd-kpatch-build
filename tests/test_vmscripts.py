@@ -189,9 +189,10 @@ class VmScriptsTest(unittest.TestCase):
     def test_suites(self):
         _, mods = vm.parse_script(os.path.join(RK, "suite.vm"))
         self.assertEqual([m[0] for m in mods],
-                         ["hostname_tag", "nanosleep_edom", "shadow_reads",
-                          "shadow_follow", "shadow_dtor",
-                          "cumulative", "only_shadow", "dctcp_shift",
+                         ["hostname_tag", "nanosleep_edom", "loadav_often",
+                          "shadow_reads",
+                          "shadow_follow", "shadow_dtor", "cumulative",
+                          "veto_tag", "only_shadow", "dctcp_shift",
                           "cc_both",
                           "mod_statics", "mod_two", "ext_fix", "ext_both",
                           "re_probe", "mod_hold",
@@ -203,9 +204,10 @@ class VmScriptsTest(unittest.TestCase):
                           "purge_null",
                           "nmi_step", "mca_quiet"])
         items, mods = vm.parse_script(os.path.join(RK, "suite-upstream.vm"))
-        self.assertEqual([m[0] for m in mods], ["hostname_tag"])
+        self.assertEqual([m[0] for m in mods],
+                         ["hostname_tag", "loadav_often"])
         files = {label.split(":")[0] for label, _ in items}
-        self.assertEqual(files, {"boot.vm", "hostname.vm",
+        self.assertEqual(files, {"boot.vm", "hostname.vm", "callout.vm",
                                  "stress-upstream.vm"})
 
 

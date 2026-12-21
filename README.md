@@ -139,7 +139,10 @@ On the FreeBSD build host:
   live-patching branch;
 * the kernel build directory of that kernel (`kernel.full` and the object
   files), for example `/usr/obj/usr/src/amd64.amd64/sys/GENERIC`. Keep it
-  for every kernel you deploy: a patch is built against it;
+  for every kernel you deploy: a patch is built against it. `build`
+  compiles the original sources of what the patch changes as the build
+  did and compares them with the kernel: a tree updated since then stops
+  it, because the update would go into the patch as well;
 * `python3` (3.6 or newer, standard library only), `patch(1)`, `make(1)`.
 
 ```
@@ -209,7 +212,7 @@ kldunload fix_foo
 | `--kernel-patch PATCH` | with `--module-dir`: a patch for `SRCDIR` that belongs to the same fix. The one patch module then changes the kernel (and the modules built with it) and the module of `--module-dir`; can be repeated |
 | `--kernel-strip N` | path components to strip from the names in `--kernel-patch` (default: as `-p`) |
 | `--module-make-arg ARG` | an argument that module's build gave its make (`VAR=value`); can be repeated. `SYSDIR=SRCDIR/sys` is added when none names `SYSDIR` |
-| `--skip-build-check` | with `--module-dir`: do not compare the module's objects with what its make compiles now (not recommended) |
+| `--skip-build-check` | do not compare what the original sources compile to now with the kernel (and with the objects of its build or of a module built outside it): the check that the tree is the one the kernel was built from (not recommended) |
 | `--check-running` | require the running kernel to have the same build-id |
 | `--skip-compiler-check` | do not compare the compiler with the kernel's (not recommended) |
 | `--no-module` | stop after writing the module sources (debugging) |
@@ -375,6 +378,17 @@ kpatch-build inspect --kernel kernel.full fix.ko             # records, checked
   never leaves; the few functions an NMI or a machine check runs
   before `kernel/` can hold it back (`trap()`, `nmi_handle_intr()`,
   `mca_intr()`; [docs/DESIGN.md](docs/DESIGN.md#6-limitations)).
+
+A function that gives the kernel its own address (a callout that sets
+itself again, a handler) can be patched like any other: where the new
+code takes the address of a changed function, it gets that of the
+function in the kernel, which stays valid when the patch is disabled and
+unloaded. The address of a function that only the patch has is another
+matter: when the kernel keeps it, disabling the patch does not take it
+back, and unloading the module leaves a pointer to nothing. The report
+warns about each function whose address is taken so; have a
+`pre_unpatch` hook drain the callout or remove the handler, or leave
+the module loaded.
 
 DTrace and a live patch can want the same bytes: fbt and kinst put a
 breakpoint over an instruction, sdt a jump over a tracepoint. `kernel/`

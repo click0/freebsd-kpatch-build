@@ -1215,8 +1215,8 @@ class ExternalModuleTest(ModuleCase):
         alone, _log = self.ext_build()
         kernel, _log = self.build(patches=[self.kpatch], name="fix_kern")
         ko, log = self.ext_build(kernel_patch=[self.kpatch])
-        self.assertIn("comparing the module's objects with what its make "
-                      "compiles now", log)
+        self.assertIn("comparing what is built with what the original "
+                      "sources give now", log)
         self.assertNotIn("change no object of", log)
         want = sorted(self.functions(alone) + self.functions(kernel))
         self.assertEqual(self.functions(ko), want)

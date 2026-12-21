@@ -3,8 +3,8 @@
 # Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh --suite on
 # a checkout of the upstream branch.  nanosleep.vm and stress.vm need
 # kernel/ (the consistency check, more than 64 enables).  hostname.vm uses
-# one of the 64 set ids that branch has per boot (B5), so stress-upstream.vm
-# sees its first failure one enable earlier.
+# one of the 64 set ids that branch has per boot (B5) and callout.vm two,
+# so stress-upstream.vm sees its first failure three enables earlier.
 #
 # Author: Vladyslav V. Prodan
 # Contact: github.com/click0
@@ -12,4 +12,5 @@
 # Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 
 @include hostname.vm
+@include callout.vm
 @include stress-upstream.vm

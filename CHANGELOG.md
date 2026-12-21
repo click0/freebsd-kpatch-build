@@ -2,6 +2,55 @@
 
 ## Unreleased
 
+- A review of the whole tool on 2026-12-21 found defects that a patch
+  could meet, all fixed here:
+  - New code that takes the address of a changed function gets the
+    address of the function in the kernel, not of its new copy. The
+    kernel keeps such an address (a callout that sets itself again),
+    and jumped into the unloaded module: a patch for `loadav()` was a
+    page fault two seconds after its `kldunload`. Comparisons with an
+    address the kernel holds were wrong too. Calls still go to the new
+    code directly. The report warns about functions that only the patch
+    has when their address is taken. `tests/realkernel/callout.vm`.
+  - The end of an array (`&tbl[N]`, where a loop stops) and other places
+    outside an object belong to the object they were made from. Those of
+    a `static const` array led to a copy in the patch while its start
+    was the kernel's, so the loop would have run past the kernel's
+    array; those of a writable one had the patch refused, in 13
+    functions of a small kernel (`kern_jail_set()`, `kern_jail_get()`).
+  - `build` refuses a source tree that is not the one the kernel was
+    built from. A tree updated after the build put the update into the
+    patch along with the fix, without a word. The original source of
+    each object the patch changes is compiled as the build compiled it
+    and compared with the code in `kernel.full` (or the module) and
+    with the object; `--skip-build-check`, which was for modules built
+    outside the kernel build, leaves this out too. Sources newer than
+    their objects that the patch does not touch are named, and an
+    assembly file among them no longer reads as one that the patch
+    changes.
+  - A diff is read by the line counts of its hunks: a removed line that
+    starts with `-- ` was taken for the name of a file. Lines are
+    counted as `patch(1)` and the compiler do: a form feed (old sources
+    have them between functions) no longer counts as one, which moved
+    every line below it in the check for `__LINE__`-only changes.
+  - Two symbols whose names differ only in what C cannot write (the
+    static `count` of `go()`, which is `go.count`, and a `go_count`)
+    were given one name in the patch: `build` stopped with "listed
+    twice". A patched function named with a dot, as gcc names a part of
+    a function, did not compile.
+  - Writable statics of one name in one function are paired by their
+    order in the file. A patch that changed their order, or took one
+    away and added another, was built with the new code using the
+    variable of the wrong block. Such a patch is refused now, and one
+    whose new code uses statics that only their order tells apart gets
+    a warning; so do the parts that clang makes of a static structure
+    (`x.0`, `x.1`) when the patch names the structure.
+  - `kernel/` says why a set cannot be enabled after a module in its
+    file has refused the unload (`tests/realkernel/veto.vm`); there was
+    only "No such file or directory".
+  - `build` refuses a patch with more functions or relocation records
+    than `kernel/` takes in one module (256, 4096); before, `kldload`
+    said "bad function list".
 - A patch for the module of a port: `tests/realkernel/port.vm` patches
   `re_probe()` of `if_re.ko`, the driver of `net/realtek-re-kmod`,
   built as the port builds it from its source (fetched at the commit

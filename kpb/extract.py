@@ -16,6 +16,13 @@ against the running kernel:
     a PATCH_RELOC record, so the kernel side resolves them with its private
     relocation type (SHN_FREEBSD_KPATCH) using an exact symbol position.
 
+A changed function has two addresses once it is patched, and only one of
+them may be seen as its address: that of the original, where the jump to
+the new code is.  The patch's code calls the new copy, but where it takes
+the address of the function (a callout, a handler, a comparison with a
+pointer the kernel holds) it gets the original's, so what the kernel
+stores is still there when the patch is gone.
+
 Author: Vladyslav V. Prodan
 Contact: github.com/click0
 Version: 0.2.0
@@ -26,8 +33,8 @@ import re
 import struct
 
 from . import elf
-from .diff import (DiffError, SDT_TRACEPOINT_PLACE, SDT_TRACEPOINT_SET,
-                   SDT_TRACEPOINT_SIZE)
+from .diff import (DiffError, POSSIBLE_BIASES, SDT_TRACEPOINT_PLACE,
+                   SDT_TRACEPOINT_SET, SDT_TRACEPOINT_SIZE)
 from .kernel import KernelError
 
 
@@ -36,6 +43,7 @@ class ExtractError(Exception):
 
 
 KERNEL = "kernel"           # the object name of the kernel in a record
+MAX_ALIGN = 1 << 21         # more than any section of a kernel asks for
 
 
 class PatchedFunc:
@@ -71,6 +79,7 @@ class Extraction:
         self.relaxed = 0     # GOT references rewritten as direct ones
         self.probe_sites = 0  # DTrace SDT tracepoint records carried
         self.provides = set()  # global symbols the object defines
+        self.addressed = []  # functions of the patch only, address taken
         self.missing = []    # externals the kernel does not have
         self.warnings = []
         self.errors = []
@@ -142,6 +151,19 @@ def relax_gotpcrel(data, off, rtype):
                        "be rewritten (opcode %#04x)" % (off, op))
 
 
+def takes_address(data, off, rtype, code):
+    """Whether a relocated field is the address of what it names, and not
+    a branch to it.  data: the section, after relax_gotpcrel(); off: the
+    offset of the field; code: the section holds instructions."""
+    if rtype not in elf.PC_RELATIVE_RELOCS:
+        return True
+    if not code or rtype == elf.R_X86_64_PC64:
+        return False        # a distance (a table of relative labels)
+    # An operand relative to %rip follows its ModRM byte (mod 00, rm 101);
+    # the distance of a call or a jump follows e8, e9 or 0f 8x.
+    return off > 0 and data[off - 1] & 0xC7 == 0x05
+
+
 _RELA = struct.Struct("<QQq")       # r_offset, r_info, r_addend
 
 
@@ -194,16 +216,24 @@ class _Extractor:
         self.res.target = target
         self.w = elf.ElfWriter()
         self.included_funcs = set(tudiff.changed) | set(tudiff.new_funcs)
+        self.originals = set()  # changed functions found in the target
         self.new_objects = set(tudiff.new_objects)
         self.secmap = {}      # patched section index -> writer section
         self.secsym = {}      # patched section index -> writer STT_SECTION sym
         self.symmap = {}      # key -> writer symbol
         self.queue = []
         self.prefix = "__kpb_%d_" % tu_id
+        self.names = set()    # what made_name() has given out
         self.tpsec = None     # writer section of the tracepoint records
         self.tpdone = {}      # (section, record) -> None, or why left out
 
     # -- sections ------------------------------------------------------------
+
+    @staticmethod
+    def check_align(src):
+        if src.addralign & (src.addralign - 1) or src.addralign > MAX_ALIGN:
+            raise ExtractError("section %s has an alignment of %#x" %
+                               (src.name, src.addralign))
 
     def include_section(self, idx, newname=None):
         if idx in self.secmap:
@@ -212,6 +242,7 @@ class _Extractor:
         if src.type not in (elf.SHT_PROGBITS, elf.SHT_NOBITS):
             raise ExtractError("cannot include section %s (type %d)" %
                                (src.name, src.type))
+        self.check_align(src)
         name = newname or src.name
         if src.type == elf.SHT_NOBITS:
             wsec = self.w.add_section(name, src.type, src.flags, b"",
@@ -233,6 +264,19 @@ class _Extractor:
         return self.secsym[idx]
 
     # -- symbols -------------------------------------------------------------
+
+    def made_name(self, prefix, name):
+        """A name for a symbol of the patch object that C can write.  Two
+        names may differ only in what C cannot (the static 'count' of
+        go() is 'go.count', next to a go_count): the second gets a
+        number."""
+        base = made = prefix + _ident(name)
+        n = 2
+        while made in self.names:
+            made = "%s__%d" % (base, n)
+            n += 1
+        self.names.add(made)
+        return made
 
     def define(self, sym, name, bind):
         key = ("def", sym.index)
@@ -277,9 +321,11 @@ class _Extractor:
             self.res.errors.append(
                 "static '%s' cannot be told from the others of its name: "
                 "clang numbers them in the order of the file, and the "
-                "patch adds one or takes one away (%s); give the new "
+                "patch adds, moves or takes away one (%s); give the new "
                 "one another name" % (
                     name, ", ".join(self.d.ambiguous)))
+        if sym.type == elf.STT_OBJECT and name in self.d.numbered:
+            self.warn_numbered(name)
         if sym.type == elf.STT_OBJECT and name in self.new_objects:
             return self.define(sym, name, sym.bind)
         if not sym.local:
@@ -289,11 +335,38 @@ class _Extractor:
             return self.undef(name)
         return self.kernel_local(sym)
 
+    def warn_numbered(self, name):
+        group = self.d.numbered[name]
+        key = ("numbered", group[0])
+        if key in self.symmap or name in self.d.ambiguous:
+            return
+        self.symmap[key] = None
+        self.res.warnings.append(
+            "static '%s' is one of %d that the compiler tells apart by a "
+            "number (%s); they are taken for the original's in that order, "
+            "which is wrong if %s" % (
+                name, len(group), ", ".join(group),
+                "they are parts of a structure and the patch uses a field "
+                "that the file did not use, and no longer uses another"
+                if group[0].endswith(".0") else
+                "the patch adds one and takes another away or changes "
+                "their order, through a macro for example"))
+
     def define_included_func(self, sym):
         if sym.name in self.d.changed:
-            return self.define(sym, "__kpb_new_%d_%s" % (self.tu, sym.name),
-                               elf.STB_GLOBAL)
+            if ("def", sym.index) in self.symmap:
+                return self.symmap[("def", sym.index)]
+            return self.define(sym, self.made_name("__kpb_new_%d_" % self.tu,
+                                                   sym.name), elf.STB_GLOBAL)
         return self.define(sym, sym.name, sym.bind)
+
+    def original_func(self, sym):
+        """The function that a changed one stands in for."""
+        if sym.local:
+            return self.kernel_local(sym)
+        if self.t is not self.k:
+            return self.module_global(sym.name)
+        return self.undef(sym.name)
 
     def require_kernel_global(self, name):
         try:
@@ -314,7 +387,7 @@ class _Extractor:
         key = ("modglobal", name)
         if key in self.symmap:
             return self.symmap[key]
-        lname = self.prefix + _ident(name)
+        lname = self.made_name(self.prefix, name)
         wsym = self.undef(lname)
         self.symmap[key] = wsym
         try:
@@ -341,7 +414,7 @@ class _Extractor:
                                      want_local=True)
         except KernelError as e:
             return self.copy_missing_local(sym, str(e))
-        lname = self.prefix + _ident(sym.name)
+        lname = self.made_name(self.prefix, sym.name)
         wsym = self.undef(lname)
         self.symmap[key] = wsym
         self.res.relocs.append(LocalReloc(lname, name, pos,
@@ -364,29 +437,57 @@ class _Extractor:
         self.res.errors.append(
             "writable static '%s' is not in the kernel symbol table (%s); "
             "duplicating it would split its state" % (sym.name, why))
-        return self.undef(self.prefix + _ident(sym.name))
+        return self.undef(self.made_name(self.prefix, sym.name))
 
     # -- relocations ---------------------------------------------------------
 
-    def target_of(self, rela):
+    def func_at(self, sym, start, address):
+        """Writer symbol for a named symbol that a reference leads to.
+        start: it points to the first byte; address: it is not a branch
+        (takes_address())."""
+        if not (address and start and sym.type == elf.STT_FUNC):
+            return self.resolve(sym)
+        if sym.name in self.originals and sym.defined:
+            return self.original_func(sym)
+        wsym = self.resolve(sym)
+        if ("def", sym.index) in self.symmap and \
+                sym.name not in self.d.changed + self.res.addressed:
+            self.res.addressed.append(sym.name)
+        return wsym
+
+    def target_of(self, rela, address=False):
+        """(writer symbol, addend) of a relocation; address: the field is
+        the address of its target (takes_address())."""
         sym = self.obj.elf.symbols[rela.sym]
         if sym.type != elf.STT_SECTION:
-            return self.resolve(sym), rela.addend
+            bias = rela.bias
+            if bias is None:
+                bias = POSSIBLE_BIASES[0]   # lea has no immediate
+            return (self.func_at(sym, rela.addend + bias == 0, address),
+                    rela.addend)
         tsec = self.obj.sec(sym.shndx)
-        _, owner = self.obj.section_target(rela)
+        off, owner = self.obj.section_target(rela)
         if owner is not None:
-            return self.resolve(owner), rela.addend - owner.value
-        if tsec.flags & elf.SHF_WRITE and self.obj.owner.get(tsec.index):
-            raise ExtractError("relocation into the middle of writable "
-                               "section %s" % tsec.name)
+            return (self.func_at(owner, off == owner.value, address),
+                    rela.addend - owner.value)
+        # What has a name is the kernel's, and what has none is copied: of
+        # which of the two this is a part cannot be told.
+        if self.obj.owner.get(tsec.index) and (
+                tsec.flags & elf.SHF_WRITE or not 0 <= off <= tsec.size):
+            raise ExtractError("reference to %s%+#x, which is in none of the "
+                               "objects of that section" % (tsec.name, off))
         return self.section_symbol(tsec.index), rela.addend
 
     def process(self, idx):
         wsec = self.secmap[idx]
         name = self.obj.sec(idx).name
+        code = bool(wsec.flags & elf.SHF_EXECINSTR)
         data = None
         for r in self.obj.elf.relas_for(idx):
             rtype, offset = r.type, r.offset
+            if offset + 4 > len(wsec.data):
+                raise ExtractError("%s: relocation at %#x outside the "
+                                   "section" % (name, offset))
             if rtype in elf.RELAXABLE_GOT_RELOCS:
                 if data is None:
                     data = bytearray(wsec.data)
@@ -398,7 +499,8 @@ class _Extractor:
             elif rtype not in elf.SUPPORTED_RELOCS:
                 raise ExtractError("%s: unsupported relocation type %d" %
                                    (name, rtype))
-            wsym, addend = self.target_of(r)
+            wsym, addend = self.target_of(r, takes_address(
+                wsec.data if data is None else data, offset, rtype, code))
             self.w.add_rela(wsec, offset, wsym, rtype, addend)
         if data is not None:
             wsec.data = bytes(data)
@@ -491,6 +593,7 @@ class _Extractor:
                 if why is not None:
                     continue
                 if self.tpsec is None:
+                    self.check_align(sec)
                     self.tpsec = self.w.add_section(
                         SDT_TRACEPOINT_SET, sec.type, sec.flags, b"",
                         sec.addralign, sec.entsize)
@@ -550,6 +653,7 @@ class _Extractor:
             for p in self.t.check_patchable(ksym):
                 self.res.errors.append("'%s' cannot be patched: %s" %
                                        (name, p))
+            self.originals.add(name)
             wsym = self.define_included_func(sym)
             func = PatchedFunc(name, wsym.name, pos, self.obj.srcfile,
                                sym.local, self.objname)
@@ -563,6 +667,12 @@ class _Extractor:
             if not self.carry_sites():
                 break
         self.report_sites()
+        for name in self.res.addressed:
+            self.res.warnings.append(
+                "the address of '%s' is taken, and only the patch has that "
+                "function: if the kernel keeps the address (a callout, a "
+                "handler), disabling the patch does not take it back, and "
+                "the patch must not be unloaded before it is dropped" % name)
 
 
 def extract(tudiff, patched_obj, kimg, tu_id, out_path, target=None):

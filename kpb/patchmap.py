@@ -21,6 +21,70 @@ import re
 HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
+def read_text(path):
+    """A diff or a C source as it is: only a newline ends a line."""
+    with open(path, errors="replace", newline="\n") as fh:
+        return fh.read()
+
+
+def split_lines(text):
+    """The lines of a text as patch(1) and the compiler count them.  Not
+    str.splitlines(), for which a form feed (which old sources have
+    between functions) ends a line too."""
+    lines = text.split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    return [ln[:-1] if ln.endswith("\r") else ln for ln in lines]
+
+
+def walk(text):
+    """[(old name, new name, [hunk])] of the files in a unified diff; a
+    hunk is (old start, old count, new start, new count, lines).  The
+    lines of a hunk are taken by its counts: one that was removed may
+    look like a header ("-- x" of an SQL file, "--- x" in the diff)."""
+    lines = split_lines(text)
+    files = []
+    old = None
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        i += 1
+        if line.startswith("--- "):
+            old = line[4:].split("\t")[0].strip()
+        elif line.startswith("+++ "):
+            files.append((old, line[4:].split("\t")[0].strip(), []))
+            old = None
+        m = HUNK.match(line)
+        if m is None or not files:
+            continue
+        ostart, nstart = int(m.group(1)), int(m.group(3))
+        ocount = 1 if m.group(2) is None else int(m.group(2))
+        ncount = 1 if m.group(4) is None else int(m.group(4))
+        body = []
+        o = n = 0
+        while i < len(lines) and (o < ocount or n < ncount):
+            b = lines[i]
+            tag = b[:1]
+            if tag == "\\":                  # "\ No newline at end"
+                i += 1
+                continue
+            if tag not in (" ", "-", "+") and b != "":
+                break
+            body.append(b)
+            if tag != "+":
+                o += 1
+            if tag != "-":
+                n += 1
+            i += 1
+        files[-1][2].append((ostart, ocount, nstart, ncount, body))
+    return files
+
+
+def stripped(name, strip):
+    """The name of a file in a diff without its first strip directories."""
+    return "/".join(name.split("/")[strip:])
+
+
 class LineMap:
     """Maps a line of the old file to the new one; None if it changed."""
 
@@ -81,7 +145,7 @@ NOT_FUNCS = frozenset(("if", "for", "while", "switch", "return", "sizeof",
 def function_extents(text):
     """{name: (first line, last line)} of the function definitions found
     in C source text; lines count from 1."""
-    lines = text.splitlines()
+    lines = split_lines(text)
     out = {}
     i = 0
     while i < len(lines):
@@ -131,45 +195,12 @@ class LineContext:
 def parse(text, strip=1):
     """{path: LineMap} for the files a unified diff changes."""
     maps = {}
-    lines = text.splitlines()
-    i = 0
-    path = None
-    while i < len(lines):
-        line = lines[i]
-        if line.startswith("+++ ") and i > 0 and \
-                lines[i - 1].startswith("--- "):
-            p = line[4:].split("\t")[0].strip()
-            path = None if p == "/dev/null" else \
-                "/".join(p.split("/")[strip:])
-            if path is not None:
-                maps.setdefault(path, LineMap())
-            i += 1
+    for _old, new, hunks in walk(text):
+        if new == "/dev/null":
             continue
-        m = HUNK.match(line)
-        if m and path is not None:
-            ostart, nstart = int(m.group(1)), int(m.group(3))
-            ocount = 1 if m.group(2) is None else int(m.group(2))
-            ncount = 1 if m.group(4) is None else int(m.group(4))
-            body = []
-            o = n = 0
-            i += 1
-            while i < len(lines) and (o < ocount or n < ncount):
-                b = lines[i]
-                tag = b[:1]
-                if tag == "\\":                  # "\ No newline at end"
-                    i += 1
-                    continue
-                if tag not in (" ", "-", "+") and b != "":
-                    break
-                body.append(b)
-                if tag != "+":
-                    o += 1
-                if tag != "-":
-                    n += 1
-                i += 1
-            maps[path].add_hunk(ostart, ocount, nstart, ncount, body)
-            continue
-        i += 1
+        lm = maps.setdefault(stripped(new, strip), LineMap())
+        for hunk in hunks:
+            lm.add_hunk(*hunk)
     return maps
 
 
@@ -178,11 +209,80 @@ def parse_files(paths, strip=1):
     more than one patch changes gets None (no __LINE__ detection there)."""
     chains = {}
     for p in paths:
-        with open(p, errors="replace") as fh:
-            for path, m in parse(fh.read(), strip).items():
-                chains.setdefault(path, []).append(m)
+        for path, m in parse(read_text(p), strip).items():
+            chains.setdefault(path, []).append(m)
     return {path: (ms[0] if len(ms) == 1 else None)
             for path, ms in chains.items()}
+
+
+# What a scan of C code for declarations has to step over or stop at.
+C_TOKEN = re.compile(r"""/\*.*?(?:\*/|\Z) | //[^\n]* |
+                         "(?:\\.|[^"\\\n])*" | '(?:\\.|[^'\\\n])*' |
+                         [A-Za-z_]\w* | \S""", re.S | re.X)
+
+
+WORD = re.compile(r"[A-Za-z_]\w*")
+
+
+def static_declarations(text):
+    """[(first line, last line, {identifiers})] of the declarations with
+    'static' in a piece of C code; lines count from 0.  The names are
+    all the words of one, types and initializers too; of a function
+    those before its body."""
+    out = []
+    first = None
+    names, depth, before = set(), 0, ""
+    for m in C_TOKEN.finditer(text):
+        tok = m.group(0)
+        if tok[:2] in ("/*", "//"):
+            continue
+        if first is None:
+            if tok == "static":
+                first = text.count("\n", 0, m.start())
+                names, depth = set(), 0
+        elif tok == "{" and not depth and before == ")" or \
+                tok == ";" and not depth or tok == "}" and not depth:
+            out.append((first, text.count("\n", 0, m.start()), names))
+            first = None
+        elif tok in "{}":
+            depth += 1 if tok == "{" else -1
+        elif WORD.match(tok):
+            names.add(tok)
+        before = tok
+    if first is not None:
+        out.append((first, text.count("\n"), names))
+    return out
+
+
+class Touched:
+    """What the lines that a patch adds and removes name.  declared: the
+    words of the static declarations that such a line belongs to (one it
+    adds, takes away, moves or changes); words: every identifier in
+    them."""
+
+    def __init__(self, texts=()):
+        self.declared = set()
+        self.words = set()
+        for text in texts:
+            for _old, _new, hunks in walk(text):
+                for hunk in hunks:
+                    self.add_hunk(hunk[-1])
+
+    def add_hunk(self, body):
+        for tag in "-+":
+            side = [b for b in body if b[:1] in ("", " ", tag)]
+            touched = [i for i, b in enumerate(side) if b[:1] == tag]
+            for i in touched:
+                self.words.update(WORD.findall(side[i][1:]))
+            for a, b, names in static_declarations(
+                    "\n".join(ln[1:] for ln in side)):
+                if any(a <= t <= b for t in touched):
+                    self.declared |= names
+
+
+def touched(paths):
+    """Touched of several patches together, or None without one."""
+    return Touched(read_text(p) for p in paths) if paths else None
 
 
 def context_for(pmaps, rel, source_path):
@@ -197,7 +297,6 @@ def context_for(pmaps, rel, source_path):
     if m is None or not source_path:
         return None
     try:
-        with open(source_path, errors="replace") as fh:
-            return LineContext(m, fh.read())
+        return LineContext(m, read_text(source_path))
     except OSError:
         return None

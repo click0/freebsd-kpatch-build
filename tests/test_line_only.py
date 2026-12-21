@@ -128,6 +128,78 @@ class LineMapTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             patchmap.parse("--- a/f.c\n+++ b/f.c\n@@ -1,3 +1,3 @@\n x\n")
 
+    def test_lines_that_look_like_headers(self):
+        # "-- old" removed and "++ new" added are "--- old", "+++ new".
+        text = ("--- a/f.c\n+++ b/f.c\n@@ -1,3 +1,3 @@\n a\n--- old\n"
+                "+++ new\n b\n@@ -9 +9,2 @@\n x\n+y\n"
+                "--- a/gone.c\n+++ /dev/null\n@@ -1,2 +0,0 @@\n--- p\n"
+                "-+++ q\n--- a/g.c\n+++ b/g.c\n@@ -1 +1 @@\n-1\n+2\n")
+        self.assertEqual([(o, n, len(h)) for o, n, h in patchmap.walk(text)],
+                         [("a/f.c", "b/f.c", 2),
+                          ("a/gone.c", "/dev/null", 1),
+                          ("a/g.c", "b/g.c", 1)])
+        maps = patchmap.parse(text)
+        self.assertEqual(sorted(maps), ["f.c", "g.c"])
+        self.assertEqual(maps["f.c"].touched, {2, 9, 10})
+
+    def test_lines_end_with_a_newline_only(self):
+        # A form feed between functions is part of a line, as patch(1)
+        # and the compiler count them.
+        src = ("int a;\n\f\nint\nf(int x)\n{\n\treturn (x); /* \v \x85 */"
+               "\n}\n\nint\ng(void)\n{\n\treturn (1);\n}\n")
+        self.assertEqual(patchmap.function_extents(src),
+                         {"f": (4, 7), "g": (10, 13)})
+        tmp = tempfile.mkdtemp(prefix="kpb-lines.")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        for eol in ("\n", "\r\n"):
+            c, p = os.path.join(tmp, "f.c"), os.path.join(tmp, "f.patch")
+            old = src.replace("\n", eol)
+            new = old.replace("return (1)", "return (2)")
+            with open(c, "w", newline="") as fh:
+                fh.write(old)
+            a, b = [t.split("\n")[:-1] for t in (old, new)]
+            with open(p, "w", newline="") as fh:
+                fh.write("\n".join(difflib.unified_diff(
+                    a, b, "a/f.c", "b/f.c", lineterm="", n=1)) + "\n")
+            ctx = patchmap.context_for(patchmap.parse_files([p]), "f.c", c)
+            self.assertEqual(ctx.map.touched, {12})
+            self.assertEqual(ctx.untouched, {"f": (4, 7)})
+            self.assertEqual(build.patched_files(p, 1), ["f.c"])
+
+    def test_static_declarations(self):
+        # Which statics a patch declares otherwise: names of any kind, but
+        # only from declarations that a changed line belongs to.
+        found = patchmap.static_declarations(
+            "/* static int no; */ static int a = b, *c;\n"
+            "static struct s {\n\tint in;\n} st = {\n\t.in = 1,\n};\n"
+            "static int\nfn(int arg)\n{\n\tint body;\n"
+            "\tstatic char late[2];\n}\nstatic int\nopen")
+        self.assertEqual([(a, b) for a, b, _n in found],
+                         [(0, 0), (1, 5), (6, 8), (10, 10), (12, 13)])
+        self.assertEqual([sorted(n - {"int", "struct", "char"})
+                          for _a, _b, n in found],
+                         [["a", "b", "c"], ["in", "s", "st"], ["arg", "fn"],
+                          ["late"], ["open"]])
+        old = ("static int kept;\nint\nf(void)\n{\n\tstatic struct x\n"
+               "\t    moved;\n\tstatic int same;\n\n\tsame++;\n"
+               "\treturn (1);\n}\n")
+        for a, b, names in (
+                ("return (1)", "return (same)", set()),
+                ("\t    moved", "\t    other", {"struct", "x", "moved",
+                                               "other"}),
+                ("\tstatic int same;\n", "", {"int", "same"}),
+                ("\tsame++;", "\tstatic int same;", {"int", "same"})):
+            new = old.replace(a, b)
+            self.assertNotEqual(new, old)
+            patch = "".join(difflib.unified_diff(
+                old.splitlines(True), new.splitlines(True), "a/f.c",
+                "b/f.c"))
+            found = patchmap.Touched([patch])
+            self.assertEqual(found.declared, names, a)
+            self.assertIn(patchmap.WORD.findall(b or a)[0], found.words)
+        self.assertIsNone(patchmap.touched([]))
+        self.assertIsNone(patchmap.touched(None))
+
     def test_function_extents(self):
         ext = patchmap.function_extents(ORIG)
         self.assertEqual(ext["edited"], (12, 15))

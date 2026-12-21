@@ -148,22 +148,14 @@ def patched_files(patch_path, strip, removed=False):
     """Files a patch changes or adds; with removed, also those it
     deletes."""
     files = []
-    old = None
-    with open(patch_path, errors="replace") as fh:
-        for line in fh:
-            if line.startswith("--- "):
-                old = line[4:].split("\t")[0].strip()
-            elif line.startswith("+++ "):
-                path = line[4:].split("\t")[0].strip()
-                if path == "/dev/null":
-                    if not removed or old in (None, "/dev/null"):
-                        continue
-                    path = old
-                parts = path.split("/")
-                name = "/".join(parts[strip:])
-                if name not in files:
-                    files.append(name)
-                old = None
+    for old, path, _hunks in patchmap.walk(patchmap.read_text(patch_path)):
+        if path == "/dev/null":
+            if not removed or old in (None, "/dev/null"):
+                continue
+            path = old
+        name = patchmap.stripped(path, strip)
+        if name not in files:
+            files.append(name)
     return files
 
 
@@ -821,6 +813,40 @@ def compile_all(cmds, outdir, objdir, env, jobs, sections=True, stop=None):
         return dict(zip([c.obj for c in cmds], ex.map(one, cmds)))
 
 
+# What a build may add to an object, or lay down otherwise, after the
+# compiler made it: ctfconvert(1) appends its section, writes the symbol
+# table and its strings again and can drop the debug information.
+NOT_CODE = (".debug", ".SUNW_ctf", ".ctf", ".llvm_addrsig")
+LAYOUT_TYPES = frozenset((elf.SHT_NULL, elf.SHT_SYMTAB, elf.SHT_STRTAB,
+                          elf.SHT_RELA, elf.SHT_GROUP,
+                          elf.SHT_LLVM_ADDRSIG))
+
+
+def object_parts(path):
+    """What an object holds, as [(section, type, contents, loaded)]: its
+    sections but NOT_CODE and LAYOUT_TYPES, then the relocations of each
+    of them, by what they name, and the symbols it defines."""
+    ef = elf.ElfFile(path)
+    kept = [s for s in ef.sections if s.type not in LAYOUT_TYPES and
+            not s.name.startswith(NOT_CODE)]
+    index = {s.index: s.name for s in kept}
+
+    def place(sym):
+        return index.get(sym.shndx, sym.shndx if sym.shndx == elf.SHN_UNDEF
+                         or sym.shndx >= elf.SHN_LORESERVE else "?")
+    parts = [(s.name, s.type, s.data if s.type != elf.SHT_NOBITS
+              else s.size, s.is_alloc) for s in kept]
+    parts += [("the relocations of " + s.name, elf.SHT_RELA,
+               [(r.offset, r.type, r.addend, ef.symbols[r.sym].name,
+                 place(ef.symbols[r.sym]), ef.symbols[r.sym].value)
+                for r in ef.relas_for(s.index)], s.is_alloc) for s in kept]
+    parts.append(("the symbols", elf.SHT_SYMTAB, sorted(
+        (y.name, y.bind, y.type, y.value, y.size, str(place(y)))
+        for y in ef.symbols if y.name and y.shndx != elf.SHN_UNDEF and
+        y.type != elf.STT_FILE), True))
+    return parts
+
+
 def same_code(a, b, stamped=None):
     """The names of the sections in which two objects differ, debug
     information aside (it holds the path of the output); none for two
@@ -829,14 +855,7 @@ def same_code(a, b, stamped=None):
     (__DATE__ and __TIME__, as __FBSDID() with them puts into
     .comment) does not count; the names of those, and of loaded
     sections that differ only so, go into stamped."""
-    ea, eb = elf.ElfFile(a), elf.ElfFile(b)
-
-    def parts(e):
-        return [(s.name, s.type, s.data if s.type != elf.SHT_NOBITS
-                 else s.size, s.is_alloc) for s in e.sections
-                if s.type != elf.SHT_NULL and
-                not s.name.startswith((".debug", ".rela.debug"))]
-    pa, pb = parts(ea), parts(eb)
+    pa, pb = object_parts(a), object_parts(b)
     if [x[:2] for x in pa] != [x[:2] for x in pb]:
         return ["the list of sections"]
     res = []
@@ -853,44 +872,157 @@ def same_code(a, b, stamped=None):
     return res
 
 
-def check_same_build(cmds, workdir, objdir, env, jobs):
-    """The objects of a module built outside the kernel build against
-    what its sources give with the commands of its make now.  The tool
-    cannot see which arguments that build was given, and with others
-    (or with sources changed since) the new code would not be the
-    module's code with the patch in it."""
-    cmds = [c for c in cmds if c.external and os.path.isfile(
-        c.obj if os.path.isabs(c.obj) else os.path.join(objdir, c.obj))]
+def other_functions(path, image):
+    """The functions of an object, compiled as the build of the kernel
+    compiles it, whose code in the kernel (or in the module; image) is
+    not that: names, in the object's order.  Only what the linker fills
+    in is left out of the comparison.  A function that cannot be told
+    from another of its name is not looked at, nor a weak one, which
+    another file's may stand in for."""
+    ef = elf.ElfFile(path)
+    files = [s.name for s in ef.symbols if s.type == elf.STT_FILE]
+    res = []
+    for sym in ef.symbols:
+        if sym.type != elf.STT_FUNC or not sym.name or not sym.size or \
+                sym.shndx in (elf.SHN_UNDEF, elf.SHN_XINDEX) or \
+                sym.shndx >= elf.SHN_LORESERVE or sym.bind == elf.STB_WEAK:
+            continue
+        try:
+            _pos, there = image.find(sym.name, files[0] if files else None,
+                                     want_local=sym.local)
+        except KernelError:
+            if not image.matches(sym.name):
+                res.append(sym.name)
+            continue
+        code = image.code(there)
+        if code is None:
+            continue
+        mine = bytearray(ef.sec(sym.shndx).data[sym.value:sym.value +
+                                                sym.size])
+        code = bytearray(code)
+        if len(mine) != len(code):
+            res.append(sym.name)
+            continue
+        for r in ef.relas_for(sym.shndx):
+            at = r.offset - sym.value
+            if not 0 <= at < sym.size:
+                continue
+            first, last = at, at + (8 if r.type in (
+                elf.R_X86_64_64, elf.R_X86_64_PC64) else 4)
+            if r.type in elf.RELAXABLE_GOT_RELOCS:
+                first = max(at - 3, 0)      # the instruction may be another
+            for code_ in (mine, code):
+                code_[first:last] = bytes(len(code_[first:last]))
+        if mine != code:
+            res.append(sym.name)
+    return res
+
+
+def listed(names, n=4):
+    return ", ".join(names[:n]) + (" and %d more" % (len(names) - n)
+                                   if len(names) > n else "")
+
+
+def check_external(built, again):
+    """The object of a module built outside the kernel build against what
+    its source gives with the commands of its make now.  The tool cannot
+    see which arguments that build was given, and with others (or with
+    sources changed since) the new code would not be the module's code
+    with the patch in it."""
+    stamped = []
+    other = same_code(built, again, stamped)
+    if other and set(other) <= set(stamped):
+        raise BuildError(
+            "%s differs from what its source gives with the commands "
+            "of this make only in a date and time of its build (%s, "
+            "__DATE__ or __TIME__): build the module with "
+            "SOURCE_DATE_EPOCH set, and the patch with the same "
+            "value" % (built, ", ".join(other)))
+    if other:
+        raise BuildError(
+            "%s is not what its source gives with the commands of "
+            "this make (%s differ%s): rebuild the module, or give "
+            "the arguments its make was given (--module-make-arg)" % (
+                built, listed(other), "s" if len(other) == 1 else ""))
+    if stamped:
+        log("%s: %s differ%s only in a date and time of the build "
+            "(__DATE__, __TIME__), which no code reads" % (
+                built, ", ".join(stamped),
+                "s" if len(stamped) == 1 else ""))
+
+
+def check_in_tree(src, built, again, image, what):
+    """The same for an object of the kernel build: again is what its
+    source in the tree gives now.  A tree that has changed since the
+    kernel was built (an update, another fix) would put those changes
+    into the patch as well, where nobody has asked for them: the diff
+    of the two compiles shows only the functions, not what else is new
+    in them.  image: the kernel, or the module (what: its name)."""
+    stamped = []
+    names = other_functions(again, image)
+    if names:
+        said = "%s of %s not the code that this source gives now" % (
+            listed(["%s()" % n for n in names]),
+            what + (" is" if len(names) == 1 else " are"))
+    else:
+        # No object: a build directory from a snapshot, which has
+        # compared the sources themselves.
+        if not os.path.isfile(built):
+            return
+        other = [n for n in same_code(built, again, stamped)
+                 if n not in stamped]
+        if not other:
+            return
+        said = "%s differ%s in %s and in what this source gives now" % (
+            listed(other), "s" if len(other) == 1 else "", built)
+    raise BuildError(
+        "%s: %s.  The tree is not the one that was built, or the build had "
+        "other options; the patch would carry those differences too.  Take "
+        "the sources the kernel was built from, or build and boot a new "
+        "kernel (--skip-build-check builds the patch anyway)" % (src, said))
+
+
+def built_path(c, objdir):
+    """Where the build left the object of a command."""
+    return c.obj if os.path.isabs(c.obj) else os.path.join(objdir, c.obj)
+
+
+def newer_sources(cmds, sps, objdir):
+    """The sources newer than their objects that no patch touches: make
+    builds their objects again because the tree has changed since."""
+    mine = {os.path.realpath(os.path.join(sp.srcdir, f))
+            for sp in sps for f in sp.files}
+    res = []
+    for c in cmds:
+        try:
+            if os.path.realpath(c.src) not in mine and \
+                    os.stat(c.src).st_mtime > \
+                    os.stat(built_path(c, objdir)).st_mtime:
+                res.append(c.src)
+        except OSError:
+            continue
+    return sorted(res)
+
+
+def check_same_build(cmds, images, kimg, workdir, objdir, env, jobs):
+    """Whether the sources, compiled as the build does it, still give
+    the code that is patched: see check_external(), check_in_tree().
+    cmds: the commands of the objects to check."""
+    cmds = [c for c in cmds if not c.external or
+            os.path.isfile(built_path(c, objdir))]
     again = compile_all(cmds, os.path.join(workdir, "asbuilt"), objdir,
                         env, jobs, False)
     for c in cmds:
-        built = c.obj if os.path.isabs(c.obj) else os.path.join(objdir, c.obj)
-        stamped = []
+        built = built_path(c, objdir)
         try:
-            other = same_code(built, again[c.obj], stamped)
+            if c.external:
+                check_external(built, again[c.obj])
+            else:
+                check_in_tree(c.src, built, again[c.obj],
+                              images.get(c.module, kimg),
+                              c.target if c.module else "the kernel")
         except elf.ElfError as e:
             raise BuildError("%s: %s" % (built, e))
-        if other and set(other) <= set(stamped):
-            raise BuildError(
-                "%s differs from what its source gives with the commands "
-                "of this make only in a date and time of its build (%s, "
-                "__DATE__ or __TIME__): build the module with "
-                "SOURCE_DATE_EPOCH set, and the patch with the same "
-                "value" % (built, ", ".join(other)))
-        if other:
-            raise BuildError(
-                "%s is not what its source gives with the commands of "
-                "this make (%s differ%s): rebuild the module, or give "
-                "the arguments its make was given (--module-make-arg)" % (
-                    built, ", ".join(other[:4]) +
-                    (" and %d more" % (len(other) - 4)
-                     if len(other) > 4 else ""),
-                    "s" if len(other) == 1 else ""))
-        if stamped:
-            log("%s: %s differ%s only in a date and time of the build "
-                "(__DATE__, __TIME__), which no code reads" % (
-                    built, ", ".join(stamped),
-                    "s" if len(stamped) == 1 else ""))
 
 
 def finalize_command():
@@ -970,6 +1102,23 @@ def check_targets(kimg, buildpatch):
                              "kernel" if side else "no live-patching code"))
 
 
+def check_limits(kimg, extractions):
+    """kernel/ of this repository refuses a module with more records than
+    it takes; its message at kldload names no number."""
+    if kimg.live_patch_side != "livepatch":
+        return
+    funcs = sum(len(x.funcs) for x in extractions)
+    if funcs > module.MAX_FUNCS:
+        raise BuildError("the patch changes %d functions; the kernel side "
+                         "takes %d in one module" % (funcs,
+                                                     module.MAX_FUNCS))
+    relocs = sum(len(x.relocs) for x in extractions)
+    if relocs > module.MAX_RELOCS:
+        raise BuildError("the patch refers to %d symbols by position; the "
+                         "kernel side takes %d in one module" %
+                         (relocs, module.MAX_RELOCS))
+
+
 def write_module_sources(kmoddir, name, extractions, kimg, hooks, sources,
                          srcdir, objdir, kpath, extra, buildpatch=None,
                          replace=False, replaces=None, obj_hooks=None,
@@ -984,6 +1133,7 @@ def write_module_sources(kmoddir, name, extractions, kimg, hooks, sources,
         check_per_thread(kimg, buildpatch, extractions)
     if targets:
         check_targets(kimg, buildpatch)
+    check_limits(kimg, extractions)
     if obj_hooks and not targets:
         raise BuildError("hooks for %s, but the patch changes no module" %
                          ", ".join(sorted(obj_hooks)))
@@ -1078,10 +1228,12 @@ def kernel_image_path(objdir):
                      "first" % objdir)
 
 
-def analyze(pairs, kimg, kmoddir, line_ctx=None, keep_line_only=False):
+def analyze(pairs, kimg, kmoddir, line_ctx=None, keep_line_only=False,
+            touched=None):
     """pairs: list of (srcfile, orig_obj, patched_obj), with the
     kernel.ModuleImage as a fourth item for an object of a module;
-    line_ctx: {patched_obj: patchmap.LineContext}. Returns report."""
+    line_ctx: {patched_obj: patchmap.LineContext}; touched: the
+    patchmap.Touched of the patches. Returns report."""
     diffs, extractions = [], []
     os.makedirs(kmoddir, exist_ok=True)
     tu = 0
@@ -1090,7 +1242,7 @@ def analyze(pairs, kimg, kmoddir, line_ctx=None, keep_line_only=False):
         target = pair[3] if len(pair) > 3 else None
         oi = diff.ObjInfo(o, srcfile)
         pi = diff.ObjInfo(p, srcfile)
-        d = diff.diff_objects(oi, pi, (line_ctx or {}).get(p))
+        d = diff.diff_objects(oi, pi, (line_ctx or {}).get(p), touched)
         if keep_line_only and d.line_only:
             d.changed = sorted(d.changed + d.line_only)
             d.kept_line_only = True
@@ -1363,6 +1515,17 @@ def build(args):
                     raise BuildError("the patch changes nothing of %s "
                                      "(--only)" % ", ".join(sorted(only)))
             asm = [c.src for c in cmds.values() if not c.src.endswith(".c")]
+            newer = newer_sources(cmds.values(), sps, objdir)
+            if newer:
+                log("note: %d source(s) that the patch does not touch are "
+                    "newer than their objects (%s): the tree has changed "
+                    "since the build" % (len(newer), listed(newer)))
+            if asm and set(asm) <= set(newer):
+                raise BuildError(
+                    "assembly sources are newer than their objects: %s.  The "
+                    "patch does not touch them, so the tree is not the one "
+                    "that was built: take the sources of the build, or build "
+                    "the kernel again" % listed(sorted(asm)))
             if asm:
                 raise BuildError("assembly sources changed, not supported: "
                                  "%s" % ", ".join(asm))
@@ -1416,11 +1579,15 @@ def build(args):
                     sp.restore_times()
         finally:
             stop.end()
-    if any(c.external for c in clist) and \
-            not getattr(args, "skip_build_check", False):
-        log("comparing the module's objects with what its make "
-            "compiles now")
-        check_same_build(clist, workdir, objdir, env, args.jobs)
+    if not getattr(args, "skip_build_check", False):
+        # Only what the patch changes goes into its module.
+        mine = [c for c in clist if c.external or
+                same_code(orig[c.obj], patched[c.obj])]
+        if mine:
+            log("comparing what is built with what the original sources "
+                "give now")
+        check_same_build(mine, images, kimg, workdir, objdir, env,
+                         args.jobs)
 
     pairs = [(os.path.basename(c.src), orig[c.obj], patched[c.obj],
               images.get(c.module)) for c in clist]
@@ -1442,7 +1609,9 @@ def build(args):
     line_ctx = {patched[c.obj]: lines_of(c) for c in clist}
     kmoddir = os.path.join(workdir, "kmod")
     diffs, extractions = analyze(pairs, kimg, kmoddir, line_ctx,
-                                 getattr(args, "keep_line_only", False))
+                                 getattr(args, "keep_line_only", False),
+                                 patchmap.touched([p for sp in sps
+                                                   for p in sp.patches]))
     log("results:")
     print_report(diffs, extractions)
     with open(os.path.join(workdir, "report.json"), "w") as fh:

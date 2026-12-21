@@ -83,6 +83,11 @@ out of date. Both must give the same module. The modules built with the
 kernel are handled in the same way (their objects lie under `modules/`
 of the kernel's build directory).
 
+After step 3 the original sources also prove that the tree is the one
+the kernel was built from: compiled as the build compiled them, they
+must give the code that is in the kernel. An update of the tree would
+otherwise go into the patch with the fix.
+
 ## 3. What counts as a change
 
 Each file is compiled twice with one function per section, so the two
@@ -152,6 +157,10 @@ several with the same name. The tool records its **position**
 It counts the way the kernel counts. In the module such a reference is
 an undefined symbol with a special section index (`SHN_FREEBSD_KPATCH`),
 whose value is the number of its reloc record.
+
+A changed function is called directly in the patch, but its *address*
+is always that of the original, in the kernel: the kernel may keep it
+(a callout, a handler) longer than the patch is there.
 
 ## 5. What is inside the module
 

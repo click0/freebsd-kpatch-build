@@ -147,7 +147,8 @@ class ObjInfo:
     def section_target(self, rela):
         """(offset, owner) that a section-relative relocation points to.
 
-        owner is the named function or object covering the offset, or None.
+        owner is the named function or object the offset belongs to
+        (owner_of()), or None.
         When the instruction could not be decoded, every possible
         instruction end must lead to the same owner; otherwise DiffError.
         """
@@ -155,8 +156,8 @@ class ObjInfo:
         tsec = self.sec(sym.shndx)
         if rela.bias is not None:
             off = rela.addend + rela.bias
-            return off, self.symbol_at(tsec.index, off)
-        owners = [self.symbol_at(tsec.index, rela.addend + b)
+            return off, self.owner_of(tsec.index, off)
+        owners = [self.owner_of(tsec.index, rela.addend + b)
                   for b in POSSIBLE_BIASES]
         if any(o is not owners[0] for o in owners):
             src = [s for s, rl in self.elf.relas.items() if rela in rl]
@@ -183,6 +184,30 @@ class ObjInfo:
                 if best is None or sym.value > best.value:
                     best = sym
         return best
+
+    def owner_of(self, sec_index, offset):
+        """The named function or object that a reference to an offset of a
+        section is about, or None.  Mostly the one that covers it.  Code
+        also names places outside an object: its end, where a loop over
+        an array stops, and a base an index is added to (tbl - 8 of gcc, for
+        an index that starts at 1).  The end is the end of one object, unless
+        two end there; and what a section with one object is asked for is
+        that object.  In read-only data only the end counts so: the rest
+        may be a constant or a table without a name."""
+        best = self.symbol_at(sec_index, offset)
+        sec = self.sec(sec_index)
+        if best is not None or sec.flags & elf.SHF_MERGE:
+            return best
+        places = {(s.value, s.size): s for s in self.owner.get(sec_index, ())}
+        ends = [s for (value, size), s in places.items()
+                if size and value + size == offset]
+        if len(ends) == 1:
+            return ends[0]
+        if len(places) == 1 and (
+                sec.flags & (elf.SHF_WRITE | elf.SHF_EXECINSTR) or
+                not 0 <= offset <= sec.size):
+            return next(iter(places.values()))
+        return None
 
     def func_bytes(self, sym):
         sec = self.sec(sym.shndx)
@@ -389,6 +414,7 @@ class TUDiff:
         self.new_objects = []    # only in patched
         self.renamed = {}        # patched name -> original (numbers)
         self.ambiguous = []      # patched statics that cannot be paired
+        self.numbered = {}       # paired by order alone: name -> all of them
         self.probe_sites = {}    # changed or new function -> SDT sites
         self.errors = []
         self.warnings = []
@@ -428,14 +454,23 @@ def sysinit_targets(obj):
     return result
 
 
-def pair_numbered(orig, patched, res):
+def pair_numbered(orig, patched, res, touched=None):
     """{name in patched: name in orig} of the local objects whose names
     differ only in the numbers clang gave them.  The statics of one name
     keep their order in the file (the first has no number), so those
     that both objects have as many of are paired in that order.  Of a
     name that the patch gives one more or one less nothing can be told:
     the patched object's statics of that name go into res.ambiguous,
-    and extract refuses new code that uses one of them."""
+    and extract refuses new code that uses one of them.
+
+    Writable ones that the patch has as many of go there too when it
+    declares them otherwise (touched: patchmap.Touched, None when the
+    patch is not known): it may have taken one away and added another, or
+    changed their order.  A macro can hide that, so extract warns when
+    new code uses one (res.numbered).  The parts that clang makes of a
+    static structure ('x.0', 'x.1') are numbered by the fields the file
+    uses, and nothing is said of them when no line of the patch names
+    the structure.  Read-only statics are told by their contents."""
     def numbered(o):
         g = {}
         for name, sym in o.objects.items():
@@ -452,6 +487,15 @@ def pair_numbered(orig, patched, res):
     rename = {}
     for base in sorted(set(go) | set(gp)):
         o, p = group(orig, go, base), group(patched, gp, base)
+        if len(o) == len(p) > 1 and any(
+                patched.sec(patched.objects[n].shndx).flags & elf.SHF_WRITE
+                for n in p):
+            var = base.rsplit(".", 1)[-1]
+            if touched is not None and var in touched.declared:
+                res.ambiguous.extend(p)
+            elif touched is None or var in touched.words or \
+                    p[0] != base + ".0":
+                res.numbered.update((n, p) for n in p)
         if o == p:
             continue
         if len(o) != len(p):
@@ -461,15 +505,17 @@ def pair_numbered(orig, patched, res):
     return rename
 
 
-def diff_objects(orig, patched, line_ctx=None):
+def diff_objects(orig, patched, line_ctx=None, touched=None):
     """Compare two ObjInfo instances of the same TU.  line_ctx: the
     patch's LineContext of the TU's source file (kpb/patchmap.py), or None
-    to report every difference as a change."""
+    to report every difference as a change; touched: what the lines of
+    the patch name (patchmap.Touched), for pair_numbered()."""
     if orig.srcfile != patched.srcfile:
         raise DiffError("source file mismatch: %s vs %s" %
                         (orig.srcfile, patched.srcfile))
     res = TUDiff(patched.srcfile, orig.path, patched.path)
-    patched.rename = res.renamed = pair_numbered(orig, patched, res)
+    patched.rename = res.renamed = pair_numbered(orig, patched, res,
+                                                 touched)
 
     for name in sorted(patched.funcs):
         if name not in orig.funcs:

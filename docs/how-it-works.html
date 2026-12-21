@@ -229,7 +229,8 @@ timestamps included, however the run ends.</p>
       </div>
       <small><span lang="en">Both must give the same module. The modules built with the kernel are handled in the same way.</span><span lang="uk">Обидва шляхи мусять дати той самий модуль. Модулі, зібрані разом з ядром, обробляються так само.</span></small></li>
     <li><b><span lang="en">Compile every such file twice</span><span lang="uk">Скомпілювати кожен такий файл двічі</span></b>
-      <small><span lang="en">patched and original, same command plus <code>-ffunction-sections -fdata-sections</code></span><span lang="uk">з патчем і без, тією самою командою плюс <code>-ffunction-sections -fdata-sections</code></span></small></li>
+      <small><span lang="en">patched and original, same command plus <code>-ffunction-sections -fdata-sections</code></span><span lang="uk">з патчем і без, тією самою командою плюс <code>-ffunction-sections -fdata-sections</code></span></small>
+      <small><span lang="en">The original sources must also give the code that is in the kernel: a tree updated since the build is refused, or the update would go into the patch.</span><span lang="uk">Початкові сирці мусять ще й дати той код, що є в ядрі: дерево, оновлене після збирання, інструмент не приймає, інакше оновлення потрапило б у патч.</span></small></li>
     <li><b><span lang="en">Compare each pair of objects, function by function</span><span lang="uk">Порівняти кожну пару об'єктів, функцію за функцією</span></b></li>
     <li><b><span lang="en">Copy changed and new functions into one new object</span><span lang="uk">Скопіювати змінені й нові функції в один новий об'єкт</span></b></li>
     <li><b><span lang="en">Write the records</span><span lang="uk">Записати записи</span></b>
@@ -270,8 +271,10 @@ compared function by function. An example: a patch that fixes <code>foo()</code>
     <tr><td><b><span lang="en">another function of the same patch</span><span lang="uk">іншу функцію того самого патча</span></b></td><td><span lang="en">an ordinary relocation inside the module</span><span lang="uk">звичайна релокація всередині модуля</span></td></tr>
   </table>
   <figcaption><span lang="en">The position (<code>sympos</code>) says which of the symbols with that name, in symbol
-  table order. The tool counts the way the kernel counts.</span><span lang="uk">Позиція (<code>sympos</code>) каже,
-  котрий із символів з цією назвою за порядком таблиці символів. Інструмент рахує так само, як ядро.</span></figcaption>
+  table order. The tool counts the way the kernel counts. The address of a changed function is always that of the
+  original: the kernel may keep it longer than the patch is there.</span><span lang="uk">Позиція (<code>sympos</code>) каже,
+  котрий із символів з цією назвою за порядком таблиці символів. Інструмент рахує так само, як ядро.
+  Адреса зміненої функції — завжди адреса початкової: ядро може тримати її довше, ніж живе патч.</span></figcaption>
 </figure>
 
 <h2 id="s5">5. <span lang="en">What is inside the module</span><span lang="uk">Що всередині модуля</span></h2>

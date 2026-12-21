@@ -3713,6 +3713,13 @@ livepatch_set_enable(struct livepatch_set *s, bool enable, uintptr_t self_sp)
 	ms = s->md;
 	replace = enable && s->replace != 0;
 	if (s->file->dying || !s->file->registered) {
+		/*
+		 * Nothing tells the end of an unload that a module of the
+		 * file refused after livepatch_kld_unload_try().
+		 */
+		printf("livepatch: %s: %s is being unloaded; if that has "
+		    "failed, unload it and load it again to use its sets\n",
+		    s->name, s->file->lf->filename);
 		error = ENOENT;
 		goto out;
 	}

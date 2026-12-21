@@ -2664,3 +2664,55 @@ stock pair of vtnet(4) and the sysctl lock.
 Not tested: a port whose module has several source files, or debug
 information (`foo.ko.full`); a patch that adds a static of a name the
 file numbers already.
+
+### 2026-12-21: the fixes of a review
+
+The whole tool and `kernel/` were read for errors, without a failing
+run to start from; what was found is in `CHANGELOG.md`. What touched a
+real kernel:
+
+- The address of a changed function. `callout.vm` patches `loadav()`,
+  which sets its callout again with its own address. With the tool of
+  before, the kernel took a page fault in the unloaded module two
+  seconds after `kldunload` (`LIVEPATCH-DEBUG`); with this one the
+  script passes: enabled for 10 seconds, disabled, unloaded, the
+  callout comes due, and once more from the start.
+  46 functions of `LIVEPATCH-META` store an address of their own.
+- Places outside an object: every object of `LIVEPATCH-META` (1068) was
+  searched for references into a writable section that lead to no
+  object of it. 13 functions had them, `kern_jail_set()` and
+  `kern_jail_get()` among them, and a patch for one was refused; none
+  has now.
+- The tree against the kernel: the check compiles again what the patch
+  changes, so a false alarm would refuse good patches. The objects of
+  `LIVEPATCH-META` were compared with its `kernel.full`, function by
+  function: 17231 functions, and only the four files whose sources have
+  changed since that kernel was built differ. The 32 modules of the
+  suite, one of them for a port's driver, were built with the check on
+  `LIVEPATCH-DEBUG`, and none was refused.
+- The same check on a FreeBSD host, where `ctfconvert(1)` writes each
+  object again after the compiler: six objects of `LIVEPATCH-DEBUG`
+  (`kern_mib.o`, `kern_tc.o`, `kern_jail.o`, `if_ethersubr.o`,
+  `uipc_socket.o`, `cpu_switch.o`) went through the `ctfconvert` of the
+  FreeBSD 15.2 guest, with `-g` and without. All twelve got a
+  `.SUNW_ctf` section and other sizes, and the tool finds no difference
+  in the code of any.
+- Statics that only a number tells apart: one patch of the suite uses
+  such, `mca-scan.patch` with `mca_msr_ops.status()`, one of the four
+  pointers of a static structure that clang made four symbols of. It
+  gets the warning; the four are the same in both objects.
+- An unload that a module of the patch refuses: `veto.vm`. The set
+  cannot be enabled afterwards, the console says why, and loaded again
+  it works.
+
+`--suite` on `LIVEPATCH-DEBUG`, 4 CPUs: 552 checks (the 546 of before,
+one of `callout.vm` and five of `veto.vm`), passed, `preload.vm` with
+them; `WITNESS` reports only what vtnet(4) does under its lock, as
+before.
+
+`callout.vm` needs nothing of `kernel/`, so it is in
+`suite-upstream.vm` too. `--suite` with `KPATCH-DEBUG`, 4 CPUs: 11
+checks, passed, on `gsoc-livepatch` (with the B10 workaround) and on
+the code of D59491. The callout takes two of the 64 set ids a boot has
+(B5): on `gsoc-livepatch` the 62nd enable of `stress-upstream.vm` is
+the first that fails.

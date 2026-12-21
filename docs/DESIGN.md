@@ -75,7 +75,44 @@ have as many (`diff.pair_numbered()`): the original's name stands for
 the patched object's, in the comparison and when the patch looks the
 static up in the module or the kernel (`renamed` in the report). Of a
 name that the patch gives one more static or one less, nothing can be
-told, and new code that uses one of them is refused.
+told, and new code that uses one of them is refused. So it is, for
+writable ones, when a line that the patch adds or removes belongs to a
+declaration of a static of that name (`patchmap.Touched`): the
+number stays the same when one goes and another comes, or when two
+blocks change places, and the new code would then use the counter of
+the other block. What the lines of the patch do not show (a static
+that a macro declares, a block that `#if` turns on) gets a warning.
+The parts clang makes of a static structure (`x.0`, `x.1`) are numbered
+by the fields the file uses; they get the warning when a line of the
+patch names the structure. Eight files of the 1080 of
+`LIVEPATCH-DEBUG` have writable statics that share a name.
+
+A changed function has two addresses while its patch is loaded: that
+of the original, where the jump is, and that of the new code. The
+patch's code calls the new code directly, but where it takes the
+*address* of a changed function (an immediate, a `lea`, a pointer in
+its data) `extract` gives it the original's (`takes_address()`,
+`func_at()`): a static one by its position, like any static of the
+kernel. The kernel may keep such an address (46 functions of an amd64
+kernel store their own: `loadav()` sets its callout again with it) and
+use it after the patch has been disabled and unloaded; and it compares
+one with those it keeps (`c->c_func == foo`), which are the original's.
+Until 2026-12-21 the new code's address was used, and a patch for
+`loadav()` ended in a page fault two seconds after its `kldunload`;
+`callout.vm` holds the tool to it. Addresses inside a function (the
+table of a switch, an SDT site) stay with the new code. A function
+new in the patch has no other address, so the report warns when it is
+taken.
+
+The compiler names most static data by its section and a distance, so
+the tool looks for the object there (`diff.ObjInfo.section_target()`).
+A place that no object covers is told by `owner_of()`: the end of an
+array, where a loop over it stops, is that array's, and with
+`-fdata-sections` a section mostly has one object, whose every place it
+is. In read-only data only an end counts so, because constants and
+tables without a name lie there, which are copied into the patch. What
+is still nobody's in a section with named objects has the patch
+refused.
 
 Which objects a patch goes into, and how each is compiled, comes from
 the build itself. A kernel built in meta mode (`WITH_META_MODE`) keeps
@@ -103,6 +140,24 @@ each directory (`===> cc/cc_dctcp (all)`) before the commands it would
 run there. An object found either way belongs to the one `.ko` of its
 directory and is patched there (4.8); `--only kernel` leaves the
 modules out, `--only foo.ko` everything else.
+
+The tree has to be the one the kernel was built from. The diff of the
+two compiles shows which functions the patch changes, not what else is
+in them: with a tree that was updated after the build (or has another
+fix in it), the new code of those functions would carry the update too,
+and no message would say so. So `build` compiles the original source of
+each object the patch changes once more, with the flags of its build
+and none of the tool's own, and compares every function of it with the
+bytes in `kernel.full` (in `foo.ko` for a module), leaving out what the
+linker fills in, then the object as a whole with the one the build left
+there: its loaded sections, what its relocations name, its symbols
+(`check_in_tree()`; not its debug information, and not what
+`ctfconvert(1)` does to an object). A difference stops the build. On a
+kernel of 1068 C files with 17231 functions the comparison named the
+four files whose sources had been changed after the build, and no
+other (2026-12-21). A directory from a snapshot has no objects; there
+the sources themselves are compared (`kpb/snapshot.py`), and the
+functions here. `--skip-build-check` leaves it all out.
 
 `kpatch-build` writes modules for either kernel side: the upstream
 branch or `kernel/`. With `--buildpatch` it can still hand the last step
@@ -1529,9 +1584,17 @@ open; the branch's form has neither.
   made from a diff for each (`--kernel-patch`); one diff cannot name
   files of both, because they have no directory in common. A binary
   module without its objects cannot be a target.
+- **Pointers to what only the patch has.** A function or variable that a
+  patch adds goes away with its module. If the kernel keeps a pointer
+  to it (a callout, a handler, an item of a list), disabling the set
+  does not take it back; that is a hook's work (`pre_unpatch`), as in
+  Linux. The tool warns about functions whose address the new code
+  takes, not about variables.
 - **A vetoed unload.** If an unload is refused after the `kld_unload_try`
-  event (a module in the file vetoes it), the sets stay unusable until the
-  file is unloaded.
+  event (a module in the file vetoes it), nothing tells `kernel/` so: the
+  sets of the file, which are disabled then, cannot be enabled until it
+  is unloaded and loaded again. The kernel says that when one is tried
+  (`veto.vm`).
 - amd64 only.
 
 ## 7. Roadmap
@@ -1607,6 +1670,12 @@ open; the branch's form has neither.
     a thread sleeps in the old function and succeeds once it is gone;
     the new code returns `EDOM` and writes a kernel static with an
     immediate store; unloading is refused while enabled;
+  - `tests/realkernel/callout.vm`: a patch for `loadav()`, a callout
+    that sets itself again, is disabled and unloaded while the callout
+    is pending, and the callout still runs (section 2);
+  - `tests/realkernel/veto.vm`: a module in the patch refuses the
+    unload that `kernel/` had agreed to; the set cannot be enabled any
+    more, the console says why, and loaded again it works (section 6);
   - `tests/realkernel/stress.vm` on `LIVEPATCH-DEBUG` (`WITNESS`,
     `INVARIANTS`) with `SMP=4`: 200 switches while two processes read the
     patched sysctl, then 30 load-enable-disable-unload cycles; no report

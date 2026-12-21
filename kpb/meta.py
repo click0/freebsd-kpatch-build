@@ -19,7 +19,7 @@ import re
 
 from . import __version__
 
-SET_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+SET_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}\Z")
 HOOK_NAMES = ("pre_patch", "post_patch", "pre_unpatch", "post_unpatch")
 HOOK_PROTOS = {"pre_patch": "int %s(void);", "post_patch": "void %s(int);",
                "pre_unpatch": "int %s(void);",
