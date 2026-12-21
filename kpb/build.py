@@ -148,22 +148,14 @@ def patched_files(patch_path, strip, removed=False):
     """Files a patch changes or adds; with removed, also those it
     deletes."""
     files = []
-    old = None
-    with open(patch_path, errors="replace") as fh:
-        for line in fh:
-            if line.startswith("--- "):
-                old = line[4:].split("\t")[0].strip()
-            elif line.startswith("+++ "):
-                path = line[4:].split("\t")[0].strip()
-                if path == "/dev/null":
-                    if not removed or old in (None, "/dev/null"):
-                        continue
-                    path = old
-                parts = path.split("/")
-                name = "/".join(parts[strip:])
-                if name not in files:
-                    files.append(name)
-                old = None
+    for old, path, _hunks in patchmap.walk(patchmap.read_text(patch_path)):
+        if path == "/dev/null":
+            if not removed or old in (None, "/dev/null"):
+                continue
+            path = old
+        name = patchmap.stripped(path, strip)
+        if name not in files:
+            files.append(name)
     return files
 
 

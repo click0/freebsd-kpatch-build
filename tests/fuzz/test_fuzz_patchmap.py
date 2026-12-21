@@ -132,7 +132,8 @@ class PatchMapFuzzTest(fuzzlib.FuzzCase):
             for name, (first, last) in patchmap.function_extents(
                     text).items():
                 self.assertTrue(1 <= first <= last <=
-                                len(text.splitlines()), (name, first, last))
+                                len(patchmap.split_lines(text)),
+                                (name, first, last))
         self.campaign("damaged diff", generate, run, (ValueError,))
 
 

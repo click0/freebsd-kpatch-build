@@ -128,6 +128,44 @@ class LineMapTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             patchmap.parse("--- a/f.c\n+++ b/f.c\n@@ -1,3 +1,3 @@\n x\n")
 
+    def test_lines_that_look_like_headers(self):
+        # "-- old" removed and "++ new" added are "--- old", "+++ new".
+        text = ("--- a/f.c\n+++ b/f.c\n@@ -1,3 +1,3 @@\n a\n--- old\n"
+                "+++ new\n b\n@@ -9 +9,2 @@\n x\n+y\n"
+                "--- a/gone.c\n+++ /dev/null\n@@ -1,2 +0,0 @@\n--- p\n"
+                "-+++ q\n--- a/g.c\n+++ b/g.c\n@@ -1 +1 @@\n-1\n+2\n")
+        self.assertEqual([(o, n, len(h)) for o, n, h in patchmap.walk(text)],
+                         [("a/f.c", "b/f.c", 2),
+                          ("a/gone.c", "/dev/null", 1),
+                          ("a/g.c", "b/g.c", 1)])
+        maps = patchmap.parse(text)
+        self.assertEqual(sorted(maps), ["f.c", "g.c"])
+        self.assertEqual(maps["f.c"].touched, {2, 9, 10})
+
+    def test_lines_end_with_a_newline_only(self):
+        # A form feed between functions is part of a line, as patch(1)
+        # and the compiler count them.
+        src = ("int a;\n\f\nint\nf(int x)\n{\n\treturn (x); /* \v \x85 */"
+               "\n}\n\nint\ng(void)\n{\n\treturn (1);\n}\n")
+        self.assertEqual(patchmap.function_extents(src),
+                         {"f": (4, 7), "g": (10, 13)})
+        tmp = tempfile.mkdtemp(prefix="kpb-lines.")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        for eol in ("\n", "\r\n"):
+            c, p = os.path.join(tmp, "f.c"), os.path.join(tmp, "f.patch")
+            old = src.replace("\n", eol)
+            new = old.replace("return (1)", "return (2)")
+            with open(c, "w", newline="") as fh:
+                fh.write(old)
+            a, b = [t.split("\n")[:-1] for t in (old, new)]
+            with open(p, "w", newline="") as fh:
+                fh.write("\n".join(difflib.unified_diff(
+                    a, b, "a/f.c", "b/f.c", lineterm="", n=1)) + "\n")
+            ctx = patchmap.context_for(patchmap.parse_files([p]), "f.c", c)
+            self.assertEqual(ctx.map.touched, {12})
+            self.assertEqual(ctx.untouched, {"f": (4, 7)})
+            self.assertEqual(build.patched_files(p, 1), ["f.c"])
+
     def test_function_extents(self):
         ext = patchmap.function_extents(ORIG)
         self.assertEqual(ext["edited"], (12, 15))

@@ -684,6 +684,12 @@ class BuildPiecesTest(TmpCase):
         self.assertEqual(build.patched_files(p, 1, removed=True),
                          ["sys/kern/a.c", "sys/kern/gone.c",
                           "sys/kern/new.c"])
+        # Lines of a hunk that look like the names of files.
+        with open(p, "w") as fh:
+            fh.write("--- a/sys/x.sql\n+++ b/sys/x.sql\n@@ -1,2 +1,2 @@\n"
+                     "--- old/remark\n+++ new/remark\n x\n")
+        self.assertEqual(build.patched_files(p, 1, removed=True),
+                         ["sys/x.sql"])
 
     @unittest.skipUnless(shutil.which("patch"), "needs patch")
     def test_patched_in_the_second_of_the_object(self):

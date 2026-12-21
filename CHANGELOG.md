@@ -28,6 +28,11 @@
     their objects that the patch does not touch are named, and an
     assembly file among them no longer reads as one that the patch
     changes.
+  - A diff is read by the line counts of its hunks: a removed line that
+    starts with `-- ` was taken for the name of a file. Lines are
+    counted as `patch(1)` and the compiler do: a form feed (old sources
+    have them between functions) no longer counts as one, which moved
+    every line below it in the check for `__LINE__`-only changes.
 - A patch for the module of a port: `tests/realkernel/port.vm` patches
   `re_probe()` of `if_re.ko`, the driver of `net/realtek-re-kmod`,
   built as the port builds it from its source (fetched at the commit
