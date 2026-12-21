@@ -74,6 +74,10 @@ RECORD_SECTIONS = (".kpatch.info", ".kpatch.sets", ".kpatch.funcs",
 # The records of the probe sites (sys/sdt.h): the probe, the site, where
 # its jump leads, and a list entry that sdt fills.
 SITE_SECTION = "set_sdt_tracepoint_set"
+# The same records in a set that sdt does not read: of the probes that the
+# module defines which the patch changes.
+OWN_SITE_SECTION = "set_livepatch_sites"
+SITE_SECTIONS = (SITE_SECTION, OWN_SITE_SECTION)
 SITE_SIZE, SITE_PROBE, SITE_ENTRY = 32, 0, 24
 SYM_SIZE = 24                   # Elf64_Sym: name, info, other, shndx, value,
 SYM_INFO, SYM_SHNDX, SYM_VALUE, SYM_SIZE_OFF = 4, 6, 8, 16      # size
@@ -144,20 +148,24 @@ class Seed:
                 covered.add(target.offset + r_off)
         self.covered = covered          # fields a relocation overwrites
         # The records of probe sites and their relocations; those of the
-        # probe itself stay as they are (see m_site).
+        # probe itself stay as they are where sdt could read them (see
+        # m_site).
         self.sites = [(s.offset, s.size) for s in ef.sections
-                      if s.name == SITE_SECTION and
+                      if s.name in SITE_SECTIONS and
                       s.type == elf.SHT_PROGBITS and s.size]
+        self.own_sites = {s.offset for s in ef.sections
+                          if s.name == OWN_SITE_SECTION}
         self.site_relas = []
         for s in ef.sections:
             if s.type != elf.SHT_RELA or \
-                    ef.sec(s.info).name != SITE_SECTION:
+                    ef.sec(s.info).name not in SITE_SECTIONS:
                 continue
             target = ef.sec(s.info)
             for i in range(s.size // RELA_SIZE):
                 off = s.offset + i * RELA_SIZE
                 r_off, = struct.unpack_from("<Q", self.data, off)
-                if r_off % SITE_SIZE != SITE_PROBE:
+                if r_off % SITE_SIZE != SITE_PROBE or \
+                        target.offset in self.own_sites:
                     self.site_relas.append((off, (target.offset,
                                                   target.size)))
         self.rela_bytes = set()         # file offsets of those entries
@@ -529,7 +537,8 @@ def m_site(seed, buf, rng):
     linker trusts a module, is not loaded there).  No relocation is
     moved onto the probe of a record, and that of the probe stays: the
     kernel side only compares that pointer, yet the record is left such
-    that another reader could follow it."""
+    that another reader could follow it.  In the set that only the kernel
+    side reads (OWN_SITE_SECTION) the probe is damaged like the rest."""
     if not seed.sites:
         return None
     pick = rng.randrange(8)
@@ -550,10 +559,11 @@ def m_site(seed, buf, rng):
         elif pick < 7:
             what = m_type(seed, buf, rng)
         else:
-            off, (_toff, tsize) = rela
+            off, (toff, tsize) = rela
             old, = struct.unpack_from("<Q", buf, off)
             places = [o for o in range(0, tsize, 8)
-                      if o % SITE_SIZE != SITE_PROBE and o != old]
+                      if o != old and (o % SITE_SIZE != SITE_PROBE or
+                                       toff in seed.own_sites)]
             new = rng.choice(places)
             struct.pack_into("<Q", buf, off, new)
             what = "relocation at %#x: offset %#x -> %#x" % (off, old, new)

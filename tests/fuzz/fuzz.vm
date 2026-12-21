@@ -3,7 +3,7 @@
 # Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh (-s this
 # file) on a tree with kernel/ of this repository, best with a debug
 # kernel (--overlay -k LIVEPATCH-DEBUG, SMP=4).  The @fuzz lines make
-# run-cycle.sh write mutants of the five modules (fuzzmod.py in this
+# run-cycle.sh write mutants of the six modules (fuzzmod.py in this
 # directory: what is changed and why) to /mnt/fuzz/NAME on the transfer
 # disk, with fuzz-guest.sh, which loads each of them.  The second is a
 # cumulative patch that names the sets it replaces (one of them a set
@@ -18,7 +18,11 @@
 # mutants also damage the symbol of its room for stubs, and those that are
 # enabled are switched through stubs.  The fifth has DTrace SDT probe
 # sites in its code: the kernel side reads their records, which are
-# damaged like the rest (sdt, which reads them too, is not loaded).
+# damaged like the rest (sdt, which reads them too, is not loaded).  The
+# sixth is a patch for a module (kpbmod.ko) with sites of the probes that
+# this module defines: their records are in a set that only the kernel
+# side reads, and it looks for the probes in the module, which is there
+# before the mutants in one pass and comes after each in another.
 # KPB_FUZZ_N and
 # KPB_FUZZ_SEED in the environment of run-cycle.sh override the count and
 # the seed.  No mutant may panic the kernel, stay loaded or leave memory
@@ -39,6 +43,8 @@
 @fuzz host_pt 300
 @module priv_note ../realkernel/priv-check.patch
 @fuzz priv_note 300
+@module own_probes ../realkernel/module-sdt.patch
+@fuzz own_probes 300
 @include ../realkernel/boot.vm
 # cron sleeps in nanosleep(2) between its minutes.
 service cron onestop
@@ -94,6 +100,20 @@ procstat -t 0 | grep -c 'livepatch '
 sh /mnt/fuzz-guest.sh /mnt/fuzz/priv_note priv_note 'id > /dev/null'
 @expect-rc 0
 @expect FUZZ: priv_note: \d+ mutants, .* [1-9]\d* enabled, \d+ busy, 0 bad
+kldload kpbmod
+@expect-rc 0
+@timeout 3600
+sh /mnt/fuzz-guest.sh /mnt/fuzz/own_probes own_probes 'sysctl debug.kpbmod.sdt=3 > /dev/null; test "$(sysctl -n debug.kpbmod.sdt_last)" = 1004'
+@expect-rc 0
+@expect FUZZ: own_probes: \d+ mutants, .* [1-9]\d* enabled, \d+ busy, 0 bad
+kldunload kpbmod
+@expect-rc 0
+@timeout 3600
+sh /mnt/fuzz-guest.sh /mnt/fuzz/own_probes own_probes 'sysctl debug.kpbmod.sdt=3 > /dev/null; test "$(sysctl -n debug.kpbmod.sdt_last)" = 1004' kpbmod
+@expect-rc 0
+@expect FUZZ: own_probes: \d+ mutants, .* [1-9]\d* enabled, \d+ busy, \d+ times kpbmod kept out, 0 bad
+kldstat -q -n kpbmod.ko
+@expect-rc 1
 
 # Nothing stays behind: no module, no set, no memory.
 kldstat
