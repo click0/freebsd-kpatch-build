@@ -286,9 +286,14 @@ not a plan to replace the author's subsystem.
       silent there until it is enabled again, which these sides do
       nothing about (2026-12-20, both branches; `sdt-upstream.vm`,
       `KPATCH-DEBUG` builds DTrace and sdt).
-- [ ] What is left of it: the
-      sites of a probe that a module defines itself are not carried
-      (the build warns); arm64 and the other providers'
+- [x] The sites of a probe that the patched module defines itself: sdt
+      must not have them (the module could not go while the patch is
+      loaded), so the tool puts them into a set of their own, and
+      `kernel/` writes them when sdt writes one of the same probe in
+      the module's code (`text_write_seen`,
+      `kern.patch.probe_follows`; `dtrace.vm`, `kpbmod_sdt.c`;
+      docs/DESIGN.md 4.10).
+- [ ] What is left of it: arm64 and the other providers'
       machine-dependent files.
 - [x] Scan NMI/IST stacks, or refuse functions reachable from them:
       neither; the NMIs that come while the CPUs are stopped for a

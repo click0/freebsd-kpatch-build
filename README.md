@@ -127,7 +127,8 @@ Checks before anything is built:
   assembly sources. A changed SYSINIT callback gets a warning. The
   DTrace SDT probe sites of a changed function go into the patch with
   it, so its probes fire in the new code as well; those of a probe that
-  a module defines stay out, and the build says so.
+  another module than the patched one defines stay out, and the build
+  says so.
 
 ## Requirements
 
@@ -510,7 +511,8 @@ stopped while it waits; a sleeper in the way is woken on request
 patched functions, the probe first and the patch first: the one that
 comes second is refused or kept out, and neither breaks the other; a
 probe that was kept out is back when the patch goes, and sdt probes
-fire in the new code of a function, also one enabled before the patch;
+fire in the new code of a function, also one enabled before the patch,
+and also those a module defines, which still comes and goes;
 `nmi.vm` has QEMU send the guest hundreds of NMIs a second while sets
 are switched, one of them a patch for a function the NMI handler runs:
 the NMIs that fall into a switch are put off and come again;
@@ -523,7 +525,7 @@ with the CPUs stopped, and then runs `perthread.vm`;
 `run-cycle.sh --suite` runs all of them in one run of the VM (one boot,
 and two more for `preload.vm`); they also
 pass on `LIVEPATCH-GENERIC` (`GENERIC` with `options LIVEPATCH`).
-`tests/fuzz/fuzz.vm` gives 1500 damaged copies of the test modules
+`tests/fuzz/fuzz.vm` gives 1800 damaged copies of the test modules
 to `kldload` on the debug kernel: none may panic it, stay loaded or leak,
 and those that must be refused are.
 

@@ -461,7 +461,7 @@ flowchart TD
     U["unit tests<br/>synthetic kernel, real compiler,<br/>upstream buildpatch(8) as reference"]
     F["fuzz tests<br/>damaged objects, images, modules,<br/>diffs, meta files; C code of kernel/<br/>on random input, under sanitizers"]
     V["VM tests, QEMU<br/>real kernels: MINI, DEBUG, GENERIC"]
-    VF["VM fuzz<br/>1500 damaged modules given to kldload"]
+    VF["VM fuzz<br/>1800 damaged modules given to kldload"]
     CI["CI on every push<br/>unit and fuzz tests"]
 
     U --> CI
