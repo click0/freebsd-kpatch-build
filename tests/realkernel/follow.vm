@@ -73,20 +73,23 @@ jail -r kpbtwo
 kldunload shadow_follow
 @expect-rc 0
 
-# A destructor sees the variable and its object before they go.
+# A destructor sees the variable and its object before they go.  The host
+# reads its name too, here: a daemon that does so later would make the
+# host's variable in the middle of the counts below.
 kldload /mnt/shadow_dtor.ko && sysctl kern.patch.shadow_dtor.enable=1
 @expect-rc 0
 sysctl -n kern.patch.shadow_followed debug.kpbfollow.gone
 @expect (?m)^1\s+0\s*$
 jail -c name=kpbtwo path=/ host.hostname=other persist
 @expect-rc 0
-jexec kpbtwo sysctl -n kern.hostname; jexec kpbtwo sysctl -n kern.hostname; jexec kpbone sysctl -n kern.hostname; jexec kpbtwo sysctl -n kern.hostname
+jexec kpbtwo sysctl -n kern.hostname; jexec kpbtwo sysctl -n kern.hostname; jexec kpbone sysctl -n kern.hostname; jexec kpbtwo sysctl -n kern.hostname; sysctl -n kern.hostname
 @expect (?m)^other-read3\s*$
 @expect (?m)^jailed-read1\s*$
+@expect (?m)^freebsd-read\d+\s*$
 c0=$(sysctl -n kern.patch.shadow_count); jail -r kpbtwo
 @expect-rc 0
 shadows $((c0 - 1))
-@expect shadows=[12]\b
+@expect shadows=2\b
 sysctl -n debug.kpbfollow.gone debug.kpbfollow.reads
 @expect (?m)^1\s+3\s*$
 dmesg | grep 'kpbfollow:' | tail -1
