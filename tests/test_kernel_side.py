@@ -177,7 +177,9 @@ class KernelSideTest(unittest.TestCase):
         # subr_textown.c as it is in the kernel, over a buffer that stands
         # for the text.  A line is 'C LO HI ...' (the claims), 'W AT HEX'
         # (a writer asks), 'R' (the owner makes the noted writes: prints
-        # them), 'B AT', 'F LO HI' or 'N' (how many are noted, and lost).
+        # them), 'B AT', 'F LO HI', 'N' (how many are noted, and lost) or
+        # 'S' (how many writes text_write_seen was told, and of which
+        # place last; the first 'S' sets it).
         # And for the functions a provider leaves out: 'P FILE' (it walks
         # file 0, the kernel, or 1, a module: prints the functions it
         # makes probes for), 'L' (it is given the functions it left out;
@@ -288,6 +290,16 @@ other(struct linker_file *lf, int symindx, linker_symval_t *symval,
 	printf(" other");
 	return (0);
 }
+static u_long nseen, wrong;
+static uintptr_t last;
+/* Told before the write is looked at. */
+static void seen(uintptr_t addr, const void *bytes, size_t len)
+{
+
+	nseen++;
+	last = addr - (uintptr_t)text;
+	wrong += len != 1 && len != 5;
+}
 static void put(uintptr_t addr, const uint8_t *bytes, size_t len)
 {
 	size_t i;
@@ -327,6 +339,9 @@ int main(void)
 				bytes[n] = b;
 			printf("%%d\\n", (int)text_claimed_write(
 			    (uintptr_t)text + lo, bytes, n));
+		} else if (line[0] == 'S') {
+			text_write_seen = seen;
+			printf("%%lu %%lu %%lu\\n", nseen, last, wrong);
 		} else if (line[0] == 'R') {
 			printf("run");
 			text_deferred_run(put);
@@ -377,9 +392,12 @@ int main(void)
         script = [
             # Nothing is claimed: the writer writes, nothing is noted.
             ("W 16 " + jump, "0"), ("N", "0 0 0 0 0"),
+            # Whoever asks to be told of writes is, claimed or not.
+            ("S", "0 0 0"), ("W 40 " + jump, "0"), ("S", "1 40 0"),
             # A claimed place: kept out and noted; the last write counts.
             ("C 16 21 100 105", "2"),
             ("W 16 " + jump, "1"), ("B 16", "233"), ("N", "1 0 1 0 0"),
+            ("S", "2 16 0"),
             ("W 16 " + nops, "1"), ("B 16", "144"), ("N", "1 0 2 0 0"),
             ("W 16 " + jump, "1"),
             # A byte of another writer at the same place is one more.
@@ -1053,8 +1071,9 @@ main(int argc, char **argv)
         # the instruction sys/sdt.h compiled there: the bytes it compares
         # with are that instruction's.
         md = read(MD)
-        at = md.index("\nlivepatch_md_tracepoint_made(")
-        m = re.search(r"made\[LIVEPATCH_JMP_LEN\] =\s*\{([^}]*)\}", md[at:])
+        m = re.search(r"livepatch_md_made\[LIVEPATCH_JMP_LEN\] =\s*"
+                      r"\{([^}]*)\}", md)
+        at = m.start()
         made = bytes(int(x, 16) for x in m.group(1).replace(",", " ").split())
         name = re.search(r"_SDT_ASM_PATCH_INSTR \((.*?)\):", md[:at]).group(1)
         tmp = tempfile.mkdtemp(prefix="kpb-site.")

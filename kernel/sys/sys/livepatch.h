@@ -69,6 +69,12 @@
  * LIVEPATCH_STUBS_SYMBOL names executable bytes of the module, at least
  * LIVEPATCH_STUB_SIZE for each function record of the patch (the size of
  * the symbol says how many).
+ *
+ * A patch for a module may have DTrace SDT tracepoints of the probes that
+ * the module defines in its code.  sdt cannot have them, because they stay
+ * when the module goes.  Their records, each a struct sdt_tracepoint, are
+ * in a linker set of our own, LIVEPATCH_SITES_SET, the probe named by a
+ * record like any other symbol of the module.
  */
 #define	LIVEPATCH_MD_SYMBOL	"kpatch_info"
 #define	LIVEPATCH_MD_VERSION	0
@@ -95,6 +101,7 @@
 #define	LIVEPATCH_OBJS_SYMBOL	"livepatch_objs"
 #define	LIVEPATCH_REPLACES_SYMBOL "livepatch_replaces"
 #define	LIVEPATCH_OBJHOOKS_SYMBOL "livepatch_objhooks"
+#define	LIVEPATCH_SITES_SET	"livepatch_sites"
 
 struct livepatch_md_func {
 	void		*new_addr;	/* replacement, inside the module */
@@ -366,6 +373,8 @@ int	livepatch_md_check(uintptr_t addr, size_t size, size_t len,
 bool	livepatch_md_tracepoint_on(uintptr_t addr);
 /* Is it still the one nop that sys/sdt.h compiled there? */
 bool	livepatch_md_tracepoint_made(uintptr_t addr);
+/* That nop, LIVEPATCH_TEXT_MAX bytes at most; returns its length. */
+size_t	livepatch_md_tracepoint_nop(uint8_t *insn);
 /* Is byte the first of the jump sdt writes at a tracepoint? */
 bool	livepatch_md_jump(int byte);
 /* Instruction that redirects from to to; returns its length or 0. */

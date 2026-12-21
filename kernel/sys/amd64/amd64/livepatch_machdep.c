@@ -89,13 +89,21 @@ livepatch_md_tracepoint_on(uintptr_t addr)
  * thread can be in the middle of.  Once sdt has had a jump there it puts
  * back five nops of a byte each, and that site is its own to write.
  */
+static const uint8_t livepatch_md_made[LIVEPATCH_JMP_LEN] =
+    { 0x66, 0x0f, 0x1f, 0x04, 0x00 };
+
 bool
 livepatch_md_tracepoint_made(uintptr_t addr)
 {
-	static const uint8_t made[LIVEPATCH_JMP_LEN] =
-	    { 0x66, 0x0f, 0x1f, 0x04, 0x00 };
+	return (memcmp((const void *)addr, livepatch_md_made,
+	    sizeof(livepatch_md_made)) == 0);
+}
 
-	return (memcmp((const void *)addr, made, sizeof(made)) == 0);
+size_t
+livepatch_md_tracepoint_nop(uint8_t *insn)
+{
+	memcpy(insn, livepatch_md_made, sizeof(livepatch_md_made));
+	return (sizeof(livepatch_md_made));
 }
 
 bool
