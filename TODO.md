@@ -63,6 +63,11 @@ here; the work on this repository's own kernel side has a section below.
 - [ ] Run `build` on a FreeBSD host with a whole kernel built in meta
       mode with filemon(4): the cross-build on Linux has no filemon, and
       a kernel build in the VM (QEMU without KVM) takes hours.
+      *(Not in a cloud session: the owner will run the items that need
+      a FreeBSD host or hardware later, from a Linux host with ssh
+      access to a FreeBSD machine (2026-12-21). So also the run in a
+      real `make release` and the hardware items of the kernel side
+      below.)*
 - [x] Detect `__LINE__`-only differences (kernels with `WITNESS` or
       `INVARIANTS`) and report them separately (`kpb/patchmap.py`; left
       out of the patch unless `--keep-line-only`).
