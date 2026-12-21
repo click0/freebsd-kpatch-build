@@ -427,9 +427,12 @@ class _Extractor:
         if owner is not None:
             return (self.func_at(owner, off == owner.value, address),
                     rela.addend - owner.value)
-        if tsec.flags & elf.SHF_WRITE and self.obj.owner.get(tsec.index):
-            raise ExtractError("relocation into the middle of writable "
-                               "section %s" % tsec.name)
+        # What has a name is the kernel's, and what has none is copied: of
+        # which of the two this is a part cannot be told.
+        if self.obj.owner.get(tsec.index) and (
+                tsec.flags & elf.SHF_WRITE or not 0 <= off <= tsec.size):
+            raise ExtractError("reference to %s%+#x, which is in none of the "
+                               "objects of that section" % (tsec.name, off))
         return self.section_symbol(tsec.index), rela.addend
 
     def process(self, idx):

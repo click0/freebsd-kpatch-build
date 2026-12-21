@@ -94,6 +94,16 @@ table of a switch, an SDT site) stay with the new code. A function
 new in the patch has no other address, so the report warns when it is
 taken.
 
+The compiler names most static data by its section and a distance, so
+the tool looks for the object there (`diff.ObjInfo.section_target()`).
+A place that no object covers is told by `owner_of()`: the end of an
+array, where a loop over it stops, is that array's, and with
+`-fdata-sections` a section mostly has one object, whose every place it
+is. In read-only data only an end counts so, because constants and
+tables without a name lie there, which are copied into the patch. What
+is still nobody's in a section with named objects has the patch
+refused.
+
 Which objects a patch goes into, and how each is compiled, comes from
 the build itself. A kernel built in meta mode (`WITH_META_MODE`) keeps
 for every target a `.meta` file with the commands bmake ran and, with

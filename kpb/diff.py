@@ -147,7 +147,8 @@ class ObjInfo:
     def section_target(self, rela):
         """(offset, owner) that a section-relative relocation points to.
 
-        owner is the named function or object covering the offset, or None.
+        owner is the named function or object the offset belongs to
+        (owner_of()), or None.
         When the instruction could not be decoded, every possible
         instruction end must lead to the same owner; otherwise DiffError.
         """
@@ -155,8 +156,8 @@ class ObjInfo:
         tsec = self.sec(sym.shndx)
         if rela.bias is not None:
             off = rela.addend + rela.bias
-            return off, self.symbol_at(tsec.index, off)
-        owners = [self.symbol_at(tsec.index, rela.addend + b)
+            return off, self.owner_of(tsec.index, off)
+        owners = [self.owner_of(tsec.index, rela.addend + b)
                   for b in POSSIBLE_BIASES]
         if any(o is not owners[0] for o in owners):
             src = [s for s, rl in self.elf.relas.items() if rela in rl]
@@ -183,6 +184,30 @@ class ObjInfo:
                 if best is None or sym.value > best.value:
                     best = sym
         return best
+
+    def owner_of(self, sec_index, offset):
+        """The named function or object that a reference to an offset of a
+        section is about, or None.  Mostly the one that covers it.  Code
+        also names places outside an object: its end, where a loop over
+        an array stops, and a base an index is added to (tbl - 8 of gcc, for
+        an index that starts at 1).  The end is the end of one object, unless
+        two end there; and what a section with one object is asked for is
+        that object.  In read-only data only the end counts so: the rest
+        may be a constant or a table without a name."""
+        best = self.symbol_at(sec_index, offset)
+        sec = self.sec(sec_index)
+        if best is not None or sec.flags & elf.SHF_MERGE:
+            return best
+        places = {(s.value, s.size): s for s in self.owner.get(sec_index, ())}
+        ends = [s for (value, size), s in places.items()
+                if size and value + size == offset]
+        if len(ends) == 1:
+            return ends[0]
+        if len(places) == 1 and (
+                sec.flags & (elf.SHF_WRITE | elf.SHF_EXECINSTR) or
+                not 0 <= offset <= sec.size):
+            return next(iter(places.values()))
+        return None
 
     def func_bytes(self, sym):
         sec = self.sec(sym.shndx)

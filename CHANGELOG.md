@@ -12,6 +12,12 @@
     address the kernel holds were wrong too. Calls still go to the new
     code directly. The report warns about functions that only the patch
     has when their address is taken. `tests/realkernel/callout.vm`.
+  - The end of an array (`&tbl[N]`, where a loop stops) and other places
+    outside an object belong to the object they were made from. Those of
+    a `static const` array led to a copy in the patch while its start
+    was the kernel's, so the loop would have run past the kernel's
+    array; those of a writable one had the patch refused, in 13
+    functions of a small kernel (`kern_jail_set()`, `kern_jail_get()`).
 - A patch for the module of a port: `tests/realkernel/port.vm` patches
   `re_probe()` of `if_re.ko`, the driver of `net/realtek-re-kmod`,
   built as the port builds it from its source (fetched at the commit

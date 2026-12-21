@@ -917,6 +917,34 @@ table(int v)
 }
 """
 
+OUTSIDE_SRC = """
+struct ent { const char *n; int v; volatile int w; };
+int range(const void *, const void *);
+void demo_put(int);
+static const struct ent names[] = {
+	{ "a", 1, 2 }, { "b", 3, 4 }, { "c", 5, 6 }, { "d", 7, 8 },
+};
+static struct ent state[4];
+static struct ent filled[4] = { { "e", 1, 1 }, };
+static __attribute__((section(".data.shared"))) int first[4] = { 1 };
+static __attribute__((section(".data.shared"))) int last[4] = { 2 };
+
+int
+walk(long k)
+{
+
+	demo_put(%d);
+	/* The ends of the arrays. */
+	k += range(names, names + 4) + range(state, state + 4) +
+	    range(filled, &filled[4]) + range(first, 0) +
+	    range(last, last + 4);
+	/* A base past one: the index counts from -5. */
+	state[k + 5].w = 3;
+	first[k & 3]++;
+	return (last[k & 3]++);
+}
+"""
+
 NUMBERED_SRC = """
 int sink(const char *);
 
@@ -2150,6 +2178,74 @@ os.execv(sys.executable, [sys.executable, %(fakemake)r] + sys.argv[1:])
                  "callout, a handler), disabling the patch does not take it "
                  "back, and the patch must not be unloaded before it is "
                  "dropped"])
+
+    def test_references_outside_an_object(self):
+        orig, patched = OUTSIDE_SRC % 1, OUTSIDE_SRC % 2
+        d, ex, relas = self.extract_pair("outside", orig, patched)
+        self.assertEqual((d.changed, ex.errors), (["walk"], []))
+        walk = relas[".text.__kpb_new_0_walk"]
+        got = {(r[2], r[3]) for r in walk if r[1] == elf.R_X86_64_32S}
+        # Start and end belong to one array, the kernel's: neither is a
+        # place in a copy of it.
+        for name, addend in (("names", 0), ("names", 64), ("state", 0),
+                             ("state", 64), ("state", 92), ("filled", 64),
+                             ("last", 0), ("last", 16)):
+            self.assertIn(("__kpb_0_" + name, addend), got)
+        self.assertEqual({r[2] for r in walk if r[2].startswith(".")}, set())
+        self.assertEqual(list(relas), [".text.__kpb_new_0_walk"])
+
+    def test_references_that_are_nobody_s(self):
+        o, p = self.compile_pair("nobody", OUTSIDE_SRC % 1, OUTSIDE_SRC % 2)
+        pi = diff.ObjInfo(p)
+
+        def sec(name):
+            return [s for s in pi.elf.sections if s.name == name][0].index
+
+        def owner(name, off):
+            sym = pi.owner_of(sec(name), off)
+            return sym.name if sym is not None else None
+        # A section with several objects: the end of the last is told,
+        # what is before and after them is not.
+        self.assertEqual([owner(".data.shared", o)
+                          for o in (0, 15, 16, 31, 32, 33, -4)],
+                         ["first", "first", "last", "last", "last", None,
+                          None])
+        self.assertEqual([owner(".bss.state", o) for o in (-8, 64, 99)],
+                         ["state"] * 3)
+        self.assertEqual([owner(".rodata.names", o) for o in (-8, 64, 99)],
+                         ["names"] * 3)
+        # In read-only data a constant without a name may lie beside the
+        # object, and two objects may end at one place.
+        ro = pi.elf.sec(sec(".rodata.names"))
+        syms = pi.owner[ro.index]
+        syms[0].size = 32
+        self.assertEqual([owner(".rodata.names", o) for o in (32, 40, 64)],
+                         ["names", None, None])
+        half = mock.Mock(value=16, size=16)
+        half.name = "half"
+        syms.append(half)
+        self.assertIsNone(owner(".rodata.names", 32))
+        # Such a place stops the build where the kernel's object may be
+        # meant.
+        d = diff.diff_objects(diff.ObjInfo(o), diff.ObjInfo(p))
+        real = diff.ObjInfo.owner_of
+        for name, off, what in (
+                (".data.shared", 48, r"\.data\.shared\+0x30"),
+                (".rodata.names", 80, r"names\+0x50")):
+            pi = diff.ObjInfo(p)
+            idx = sec(name)
+            for r in pi.elf.relas_for(pi.funcs["walk"].shndx):
+                if pi.elf.symbols[r.sym].shndx == idx:
+                    r.addend = off
+            with self.everything_found(), mock.patch.object(
+                    diff.ObjInfo, "owner_of", lambda self, i, at:
+                    None if (i, at) == (idx, off) else real(self, i, at)):
+                ex = extract.extract(d, pi, self.kimg, 0,
+                                     os.path.join(self.tmp, "nobody.o"))
+            self.assertRegex("\n".join(ex.errors),
+                             "^cannot build the patch object: reference to "
+                             ".*%s, which is in none of the objects of that "
+                             "section$" % what)
 
     def test_address_or_branch(self):
         pc32, plt32 = elf.R_X86_64_PC32, elf.R_X86_64_PLT32
