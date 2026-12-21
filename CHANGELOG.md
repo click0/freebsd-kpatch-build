@@ -18,6 +18,16 @@
     was the kernel's, so the loop would have run past the kernel's
     array; those of a writable one had the patch refused, in 13
     functions of a small kernel (`kern_jail_set()`, `kern_jail_get()`).
+  - `build` refuses a source tree that is not the one the kernel was
+    built from. A tree updated after the build put the update into the
+    patch along with the fix, without a word. The original source of
+    each object the patch changes is compiled as the build compiled it
+    and compared with the code in `kernel.full` (or the module) and
+    with the object; `--skip-build-check`, which was for modules built
+    outside the kernel build, leaves this out too. Sources newer than
+    their objects that the patch does not touch are named, and an
+    assembly file among them no longer reads as one that the patch
+    changes.
 - A patch for the module of a port: `tests/realkernel/port.vm` patches
   `re_probe()` of `if_re.ko`, the driver of `net/realtek-re-kmod`,
   built as the port builds it from its source (fetched at the commit

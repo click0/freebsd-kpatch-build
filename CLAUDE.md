@@ -633,6 +633,14 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   same tree. `compiler_argv()` keeps the value of a flag that selects
   the target given as two arguments (`-target x86_64-...`, as the
   kernel's commands have it).
+- The tree must be the one the kernel was built from: `build` compiles
+  the original source of every object the patch changes with the
+  build's own flags and compares it with the code in `kernel.full` or
+  the module (`other_functions()`) and with the object of the build
+  (`same_code()`, which reads relocations and symbols by what they
+  name, because `ctfconvert(1)` writes them anew on a FreeBSD host).
+  `--skip-build-check` is for the user, not for a test of ours: a
+  check that fails on a real kernel is a bug to find.
 - Targets: the `kernel` object on every side; on `kernel/` also a
   module, named by its file (`cc_dctcp.ko`; docs/DESIGN.md 4.8).
   There `sympos` counts the symbols the module defines (`st_shndx`, not

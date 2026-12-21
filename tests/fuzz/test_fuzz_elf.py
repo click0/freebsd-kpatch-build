@@ -25,7 +25,7 @@ sys.path.insert(0, HERE)
 
 import fuzzlib  # noqa: E402
 import test_pipeline as tp  # noqa: E402
-from kpb import cli, diff, elf, extract, module  # noqa: E402
+from kpb import build, cli, diff, elf, extract, module  # noqa: E402
 from kpb.kernel import KernelError, KernelImage, ModuleImage  # noqa: E402
 
 
@@ -48,6 +48,8 @@ class ElfFuzzTest(fuzzlib.FuzzCase):
         cls.kernel = tp.PipelineTest.kernel
         cls.orig = os.path.join(cls.tmp, "orig", "kern_demo.o")
         cls.patched = os.path.join(cls.tmp, "patched", "kern_demo.o")
+        # As the build of the kernel made it, a section for all functions.
+        cls.built = os.path.join(cls.tmp, "k_kern_demo.o")
         cls.ko = ko
         cls.raw_ko = os.path.join(cls.tmp, "fuzz", "raw.ko")
         helper2 = tp.PipelineTest("test_native_module")
@@ -342,6 +344,30 @@ class ElfFuzzTest(fuzzlib.FuzzCase):
                       lambda _m: self.run_extract(self.sdt[0], path),
                       (elf.ElfError, diff.DiffError, extract.ExtractError,
                        KernelError))
+
+    def test_tree_check(self):
+        # What 'build' compares before it trusts the tree: the object of
+        # the build, the one it compiles, and the kernel.
+        def check(built, again, kimg):
+            try:
+                build.check_in_tree("kern_demo.c", built, again, kimg,
+                                    "the kernel")
+            except build.BuildError as e:
+                return str(e)
+            return None
+        errors = (elf.ElfError, KernelError)
+        self.assertIsNone(check(self.built, self.built, self.kimg))
+        path, gen = self.mutants(self.built)
+        self.campaign("the object of the build", gen,
+                      lambda _m: check(path, self.built, self.kimg), errors)
+        path, gen = self.mutants(self.built)
+        self.campaign("the object compiled again", gen,
+                      lambda _m: check(self.built, path, self.kimg), errors)
+        path, gen = self.mutants(self.kernel)
+        self.campaign("the kernel to compare with", gen,
+                      lambda _m: check(self.built, self.built,
+                                       KernelImage(path)), errors,
+                      n=max(1, fuzzlib.N // 2))
 
     def test_command_line(self):
         # Whatever the file holds, a subcommand returns a status and prints

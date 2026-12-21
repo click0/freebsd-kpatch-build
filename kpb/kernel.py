@@ -226,10 +226,14 @@ class KernelImage:
                              "by the kernel"))
         return problems
 
+    def code(self, sym):
+        """The bytes of a function; None when the image lacks them."""
+        return self.elf.read_vaddr(sym.value, sym.size)
+
     def per_thread_problem(self, sym):
         """Why kernel/ cannot switch the function thread by thread
         (x86.per_thread_problem()), or None."""
-        code = self.elf.read_vaddr(sym.value, sym.size)
+        code = self.code(sym)
         if code is None:
             return "code bytes not found in image"
         return x86.per_thread_problem(code)
@@ -237,7 +241,7 @@ class KernelImage:
     def entry_single(self, sym):
         """Whether one instruction makes room for the jump at the start
         of the function (x86.entry_single())."""
-        code = self.elf.read_vaddr(sym.value, sym.size)
+        code = self.code(sym)
         return code is not None and x86.entry_single(code)
 
     def functions(self):
@@ -510,13 +514,19 @@ class ModuleImage:
     def check_patchable(self, sym, side=None):
         return [msg for _code, msg in self.problems(sym, side)]
 
-    def per_thread_problem(self, sym):
-        """Like KernelImage.per_thread_problem()."""
+    def code(self, sym):
+        """Like KernelImage.code()."""
         if not 0 < sym.shndx < len(self.elf.sections):
-            return "code bytes not found in image"
+            return None
         sec = self.elf.sec(sym.shndx)
         if sec.type == elf.SHT_NOBITS or \
                 sym.value + sym.size > len(sec.data):
+            return None
+        return bytes(sec.data[sym.value:sym.value + sym.size])
+
+    def per_thread_problem(self, sym):
+        """Like KernelImage.per_thread_problem()."""
+        code = self.code(sym)
+        if code is None:
             return "code bytes not found in image"
-        return x86.per_thread_problem(
-            bytes(sec.data[sym.value:sym.value + sym.size]))
+        return x86.per_thread_problem(code)

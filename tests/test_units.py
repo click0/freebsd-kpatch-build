@@ -1744,6 +1744,167 @@ os.execv(sys.executable, [sys.executable, %(fakemake)r] + sys.argv[1:])
                                         "supported: .*locore.S"):
                 self.build()
 
+        # It is not the patch that changed it: the tree is a newer one.
+        newer = os.path.join(self.srcdir, "sys", "kern", "locore.S")
+        with open(newer, "w") as fh:
+            fh.write("nop\n")
+        self.addCleanup(os.unlink, newer)
+        obj = os.path.join(self.objdir, "kern_demo.o")
+        t = os.stat(obj).st_mtime + 10
+        os.utime(newer, (t, t))
+        asm = build.CompileCmd(newer, obj, ["cc", "-c", "locore.S"])
+        with mock.patch.object(build, "discover",
+                               return_value={"locore.o": asm}):
+            with self.assertRaisesRegex(
+                    build.BuildError, "assembly sources are newer than "
+                    r"their objects: \S*/locore\.S\.  The patch does not "
+                    "touch them, so the tree is not the one that was built"):
+                self.build()
+
+    # -- a tree that is not the kernel's --------------------------------------
+
+    @contextlib.contextmanager
+    def tree_with(self, *changes):
+        """The source of the test tree with other text in it, as an
+        update of the tree would bring; its time stays, so make sees
+        nothing."""
+        path = os.path.join(self.srcdir, "sys", "kern", "kern_demo.c")
+        st = os.stat(path)
+        with open(path) as fh:
+            text = fh.read()
+        new = text
+        for a, b in changes:
+            self.assertEqual(new.count(a), 1, a)
+            new = new.replace(a, b)
+
+        def put(t):
+            with open(path, "w") as fh:
+                fh.write(t)
+            os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+        put(new)
+        try:
+            yield new
+        finally:
+            put(text)
+
+    def test_tree_newer_than_the_kernel(self):
+        def patch(text):
+            return self.write_patch(
+                "sw.patch", "sys/kern/kern_demo.c", text,
+                text.replace("default: return 0", "default: return 9"))
+        # Another change of the function the patch is for, which its diff
+        # does not show.
+        with self.tree_with(("demo_helper(10)", "demo_helper(77)")) as text:
+            p = patch(text)
+            with self.assertRaisesRegex(
+                    build.BuildError, r"/kern_demo\.c: demo_switch\(\) of the "
+                    "kernel is not the code that this source gives now.  The "
+                    "tree is not the one that was built, or the build had "
+                    r"other options; .*\(--skip-build-check builds the patch "
+                    r"anyway\)"):
+                self.build(patches=[p])
+            ko, log = self.build(patches=[p], skip_build_check=True)
+            self.assertTrue(os.path.isfile(ko))
+            self.assertNotIn("comparing what is built", log)
+        # One in a function the patch does not touch: a header or a
+        # structure may be behind it.
+        with self.tree_with(("demo: %s=%d", "demo: %s=%x"),
+                            ("return demo_helper(arg);",
+                             "return demo_helper(arg) + 5;")) as text:
+            p = patch(text)
+            with self.assertRaisesRegex(build.BuildError,
+                                        r"demo_handler\(\) of the kernel is"):
+                self.build(patches=[p])
+        # The same code with another string: the object tells.
+        obj = os.path.join(self.objdir, "kern_demo.o")
+        with self.tree_with(("demo: %s=%d", "demo: %s=%x")) as text:
+            p = patch(text)
+            with self.assertRaisesRegex(
+                    build.BuildError, r"kern_demo\.c: \.rodata\.str\S* "
+                    r"differs in \S*/kern_demo\.o and in what this source "
+                    "gives now"):
+                self.build(patches=[p])
+            # Without it (a directory from a snapshot) nothing does; a
+            # snapshot compares the sources.
+            os.rename(obj, obj + ".kept")
+            try:
+                build.check_in_tree("kern_demo.c", obj, obj + ".kept",
+                                    self.kimg, "the kernel")
+            finally:
+                os.rename(obj + ".kept", obj)
+        # A change that no code shows, and the tree of the kernel.
+        with self.tree_with(('/* Demo translation unit: the "kernel" '
+                             "version. */", "/* Demo. */")) as text:
+            _ko, log = self.build(patches=[patch(text)])
+        self.assertIn("comparing what is built with what the original "
+                      "sources give now", log)
+
+    def test_sources_newer_than_their_objects(self):
+        # The patch changes one file; make has another to build again.
+        other = os.path.join(self.srcdir, "sys", "kern", "kern_other.c")
+        st = os.stat(other)
+        t = os.stat(os.path.join(self.objdir, "kern_other.o")).st_mtime + 10
+        os.utime(other, (t, t))
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err):
+                build.build(self.args())
+        finally:
+            os.utime(other, ns=(st.st_atime_ns, st.st_mtime_ns))
+        self.assertIn("note: 1 source(s) that the patch does not touch are "
+                      "newer than their objects (%s): the tree has changed "
+                      "since the build" % other, err.getvalue())
+        self.assertNotIn("that the patch does not touch", self.build()[1])
+
+    @unittest.skipUnless(shutil.which("llvm-objcopy") or
+                         shutil.which("objcopy"), "needs objcopy")
+    def test_same_code(self):
+        obj = os.path.join(self.objdir, "kern_demo.o")
+        # What ctfconvert(1) does to an object: a section more, the
+        # symbol table and the strings written again.
+        ctf = os.path.join(self.tmp, "ctf.o")
+        data = os.path.join(self.tmp, "ctf")
+        with open(data, "wb") as fh:
+            fh.write(b"ctf")
+        tp.sh([shutil.which("llvm-objcopy") or shutil.which("objcopy"),
+               "--add-section", ".SUNW_ctf=" + data,
+               "--strip-debug", obj, ctf])
+        with open(obj, "rb") as a, open(ctf, "rb") as b:
+            self.assertNotEqual(a.read(), b.read())
+        self.assertEqual(build.same_code(obj, ctf), [])
+        self.assertEqual(build.other_functions(ctf, self.kimg), [])
+
+        def compiled(name, text, *flags):
+            src = os.path.join(self.tmp, name + ".c")
+            with open(src, "w") as fh:
+                fh.write(text)
+            tp.sh([tp.CC, "-c"] + tp.KFLAGS + list(flags) +
+                  [src, "-o", src[:-2] + ".o"])
+            return src[:-2] + ".o"
+        text = ("int x(int), y(int);\n%sint first(int v) "
+                "{ return (%s(v) + 1); }\nint second(int v) "
+                "{ return (y(v) + 2); }\n")
+        one = compiled("one", text % ("", "x"))
+        # Another function is called: only the relocation says so.
+        self.assertEqual(build.same_code(one, compiled(
+            "two", text % ("", "y"))), ["the relocations of .text"])
+        # A symbol of another kind, and a section more.
+        self.assertEqual(build.same_code(one, compiled(
+            "three", (text % ("", "x")).replace(
+                "int second", "__attribute__((weak)) int second"))),
+            ["the symbols"])
+        self.assertEqual(build.same_code(one, compiled(
+            "four", text % ("int more = 3; ", "x"))),
+            ["the list of sections"])
+        # Of the kernel: functions it does not have, and one that has
+        # another length there; a weak one is not looked at.
+        self.assertEqual(build.other_functions(one, self.kimg),
+                         ["first", "second"])
+        self.assertEqual(build.other_functions(compiled(
+            "five", "int demo_unchanged(int v) { return (v); }\n"
+            "__attribute__((weak)) int demo_handler(int v) "
+            "{ return (v); }\n"), self.kimg), ["demo_unchanged"])
+
     def test_patch_that_does_not_apply(self):
         p = self.write_patch("stale.patch", "sys/kern/kern_demo.c",
                              "int nothing_like_it;\n", "int at_all;\n")

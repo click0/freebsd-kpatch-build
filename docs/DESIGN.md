@@ -131,6 +131,24 @@ run there. An object found either way belongs to the one `.ko` of its
 directory and is patched there (4.8); `--only kernel` leaves the
 modules out, `--only foo.ko` everything else.
 
+The tree has to be the one the kernel was built from. The diff of the
+two compiles shows which functions the patch changes, not what else is
+in them: with a tree that was updated after the build (or has another
+fix in it), the new code of those functions would carry the update too,
+and no message would say so. So `build` compiles the original source of
+each object the patch changes once more, with the flags of its build
+and none of the tool's own, and compares every function of it with the
+bytes in `kernel.full` (in `foo.ko` for a module), leaving out what the
+linker fills in, then the object as a whole with the one the build left
+there: its loaded sections, what its relocations name, its symbols
+(`check_in_tree()`; not its debug information, and not what
+`ctfconvert(1)` does to an object). A difference stops the build. On a
+kernel of 1068 C files with 17231 functions the comparison named the
+four files whose sources had been changed after the build, and no
+other (2026-12-21). A directory from a snapshot has no objects; there
+the sources themselves are compared (`kpb/snapshot.py`), and the
+functions here. `--skip-build-check` leaves it all out.
+
 `kpatch-build` writes modules for either kernel side: the upstream
 branch or `kernel/`. With `--buildpatch` it can still hand the last step
 to the branch's `buildpatch(8)`; both produce the same records (checked

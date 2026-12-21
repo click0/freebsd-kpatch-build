@@ -139,7 +139,10 @@ On the FreeBSD build host:
   live-patching branch;
 * the kernel build directory of that kernel (`kernel.full` and the object
   files), for example `/usr/obj/usr/src/amd64.amd64/sys/GENERIC`. Keep it
-  for every kernel you deploy: a patch is built against it;
+  for every kernel you deploy: a patch is built against it. `build`
+  compiles the original sources of what the patch changes as the build
+  did and compares them with the kernel: a tree updated since then stops
+  it, because the update would go into the patch as well;
 * `python3` (3.6 or newer, standard library only), `patch(1)`, `make(1)`.
 
 ```
@@ -209,7 +212,7 @@ kldunload fix_foo
 | `--kernel-patch PATCH` | with `--module-dir`: a patch for `SRCDIR` that belongs to the same fix. The one patch module then changes the kernel (and the modules built with it) and the module of `--module-dir`; can be repeated |
 | `--kernel-strip N` | path components to strip from the names in `--kernel-patch` (default: as `-p`) |
 | `--module-make-arg ARG` | an argument that module's build gave its make (`VAR=value`); can be repeated. `SYSDIR=SRCDIR/sys` is added when none names `SYSDIR` |
-| `--skip-build-check` | with `--module-dir`: do not compare the module's objects with what its make compiles now (not recommended) |
+| `--skip-build-check` | do not compare what the original sources compile to now with the kernel (and with the objects of its build or of a module built outside it): the check that the tree is the one the kernel was built from (not recommended) |
 | `--check-running` | require the running kernel to have the same build-id |
 | `--skip-compiler-check` | do not compare the compiler with the kernel's (not recommended) |
 | `--no-module` | stop after writing the module sources (debugging) |
