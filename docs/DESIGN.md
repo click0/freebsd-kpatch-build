@@ -77,14 +77,15 @@ static up in the module or the kernel (`renamed` in the report). Of a
 name that the patch gives one more static or one less, nothing can be
 told, and new code that uses one of them is refused. So it is, for
 writable ones, when a line that the patch adds or removes belongs to a
-declaration of a static of that name (`patchmap.static_names()`): the
+declaration of a static of that name (`patchmap.Touched`): the
 number stays the same when one goes and another comes, or when two
 blocks change places, and the new code would then use the counter of
 the other block. What the lines of the patch do not show (a static
-that a macro declares, a block that `#if` turns on) gets a warning,
-and so do the parts clang makes of a static structure (`x.0`, `x.1`),
-which it numbers by the fields the file uses. Eight files of the 1080
-of `LIVEPATCH-DEBUG` have writable statics that share a name.
+that a macro declares, a block that `#if` turns on) gets a warning.
+The parts clang makes of a static structure (`x.0`, `x.1`) are numbered
+by the fields the file uses; they get the warning when a line of the
+patch names the structure. Eight files of the 1080 of
+`LIVEPATCH-DEBUG` have writable statics that share a name.
 
 A changed function has two addresses while its patch is loaded: that
 of the original, where the jump is, and that of the new code. The

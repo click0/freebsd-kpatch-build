@@ -194,7 +194,11 @@ class LineMapTest(unittest.TestCase):
             patch = "".join(difflib.unified_diff(
                 old.splitlines(True), new.splitlines(True), "a/f.c",
                 "b/f.c"))
-            self.assertEqual(patchmap.static_names(patch), names, a)
+            found = patchmap.Touched([patch])
+            self.assertEqual(found.declared, names, a)
+            self.assertIn(patchmap.WORD.findall(b or a)[0], found.words)
+        self.assertIsNone(patchmap.touched([]))
+        self.assertIsNone(patchmap.touched(None))
 
     def test_function_extents(self):
         ext = patchmap.function_extents(ORIG)

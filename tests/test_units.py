@@ -2343,16 +2343,15 @@ os.execv(sys.executable, [sys.executable, %(fakemake)r] + sys.argv[1:])
         once = "\n\t\tif (v == 1)\n\t\t\tONCE(seen);\n\t\tif (v == 2)" \
                "\n\t\t\tONCE(gone);"
 
-        def run(name, a, b, statics=None):
+        def run(name, a, b, known=True):
             a, b = src % a, src % b
             patch = "".join(difflib.unified_diff(
                 a.splitlines(True), b.splitlines(True), "a/x.c", "b/x.c"))
-            if statics is None:
-                statics = patchmap.static_names(patch)
+            touched = patchmap.Touched([patch]) if known else None
             real = diff.diff_objects
             with mock.patch.object(
                     diff, "diff_objects",
-                    lambda o, p: real(o, p, None, statics)):
+                    lambda o, p: real(o, p, None, touched)):
                 d, ex, _relas = self.extract_pair(name, a, b)
             self.assertEqual((d.changed, d.errors), (["go"], []))
             return d, ex
@@ -2364,17 +2363,35 @@ os.execv(sys.executable, [sys.executable, %(fakemake)r] + sys.argv[1:])
         self.assertIn("adds, moves or takes away one", ex.errors[0])
         # A change elsewhere leaves them in their order; no more is known
         # of them, and the report says so once.
-        for name, a, b, statics in (
-                ("stay", up + down, up + other, None),
-                ("nopatch", up + down, down + up, ()),
+        for name, a, b, known in (
+                ("stay", up + down, up + other, True),
+                ("nopatch", up + down, down + up, False),
                 ("macro", once, once.replace("seen", "tmp").replace(
-                    "gone", "seen").replace("tmp", "gone"), None)):
-            d, ex = run(name, a, b, statics)
+                    "gone", "seen").replace("tmp", "gone"), True)):
+            d, ex = run(name, a, b, known)
             self.assertEqual((d.ambiguous, ex.errors), ([], []), name)
             self.assertEqual(len(d.numbered), 2)
             warned = [w for w in ex.warnings if "by a number" in w]
             self.assertEqual(len(warned), 1, name)
             self.assertIn("is one of 2 that the compiler", warned[0])
+        # The parts of a structure: which there are depends on the lines
+        # that name it.
+        parts = """
+                static struct { int a; int b; int c; int d; } st;
+                st.a += v;
+                st.c -= v;
+                seen(st.a);
+                gone(st.c);"""
+        for name, a, b, known, warned in (
+                ("parts", "", "\n\t\tseen(v);", True, 0),
+                ("partsnp", "", "\n\t\tseen(v);", False, 1),
+                ("field", "", "\n\t\tseen(st.a);", True, 1)):
+            d, ex = run(name, parts + a, parts + b, known)
+            self.assertEqual((d.ambiguous, ex.errors), ([], []))
+            self.assertEqual({r.real_name for r in ex.relocs},
+                             {"go.st.0", "go.st.1"})
+            self.assertEqual(len([w for w in ex.warnings
+                                  if "by a number" in w]), warned, name)
         # One static of a name: nothing to confuse, and nothing to say.
         d, ex = run("single", up, up.replace("v > 0", "v > 1"))
         self.assertEqual((d.numbered, d.ambiguous, ex.errors, ex.warnings),

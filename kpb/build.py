@@ -1229,11 +1229,11 @@ def kernel_image_path(objdir):
 
 
 def analyze(pairs, kimg, kmoddir, line_ctx=None, keep_line_only=False,
-            statics=()):
+            touched=None):
     """pairs: list of (srcfile, orig_obj, patched_obj), with the
     kernel.ModuleImage as a fourth item for an object of a module;
-    line_ctx: {patched_obj: patchmap.LineContext}; statics: what
-    patchmap.static_names() finds in the patches. Returns report."""
+    line_ctx: {patched_obj: patchmap.LineContext}; touched: the
+    patchmap.Touched of the patches. Returns report."""
     diffs, extractions = [], []
     os.makedirs(kmoddir, exist_ok=True)
     tu = 0
@@ -1242,7 +1242,7 @@ def analyze(pairs, kimg, kmoddir, line_ctx=None, keep_line_only=False,
         target = pair[3] if len(pair) > 3 else None
         oi = diff.ObjInfo(o, srcfile)
         pi = diff.ObjInfo(p, srcfile)
-        d = diff.diff_objects(oi, pi, (line_ctx or {}).get(p), statics)
+        d = diff.diff_objects(oi, pi, (line_ctx or {}).get(p), touched)
         if keep_line_only and d.line_only:
             d.changed = sorted(d.changed + d.line_only)
             d.kept_line_only = True
@@ -1610,8 +1610,8 @@ def build(args):
     kmoddir = os.path.join(workdir, "kmod")
     diffs, extractions = analyze(pairs, kimg, kmoddir, line_ctx,
                                  getattr(args, "keep_line_only", False),
-                                 patchmap.static_names_files(
-                                     [p for sp in sps for p in sp.patches]))
+                                 patchmap.touched([p for sp in sps
+                                                   for p in sp.patches]))
     log("results:")
     print_report(diffs, extractions)
     with open(os.path.join(workdir, "report.json"), "w") as fh:
