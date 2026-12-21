@@ -43,6 +43,7 @@ class ExtractError(Exception):
 
 
 KERNEL = "kernel"           # the object name of the kernel in a record
+MAX_ALIGN = 1 << 21         # more than any section of a kernel asks for
 
 
 class PatchedFunc:
@@ -227,6 +228,12 @@ class _Extractor:
 
     # -- sections ------------------------------------------------------------
 
+    @staticmethod
+    def check_align(src):
+        if src.addralign & (src.addralign - 1) or src.addralign > MAX_ALIGN:
+            raise ExtractError("section %s has an alignment of %#x" %
+                               (src.name, src.addralign))
+
     def include_section(self, idx, newname=None):
         if idx in self.secmap:
             return self.secmap[idx]
@@ -234,6 +241,7 @@ class _Extractor:
         if src.type not in (elf.SHT_PROGBITS, elf.SHT_NOBITS):
             raise ExtractError("cannot include section %s (type %d)" %
                                (src.name, src.type))
+        self.check_align(src)
         name = newname or src.name
         if src.type == elf.SHT_NOBITS:
             wsec = self.w.add_section(name, src.type, src.flags, b"",
@@ -442,6 +450,9 @@ class _Extractor:
         data = None
         for r in self.obj.elf.relas_for(idx):
             rtype, offset = r.type, r.offset
+            if offset + 4 > len(wsec.data):
+                raise ExtractError("%s: relocation at %#x outside the "
+                                   "section" % (name, offset))
             if rtype in elf.RELAXABLE_GOT_RELOCS:
                 if data is None:
                     data = bytearray(wsec.data)
@@ -547,6 +558,7 @@ class _Extractor:
                 if why is not None:
                     continue
                 if self.tpsec is None:
+                    self.check_align(sec)
                     self.tpsec = self.w.add_section(
                         SDT_TRACEPOINT_SET, sec.type, sec.flags, b"",
                         sec.addralign, sec.entsize)

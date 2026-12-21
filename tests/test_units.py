@@ -2247,6 +2247,30 @@ os.execv(sys.executable, [sys.executable, %(fakemake)r] + sys.argv[1:])
                              ".*%s, which is in none of the objects of that "
                              "section$" % what)
 
+    def test_damaged_patched_object(self):
+        # What no compiler writes ends in an error of the report.
+        o, p = self.compile_pair("damaged", OUTSIDE_SRC % 1, OUTSIDE_SRC % 2)
+        d = diff.diff_objects(diff.ObjInfo(o), diff.ObjInfo(p))
+
+        def errors(damage):
+            pi = diff.ObjInfo(p)
+            damage(pi, pi.elf.sec(pi.funcs["walk"].shndx))
+            with self.everything_found():
+                return extract.extract(d, pi, self.kimg, 0, os.path.join(
+                    self.tmp, "damaged.o")).errors
+
+        def far(pi, sec):
+            pi.elf.relas_for(sec.index)[-1].offset = sec.size - 2
+        self.assertRegex("\n".join(errors(far)), "relocation at 0x.* outside "
+                         "the section")
+        for align in (3, 1 << 40):
+            def set_align(pi, sec, align=align):
+                sec.addralign = align
+            self.assertRegex("\n".join(errors(set_align)), "section "
+                             r"\.text\.walk has an alignment of %#x" % align)
+        with self.assertRaisesRegex(elf.ElfError, "addend out of range"):
+            elf.ElfWriter.add_rela(mock.Mock(), 0, None, 1, 1 << 63)
+
     def test_address_or_branch(self):
         pc32, plt32 = elf.R_X86_64_PC32, elf.R_X86_64_PLT32
         for code, rtype, expected in (

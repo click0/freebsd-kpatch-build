@@ -371,6 +371,9 @@ class ElfWriter:
 
     @staticmethod
     def add_rela(section, offset, sym, rtype, addend):
+        if not -1 << 63 <= addend < 1 << 63:
+            raise ElfError("%s: the relocation at %#x has an addend out of "
+                           "range" % (section.name, offset))
         section.relas.append((offset, sym, rtype, addend))
 
     def write(self, path):
