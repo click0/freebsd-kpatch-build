@@ -137,7 +137,9 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       variables and a callback, shadow-hooks.c;
                       follow.vm: variables
                       that go with their objects, follow-hooks.c: a
-                      destructor for them; replace.vm: a cumulative
+                      destructor for them; veto.vm: a patch with a
+                      module that refuses its unload, veto-hooks.c;
+                      replace.vm: a cumulative
                       patch; replace-set.vm: one that names the set
                       it replaces; module.vm: patches for cc_dctcp.ko, a
                       module the LIVEPATCH-* configs are built with,
@@ -339,7 +341,7 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   return addresses (call-preceded) and trap-frame PCs in the affected
   code; disable checks the module's functions. Test changes there with
   `run-cycle.sh --overlay -k LIVEPATCH-DEBUG --suite` (`SMP=4`): hostname,
-  nanosleep, callout, shadow, follow, replace, replace-set, module,
+  nanosleep, callout, shadow, follow, veto, replace, replace-set, module,
   twomodules, extmod, port (which fetches the source of a port once),
   busy, stale, objhooks, perthread, dtrace, nmi, mce and stress in one
   boot, then preload with two more. After a

@@ -1,0 +1,50 @@
+# veto.vm — a patch whose unload is refused half way (kpatch-build)
+#
+# Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh on a tree
+# with kernel/ (also part of --suite).  The patch of hostname.vm with a
+# module in it (veto-hooks.c) that refuses the unload when kernel/ has
+# agreed to it already.  The set can then not be enabled any more, and
+# the kernel says what to do; loaded again, it works as before.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.2.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+
+@module veto_tag hostname.patch --hooks veto-hooks.c
+@include boot.vm
+kldload /mnt/veto_tag.ko
+@expect-rc 0
+sysctl kern.patch.veto_tag.enable=1
+@expect-rc 0
+sysctl kern.patch.veto_tag.enable=0
+@expect-rc 0
+kldunload veto_tag
+@expect-rc 1
+@expect Device busy
+kldstat | grep veto_tag
+@expect-rc 0
+sysctl kern.patch.veto_tag.enable=1
+@expect-rc 1
+@expect No such file or directory
+dmesg | tail -5
+@expect veto_tag.ko is being unloaded; if that has failed, unload it and load it again
+sysctl -n kern.hostname
+@expect (?m)^freebsd\s*$
+
+sysctl debug.kpbveto=0
+@expect-rc 0
+kldunload veto_tag
+@expect-rc 0
+kldload /mnt/veto_tag.ko
+@expect-rc 0
+sysctl kern.patch.veto_tag.enable=1
+@expect-rc 0
+sysctl -n kern.hostname
+@expect (?m)^kpatched-freebsd\s*$
+sysctl kern.patch.veto_tag.enable=0
+@expect-rc 0
+sysctl debug.kpbveto=0
+@expect-rc 0
+kldunload veto_tag
+@expect-rc 0

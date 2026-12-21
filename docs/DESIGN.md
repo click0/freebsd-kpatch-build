@@ -1590,8 +1590,10 @@ open; the branch's form has neither.
   Linux. The tool warns about functions whose address the new code
   takes, not about variables.
 - **A vetoed unload.** If an unload is refused after the `kld_unload_try`
-  event (a module in the file vetoes it), the sets stay unusable until the
-  file is unloaded.
+  event (a module in the file vetoes it), nothing tells `kernel/` so: the
+  sets of the file, which are disabled then, cannot be enabled until it
+  is unloaded and loaded again. The kernel says that when one is tried
+  (`veto.vm`).
 - amd64 only.
 
 ## 7. Roadmap
