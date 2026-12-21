@@ -86,7 +86,9 @@ def add_patch_args(p):
     p.add_argument("--patch", action="append", metavar="PATCH",
                    help="the patch the objects come from (repeatable); "
                         "with --srcdir, functions whose code differs only "
-                        "in __LINE__ values are reported apart")
+                        "in __LINE__ values are reported apart, and "
+                        "statics of one name that the patch moves are "
+                        "refused")
     p.add_argument("-p", "--strip", type=int, default=1,
                    help="path components to strip from --patch (default 1)")
     p.add_argument("--keep-line-only", action="store_true",
@@ -376,10 +378,11 @@ def pair_line_maps(args):
 def cmd_diff(args):
     results = []
     maps = pair_line_maps(args)
+    statics = patchmap.static_names_files(args.patch or ())
     for src, o, p in args.pairs:
         results.append(diff.diff_objects(diff.ObjInfo(o, src),
                                          diff.ObjInfo(p, src),
-                                         maps.get(p)))
+                                         maps.get(p), statics))
     if args.json:
         json.dump([r.as_dict() for r in results], sys.stdout, indent=2)
         print()
@@ -397,7 +400,8 @@ def cmd_extract(args):
     diffs, exs = build.analyze(args.pairs and
                                [(s, o, p, target) for s, o, p in args.pairs],
                                kimg, args.out, pair_line_maps(args),
-                               args.keep_line_only)
+                               args.keep_line_only,
+                               patchmap.static_names_files(args.patch or ()))
     build.print_report(diffs, exs, fh=sys.stdout)
     hooks = {h: getattr(args, h) for h in meta.HOOK_NAMES}
     objdir = args.objdir or os.path.dirname(os.path.abspath(args.kernel))

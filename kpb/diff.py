@@ -414,6 +414,7 @@ class TUDiff:
         self.new_objects = []    # only in patched
         self.renamed = {}        # patched name -> original (numbers)
         self.ambiguous = []      # patched statics that cannot be paired
+        self.numbered = {}       # paired by order alone: name -> all of them
         self.probe_sites = {}    # changed or new function -> SDT sites
         self.errors = []
         self.warnings = []
@@ -453,14 +454,21 @@ def sysinit_targets(obj):
     return result
 
 
-def pair_numbered(orig, patched, res):
+def pair_numbered(orig, patched, res, statics=()):
     """{name in patched: name in orig} of the local objects whose names
     differ only in the numbers clang gave them.  The statics of one name
     keep their order in the file (the first has no number), so those
     that both objects have as many of are paired in that order.  Of a
     name that the patch gives one more or one less nothing can be told:
     the patched object's statics of that name go into res.ambiguous,
-    and extract refuses new code that uses one of them."""
+    and extract refuses new code that uses one of them.  So do writable
+    ones that the patch has as many of, but declares otherwise (statics:
+    patchmap.static_names()): it may have taken one away and added
+    another, or changed their order.  A macro can hide that, and the
+    parts that clang makes of a static structure ('x.0', 'x.1') are
+    numbered by the fields the file uses: res.numbered has the names,
+    and extract warns when new code uses one.  (Read-only ones are told
+    by their contents.)"""
     def numbered(o):
         g = {}
         for name, sym in o.objects.items():
@@ -477,6 +485,13 @@ def pair_numbered(orig, patched, res):
     rename = {}
     for base in sorted(set(go) | set(gp)):
         o, p = group(orig, go, base), group(patched, gp, base)
+        if len(o) == len(p) > 1 and any(
+                patched.sec(patched.objects[n].shndx).flags & elf.SHF_WRITE
+                for n in p):
+            if base.rsplit(".", 1)[-1] in statics:
+                res.ambiguous.extend(p)
+            else:
+                res.numbered.update((n, p) for n in p)
         if o == p:
             continue
         if len(o) != len(p):
@@ -486,15 +501,17 @@ def pair_numbered(orig, patched, res):
     return rename
 
 
-def diff_objects(orig, patched, line_ctx=None):
+def diff_objects(orig, patched, line_ctx=None, statics=()):
     """Compare two ObjInfo instances of the same TU.  line_ctx: the
     patch's LineContext of the TU's source file (kpb/patchmap.py), or None
-    to report every difference as a change."""
+    to report every difference as a change; statics: the names of the
+    statics whose declarations the patch touches, for pair_numbered()."""
     if orig.srcfile != patched.srcfile:
         raise DiffError("source file mismatch: %s vs %s" %
                         (orig.srcfile, patched.srcfile))
     res = TUDiff(patched.srcfile, orig.path, patched.path)
-    patched.rename = res.renamed = pair_numbered(orig, patched, res)
+    patched.rename = res.renamed = pair_numbered(orig, patched, res,
+                                                 statics)
 
     for name in sorted(patched.funcs):
         if name not in orig.funcs:

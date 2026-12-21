@@ -38,6 +38,12 @@
     were given one name in the patch: `build` stopped with "listed
     twice". A patched function named with a dot, as gcc names a part of
     a function, did not compile.
+  - Writable statics of one name in one function are paired by their
+    order in the file. A patch that changed their order, or took one
+    away and added another, was built with the new code using the
+    variable of the wrong block. Such a patch is refused now, and one
+    whose new code uses statics that only their order tells apart gets
+    a warning.
   - `build` refuses a patch with more functions or relocation records
     than `kernel/` takes in one module (256, 4096); before, `kldload`
     said "bad function list".

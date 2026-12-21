@@ -166,6 +166,36 @@ class LineMapTest(unittest.TestCase):
             self.assertEqual(ctx.untouched, {"f": (4, 7)})
             self.assertEqual(build.patched_files(p, 1), ["f.c"])
 
+    def test_static_declarations(self):
+        # Which statics a patch declares otherwise: names of any kind, but
+        # only from declarations that a changed line belongs to.
+        found = patchmap.static_declarations(
+            "/* static int no; */ static int a = b, *c;\n"
+            "static struct s {\n\tint in;\n} st = {\n\t.in = 1,\n};\n"
+            "static int\nfn(int arg)\n{\n\tint body;\n"
+            "\tstatic char late[2];\n}\nstatic int\nopen")
+        self.assertEqual([(a, b) for a, b, _n in found],
+                         [(0, 0), (1, 5), (6, 8), (10, 10), (12, 13)])
+        self.assertEqual([sorted(n - {"int", "struct", "char"})
+                          for _a, _b, n in found],
+                         [["a", "b", "c"], ["in", "s", "st"], ["arg", "fn"],
+                          ["late"], ["open"]])
+        old = ("static int kept;\nint\nf(void)\n{\n\tstatic struct x\n"
+               "\t    moved;\n\tstatic int same;\n\n\tsame++;\n"
+               "\treturn (1);\n}\n")
+        for a, b, names in (
+                ("return (1)", "return (same)", set()),
+                ("\t    moved", "\t    other", {"struct", "x", "moved",
+                                               "other"}),
+                ("\tstatic int same;\n", "", {"int", "same"}),
+                ("\tsame++;", "\tstatic int same;", {"int", "same"})):
+            new = old.replace(a, b)
+            self.assertNotEqual(new, old)
+            patch = "".join(difflib.unified_diff(
+                old.splitlines(True), new.splitlines(True), "a/f.c",
+                "b/f.c"))
+            self.assertEqual(patchmap.static_names(patch), names, a)
+
     def test_function_extents(self):
         ext = patchmap.function_extents(ORIG)
         self.assertEqual(ext["edited"], (12, 15))

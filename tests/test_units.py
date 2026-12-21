@@ -21,6 +21,7 @@ Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 
 import argparse
 import contextlib
+import difflib
 import io
 import json
 import os
@@ -2274,7 +2275,7 @@ os.execv(sys.executable, [sys.executable, %(fakemake)r] + sys.argv[1:])
             sorted(e for e in ex.errors if "first.seen" in e),
             ["static '%s' cannot be told from the others of its name: "
              "clang numbers them in the order of the file, and the patch "
-             "adds one or takes one away (first.seen, first.seen.1, "
+             "adds, moves or takes away one (first.seen, first.seen.1, "
              "first.seen.2); give the new one another name" % n
              for n in d.ambiguous])
 
@@ -2313,6 +2314,71 @@ os.execv(sys.executable, [sys.executable, %(fakemake)r] + sys.argv[1:])
                         (r.offset, r.type, sym.name or
                          new.sec(sym.shndx).name, r.addend))
         return d, ex, relas
+
+    def test_statics_that_a_patch_moves(self):
+        # Two statics of one name are 'go.n' and 'go.n.1', by their order.
+        up = """
+                if (v > 0) {
+                        static int n;
+                        n += v;
+                        seen(n);
+                }"""
+        down = """
+                if (v < 0) {
+                        static int n;
+                        n -= v;
+                        gone(n);
+                }"""
+        src = """
+        #define ONCE(f) do { static int once; if (!once++) f(1); } while (0)
+        void seen(int);
+        void gone(int);
+        void go(int v);
+        void
+        go(int v)
+        {%s
+        }
+        """
+        other = down.replace("v < 0", "v < -1")
+        once = "\n\t\tif (v == 1)\n\t\t\tONCE(seen);\n\t\tif (v == 2)" \
+               "\n\t\t\tONCE(gone);"
+
+        def run(name, a, b, statics=None):
+            a, b = src % a, src % b
+            patch = "".join(difflib.unified_diff(
+                a.splitlines(True), b.splitlines(True), "a/x.c", "b/x.c"))
+            if statics is None:
+                statics = patchmap.static_names(patch)
+            real = diff.diff_objects
+            with mock.patch.object(
+                    diff, "diff_objects",
+                    lambda o, p: real(o, p, None, statics)):
+                d, ex, _relas = self.extract_pair(name, a, b)
+            self.assertEqual((d.changed, d.errors), (["go"], []))
+            return d, ex
+        d, ex = run("swap", up + down, down + up)
+        self.assertEqual(d.ambiguous, ["go.n", "go.n.1"])
+        self.assertEqual(sorted(e[:42] for e in ex.errors),
+                         ["static 'go.n' cannot be told from the othe",
+                          "static 'go.n.1' cannot be told from the ot"])
+        self.assertIn("adds, moves or takes away one", ex.errors[0])
+        # A change elsewhere leaves them in their order; no more is known
+        # of them, and the report says so once.
+        for name, a, b, statics in (
+                ("stay", up + down, up + other, None),
+                ("nopatch", up + down, down + up, ()),
+                ("macro", once, once.replace("seen", "tmp").replace(
+                    "gone", "seen").replace("tmp", "gone"), None)):
+            d, ex = run(name, a, b, statics)
+            self.assertEqual((d.ambiguous, ex.errors), ([], []), name)
+            self.assertEqual(len(d.numbered), 2)
+            warned = [w for w in ex.warnings if "by a number" in w]
+            self.assertEqual(len(warned), 1, name)
+            self.assertIn("is one of 2 that the compiler", warned[0])
+        # One static of a name: nothing to confuse, and nothing to say.
+        d, ex = run("single", up, up.replace("v > 0", "v > 1"))
+        self.assertEqual((d.numbered, d.ambiguous, ex.errors, ex.warnings),
+                         ({}, [], [], []))
 
     def test_names_that_c_cannot_write(self):
         # 'go.count' and go_count are one name with '_' for the dot; so

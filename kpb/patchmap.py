@@ -215,6 +215,66 @@ def parse_files(paths, strip=1):
             for path, ms in chains.items()}
 
 
+# What a scan of C code for declarations has to step over or stop at.
+C_TOKEN = re.compile(r"""/\*.*?(?:\*/|\Z) | //[^\n]* |
+                         "(?:\\.|[^"\\\n])*" | '(?:\\.|[^'\\\n])*' |
+                         [A-Za-z_]\w* | \S""", re.S | re.X)
+
+
+def static_declarations(text):
+    """[(first line, last line, {identifiers})] of the declarations with
+    'static' in a piece of C code; lines count from 0.  The names are
+    all the words of one, types and initializers too; of a function
+    those before its body."""
+    out = []
+    first = None
+    names, depth, before = set(), 0, ""
+    for m in C_TOKEN.finditer(text):
+        tok = m.group(0)
+        if tok[:2] in ("/*", "//"):
+            continue
+        if first is None:
+            if tok == "static":
+                first = text.count("\n", 0, m.start())
+                names, depth = set(), 0
+        elif tok == "{" and not depth and before == ")" or \
+                tok == ";" and not depth or tok == "}" and not depth:
+            out.append((first, text.count("\n", 0, m.start()), names))
+            first = None
+        elif tok in "{}":
+            depth += 1 if tok == "{" else -1
+        elif tok[0].isalpha() or tok[0] == "_":
+            names.add(tok)
+        before = tok
+    if first is not None:
+        out.append((first, text.count("\n"), names))
+    return out
+
+
+def static_names(text):
+    """The names that a unified diff adds a static declaration of, takes
+    one away of, moves or changes one of."""
+    names = set()
+    for _old, _new, hunks in walk(text):
+        for _os, _oc, _ns, _nc, body in hunks:
+            for tag in "-+":
+                side = [b for b in body if b[:1] in ("", " ", tag)]
+                touched = [i for i, b in enumerate(side) if b[:1] == tag]
+                for a, b, found in static_declarations(
+                        "\n".join(ln[1:] for ln in side)):
+                    if any(a <= t <= b for t in touched):
+                        names |= found
+    return names
+
+
+def static_names_files(paths):
+    """static_names() of several patches together."""
+    names = set()
+    for p in paths:
+        names |= static_names(read_text(p))
+    return names
+
+
 def context_for(pmaps, rel, source_path):
     """LineContext of the source file rel (as the patch names it, or a
     path that ends with it) read from source_path, or None."""

@@ -321,9 +321,11 @@ class _Extractor:
             self.res.errors.append(
                 "static '%s' cannot be told from the others of its name: "
                 "clang numbers them in the order of the file, and the "
-                "patch adds one or takes one away (%s); give the new "
+                "patch adds, moves or takes away one (%s); give the new "
                 "one another name" % (
                     name, ", ".join(self.d.ambiguous)))
+        if sym.type == elf.STT_OBJECT and name in self.d.numbered:
+            self.warn_numbered(name)
         if sym.type == elf.STT_OBJECT and name in self.new_objects:
             return self.define(sym, name, sym.bind)
         if not sym.local:
@@ -332,6 +334,19 @@ class _Extractor:
             self.require_kernel_global(name)
             return self.undef(name)
         return self.kernel_local(sym)
+
+    def warn_numbered(self, name):
+        group = self.d.numbered[name]
+        key = ("numbered", group[0])
+        if key in self.symmap or name in self.d.ambiguous:
+            return
+        self.symmap[key] = None
+        self.res.warnings.append(
+            "static '%s' is one of %d that the compiler tells apart by a "
+            "number (%s); they are taken for the original's in that order, "
+            "which is wrong if the patch adds one and takes another away "
+            "or changes their order, through a macro for example" % (
+                name, len(group), ", ".join(group)))
 
     def define_included_func(self, sym):
         if sym.name in self.d.changed:
