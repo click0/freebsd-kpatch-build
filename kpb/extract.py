@@ -223,6 +223,7 @@ class _Extractor:
         self.symmap = {}      # key -> writer symbol
         self.queue = []
         self.prefix = "__kpb_%d_" % tu_id
+        self.names = set()    # what made_name() has given out
         self.tpsec = None     # writer section of the tracepoint records
         self.tpdone = {}      # (section, record) -> None, or why left out
 
@@ -263,6 +264,19 @@ class _Extractor:
         return self.secsym[idx]
 
     # -- symbols -------------------------------------------------------------
+
+    def made_name(self, prefix, name):
+        """A name for a symbol of the patch object that C can write.  Two
+        names may differ only in what C cannot (the static 'count' of
+        go() is 'go.count', next to a go_count): the second gets a
+        number."""
+        base = made = prefix + _ident(name)
+        n = 2
+        while made in self.names:
+            made = "%s__%d" % (base, n)
+            n += 1
+        self.names.add(made)
+        return made
 
     def define(self, sym, name, bind):
         key = ("def", sym.index)
@@ -321,8 +335,10 @@ class _Extractor:
 
     def define_included_func(self, sym):
         if sym.name in self.d.changed:
-            return self.define(sym, "__kpb_new_%d_%s" % (self.tu, sym.name),
-                               elf.STB_GLOBAL)
+            if ("def", sym.index) in self.symmap:
+                return self.symmap[("def", sym.index)]
+            return self.define(sym, self.made_name("__kpb_new_%d_" % self.tu,
+                                                   sym.name), elf.STB_GLOBAL)
         return self.define(sym, sym.name, sym.bind)
 
     def original_func(self, sym):
@@ -352,7 +368,7 @@ class _Extractor:
         key = ("modglobal", name)
         if key in self.symmap:
             return self.symmap[key]
-        lname = self.prefix + _ident(name)
+        lname = self.made_name(self.prefix, name)
         wsym = self.undef(lname)
         self.symmap[key] = wsym
         try:
@@ -379,7 +395,7 @@ class _Extractor:
                                      want_local=True)
         except KernelError as e:
             return self.copy_missing_local(sym, str(e))
-        lname = self.prefix + _ident(sym.name)
+        lname = self.made_name(self.prefix, sym.name)
         wsym = self.undef(lname)
         self.symmap[key] = wsym
         self.res.relocs.append(LocalReloc(lname, name, pos,
@@ -402,7 +418,7 @@ class _Extractor:
         self.res.errors.append(
             "writable static '%s' is not in the kernel symbol table (%s); "
             "duplicating it would split its state" % (sym.name, why))
-        return self.undef(self.prefix + _ident(sym.name))
+        return self.undef(self.made_name(self.prefix, sym.name))
 
     # -- relocations ---------------------------------------------------------
 

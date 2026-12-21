@@ -67,6 +67,10 @@ SHN_FREEBSD_KPATCH = 0xFF21           # SHN_LOOS + 1
 # name).
 OBJS_SYMBOL = "livepatch_objs"
 MAX_OBJS = 16
+# kernel/ only: the records of one patch that it takes
+# (build.check_limits()).
+MAX_FUNCS = 256
+MAX_RELOCS = 4096
 KERNEL = "kernel"
 
 # amd64 layout: (size, {field: offset})

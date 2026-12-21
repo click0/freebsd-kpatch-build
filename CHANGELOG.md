@@ -33,6 +33,14 @@
     counted as `patch(1)` and the compiler do: a form feed (old sources
     have them between functions) no longer counts as one, which moved
     every line below it in the check for `__LINE__`-only changes.
+  - Two symbols whose names differ only in what C cannot write (the
+    static `count` of `go()`, which is `go.count`, and a `go_count`)
+    were given one name in the patch: `build` stopped with "listed
+    twice". A patched function named with a dot, as gcc names a part of
+    a function, did not compile.
+  - `build` refuses a patch with more functions or relocation records
+    than `kernel/` takes in one module (256, 4096); before, `kldload`
+    said "bad function list".
 - A patch for the module of a port: `tests/realkernel/port.vm` patches
   `re_probe()` of `if_re.ko`, the driver of `net/realtek-re-kmod`,
   built as the port builds it from its source (fetched at the commit

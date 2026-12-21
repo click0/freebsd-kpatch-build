@@ -1102,6 +1102,23 @@ def check_targets(kimg, buildpatch):
                              "kernel" if side else "no live-patching code"))
 
 
+def check_limits(kimg, extractions):
+    """kernel/ of this repository refuses a module with more records than
+    it takes; its message at kldload names no number."""
+    if kimg.live_patch_side != "livepatch":
+        return
+    funcs = sum(len(x.funcs) for x in extractions)
+    if funcs > module.MAX_FUNCS:
+        raise BuildError("the patch changes %d functions; the kernel side "
+                         "takes %d in one module" % (funcs,
+                                                     module.MAX_FUNCS))
+    relocs = sum(len(x.relocs) for x in extractions)
+    if relocs > module.MAX_RELOCS:
+        raise BuildError("the patch refers to %d symbols by position; the "
+                         "kernel side takes %d in one module" %
+                         (relocs, module.MAX_RELOCS))
+
+
 def write_module_sources(kmoddir, name, extractions, kimg, hooks, sources,
                          srcdir, objdir, kpath, extra, buildpatch=None,
                          replace=False, replaces=None, obj_hooks=None,
@@ -1116,6 +1133,7 @@ def write_module_sources(kmoddir, name, extractions, kimg, hooks, sources,
         check_per_thread(kimg, buildpatch, extractions)
     if targets:
         check_targets(kimg, buildpatch)
+    check_limits(kimg, extractions)
     if obj_hooks and not targets:
         raise BuildError("hooks for %s, but the patch changes no module" %
                          ", ".join(sorted(obj_hooks)))

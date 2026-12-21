@@ -131,6 +131,10 @@ class KernelSideTest(unittest.TestCase):
                          % module.MAX_OBJHOOKS)
         self.assertRegex(read(MI), r"#define\tLIVEPATCH_MAX_REPLACES\t+%d\s"
                          % module.MAX_REPLACES)
+        self.assertRegex(read(MI), r"#define\tLIVEPATCH_MAX_FUNCS\t+%d\s"
+                         % module.MAX_FUNCS)
+        self.assertRegex(read(MI), r"#define\tLIVEPATCH_MAX_RELOCS\t+%d\s"
+                         % module.MAX_RELOCS)
 
     def test_hooks_declared_and_defined(self):
         diff = read(DIFF)

@@ -290,6 +290,25 @@ class ModuleWriterTest(TmpCase):
             module.render_meta_c("p", [fake_extraction(funcs=())],
                                  bytes(20))
 
+    def test_limits_of_the_kernel_side(self):
+        def many(n, m):
+            return [fake_extraction([("f%d" % i, 0) for i in range(n)]),
+                    fake_extraction(relocs=[("r%d" % i, 0)
+                                            for i in range(m)])]
+        ours = types.SimpleNamespace(live_patch_side="livepatch")
+        build.check_limits(ours, many(module.MAX_FUNCS - 1,
+                                      module.MAX_RELOCS))
+        for n, m, why in (
+                (module.MAX_FUNCS, 0, "changes 257 functions; the kernel "
+                 "side takes 256 in one module"),
+                (1, module.MAX_RELOCS + 1, "refers to 4097 symbols by "
+                 "position; the kernel side takes 4096")):
+            with self.assertRaisesRegex(build.BuildError, why):
+                build.check_limits(ours, many(n, m))
+            # The upstream code has no such limits.
+            build.check_limits(types.SimpleNamespace(
+                live_patch_side="kpatch"), many(n, m))
+
     def test_render_hooks_and_sources(self):
         text = module.render_meta_c(
             "p", [fake_extraction(relocs=(("st", 2),))], bytes(range(20)),
@@ -2294,6 +2313,51 @@ os.execv(sys.executable, [sys.executable, %(fakemake)r] + sys.argv[1:])
                         (r.offset, r.type, sym.name or
                          new.sec(sym.shndx).name, r.addend))
         return d, ex, relas
+
+    def test_names_that_c_cannot_write(self):
+        # 'go.count' and go_count are one name with '_' for the dot; so
+        # are the two functions, named as gcc names a part of one.
+        src = """
+        int seen(int, int);
+        static int go_count;
+        static int part(int) __asm__("go.part");
+        static int go_part(int);
+        __attribute__((noinline)) static int
+        part(int x)
+        {
+                return (seen(x, %d) * go_count++);
+        }
+        __attribute__((noinline)) static int
+        go_part(int x)
+        {
+                return (seen(x, %d) - go_count++);
+        }
+        int go(int x);
+        int
+        go(int x)
+        {
+                static int count;
+                count += x + %d;
+                return (part(count) + go_part(x) + go_count);
+        }
+        """
+        _d, ex, _relas = self.extract_pair("names", src % (1, 2, 3),
+                                           src % (4, 5, 6))
+        self.assertEqual(ex.errors, [])
+        self.assertEqual({(f.name, f.new_name) for f in ex.funcs},
+                         {("go", "__kpb_new_0_go"),
+                          ("go.part", "__kpb_new_0_go_part"),
+                          ("go_part", "__kpb_new_0_go_part__2")})
+        self.assertEqual(sorted(r.real_name for r in ex.relocs),
+                         ["go.count", "go_count"])
+        self.assertEqual(sorted(r.local_name for r in ex.relocs),
+                         ["__kpb_0_go_count", "__kpb_0_go_count__2"])
+        text = module.render_meta_c("s", [ex], b"\x01" * 20)
+        c = os.path.join(self.tmp, "names_meta.c")
+        with open(c, "w") as f:
+            f.write(text)
+        subprocess.check_call(["clang", "-target", "x86_64-unknown-freebsd15",
+                               "-c", "-o", c + ".o", c])
 
     def test_address_of_a_changed_function(self):
         orig = ADDRESS_SRC % (1, 2, 10)
