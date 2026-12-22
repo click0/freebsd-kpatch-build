@@ -1,0 +1,71 @@
+# package.vm — the FreeBSD port as a package, with its dependencies (kpatch-build)
+#
+# Run by tools/vmtest/port-check.sh: stage.vm first, then what needs
+# pkg(8), Python and portlint(1).  They come from the transfer disk
+# (pkgs/, fetched on the host by tools/vmtest/fetch-packages.py), because
+# the VM has no network.  The port is checked by portlint, made into a
+# package, installed as one and by 'make install', and the installed
+# command runs with the Python of the ports.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.3.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+
+@include stage.vm
+
+# pkg(8) itself, by the static copy in its own package.
+mkdir -p /tmp/pkg0 && tar -xf /mnt/pkgs/pkg-[0-9]*.pkg -C /tmp/pkg0 -s ',^/,,' /usr/local/sbin/pkg-static && /tmp/pkg0/usr/local/sbin/pkg-static add -f /mnt/pkgs/pkg-[0-9]*.pkg | tail -2
+@expect-rc 0
+# pkg finds what these two depend on next to them, as NAME-VERSION.pkg.
+@timeout 900
+cd /mnt/pkgs && pkg add python3*.pkg portlint-*.pkg > /tmp/add.log 2>&1; echo rc=$?; tail -3 /tmp/add.log; cd /usr/ports/sysutils/kpatch-build
+@expect (?m)^rc=0\s*$
+pkg info -q
+@expect (?m)^${KPB_PYTHON}-3\.
+@expect (?m)^perl5-
+@expect (?m)^portlint-
+
+# portlint -A: every check it has, as for a new port.  With DEVELOPER the
+# framework of the ports checks what is staged, too (stage-qa).
+echo DEVELOPER=yes >> /etc/make.conf
+portlint -A
+@expect-rc 0
+@expect (?m)^(?:\x1b\[\d+m)?looks fine\.
+
+# From here on nothing is left out: the dependency is installed.
+@timeout 900
+make -DBATCH package > /tmp/package.log 2>&1; echo rc=$?; tail -2 /tmp/package.log; ls work/pkg
+@expect (?m)^rc=0\s*$
+@expect (?m)^kpatch-build-${KPB_PORT_VERSION}\.pkg\s*$
+grep -c 'Running Q/A tests' /tmp/package.log; grep -e '^Warning' -e '^Error' /tmp/package.log
+@expect (?m)^1\s*$
+@expect-rc 1
+pkg info -d -F work/pkg/kpatch-build-*.pkg
+@expect (?m)^\s*${KPB_PYTHON}-3\.\d+
+pkg info -q -d -F work/pkg/kpatch-build-*.pkg | wc -l
+@expect (?m)^\s*1\s*$
+pkg add work/pkg/kpatch-build-*.pkg
+@expect-rc 0
+@expect experimental reference
+/usr/local/bin/kpatch-build --version
+@expect (?m)${KPB_PORT_VERSION}\s*$
+kpatch-build kernel-info /boot/kernel/kernel | head -5
+@expect build-id
+# Nothing was written next to the tool, and the package is whole.
+pkg check -s kpatch-build; echo rc=$?; find /usr/local/share/kpatch-build -name '*.pyc' | wc -l
+@expect (?m)^rc=0\s*$
+@expect (?m)^\s*0\s*$
+pkg delete -y kpatch-build > /dev/null; echo rc=$?; ls /usr/local/bin/kpatch-build /usr/local/share/kpatch-build /usr/local/share/doc/kpatch-build 2>&1 | grep -c 'No such file'
+@expect (?m)^rc=0\s*$
+@expect (?m)^3\s*$
+
+# The same by the port itself.
+@timeout 900
+make -DBATCH install > /tmp/install.log 2>&1; echo rc=$?; pkg info -q -e kpatch-build && kpatch-build --help | head -1
+@expect (?m)^rc=0\s*$
+@expect (?m)^usage: kpatch-build
+@timeout 900
+make -DBATCH deinstall clean > /tmp/deinstall.log 2>&1; echo rc=$?; pkg info -e kpatch-build || echo gone
+@expect (?m)^rc=0\s*$
+@expect (?m)^gone\s*$

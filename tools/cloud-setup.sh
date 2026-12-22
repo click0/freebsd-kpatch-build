@@ -22,7 +22,7 @@ SUDO=""
 [ "$(id -u)" -ne 0 ] && SUDO="sudo"
 
 PKGS="
-	bmake libarchive-dev clang-18 lld-18 llvm-18
+	bmake libarchive-dev libarchive-tools clang-18 lld-18 llvm-18
 	libelf-dev
 	qemu-system-x86 qemu-utils
 	qemu-system-arm qemu-efi-aarch64

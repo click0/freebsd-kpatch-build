@@ -19,6 +19,11 @@
   switched under the thread. `tests/realkernel/dtrace.vm`.
 - The port (`port/sysutils/kpatch-build`) follows release 0.3.0 and
   installs `docs/PUBLISHING.md` with the other documents.
+  `tools/vmtest/port-check.sh` goes on to `portlint -A`, `make package`,
+  the package itself and `make install` in the VM
+  (`tests/port/package.vm`), with packages that
+  `tools/vmtest/fetch-packages.py` fetches on the host and checks
+  against the sums of the catalogue.
 
 ## 0.3.0 (2026-12-22)
 

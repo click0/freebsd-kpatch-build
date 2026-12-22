@@ -213,7 +213,11 @@ tools/vmtest/relaxko.py  copies a module for the transfer disk without
 tools/vmtest/port-check.sh  the port: the release file against
                       distinfo, then make stage and check-plist in the
                       VM (tests/port/stage.vm) with the framework of a
-                      ports tree
+                      ports tree, and portlint, make package, the
+                      package and make install (tests/port/package.vm)
+tools/vmtest/fetch-packages.py  packages of pkg.FreeBSD.org and what
+                      they depend on, for a VM without a network,
+                      checked against the sums of the catalogue
 port/sysutils/kpatch-build  FreeBSD port of the last release (not in
                       the ports tree, see the rules below): Makefile,
                       distinfo, pkg-descr, files/kpatch-build.in (the

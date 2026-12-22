@@ -192,10 +192,12 @@ here; the work on this repository's own kernel side has a section below.
       makes again); the compiler itself is not in the snapshot.
 - [x] FreeBSD port (`sysutils/kpatch-build`): in the repository,
       `port/sysutils/kpatch-build`, for the last release (2026-12-09;
-      `tools/vmtest/port-check.sh` stages it in the VM,
-      `tests/test_port.py`). Not submitted to the ports tree, by the
-      owner's decision (2026-12-09). Before it could be: `portlint`
-      and a build in poudriere, which this session cannot run.
+      `tools/vmtest/port-check.sh`, `tests/test_port.py`). In the VM:
+      `make stage`, `check-plist`, `portlint -A` ("looks fine"), `make
+      package` with the checks of `DEVELOPER`, the package added and
+      run, `make install` and `deinstall` (2026-12-22). Not submitted to
+      the ports tree, by the owner's decision (2026-12-09). Before it
+      could be: a build in poudriere, on a FreeBSD host.
 
 ## Kernel side (`kernel/`)
 
