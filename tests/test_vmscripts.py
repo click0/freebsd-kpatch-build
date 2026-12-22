@@ -121,7 +121,8 @@ class VmScriptsTest(unittest.TestCase):
             # boots exactly once; preload.vm (and the suite with it)
             # twice more, for the loader
             self.assertEqual(len(reboots),
-                             3 if name in ("preload.vm", "suite.vm") else 1,
+                             3 if name in ("preload.vm", "suite.vm",
+                                           "suite-arm64.vm") else 1,
                              name)
             if name == "boot.vm":
                 continue
