@@ -269,14 +269,16 @@ class Arm64Test(unittest.TestCase):
         p = diff.ObjInfo(self.compile(d + "_p", name, new, KFLAGS + SPLIT))
         return diff.diff_objects(o, p), o, p
 
-    def link(self, d, exs):
-        """The module of extractions, linked as kmod.mk does it."""
+    def link(self, d, exs, obj_hooks=None, more=()):
+        """The module of extractions (and the objects more), linked as
+        kmod.mk does it."""
         mo = self.compile(d, "kpb_meta.c", module.render_meta_c(
-            "arm_demo", exs, self.kimg.build_id), MFLAGS)
+            "arm_demo", exs, self.kimg.build_id, obj_hooks=obj_hooks),
+            MFLAGS)
         kld = os.path.join(self.tmp, d, "arm_demo.kld")
         ko = os.path.join(self.tmp, d, "arm_demo.ko")
         sh([LD, "-m", "aarch64elf", "--no-relax", "-z", "bti-report=error",
-            "-r", "-o", kld, mo] + [ex.out_path for ex in exs])
+            "-r", "-o", kld, mo] + [ex.out_path for ex in exs] + list(more))
         # kmod_syms.awk makes everything local but what is exported.
         cut = [s.name for s in elf.ElfFile(kld).symbols
                if s.defined and not s.local and

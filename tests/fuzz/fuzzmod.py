@@ -8,9 +8,10 @@ the script's @fuzz lines.
 
     fuzzmod.py [--seed N] [--count N] MODULE.ko OUTDIR
 
-A mutant stays a well-formed relocatable object: only what the kernel side
-itself reads is changed, so the run tests its checks and not those of the
-stock module linker (which trusts section sizes and relocation offsets).
+A mutant stays a well-formed relocatable object (or, for arm64, shared
+object: Seed.linked): only what the kernel side itself reads is changed, so
+the run tests its checks and not those of the stock module linker (which
+trusts section sizes and relocation offsets).
 One or two changes per mutant, of these kinds:
 
     field    a 4- or 8-byte field of a record (.kpatch.* sections)
@@ -90,6 +91,11 @@ RELA_SIZE = 24                  # Elf64_Rela: offset, info, addend
 # calls into the module.
 RELA_TYPES = (0, 1, 2, 4, 6, 7, 11)
 R_64, R_GLOB_DAT, R_JMP_SLOT = 1, 6, 7
+# The same for arm64 (sys/arm64/arm64/elf_machdep.c): NONE, ABS64, GLOB_DAT,
+# JUMP_SLOT, and RELATIVE, which is what the pointers of a shared object to
+# itself are: the address in the file, with no symbol.
+RELA_TYPES_ARM64 = (0, 257, 1025, 1026, 1027)
+R_ABS64, R_RELATIVE = 257, 1027
 # The sections the kernel's linker loads, when they are SHF_ALLOC and not
 # empty (SHT_X86_64_UNWIND, SHT_INIT_ARRAY, SHT_FINI_ARRAY).
 LOADED_TYPES = (elf.SHT_PROGBITS, elf.SHT_NOBITS, 0x70000001, 14, 15)
@@ -127,6 +133,18 @@ class Seed:
             pm.elf.close()
 
     def _scan(self, ef, pm):
+        # A shared object: relocations and symbols have addresses in the
+        # place of offsets in a section, and the relocations of all
+        # sections are together and name the symbols of .dynsym.  Of a
+        # section whose contents are at file offset O, self.base[O] is
+        # what its offsets start from.
+        self.linked = ef.e_type == elf.ET_DYN
+        self.base = {s.offset: s.addr if self.linked else 0
+                     for s in ef.sections if s.type == elf.SHT_PROGBITS and
+                     s.size}
+        self.rela_types = RELA_TYPES_ARM64 if self.linked else RELA_TYPES
+        symtab = ef.dynsym if self.linked else ef.symtab
+        symbols = ef.dynsymbols if self.linked else ef.symbols
         self.nsections = len(ef.sections)
         self.records = [(s.name, s.offset, s.size) for s in ef.sections
                         if s.name in RECORD_SECTIONS and
@@ -135,17 +153,9 @@ class Seed:
         # (offset, size) of the section it applies to).
         self.relas = []
         covered = set()
-        for s in ef.sections:
-            if s.type != elf.SHT_RELA:
-                continue
-            target = ef.sec(s.info)
-            if target.name not in RECORD_SECTIONS:
-                continue
-            for i in range(s.size // RELA_SIZE):
-                off = s.offset + i * RELA_SIZE
-                self.relas.append((off, (target.offset, target.size)))
-                r_off, = struct.unpack_from("<Q", self.data, off)
-                covered.add(target.offset + r_off)
+        for off, target, r_off in self._relocations(ef, RECORD_SECTIONS):
+            self.relas.append((off, (target.offset, target.size)))
+            covered.add(target.offset + r_off)
         self.covered = covered          # fields a relocation overwrites
         # The records of probe sites and their relocations; those of the
         # probe itself stay as they are where sdt could read them (see
@@ -156,18 +166,10 @@ class Seed:
         self.own_sites = {s.offset for s in ef.sections
                           if s.name == OWN_SITE_SECTION}
         self.site_relas = []
-        for s in ef.sections:
-            if s.type != elf.SHT_RELA or \
-                    ef.sec(s.info).name not in SITE_SECTIONS:
-                continue
-            target = ef.sec(s.info)
-            for i in range(s.size // RELA_SIZE):
-                off = s.offset + i * RELA_SIZE
-                r_off, = struct.unpack_from("<Q", self.data, off)
-                if r_off % SITE_SIZE != SITE_PROBE or \
-                        target.offset in self.own_sites:
-                    self.site_relas.append((off, (target.offset,
-                                                  target.size)))
+        for off, target, r_off in self._relocations(ef, SITE_SECTIONS):
+            if r_off % SITE_SIZE != SITE_PROBE or \
+                    target.offset in self.own_sites:
+                self.site_relas.append((off, (target.offset, target.size)))
         self.rela_bytes = set()         # file offsets of those entries
         for off, _target in self.relas:
             self.rela_bytes.update(range(off, off + RELA_SIZE))
@@ -177,20 +179,24 @@ class Seed:
         # functions start, and the pointers that must lead there as
         # (file offset, may be NULL).
         self.symbols = [(s.shndx, s.value, s.bind == elf.STB_WEAK)
-                        for s in ef.symbols]
+                        for s in symbols]
         self.sizes = [s.size if s.is_alloc and s.size and
                       s.type in LOADED_TYPES else None
                       for s in ef.sections]
         self.starts = {(s.shndx, s.value) for s in ef.symbols
                        if s.type == elf.STT_FUNC and
                        0 < s.shndx < len(ef.sections)}
+        # A shared object is loaded in one piece, from address 0 to the
+        # end of its last section.
+        self.image = max([s.addr + s.size for s in ef.sections
+                          if s.is_alloc] or [0])
         self.code = []
         # A hook for a module is looked at only when the list is read as
         # far as its record: with the set names up to there as they are.
         # reached: place of the hook -> the relocation entries of those.
         entry = {}
         for off, (toff, _tsize) in self.relas:
-            entry[toff + struct.unpack_from("<Q", self.data, off)[0]] = off
+            entry[self.place(self.data, off, toff)] = off
         self.reached = {}
         names = []
         for kind, sec, off in pm.spans:
@@ -207,15 +213,15 @@ class Seed:
         # The hooks that are there: the relocation entry of each.
         self.hook_relas = [entry[place] for place, hook in self.code
                            if hook and place in entry]
-        self.symoff = ef.symtab.offset
-        self.nsyms = ef.symtab.size // SYM_SIZE
-        self.marked = [s.index for s in ef.symbols
+        self.symoff = symtab.offset
+        self.nsyms = symtab.size // SYM_SIZE
+        self.marked = [s.index for s in symbols
                        if s.shndx == module.SHN_FREEBSD_KPATCH]
-        self.undefined = [s.index for s in ef.symbols
+        self.undefined = [s.index for s in symbols
                           if s.index and s.shndx == elf.SHN_UNDEF]
-        self.info_sym = [s.index for s in ef.symbols
+        self.info_sym = [s.index for s in symbols
                          if s.name == module.METADATA_SYMBOL][0]
-        self.stubs_sym = ([s.index for s in ef.symbols
+        self.stubs_sym = ([s.index for s in symbols
                            if s.name == module.STUBS_SYMBOL] or [None])[0]
         # The records themselves: fields by name.
         self.fields = {}                # (kind, field) -> [file offset]
@@ -255,6 +261,26 @@ class Seed:
                     if span not in self.strings:
                         self.strings.append(span)
         self.nrelocs = len(pm.relocs)
+
+    def _relocations(self, ef, names):
+        """The relocations of the sections of these names: (file offset
+        of the entry, the section, the offset in it)."""
+        targets = [s for s in ef.sections if s.name in names and s.size]
+        for s in ef.sections:
+            if s.type != elf.SHT_RELA:
+                continue
+            for i in range(s.size // RELA_SIZE):
+                off = s.offset + i * RELA_SIZE
+                r_off, = struct.unpack_from("<Q", self.data, off)
+                for t in targets:
+                    if t.addr <= r_off < t.addr + t.size \
+                            if self.linked else s.info == t.index:
+                        yield off, t, r_off - (t.addr if self.linked else 0)
+
+    def place(self, buf, off, toff):
+        """The file offset of what the relocation entry at off writes in
+        the section whose contents are at toff."""
+        return toff + struct.unpack_from("<Q", buf, off)[0] - self.base[toff]
 
     def sym(self, index, field):
         return self.symoff + index * SYM_SIZE + field
@@ -376,12 +402,12 @@ def m_symbol(seed, buf, rng):
 def m_offset(seed, buf, rng):
     if not seed.relas:
         return None
-    off, (_toff, tsize) = rng.choice(seed.relas)
-    old, = struct.unpack_from("<Q", buf, off)
+    off, (toff, tsize) = rng.choice(seed.relas)
+    old = seed.place(buf, off, toff) - toff
     new = rng.randrange(tsize // 8) * 8
     if new == old:
         new = (new + 8) % (tsize // 8 * 8)
-    struct.pack_into("<Q", buf, off, new)
+    struct.pack_into("<Q", buf, off, seed.base[toff] + new)
     return "relocation at %#x: offset %#x -> %#x" % (off, old, new)
 
 
@@ -391,7 +417,7 @@ def m_type(seed, buf, rng):
     off, _target = rng.choice(seed.relas)
     info, = struct.unpack_from("<Q", buf, off + 8)
     old = info & 0xFFFFFFFF
-    new = rng.choice([t for t in RELA_TYPES if t != old])
+    new = rng.choice([t for t in seed.rela_types if t != old])
     struct.pack_into("<Q", buf, off + 8, info & ~0xFFFFFFFF | new)
     return "relocation at %#x: type %d -> %d" % (off, old, new)
 
@@ -408,7 +434,11 @@ def m_hook(seed, buf, rng):
     new = rng.choice(seed.marked)
     if new == old:
         return None
-    struct.pack_into("<Q", buf, off + 8, new << 32 | info & 0xFFFFFFFF)
+    if seed.linked:
+        # What was there names no symbol, but an address.
+        struct.pack_into("<QQ", buf, off + 8, new << 32 | R_ABS64, 0)
+    else:
+        struct.pack_into("<Q", buf, off + 8, new << 32 | info & 0xFFFFFFFF)
     return "relocation at %#x: symbol %d -> %d (a hook, marked)" % (
         off, old, new)
 
@@ -560,12 +590,12 @@ def m_site(seed, buf, rng):
             what = m_type(seed, buf, rng)
         else:
             off, (toff, tsize) = rela
-            old, = struct.unpack_from("<Q", buf, off)
+            old = seed.place(buf, off, toff) - toff
             places = [o for o in range(0, tsize, 8)
                       if o != old and (o % SITE_SIZE != SITE_PROBE or
                                        toff in seed.own_sites)]
             new = rng.choice(places)
-            struct.pack_into("<Q", buf, off, new)
+            struct.pack_into("<Q", buf, off, seed.base[toff] + new)
             what = "relocation at %#x: offset %#x -> %#x" % (off, old, new)
     finally:
         seed.relas = saved
@@ -593,8 +623,9 @@ def _pointers(seed, buf):
     relas = []                          # (file offset of the place, ...)
     changed = 0
     for off, (toff, _tsize) in seed.relas:
-        r_off, info, addend = struct.unpack_from("<QQq", buf, off)
-        relas.append((toff + r_off, info >> 32, info & 0xFFFFFFFF, addend))
+        info, addend = struct.unpack_from("<Qq", buf, off + 8)
+        relas.append((seed.place(buf, off, toff), info >> 32,
+                      info & 0xFFFFFFFF, addend))
         changed += buf[off:off + RELA_SIZE] != seed.data[off:off + RELA_SIZE]
     marked = False
     for place, hook in seed.code:
@@ -608,6 +639,26 @@ def _pointers(seed, buf):
                 return "r"
             continue
         at, sym, rtype, addend = near[0]
+        if seed.linked:
+            if len(near) > 1 or at != place:
+                continue
+            if rtype == R_RELATIVE:
+                shndx, value, weak = None, 0, False
+            elif rtype == R_ABS64 and 0 < sym < len(seed.symbols):
+                shndx, value, weak = seed.symbols[sym]
+            else:
+                continue
+            if shndx == module.SHN_FREEBSD_KPATCH:
+                if not hook or addend:
+                    return "r"
+                marked = True
+            elif shndx == elf.SHN_UNDEF:
+                if not weak:
+                    return "r"
+            elif 0 <= value + addend < seed.image and \
+                    value + addend not in {v for _s, v in seed.starts}:
+                return "r"
+            continue
         if len(near) > 1 or at != place or \
                 rtype not in (R_64, R_GLOB_DAT, R_JMP_SLOT):
             continue
