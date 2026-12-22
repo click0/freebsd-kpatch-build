@@ -42,7 +42,7 @@ new reader of the tool gets a target here.
 
 ## In a VM: the kernel side
 
-`fuzz.vm` gives damaged copies of six test modules to `kldload` on a
+`fuzz.vm` gives damaged copies of seven test modules to `kldload` on a
 kernel with `kernel/` of this repository (best a debug kernel); one of
 them is a cumulative patch that names the sets it replaces, so
 that list is damaged too; another patches a kernel module
@@ -62,7 +62,10 @@ makes that stop (without sdt in the kernel: it reads the same records
 and trusts them, as the stock linker trusts a module). The sixth, a
 patch for the test module `kpbmod.ko`, carries the sites of probes that
 the module defines, which are in a set of their own and get a partner
-in the module when the two meet; it is tried twice like the third:
+in the module when the two meet; it is tried twice like the third. So is
+the seventh, a patch for that module that is switched thread by thread:
+on arm64 the kernel writes the ways out of the module's function into
+the room for stubs when patch and module meet:
 
 ```sh
 SRC=$WORK/src-lp SMP=4 tools/vmtest/run-cycle.sh --overlay \

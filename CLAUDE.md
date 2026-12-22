@@ -365,10 +365,10 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   boot, then preload with two more. After a
   change to what it reads from a module (`livepatch_read()`, the link
   hooks), also run
-  `-s tests/fuzz/fuzz.vm`: 1800 damaged modules (those of the two
-  module patches twice, the module loaded before and after them; those of a
-  patch built with `--per-thread`, enabled through stubs), none may panic,
-  stay loaded or leak, and one whose replacement or hook is not the
+  `-s tests/fuzz/fuzz.vm`: 2100 damaged modules (those of the three
+  module patches twice, the module loaded before and after them; those of
+  the two patches built with `--per-thread`, enabled through stubs), none
+  may panic, stay loaded or leak, and one whose replacement or hook is not the
   start of a function must be refused (kind `r` of `fuzzmod.py`; kind
   `k`, a hook that takes its address from the module the patch
   changes, is refused when that module is loaded and keeps it out

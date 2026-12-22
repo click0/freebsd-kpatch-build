@@ -76,8 +76,8 @@ in a patch module. Symbols and sizes stay, so a patch built against
 the module in the build directory fits the copy.
 
 `fuzz.vm` gives 300 damaged copies of each test module to `kldload`
-(three modules, one of them a patch for `cc_dctcp.ko`, whose copies
-are tried twice: with the module loaded before them and after them).
+(seven modules; the copies of the three that patch a module are tried
+twice: with that module loaded before them and after them).
 `KPB_FUZZ_N` and `KPB_FUZZ_SEED` in the
 environment change the count and the seed (default 1); the copies and
 an `index` that says what was changed in each stay in `$WORK/xfer/fuzz/`.

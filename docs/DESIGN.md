@@ -1579,7 +1579,7 @@ in a veneer is a thread in the code: the scan of 4.3 looks for it there.
 
 **Functions of modules** (4.8). A module is as far from the kernel's
 veneers as a patch is, but it is near the patch: the kernel loads one
-module next to the other (in every run here all of them lay within 7
+module next to the other (those seen in the logs of the VM lay within 7
 MB). So a patch built with `--per-thread` brings, behind the 48 bytes
 for a stub, 48 more for two veneers, one to the replacement and one to
 the stub (`LIVEPATCH_STUB_ROOM`; `kern.patch.veneers_patch` counts those
@@ -2202,15 +2202,16 @@ open; the branch's form has neither.
     (one boot, then two more for `preload.vm`); also
     on `LIVEPATCH-GENERIC` (`GENERIC`: every driver, DTrace hooks);
   - `tests/fuzz/fuzz.vm` on `LIVEPATCH-DEBUG`: 300 damaged copies
-    of each of six modules, one of them the patch for `cc_dctcp.ko`
+    of each of seven modules, one of them the patch for `cc_dctcp.ko`
     with its list of modules, tried with the module loaded before it
     and after it, one a patch that is switched thread by thread (4.9),
     one with SDT probe sites in its code, one with those of probes
-    that a module defines, tried twice as well
-    (`tests/fuzz/fuzzmod.py`: record fields,
-    counters, build-id, the relocations and symbols of the records,
-    the symbol of the room for stubs, strings; the file stays a well-formed object, so the checks of
-    `kernel/` are tested and not the stock linker's trust in section
+    that a module defines and one that switches a function of a module
+    thread by thread, these two tried twice as well
+    (`tests/fuzz/fuzzmod.py`: record fields, counters, build-id, the
+    relocations and symbols of the records, the symbol of the room for
+    stubs, strings; the file stays a well-formed object, so the checks
+    of `kernel/` are tested and not the stock linker's trust in section
     headers). Each is given to `kldload`. One that differs only in
     ignored fields must work when enabled (a set whose flag for 4.9
     is among them, either way); one whose replacement or hook

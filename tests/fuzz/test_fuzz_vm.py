@@ -713,11 +713,12 @@ class FuzzScriptTest(unittest.TestCase):
         declared = [m[0] for m in mods]
         self.assertEqual(declared, ["hostname_tag", "nanosleep_edom",
                                     "dctcp_shift", "host_pt", "priv_note",
-                                    "own_probes"])
-        # One is switched thread by thread: it has room for stubs, behind
-        # a symbol that is damaged too, and its sets go through stubs.
+                                    "own_probes", "pt_hold"])
+        # Two are switched thread by thread: they have room for stubs,
+        # behind a symbol that is damaged too, and their sets go through
+        # stubs.
         self.assertEqual([m[0] for m in mods if "--per-thread" in m],
-                         ["host_pt"])
+                         ["host_pt", "pt_hold"])
         # One of them names the sets it replaces: that list is read by
         # the kernel side too, and damaged with the rest.
         self.assertEqual([m[2:] for m in mods if "--replace-set" in m],
@@ -736,7 +737,8 @@ class FuzzScriptTest(unittest.TestCase):
             # (those of a patch for a module twice: the module loaded
             # before them, and after each of them)
             target = {"dctcp_shift": "cc_dctcp",
-                      "own_probes": "kpbmod"}.get(name)
+                      "own_probes": "kpbmod",
+                      "pt_hold": "kpbmod"}.get(name)
             self.assertEqual(len(run), 2 if target else 1, name)
             for i in run:
                 self.assertRegex(lines[i - 1], r"^@timeout \d{4}$")
