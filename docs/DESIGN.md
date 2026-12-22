@@ -339,6 +339,15 @@ Details that keep the scan honest without changing lock semantics
   its way out, so zombies are walked); a thread that is on a CPU is
   always scanned from its recorded stack pointer, whatever its process
   state.
+- What a try found is kept in the record of the switch
+  (`struct livepatch_busy`), never in a variable of the thread that
+  tries: the next try reads the stack of that thread, and looks for this
+  very address. Until 2026-12-22 `livepatch_rendezvous_tries()` had it
+  in a variable, on both architectures. Where the rules of 4.12 could
+  not tell the word for one left over (an arm64 kernel with
+  `INVARIANTS`), every try after the first found it there: the message
+  named the thread that had asked for the switch, and the switch failed
+  even when the thread in the way had left meanwhile.
 - The requesting thread's own frames, below the frame of the sysctl
   handler, are not matched against the code of a module that is being
   left: they hold pointers to the hooks the transition ran and what

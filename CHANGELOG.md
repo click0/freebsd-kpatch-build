@@ -21,6 +21,12 @@
   of DTrace's kinst on it. The breakpoint of the probe took the place
   of the byte that tells a return address, so the function could be
   switched under the thread. `tests/realkernel/dtrace.vm`.
+- A switch that finds a thread in the code tries again, and the thread
+  that asked for it no longer finds the address of the first try on its
+  own stack, where `kernel/` kept it for the message. Where the frame
+  pointers could not tell that word for a left-over one, every further
+  try failed because of it and the message named the wrong thread. Seen
+  on an arm64 debug kernel; the amd64 code had it too.
 - The port (`port/sysutils/kpatch-build`) follows release 0.3.0 and
   installs `docs/PUBLISHING.md` with the other documents.
   `tools/vmtest/port-check.sh` goes on to `portlint -A`, `make package`,

@@ -1790,6 +1790,134 @@ main(void)
         for (c, want), g in zip(cases, got):
             self.assertEqual(g, want, c)
 
+    # The next try reads the stack of the thread that makes it: here the
+    # stub that stands for livepatch_rendezvous() does, after it has saved
+    # every register its caller may keep a value in, as a function that
+    # needs those does.
+    TRIES_HARNESS = r"""
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+typedef int lwpid_t;
+#define MAXCOMLEN 19
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
+%(busy)s
+struct livepatch_rv {
+	struct livepatch_busy busy, seen;
+};
+static volatile uintptr_t half = 0x7fffa000269e1e2eULL;
+static int livepatch_tries = 3, hz = 1000, calls, found;
+static uintptr_t top;
+static const char *script;
+
+static __attribute__((noinline)) void
+pause(const char *what, int ticks)
+{
+	__asm__ volatile("" : : "r" (what), "r" (ticks) : "memory");
+}
+
+static __attribute__((noinline)) void
+scan(void)
+{
+	volatile uintptr_t *w;
+
+	for (w = __builtin_frame_address(0); (uintptr_t)w < top; w++)
+		if (*w - half == half)
+			found++;
+}
+
+static __attribute__((noinline)) int
+livepatch_rendezvous(struct livepatch_rv *rv)
+{
+	__builtin_unwind_init();
+	scan();
+	calls++;
+	if (*script == 'b') {
+		rv->busy.tid = 100 + calls;
+		rv->busy.pid = 200 + calls;
+		strcpy(rv->busy.comm, "a sleeper");
+		rv->busy.what = "a function";
+		rv->busy.addr = half + half;
+	} else if (*script == 'l') {
+		rv->busy.tid = 1;
+		rv->busy.pid = 2;
+		strcpy(rv->busy.comm, "locked");
+		rv->busy.what = "the process lock";
+		rv->busy.addr = 0;
+	}
+	switch (*script++) {
+	case 'b':
+		return (EBUSY);
+	case 'l':
+		return (EAGAIN);
+	case 'e':
+		return (EIO);
+	}
+	return (0);
+}
+
+%(tries)s
+int
+main(int argc, char **argv)
+{
+	static struct livepatch_rv rv;
+	int error;
+
+	(void)argc;
+	top = (uintptr_t)__builtin_frame_address(0);
+	script = argv[1];
+	error = livepatch_rendezvous_tries(&rv);
+	printf("%%s %%d %%d %%d %%s %%s %%d\n", error == 0 ? "0" :
+	    error == EBUSY ? "EBUSY" : error == EAGAIN ? "EAGAIN" :
+	    error == EIO ? "EIO" : "?", calls, found, rv.busy.tid,
+	    rv.busy.comm, rv.busy.what == NULL ? "-" : rv.busy.what,
+	    rv.busy.addr == half + half);
+	return (0);
+}
+"""
+
+    @unittest.skipUnless(shutil.which(CC), "needs clang")
+    def test_tries_leave_no_address_on_the_stack(self):
+        # What one try found is what the next one looks for, on the stack
+        # of the thread that makes both.
+        code = read(MI)
+
+        def text(start, end):
+            i = code.index(start)
+            return code[i:code.index(end, i) + len(end)]
+
+        tmp = tempfile.mkdtemp(prefix="kpb-tries.")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        src = os.path.join(tmp, "tries.c")
+        with open(src, "w") as f:
+            f.write(self.TRIES_HARNESS % {
+                "busy": text("struct livepatch_busy {", "\n};\n"),
+                "tries": text("static int\nlivepatch_rendezvous_tries(",
+                              "\n}\n")})
+        for opt in ("-O0", "-O2"):
+            exe = os.path.join(tmp, "tries" + opt)
+            p = subprocess.run([CC, "-std=gnu11", opt, "-Wall", "-Werror",
+                                "-fno-omit-frame-pointer", "-o", exe, src],
+                               stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT,
+                               universal_newlines=True)
+            self.assertEqual(p.returncode, 0, p.stdout)
+            for script, want in (
+                    ("bbb", "EBUSY 3 0 103 a sleeper a function 1"),
+                    ("b0", "0 2 0 101 a sleeper a function 1"),
+                    # A held lock says less than a thread in the code.
+                    ("bll", "EBUSY 3 0 101 a sleeper a function 1"),
+                    ("lbl", "EBUSY 3 0 102 a sleeper a function 1"),
+                    ("lll", "EAGAIN 3 0 1 locked the process lock 0"),
+                    ("be", "EIO 2 0 101 a sleeper a function 1"),
+                    ("0", "0 1 0 0  - 0")):
+                q = subprocess.run([exe, script], stdout=subprocess.PIPE,
+                                   universal_newlines=True, timeout=60)
+                self.assertEqual(q.stdout.strip("\n"), want, (opt, script))
+
     @unittest.skipUnless(shutil.which(CC), "needs clang")
     def test_nmi_path_is_the_tool_s(self):
         # The functions an NMI or a machine check runs before it can be

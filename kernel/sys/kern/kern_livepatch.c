@@ -281,6 +281,15 @@ struct livepatch_range {
 
 struct livepatch_tr;
 
+/* A thread in the way of a switch. */
+struct livepatch_busy {
+	lwpid_t			tid;
+	pid_t			pid;
+	char			comm[MAXCOMLEN + 1];
+	const char		*what;
+	uintptr_t		addr;
+};
+
 struct livepatch_rv {
 	int			(*work)(struct livepatch_rv *);
 	bool			live;		/* nothing is stopped */
@@ -301,12 +310,9 @@ struct livepatch_rv {
 	struct livepatch_range	*ranges;
 	size_t			nranges;
 	int			error;
-	/* What blocked the attempt. */
-	lwpid_t			busy_tid;
-	pid_t			busy_pid;
-	char			busy_comm[MAXCOMLEN + 1];
-	const char		*busy_what;
-	uintptr_t		busy_addr;
+	/* What blocked the attempt, and an earlier one. */
+	struct livepatch_busy	busy;
+	struct livepatch_busy	seen;
 	struct thread		*cpu_td[MAXCPU];
 	uintptr_t		cpu_sp[MAXCPU];
 	uintptr_t		cpu_fp[MAXCPU];	/* frame of the action */
@@ -1711,7 +1717,7 @@ livepatch_rv_coming(struct livepatch_rv *rv)
 					    fn->old_size, fn->len, &why) == 0 &&
 					    !livepatch_tracepoint_on(fn, fn->len))
 						continue;
-					rv->busy_what = fn->name;
+					rv->busy.what = fn->name;
 					return (EIO);
 				}
 				memcpy(fn->saved, (void *)fn->old_addr, fn->len);
@@ -1749,7 +1755,7 @@ livepatch_rv_simple(int (*work)(struct livepatch_rv *),
 	if (countp != NULL)
 		*countp = rv->count;
 	if (whatp != NULL)
-		*whatp = rv->busy_what;
+		*whatp = rv->busy.what;
 	free(rv, M_LIVEPATCH);
 	return (error);
 }
@@ -2295,11 +2301,11 @@ static int
 livepatch_busy(struct livepatch_rv *rv, const struct thread *td,
     const struct livepatch_range *r, uintptr_t v)
 {
-	rv->busy_tid = td->td_tid;
-	rv->busy_pid = td->td_proc->p_pid;
-	strlcpy(rv->busy_comm, td->td_name, sizeof(rv->busy_comm));
-	rv->busy_what = r->name;
-	rv->busy_addr = v;
+	rv->busy.tid = td->td_tid;
+	rv->busy.pid = td->td_proc->p_pid;
+	strlcpy(rv->busy.comm, td->td_name, sizeof(rv->busy.comm));
+	rv->busy.what = r->name;
+	rv->busy.addr = v;
 	return (EBUSY);
 }
 
@@ -2420,12 +2426,12 @@ livepatch_threads(struct livepatch_rv *rv, livepatch_td_fn *fn)
 			continue;
 		owner = mtx_owner(&p->p_mtx);
 		if (owner != NULL) {
-			rv->busy_tid = owner->td_tid;
-			rv->busy_pid = p->p_pid;
-			strlcpy(rv->busy_comm, p->p_comm,
-			    sizeof(rv->busy_comm));
-			rv->busy_what = "the process lock";
-			rv->busy_addr = 0;
+			rv->busy.tid = owner->td_tid;
+			rv->busy.pid = p->p_pid;
+			strlcpy(rv->busy.comm, p->p_comm,
+			    sizeof(rv->busy.comm));
+			rv->busy.what = "the process lock";
+			rv->busy.addr = 0;
 			return (EAGAIN);
 		}
 	}
@@ -2504,7 +2510,7 @@ livepatch_rv_master(struct livepatch_rv *rv)
 			    fn->len, &why) == 0 &&
 			    !livepatch_tracepoint_on(fn, fn->len);
 		if (!ok) {
-			rv->busy_what = fn->name;
+			rv->busy.what = fn->name;
 			return (EIO);
 		}
 	}
@@ -2513,7 +2519,7 @@ livepatch_rv_master(struct livepatch_rv *rv)
 			fn = &rv->replaced[j]->funcs[i];
 			if (fn->old_addr != 0 &&
 			    !livepatch_text_is(fn, fn->insn)) {
-				rv->busy_what = fn->name;
+				rv->busy.what = fn->name;
 				return (EIO);
 			}
 		}
@@ -2738,40 +2744,27 @@ livepatch_rendezvous(struct livepatch_rv *rv)
 static int
 livepatch_rendezvous_tries(struct livepatch_rv *rv)
 {
-	char comm[sizeof(rv->busy_comm)];
-	const char *what;
-	uintptr_t addr;
-	lwpid_t tid;
-	pid_t pid;
 	int error, try, tries;
-	bool busy;
+	bool seen;
 
-	busy = false;
-	tid = 0;
-	pid = 0;
-	what = NULL;
-	addr = 0;
+	seen = false;
 	tries = MAX(livepatch_tries, 1);
 	for (try = 1;; try++) {
 		error = livepatch_rendezvous(rv);
 		if (error == EBUSY) {
-			busy = true;
-			tid = rv->busy_tid;
-			pid = rv->busy_pid;
-			memcpy(comm, rv->busy_comm, sizeof(comm));
-			what = rv->busy_what;
-			addr = rv->busy_addr;
+			/*
+			 * Not kept on this stack: the scan of the next try
+			 * reads it, and looks for this very address.
+			 */
+			rv->seen = rv->busy;
+			seen = true;
 		}
 		if ((error != EBUSY && error != EAGAIN) || try >= tries)
 			break;
 		pause("lpatch", MAX(hz / 10, 1));
 	}
-	if (error == EAGAIN && busy) {
-		rv->busy_tid = tid;
-		rv->busy_pid = pid;
-		memcpy(rv->busy_comm, comm, sizeof(comm));
-		rv->busy_what = what;
-		rv->busy_addr = addr;
+	if (error == EAGAIN && seen) {
+		rv->busy = rv->seen;
 		error = EBUSY;
 	}
 	return (error);
@@ -2784,16 +2777,16 @@ livepatch_report(const struct livepatch_set *s, const struct livepatch_rv *rv,
 {
 	if (error == EBUSY)
 		printf("livepatch: %s: thread %d (pid %d, %s) is in %s "
-		    "(%#jx); try again later\n", s->name, rv->busy_tid,
-		    rv->busy_pid, rv->busy_comm, rv->busy_what,
-		    (uintmax_t)rv->busy_addr);
+		    "(%#jx); try again later\n", s->name, rv->busy.tid,
+		    rv->busy.pid, rv->busy.comm, rv->busy.what,
+		    (uintmax_t)rv->busy.addr);
 	else if (error == EAGAIN) {
 		printf("livepatch: %s: process %d (%s) kept %s\n", s->name,
-		    rv->busy_pid, rv->busy_comm, rv->busy_what);
+		    rv->busy.pid, rv->busy.comm, rv->busy.what);
 		error = EBUSY;
 	} else if (error == EIO)
 		printf("livepatch: %s: the text of %s is not as expected "
-		    "(DTrace probe?)\n", s->name, rv->busy_what);
+		    "(DTrace probe?)\n", s->name, rv->busy.what);
 	return (error);
 }
 
@@ -3039,13 +3032,6 @@ struct livepatch_site {
 	uint8_t			own[LIVEPATCH_TEXT_MAX]; /* its first bytes */
 	uint8_t			jmp[LIVEPATCH_TEXT_MAX]; /* to the stub */
 	uint8_t			code[LIVEPATCH_STUB_SIZE];
-};
-
-struct livepatch_busy {
-	lwpid_t			tid;
-	pid_t			pid;
-	char			comm[MAXCOMLEN + 1];
-	const char		*what;
 };
 
 struct livepatch_tr {
@@ -3347,15 +3333,8 @@ livepatch_tr_mark_td(struct livepatch_rv *rv __unused, struct thread *td,
 static void
 livepatch_tr_busy(struct livepatch_tr *tr, const struct livepatch_rv *rv)
 {
-	struct livepatch_busy *b;
-
-	if (tr->left < LIVEPATCH_TR_SHOWN) {
-		b = &tr->busy[tr->left];
-		b->tid = rv->busy_tid;
-		b->pid = rv->busy_pid;
-		strlcpy(b->comm, rv->busy_comm, sizeof(b->comm));
-		b->what = rv->busy_what;
-	}
+	if (tr->left < LIVEPATCH_TR_SHOWN)
+		tr->busy[tr->left] = rv->busy;
 	tr->left++;
 }
 
@@ -3580,7 +3559,7 @@ livepatch_tr_text(struct livepatch_rv *rv)
 			    st->nown) == 0 && livepatch_md_check(st->addr,
 			    st->size, st->len, &why) == 0;
 		if (!ok) {
-			rv->busy_what = st->name;
+			rv->busy.what = st->name;
 			return (EIO);
 		}
 	}
