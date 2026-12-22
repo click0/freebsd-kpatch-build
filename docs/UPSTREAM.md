@@ -2762,3 +2762,78 @@ tree of this day) passed its 29 checks: the release file is the one of
 `distinfo`, the port stages, and `make check-plist` finds no issues with
 and without the `DOCS` option. What was not tested for 0.2.0
 (2026-12-09) was not tested for this release either.
+
+### 2026-12-22: arm64
+
+The tool and `kernel/` for arm64 (docs/DESIGN.md 4.13), on the stock tree
+of the amd64 runs, cross-built on the Linux host with clang 18 and run in
+QEMU 8.2.2 (`-machine virt`, 4 CPUs, no KVM). Of the 23144 functions of
+`LIVEPATCH-ARM64` 23015 can be patched (99.4%) and 22338 switched thread
+by thread (96.5%).
+
+What the runs found on the way, all fixed:
+
+- `nanosleep.vm`: a return address that an earlier thread had left on the
+  kernel stack of the `sysctl` stopped every try. The rules of 4.12 hold
+  on arm64 now, by the frame records.
+- A page fault in the first patch that used a per-VNET variable of a
+  module: `link_elf.c` leaves the symbol of such a variable where the
+  file has it, and the variable is elsewhere. The hook in `elf_lookup()`
+  corrects the address now, as the linker does for the module itself.
+- `stale.vm`: a module calls the kernel through its PLT, so the function
+  behind a `bl` has to be looked for there (`livepatch_md_plt()`).
+- `dtrace.vm`: a probe of kinst on a `bl` puts a breakpoint over it, and
+  the return address behind it was no longer one for the scan: the
+  function could be switched under a sleeping thread. amd64 had the same
+  defect (`livepatch_md_retaddr()`).
+- `dtrace.vm`: the sdt records of a patch were not seen, because
+  `link_elf.c` finds a linker set by the symbols of its ends, and the
+  patch had none.
+- The suite on the debug kernel: a refused switch named the thread that
+  had asked for it instead of the sleeper. The address a try had found
+  was kept in a variable for the message, on the stack that the next try
+  reads. 60 refused switches over one sleeper named the wrong thread
+  60 times before the fix and never after it. The amd64 code had it too;
+  its frame pointers tell that word for one left over in the runs made
+  so far.
+- `stale.vm` on the debug kernel: the context of an interrupt that the
+  test module makes up had no stack pointer, which the scan looks at
+  since the fix before; the test module writes one now.
+- `dtrace.vm` on the debug kernel: a panic of an assertion in
+  `livepatch_write_seen()`. kinst puts back a whole instruction when a
+  probe is disabled, and a `b` or a `nop` of `sysctl_hostname()` looks
+  like what sdt writes at a site. sdt writes with the other CPUs
+  waiting, kinst does not, and the function goes through the list of
+  patches on the strength of that. It leaves such a write alone now. On
+  amd64 the lengths tell the two apart.
+
+Functions of modules came last: they are switched thread by thread
+through veneers in the memory of the patch, which lies near the module
+(those that the logs show lay between 0xffff0000c3200000 and
+0xffff0000c3823000). The switches with a sleeper of `perthread.vm` are a
+script of their own for that, `perthread-module.vm`, which both
+architectures run, and `perthread-arm64.vm` has a set with such veneers
+and one without replace each other. Both passed when they were run for
+the first time. `fuzz.vm` has a seventh patch for it,
+`module-hold.patch` built with `--per-thread`.
+
+| Run | Result |
+|---|---|
+| `suite-arm64.vm` on `LIVEPATCH-ARM64`, before `dtrace.vm` and the switches thread by thread were in it | 348 checks, passed |
+| `perthread-kernel.vm` on `LIVEPATCH-ARM64` | 35 checks, passed; 60 switches under load |
+| `--suite` on `LIVEPATCH-ARM64-DEBUG` (`INVARIANTS`, `WITNESS`), the final code | 554 checks, passed; of `WITNESS` only the reports about `vtnet(4)` |
+| `fuzz.vm` on `LIVEPATCH-ARM64` | 2100 damaged modules, those of the three module patches loaded in two orders (47, 43, 31, 40, 68, 66 and 44 of each 300 enabled): none bad, nothing left allocated |
+| `snapshot` of `LIVEPATCH-ARM64` (format 2), unpacked by bsdtar in place of the build directory | 1982 files, 118.2 MB; the 23 patches the suite had then, made from it, are byte for byte those made in the whole directory |
+| `a64.movable()` against `llvm-mc` | 300000 random words, no difference |
+| amd64: `--suite` on `LIVEPATCH-NOP`, before the scan was changed for the debug kernel | 588 checks, passed |
+| amd64: `fuzz.vm` on `LIVEPATCH-DEBUG` | 2100 damaged modules (42, 44, 28, 36, 80, 73 and 40 enabled): none bad, nothing left allocated |
+| amd64: `--suite` on `LIVEPATCH-DEBUG`, before the fix for kinst | 588 checks, passed; of `WITNESS` only the reports about `vtnet(4)` |
+| amd64: `--suite` on `LIVEPATCH-GENERIC`, the final code | 588 checks, passed |
+
+Not run: an arm64 machine that is not QEMU.
+
+The port, on the same day: `tools/vmtest/port-check.sh` goes on to
+`portlint -A`, `make package`, the package added, run and deleted, and
+`make install` and `make deinstall`: 50 checks, passed, `portlint` finds
+nothing. Of what was not tested for the port of 0.3.0 only a build in
+poudriere is left.
