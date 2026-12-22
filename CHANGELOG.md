@@ -14,8 +14,9 @@
   holds. A return address that a call long over has left on a stack is
   told from a live one by the frame records. A set of functions of the
   kernel can be switched thread by thread (`--per-thread`). Run in QEMU:
-  `tests/realkernel/suite-arm64.vm`, configuration `LIVEPATCH-ARM64`,
-  `run-cycle.sh --arch arm64`; docs/DESIGN.md 4.13.
+  `tests/realkernel/suite-arm64.vm`, configurations `LIVEPATCH-ARM64` and
+  `LIVEPATCH-ARM64-DEBUG`, `run-cycle.sh --arch arm64`; docs/DESIGN.md
+  4.13.
 - `kernel/` sees a thread that is asleep below a call which has a probe
   of DTrace's kinst on it. The breakpoint of the probe took the place
   of the byte that tells a return address, so the function could be

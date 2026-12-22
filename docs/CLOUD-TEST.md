@@ -137,9 +137,10 @@ serial console and `root` without a password, too. QEMU runs its `virt`
 machine from UEFI (`qemu-efi-aarch64`) with a processor that has BTI and
 PAC (`-cpu max`). The suite is `suite-arm64.vm`: that of amd64 without
 the switches thread by thread of a module's functions, NMIs, machine
-checks and the port's driver. The first run builds a toolchain for arm64 (some
-minutes); a run of `hostname.vm` takes about five after that, of which
-the kernel is less than two.
+checks and the port's driver. `-k LIVEPATCH-ARM64-DEBUG` runs it with
+`INVARIANTS` and `WITNESS`. The first run builds a toolchain for arm64
+(some minutes); a run of `hostname.vm` takes about five after that, of
+which the kernel is less than two.
 
 The VM image is not reset between runs; scripts that leave files behind
 should remove them first (`stress.vm` does).

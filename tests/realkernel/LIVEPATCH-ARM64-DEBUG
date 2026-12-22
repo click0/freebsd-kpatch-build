@@ -1,0 +1,22 @@
+#
+# LIVEPATCH-ARM64-DEBUG — LIVEPATCH-ARM64 with the -CURRENT debug options (kpatch-build)
+#
+# VIRT includes std.debug: INVARIANTS, WITNESS (lock order and sleeping
+# with locks held), QUEUE_MACRO_DEBUG_TRASH, DDB.  For arm64 what
+# LIVEPATCH-DEBUG is for amd64.
+# Debug kernels embed __LINE__ in lock calls, so a patch that shifts lines
+# changes more functions than it seems.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.3.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+#
+
+include		VIRT
+ident		LIVEPATCH-ARM64-DEBUG
+
+nomakeoptions	WITH_CTF		# no ctfconvert pass: faster builds
+makeoptions	MODULES_OVERRIDE="cc/cc_dctcp cc/cc_htcp kpbmod opensolaris dtrace/dtrace dtrace/fbt dtrace/kinst dtrace/sdt"
+
+options 	LIVEPATCH		# kernel live patching (kernel/)

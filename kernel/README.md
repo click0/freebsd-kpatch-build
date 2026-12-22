@@ -378,8 +378,9 @@ branch's own kernel changes reverted, `LIVEPATCH-MINI` and the debug
 kernel `LIVEPATCH-DEBUG` (`WITNESS`, `INVARIANTS`; stress run with 4
 CPUs, shadow variables, cumulative sets, a patch for a module,
 switches thread by thread and DTrace's fbt, kinst and sdt at patched
-functions included, and 1500 damaged modules given to
+functions included, and 1800 damaged modules given to
 `kldload`: `tests/fuzz/fuzz.vm`), `LIVEPATCH-GENERIC` and
 `LIVEPATCH-NOP` (a `nop` at every function's entry), all in
-`tests/realkernel/`, QEMU; on arm64 `LIVEPATCH-ARM64`
-(`suite-arm64.vm`, QEMU's `virt` machine with BTI and PAC); see `../docs/UPSTREAM.md` for the log.
+`tests/realkernel/`, QEMU; on arm64 `LIVEPATCH-ARM64` and
+`LIVEPATCH-ARM64-DEBUG` (`suite-arm64.vm`, `fuzz.vm`, QEMU's `virt`
+machine with BTI and PAC); see `../docs/UPSTREAM.md` for the log.

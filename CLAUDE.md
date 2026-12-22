@@ -111,8 +111,8 @@ tests/fuzz/           fuzz tests (README.md there): test_fuzz_*.py, one
 tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       LIVEPATCH-DEBUG, LIVEPATCH-GENERIC, LIVEPATCH-NOP
                       (a nop at every function's entry,
-                      -fpatchable-function-entry=5), LIVEPATCH-ARM64
-                      configs; patches
+                      -fpatchable-function-entry=5), LIVEPATCH-ARM64,
+                      LIVEPATCH-ARM64-DEBUG configs; patches
                       (hostname, nanosleep, shadow, cumulative, module,
                       module-kernel, module-two, module-statics,
                       module-hold, module-hold-all, module-hold-two,
@@ -406,7 +406,8 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   `livepatch_md_untouchable()` returns the reason a function cannot be
   patched, or NULL; its arm64 list is `kernel.SWITCH_PATH_ARM64` in the
   tool (a test compares them). Run it with `run-cycle.sh --arch arm64
-  --overlay --suite` (docs/CLOUD-TEST.md; a `WORK` of its own).
+  --overlay -k LIVEPATCH-ARM64-DEBUG --suite` (docs/CLOUD-TEST.md; a
+  `WORK` of its own).
 - Extensions of `kernel/` that the upstream branch does not have: a
   cumulative set (`build --replace`, `LIVEPATCH_SET_REPLACE` =
   `module.SET_REPLACE`, bit 0 of the set flags, which upstream ignores;
