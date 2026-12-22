@@ -23,8 +23,8 @@ ordinary source diffs: the FreeBSD counterpart of Linux `kpatch-build` /
   Keep it labelled so in README.md, README.uk.md, kernel/README.md and
   docs/DESIGN.md. Never present it as a replacement for, or a competitor
   to, the author's subsystem; that subsystem stays the primary target.
-- Status: experimental, amd64; `kernel/` also arm64, for functions of the
-  kernel (since 2026-12-22, QEMU only). Tested on a synthetic kernel, against
+- Status: experimental, amd64; `kernel/` also arm64, with less of it
+  (since 2026-12-22, QEMU only). Tested on a synthetic kernel, against
   the real upstream `buildpatch(8)`, and in QEMU on real kernels since
   2026-12-05: the upstream branch (with the B10 workaround), the code of
   D59491 and `kernel/` (docs/UPSTREAM.md). Not yet on real hardware or
@@ -170,7 +170,9 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       objhooks.vm: the hooks of a set for a module
                       that comes and goes;
                       perthread.vm: sets switched thread by thread,
-                      over sleeping threads and turned round;
+                      over sleeping threads and turned round, and
+                      perthread-kernel.vm, its half without a module,
+                      which arm64 runs too;
                       nop.vm: the same on LIVEPATCH-NOP, with the
                       stacks read while the CPUs were stopped
                       (-k LIVEPATCH-NOP -s tests/realkernel/nop.vm;
@@ -374,21 +376,37 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   malformed records, not against a hostile module (a module is kernel
   code anyway). Keep its sysctl names compatible with the upstream
   branch (`kern.patch.<set>.enable`, `kern.patch.trampolines`).
-- arm64 (docs/DESIGN.md 4.13): `kern_livepatch.c` is shared, what differs
-  is in the two `livepatch_machdep.c` behind the MD interface of
+- arm64 (docs/DESIGN.md 4.13): `kern_livepatch.c` is shared, what
+  differs is in the two `livepatch_machdep.c` behind the MD interface of
   `sys/livepatch.h` (`livepatch_md_head()`, `livepatch_md_veneer()`,
   `livepatch_md_relocate()`, `livepatch_md_switch_pc()`): a change to
   that interface is a change to both files, and
   `tests/test_kernel_side.py` runs both on the host
   (`Arm64MachineTest`). An entry gets one `b` behind its landing pad
-  (`bti c`, `paciasp`), to a veneer in the kernel's text, because modules
-  are loaded gigabytes away; the veneer undoes a `paciasp` that has run.
-  Which entries can be patched is decided twice, by
-  `livepatch_md_check()` there and `a64.entry_problem()`: change the two
-  together. `livepatch_md_untouchable()` returns the reason a function
-  cannot be patched, or NULL; its arm64 list is `kernel.SWITCH_PATH_ARM64`
-  in the tool (a test compares them). Run it with `run-cycle.sh --arch
-  arm64 --overlay --suite` (docs/CLOUD-TEST.md; a `WORK` of its own).
+  (`bti c`, `paciasp`), to a veneer in the kernel's text, because
+  modules are loaded gigabytes away; the veneer undoes a `paciasp` that
+  has run. A function of a module gets the veneer's instructions and the
+  address in place (`livepatch_md_need()`, `a64.entry_len(code,
+  far=True)`); a thread behind the first of them is a thread in the code
+  that is left (`livepatch_md_long()`, `livepatch_range_jumps()`). Which
+  entries can be patched is decided twice, by `livepatch_md_check()`
+  there and `a64.entry_problem()`: change the two together. A return
+  address left over is told by the frame records
+  (`livepatch_md_framed()`; the chain ends at a context that an
+  interrupt saved), and `tests/fuzz/test_fuzz_stale.py` runs
+  `livepatch_stale()` with the machine code of both architectures.
+  A switch thread by thread takes functions of the kernel only: a
+  second veneer leads to the stub, which does the `paciasp` again and
+  runs the one instruction that the branch replaces
+  (`livepatch_md_movable()` and `a64.movable()`, changed together: a
+  test compares them on random words); nothing is written while other
+  CPUs may run it (`LIVEPATCH_MD_POKE` 0). `link_elf.c` finds a linker
+  set by the symbols of its ends, so a set the tool carries brings weak
+  references to them (`module.SET_ENDS`, `module.set_problems()`).
+  `livepatch_md_untouchable()` returns the reason a function cannot be
+  patched, or NULL; its arm64 list is `kernel.SWITCH_PATH_ARM64` in the
+  tool (a test compares them). Run it with `run-cycle.sh --arch arm64
+  --overlay --suite` (docs/CLOUD-TEST.md; a `WORK` of its own).
 - Extensions of `kernel/` that the upstream branch does not have: a
   cumulative set (`build --replace`, `LIVEPATCH_SET_REPLACE` =
   `module.SET_REPLACE`, bit 0 of the set flags, which upstream ignores;

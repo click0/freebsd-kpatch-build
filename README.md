@@ -27,7 +27,7 @@ the FreeBSD counterpart of Linux
 **Experimental.** Live patching is not in FreeBSD yet; read
 [docs/ANALYSIS.md](docs/ANALYSIS.md) and [docs/DESIGN.md](docs/DESIGN.md)
 before loading any patch on a machine you care about. amd64; on
-`kernel/` also arm64, for functions of the kernel itself.
+`kernel/` also arm64, with less of it (docs/DESIGN.md, 4.13).
 
 Three kernel sides can load the modules this tool writes:
 

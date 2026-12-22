@@ -22,7 +22,7 @@ leave any idea from it.
 | `sys/sys/livepatch.h` | `sys/sys/` | record layout, hooks for the module linker, MD interface, shadow variables |
 | `sys/kern/kern_livepatch.c` | `sys/kern/` | records, sysctls, transitions (rendezvous + stack scan), cumulative sets, modules as targets, shadow variables |
 | `sys/amd64/amd64/livepatch_machdep.c` | `sys/amd64/amd64/` | `jmp rel32`, text write, stack bounds and frame pointers, NMIs and machine checks held back during a switch |
-| `sys/arm64/arm64/livepatch_machdep.c` | `sys/arm64/arm64/` | the same for arm64: a branch to a veneer in the kernel's text, text write, stack bounds |
+| `sys/arm64/arm64/livepatch_machdep.c` | `sys/arm64/arm64/` | the same for arm64: a branch to a veneer in the kernel's text (a longer one in a module), text write, stack bounds |
 | `patches/link_elf_obj.c.diff`, `patches/link_elf.c.diff` | `sys/kern/link_elf_obj.c`, `sys/kern/link_elf.c` | four hooks in the module linker of amd64 and in that of arm64, one function for the live-patching code |
 | `sys/sys/textown.h`, `sys/kern/subr_textown.c` | `sys/sys/`, `sys/kern/` | who writes the kernel's text where: the entries that hold a jump of a patch, and the question other writers ask before they write (in every kernel) |
 | `patches/sdt_machdep.c.diff`, `patches/sdt_machdep-arm64.c.diff` | `sys/x86/x86/sdt_machdep.c`, `sys/arm64/arm64/sdt_machdep.c` | DTrace's sdt asks that question |
@@ -66,13 +66,15 @@ are built against it (`kpatch-build build -d ...`).
 
 ### arm64
 
-The same options and commands, with less behind them: a patch can change
-functions of the kernel, not of its modules; a set built with
-`--per-thread` is switched with all threads at once; no return address
-on a stack is told to be left over; there are no NMIs or machine checks
-to hold back. `kern.patch.veneers` counts the functions of the loaded
-patches, which are reached through a veneer each (1024 at most). How it
-is done: `../docs/DESIGN.md`, 4.13.
+The same options and commands, with less behind them: a set built with
+`--per-thread` may have functions of the kernel only, its switch stops
+the CPUs once when it starts (`kern.patch.transition_poke` is 0), and
+there are no NMIs or machine checks to hold back. `kern.patch.veneers`
+counts the ways from the kernel to the loaded patches: one for each
+function of the kernel, two in a set built with `--per-thread` (1024 at
+most). A function of a module is redirected in place and has to have 16
+bytes for it, 24 when it signs its return address. How it is done:
+`../docs/DESIGN.md`, 4.13.
 
 ## Use
 

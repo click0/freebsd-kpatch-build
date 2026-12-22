@@ -1525,9 +1525,11 @@ assembly checked by objtool at build time, which FreeBSD has not.
 ### 4.13 arm64
 
 `sys/arm64/arm64/livepatch_machdep.c` is the counterpart of the amd64
-file; `kern_livepatch.c` is the same for both. A patch for the kernel is
-switched with all threads at once (4.3), with cumulative sets, hooks and
-shadow variables; section 6 lists what is not there yet.
+file; `kern_livepatch.c` is the same for both. A patch for the kernel or
+its modules is switched with all threads at once (4.3) or, when it
+changes functions of the kernel only, thread by thread (4.9), with
+cumulative sets, hooks and shadow variables; section 6 lists what is not
+there yet.
 
 **The linker.** An arm64 module is a shared object, which `link_elf.c`
 loads, so `kernel/patches/link_elf.c.diff` puts the four hooks and the
@@ -1543,8 +1545,8 @@ reference to the kernel: calls go through the veneers that the module's
 linker makes (its PLT), and an `adrp` with its `add` or `ldr` that
 addresses the kernel's data becomes a load of the address from a table
 next to the code (`kpb/a64.py`, `extract.process_arm64()`). In the
-other direction the entry of a patched function gets one instruction,
-a `b` to a veneer in the kernel's own text:
+other direction the entry of a patched function of the kernel gets one
+instruction, a `b` to a veneer in the kernel's own text:
 
 ```
 autiasp            (or autibsp, or nop: see below)
@@ -1560,6 +1562,31 @@ of 24 bytes, one for each function record of the loaded patches
 (`kern.patch.veneers`); a free one is filled with breakpoints. A thread
 in a veneer is a thread in the code: the scan of 4.3 looks for it there.
 
+**Functions of modules** (4.8). A module is as far from the kernel's
+veneers as a patch is, and no memory is sure to be near it. So what a
+veneer holds is written into the function itself, behind its landing
+pad:
+
+```
+paciasp            (or pacibsp, bti c; not there when the function has none)
+autiasp            (or autibsp; only after paciasp, pacibsp)
+ldr  x16, 1f
+br   x16           (or ret x16)
+1: .quad <the new function>
+```
+
+That takes 16 bytes, 20 with a `bti c` and 24 with a `paciasp`
+(`livepatch_md_need()`, `a64.entry_len()`); a shorter function of a
+module is refused. Of the functions of `LIVEPATCH-ARM64` itself, taken
+for a module's, that would be 54 of 23144. The module is a shared
+object, whose symbol table has the marks of the assembler between code
+and data (`$x`, `$d`; the tool leaves them out) and whose pointers to
+its own data are relocations of addresses, not of symbols
+(`ModuleImage`, `kpb/kernel.py`). `link_elf.c` leaves the symbols of a
+module's per-CPU and VNET variables where the file has them, although
+the variables are elsewhere, and corrects the address when it relocates;
+the hook in `elf_lookup()` does the same for a reference by position.
+
 **Landing pads.** With branch target identification (BTI) a call
 through a pointer may land on `bti c`, or on the `paciasp` that signs
 the return address, and on nothing else. That instruction stays, and
@@ -1569,18 +1596,22 @@ is reached with `ret x16`, which may land anywhere. And because
 signature back (`autiasp`), so that the new function finds the return
 address as the caller left it and signs it itself.
 
-**One instruction** is replaced, and a store of one instruction is seen
-whole, so no thread can be stopped in the middle of what the branch
-replaces. A thread stopped on the replaced instruction runs the branch
-when it goes on, as it would after a call. That leaves one doubt: a
-function that branches back to that instruction (a loop over its first
-one) would come to the branch with its registers changed.
-`livepatch_md_check()` reads the function when the patch is loaded and
-refuses it, and so does the tool (`a64.entry_problem()`). A function of
-one instruction, or of a landing pad and nothing else, is refused, too.
-Of the 23133 functions of `LIVEPATCH-ARM64` 23004 (99.4%) can be
-patched; 8 are too small, none branches to its entry, and the rest are
-the live-patching code's own and those of the writes below.
+**One instruction** of a function of the kernel is replaced, and a store
+of one instruction is seen whole, so no thread can be stopped in the
+middle of what the branch replaces. In a function of a module up to five
+are; a thread stopped behind the first of them is in the function, or,
+on the way back, in the redirection, which counts as code that is left
+(`livepatch_range_jumps()`), and there is no switch then. A thread
+stopped on the first replaced instruction runs the branch when it goes
+on, as it would after a call. That leaves one doubt: a function that
+branches back to that instruction (a loop over its first one) would come
+to the branch with its registers changed. `livepatch_md_check()` reads
+the function when the patch is loaded and refuses it, and so does the
+tool (`a64.entry_problem()`). A function of one instruction, or of a
+landing pad and nothing else, is refused, too. Of the 23144 functions of
+`LIVEPATCH-ARM64` 23015 (99.4%) can be patched; 8 are too small, none
+branches to its entry, and the rest are the live-patching code's own and
+those of the writes below.
 
 **Writing.** Kernel text is read-only for the processor, and it is
 written through the direct map, as DTrace and the debugger do it
@@ -1602,9 +1633,81 @@ has not saved it is a word of its trap frame. A signed return address
 has its signature in the high bits; it is taken off before a word is
 looked at (`LIVEPATCH_ADDR()`).
 
-Every return address counts here (4.12): clang lays the frame record of
-an arm64 function below its variables or above them, so the chain of
-frames does not say what the words between two of them are.
+**Return addresses left over** (4.12). The first run of the suite
+stopped at `nanosleep.vm`: on the kernel stack of the `sysctl` that made
+the switch lay a return address into `kern_clock_nanosleep()`, from a
+thread that had had the stack before, and each of the 20 tries found it
+again. So the rules of 4.12 hold here, too, with another argument for
+the frames. The frame of an arm64 function is a record of two words, the
+caller's frame pointer and the return address, which clang lays above
+the function's variables or below them; what lies between two records
+belongs to the functions of both. But compiled code saves its return
+address in that record and nowhere else (the kernel is built with
+`-fno-omit-frame-pointer` and `-mno-omit-leaf-frame-pointer`), and until
+it has, the address is in `x30`: in the `pcb` of a thread that is
+switched out, in the trap frame of one that was interrupted. So a return
+address on the stack that is under way is the second word of a record of
+the chain, or was put there by assembly. The function that must "make
+its frame before anything else" is one that starts, behind a landing pad
+and room made on the stack, with `stp x29, x30`, and points `x29` at the
+pair with nothing but other registers saved in between
+(`livepatch_md_framed()`): 15720 of the 16966 functions of
+`LIVEPATCH-ARM64` that call others (92.7%). The rest test something
+first and make the frame later; for them, and for assembly, every word
+counts as before. A call that a patch or a module makes goes through the
+procedure linkage table of the shared object; the function it names is
+the one whose address the table's entry loads (`livepatch_md_plt()`).
+
+The entry code of interrupts and traps makes no record. It leaves in
+`x29` the address behind the context it saves, where the words hold
+anything (`exception.S`), so the chain ends there
+(`livepatch_md_frame_up()`), and every return address above a saved
+context of the kernel counts. The words below the innermost record of a
+thread that is switched out are those of the function that called
+`cpu_switch()`, which keeps all it needs in the `pcb`.
+
+**A switch thread by thread** (4.9) of functions of the kernel. A
+function record of such a set has a second veneer, which leads to its
+stub, and while the switch is under way the entry holds the branch to
+that one. The stub, in the same 48 bytes:
+
+```
+ldr  x16, [x18, #pc_curthread]
+ldr  w16, [x16, #td_flags]
+tbnz w16, #<TDF_LIVEPATCH>, 1f     ; or tbz
+b    <the new function>
+1: paciasp                         ; if the veneer took it back
+<the function's first instruction>
+ldr  x16, 2f
+ret  x16
+2: .quad <function + what the branch covers>
+```
+
+The way back into the function is a `ret` for the sake of BTI: no
+landing pad is there. When both sides are replacements (a cumulative set
+over another), two addresses with their branches take the place of what
+follows the test, for the other patch may be anywhere. One instruction
+is all a stub runs of a function, so none can be jumped into, nobody can
+be stopped in the middle of what the branch replaces, and the start of a
+switch reads no stack. The instruction has to do the same in the stub:
+arithmetic, loads and stores by registers and `nop`; no branch, nothing
+that takes the program counter (`adr`, `adrp`, a load of a literal), no
+system instruction, no half of an exclusive access, and none that names
+`x16` or `x17`, of which the stub needs the first
+(`livepatch_md_movable()`, `a64.movable()`; a test compares the two on
+random words and with the assembler's instructions). 22338 of the 23144
+functions of `LIVEPATCH-ARM64` start so (96.5%); of the 677 others that
+can be patched 395 start with a test that branches and 268 with the
+address of a page.
+
+A start still stops the CPUs once (`LIVEPATCH_MD_POKE`), where that of
+amd64 stops nothing: the architecture lets a CPU run an instruction
+while another replaces it only when both are of a few kinds (branches,
+`nop`, breakpoints), and the first instruction of a function is another.
+A function of a module is not switched so: more than one instruction
+leads out of it, and a thread could stand between them for as long as
+the switch takes. `build --per-thread` refuses such a patch, and the
+kernel, when it is given one, switches all threads at once.
 
 **No NMIs and no machine checks to hold back** (4.11): FreeBSD uses no
 NMI on arm64, and an SError stops the kernel. The counters of 4.11 do
@@ -1749,12 +1852,12 @@ open; the branch's form has neither.
   sets of the file, which are disabled then, cannot be enabled until it
   is unloaded and loaded again. The kernel says that when one is tried
   (`veto.vm`).
-- **arm64 has less** (4.13): only functions of the kernel can be
-  patched, not those of modules; `--per-thread` sets are switched with
-  all threads at once; no return address on a stack is told to be left
-  over (4.12), so a switch may have to be tried more often; the patch
-  is not loaded by the boot loader in any test. It has been run in QEMU
-  only, without KVM. Other architectures have nothing.
+- **arm64 has less** (4.13): a function of a module cannot be in a set
+  that is switched thread by thread, and such a switch stops the CPUs
+  when it starts; a return address above the context of an interrupt is
+  never told to be left over (4.12); a function of a module needs 16 to
+  24 bytes. It has been run in QEMU only, without KVM. Other
+  architectures have nothing.
 
 ## 7. Roadmap
 
@@ -1795,9 +1898,8 @@ open; the branch's form has neither.
    for objects inside other memory and for pages (done: 4.6, 4.7);
    what is left: objects a subsystem keeps and hands out again
    without freeing them.
-7. Functions of modules as targets (done: 4.8); arm64 (done for the
-   functions of the kernel: 4.13; what is left: modules as targets,
-   the switch thread by thread, return addresses left over).
+7. Functions of modules as targets (done: 4.8); arm64 (done: 4.13; what
+   is left: a machine that is not QEMU).
 8. NMIs and machine checks held back while a switch is made (done:
    4.11); what is left: both on real hardware (hwpmc(4) sampling, a
    processor's own machine checks).

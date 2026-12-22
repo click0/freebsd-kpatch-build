@@ -133,7 +133,7 @@ here; the work on this repository's own kernel side has a section below.
       A module of which only the binary is at hand (no objects, no
       sources) cannot be a target: the tool needs both (docs/DESIGN.md
       6). The modules `link_elf.c` loads (shared objects) are those of
-      the other architectures, and go with arm64 below.
+      the other architectures: arm64 below.
 - [x] Module targets in a real kernel: one patch that changes two
       modules; a module of several source files with statics of one
       name (2026-12-08; `tests/realkernel/twomodules.vm` with the test
@@ -144,7 +144,7 @@ here; the work on this repository's own kernel side has a section below.
       kernel side has no such flag and treats the module as a plain
       set.)*
 - [x] arm64 in the tool and in `kernel/`, for functions of the kernel
-      (2026-12-22; `kpb/a64.py`, `kernel/sys/arm64`,
+      and of its modules (2026-12-22; `kpb/a64.py`, `kernel/sys/arm64`,
       `tests/realkernel/suite-arm64.vm`; docs/DESIGN.md 4.13; what is
       left is below). *(The upstream kernel side is amd64 only.)*
 - [x] Integration with release builds: `kpatch-build snapshot` keeps of
@@ -344,9 +344,12 @@ not a plan to replace the author's subsystem.
       out, in the variables of the function that called the switch
       (2026-12-16: `mce.vm` on `LIVEPATCH-NOP`;
       `livepatch_md_switch_ret()`; docs/DESIGN.md 4.12).
+- [x] The same on arm64, by the frame records (2026-12-22;
+      `livepatch_md_framed()`; `stale.vm` in `suite-arm64.vm`;
+      docs/DESIGN.md 4.13).
 - [ ] What is left of it: a word in the frame of code that is not
-      known for a function with a frame (assembly); arm64, where every
-      word counts (docs/DESIGN.md 4.13).
+      known for a function with a frame (assembly; on arm64 also a
+      function that tests something before it makes its frame).
 - [x] Atomic replace, shadow variables (see above).
 - [x] Replace a chosen set instead of every enabled one: `build
       --replace-set NAME`, `livepatch_replaces` in the module
@@ -404,11 +407,14 @@ not a plan to replace the author's subsystem.
       `livepatch_objhooks` in the module (2026-12-09;
       `tests/realkernel/objhooks.vm`; docs/DESIGN.md 4.8). They
       cannot refuse a module's load (docs/DESIGN.md 6).
-- [x] arm64, functions of the kernel (see above).
-- [ ] arm64, what is left: modules as targets (`link_elf.c` loads them,
-      too far from the kernel for the veneers of 4.13); switches thread
-      by thread; `dtrace.vm`, `fuzz.vm` and the loader there; an arm64
-      machine that is not QEMU.
+- [x] arm64, functions of the kernel and of modules (see above).
+- [x] arm64: the patch loaded by the boot loader (`preload.vm`),
+      `dtrace.vm`, `fuzz.vm`, switches thread by thread of functions of
+      the kernel (2026-12-22; `perthread-kernel.vm`; docs/DESIGN.md
+      4.13).
+- [ ] arm64, what is left: an arm64 machine that is not QEMU; a set
+      switched thread by thread that changes a module (more than one
+      instruction leads out of a function there).
 
 ## Upstream items worth tracking
 

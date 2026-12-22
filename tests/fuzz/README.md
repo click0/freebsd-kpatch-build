@@ -73,15 +73,18 @@ SRC=$WORK/src-lp SMP=4 tools/vmtest/run-cycle.sh --overlay \
 (300 of each; `KPB_FUZZ_N`, `KPB_FUZZ_SEED`) and puts them on the
 transfer disk with `fuzz-guest.sh`, which loads them in the guest.
 
-`fuzzmod.py` keeps a copy a well-formed relocatable object and changes
-only what the kernel side itself reads (record fields, counters,
-build-id, the list of target objects, the list of replaced sets, the
-list of hooks for modules, the relocations and symbols of the record
-sections, strings, the records of probe sites but for the probe that
-one in sdt's set names):
-the stock module linker trusts section headers and relocation offsets of
-any module. Each copy is of one of four kinds, the first letter of its
-file name:
+On arm64: `WORK`, `SRC` and `MAKEOBJDIRPREFIX` as in docs/CLOUD-TEST.md
+and `--arch arm64` in the place of `-k LIVEPATCH-DEBUG`; the modules are
+shared objects there.
+
+`fuzzmod.py` keeps a copy a well-formed object and changes only what the
+kernel side itself reads (record fields, counters, build-id, the list of
+target objects, the list of replaced sets, the list of hooks for
+modules, the relocations and symbols of the record sections, strings,
+the records of probe sites but for the probe that one in sdt's set
+names): the stock module linker trusts section headers and relocation
+offsets of any module. Each copy is of one of four kinds, the first
+letter of its file name:
 
 - `e`: differs only in the records of probe sites or in fields the
   kernel side ignores (among them the
