@@ -30,20 +30,22 @@ The workflow is the one of Linux `kpatch`:
 3. `sysctl kern.patch.<set>.enable=1` redirects the old functions to the
    new ones; `=0` puts them back; `kldunload` removes the module.
 
-Scope: amd64, functions of the kernel itself (not of modules), a
-"consistency model" that never mixes old and new code inside one thread's
-call chain.
+Scope: amd64, and since 2026-12-22 arm64 with less of it (4.13);
+functions of the kernel and, on amd64, of its modules; a "consistency
+model" that never mixes old and new code inside one thread's call chain.
 
 ## 2. Pieces
 
 ```
 fix.patch --kpatch-build--> fix.ko --kldload--> link_elf_obj.c hooks
+                                                (arm64: link_elf.c)
                                                        |
                                           sys/kern/kern_livepatch.c
                                           (records, sysctls, transition)
                                                        |
                                      sys/amd64/amd64/livepatch_machdep.c
-                                          (jmp, text write, stacks)
+                                     sys/arm64/arm64/livepatch_machdep.c
+                                          (jump, text write, stacks)
 ```
 
 | Piece | Where | What it does |
@@ -213,6 +215,9 @@ linker, and one function that the live-patching code calls, all under
 | `livepatch_link_finish()` | after all relocations, before constructors and SYSINITs | checks that every new function and hook is the start of a function of the module (a function symbol with that address), builds the `jmp` for each function (range check); for any other module: binds the records of the loaded patches that name it, checks their new functions and hooks again (the relocations are applied again then, 4.8), and redirects what an enabled set patches, before the module's code runs (4.8) |
 | `livepatch_link_unload()` | start of `link_elf_unload_file()` | removes the sysctls and frees the state; for any other module: unbinds the records that name it |
 | `link_elf_obj_livepatch_relocate()` (called by this code) | when a module comes that a loaded patch names | applies once more the relocations of the patch against `SHN_FREEBSD_KPATCH` symbols, with the text made writable for it |
+
+On arm64 the modules are shared objects, and `link_elf.c` has the same
+hooks (`kernel/patches/link_elf.c.diff`, 4.13).
 
 Errors in prepare and finish fail `kldload` before any module code runs
 (finding D2). The checks are there for damaged or mis-built records: with
@@ -1132,6 +1137,16 @@ Both orders are closed.
   the linker set sdt itself reads). Nothing is saved that is not the
   function's own code. A patch that is loaded while a probe sits on the
   first byte of one of its functions does not load.
+
+  A probe of kinst further inside hides something else: on a `call` its
+  breakpoint stands over the byte that tells a return address on a
+  stack (4.3), and kinst makes the call itself, with the return address
+  the instruction would leave. Until 2026-12-22 a thread asleep below
+  such a call was not seen, and the function was switched under it.
+  A breakpoint byte in place of the first byte of a call counts as one
+  now, unless the four bytes behind it are breakpoints as well, which
+  is the filling between functions (`livepatch_md_retaddr()`;
+  `dtrace.vm`).
 - **The patch first.** `sys/kern/subr_textown.c` (in every kernel, with
   or without `options LIVEPATCH`) keeps a list of claims: ranges of text that their owner has
   changed and will restore itself. `text_claimed(addr, len)` asks. The
@@ -1507,6 +1522,101 @@ such words but misses what an interrupt cut short (A1); Linux asks the
 same question of its unwinder ("reliable" stack traces), with the
 assembly checked by objtool at build time, which FreeBSD has not.
 
+### 4.13 arm64
+
+`sys/arm64/arm64/livepatch_machdep.c` is the counterpart of the amd64
+file; `kern_livepatch.c` is the same for both. A patch for the kernel is
+switched with all threads at once (4.3), with cumulative sets, hooks and
+shadow variables; section 6 lists what is not there yet.
+
+**The linker.** An arm64 module is a shared object, which `link_elf.c`
+loads, so `kernel/patches/link_elf.c.diff` puts the four hooks and the
+function of 4.1 there, too. The kernel relocates such a module by the
+addresses its relocations carry; the static data and functions of the
+kernel that a patch names by position are undefined symbols with
+`SHN_FREEBSD_KPATCH`, as on amd64.
+
+**Distance.** A `b` or `bl` reaches 128 MB, `adrp` 4 GB, and the kernel
+puts a module many gigabytes from itself (first seen at
+`0xffff0000c32114e0`). The tool therefore gives the patch no direct
+reference to the kernel: calls go through the veneers that the module's
+linker makes (its PLT), and an `adrp` with its `add` or `ldr` that
+addresses the kernel's data becomes a load of the address from a table
+next to the code (`kpb/a64.py`, `extract.process_arm64()`). In the
+other direction the entry of a patched function gets one instruction,
+a `b` to a veneer in the kernel's own text:
+
+```
+autiasp            (or autibsp, or nop: see below)
+ldr  x16, 1f
+br   x16           (or ret x16)
+brk  #0
+1: .quad <the new function>
+```
+
+`x16` is what the calling convention leaves to veneers (AAPCS64: IP0),
+so it holds nothing at the entry of a function. There are 1024 veneers
+of 24 bytes, one for each function record of the loaded patches
+(`kern.patch.veneers`); a free one is filled with breakpoints. A thread
+in a veneer is a thread in the code: the scan of 4.3 looks for it there.
+
+**Landing pads.** With branch target identification (BTI) a call
+through a pointer may land on `bti c`, or on the `paciasp` that signs
+the return address, and on nothing else. That instruction stays, and
+the branch is written behind it. A replacement that starts with neither
+is reached with `ret x16`, which may land anywhere. And because
+`paciasp` was executed by then, the veneer of such a function takes the
+signature back (`autiasp`), so that the new function finds the return
+address as the caller left it and signs it itself.
+
+**One instruction** is replaced, and a store of one instruction is seen
+whole, so no thread can be stopped in the middle of what the branch
+replaces. A thread stopped on the replaced instruction runs the branch
+when it goes on, as it would after a call. That leaves one doubt: a
+function that branches back to that instruction (a loop over its first
+one) would come to the branch with its registers changed.
+`livepatch_md_check()` reads the function when the patch is loaded and
+refuses it, and so does the tool (`a64.entry_problem()`). A function of
+one instruction, or of a landing pad and nothing else, is refused, too.
+Of the 23133 functions of `LIVEPATCH-ARM64` 23004 (99.4%) can be
+patched; 8 are too small, none branches to its entry, and the rest are
+the live-patching code's own and those of the writes below.
+
+**Writing.** Kernel text is read-only for the processor, and it is
+written through the direct map, as DTrace and the debugger do it
+(`arm64_get_writable_addr()`); then the instruction cache is cleaned
+for the place, and every CPU executes an `isb` before it leaves the
+stop. The functions that do this cannot be patched
+(`livepatch_md_untouchable()`, `kernel.SWITCH_PATH_ARM64` in the tool):
+the switch calls them between its writes.
+
+**The stacks.** A call leaves its return address in a register (`x30`),
+and only a function that calls on puts it on the stack. So the scan of
+4.3 has three things to read: the words of the stack that are return
+addresses (the instruction before is a `bl`, a `blr`, or a breakpoint,
+which kinst may have put over a call); the program counter of a trap
+frame, told by the program status next to it; and, for a thread that is
+switched out, the saved `x30` in its `pcb`, which `cpu_switch()` keeps
+there and not on the stack. The `x30` of an interrupted function that
+has not saved it is a word of its trap frame. A signed return address
+has its signature in the high bits; it is taken off before a word is
+looked at (`LIVEPATCH_ADDR()`).
+
+Every return address counts here (4.12): clang lays the frame record of
+an arm64 function below its variables or above them, so the chain of
+frames does not say what the words between two of them are.
+
+**No NMIs and no machine checks to hold back** (4.11): FreeBSD uses no
+NMI on arm64, and an SError stops the kernel. The counters of 4.11 do
+not exist there.
+
+**DTrace** (4.10). `apply.sh` puts the questions into the arm64 files
+of fbt and kinst, and `kernel/patches/sdt_machdep-arm64.c.diff` into
+sdt's. On amd64 the providers write with interrupts disabled already;
+here the lines bring that along, for the same reason: the list of
+claims changes in a stop, which such a CPU does not join in the middle
+of asking and writing.
+
 ## 5. Why not the upstream branch's approach
 
 | Branch / D59491 | Here | Reason |
@@ -1550,6 +1660,16 @@ open; the branch's form has neither.
   providers of the base system ask before they write; anything else
   that writes kernel text (a debugger's breakpoints, another module's
   hot patching) is not kept out.
+- **An instruction that kinst runs elsewhere.** kinst has an
+  instruction with a probe run in a piece of memory of its own (the
+  thread's trampoline) and goes back into the function behind it. A
+  thread that is stopped just there, or that sleeps in a page fault
+  this instruction has caused, has a program counter in the trampoline
+  and nothing on its stack that names the function: a switch does not
+  see it. The memory belongs to kinst, whose header is under the CDDL,
+  and what it holds is only right while the thread is in it. Do not
+  switch a patch for a function while kinst traces the instructions of
+  that function.
 - **Always-busy functions** (the scheduler, sleep queues, idle loops,
   long-lived kernel threads, the sysctl path) cannot be patched with a
   stop-the-world check (A6). A set built with `--per-thread` (4.9) is
@@ -1605,8 +1725,9 @@ open; the branch's form has neither.
   can keep a module from loading; here the four hooks belong to the
   set, and a module has the pair of 4.8, which run after the fact.
 - **Modules as relocatable objects only.** Coming and going is hooked
-  in `link_elf_obj.c`, the linker of amd64 modules; a module the other
-  linker class loads (`link_elf.c`) is never seen.
+  in `link_elf_obj.c`, the linker of amd64 modules. `link_elf.c`, which
+  loads the shared objects of arm64, has the hooks for the patch module
+  only, and a patch for such a module is refused by the tool.
 - **The build of a module is told by the names and sizes of its
   functions**, not by its code: a rebuild that changes neither passes
   the check.
@@ -1628,7 +1749,12 @@ open; the branch's form has neither.
   sets of the file, which are disabled then, cannot be enabled until it
   is unloaded and loaded again. The kernel says that when one is tried
   (`veto.vm`).
-- amd64 only.
+- **arm64 has less** (4.13): only functions of the kernel can be
+  patched, not those of modules; `--per-thread` sets are switched with
+  all threads at once; no return address on a stack is told to be left
+  over (4.12), so a switch may have to be tried more often; the patch
+  is not loaded by the boot loader in any test. It has been run in QEMU
+  only, without KVM. Other architectures have nothing.
 
 ## 7. Roadmap
 
@@ -1669,7 +1795,9 @@ open; the branch's form has neither.
    for objects inside other memory and for pages (done: 4.6, 4.7);
    what is left: objects a subsystem keeps and hands out again
    without freeing them.
-7. Functions of modules as targets (done: 4.8); arm64.
+7. Functions of modules as targets (done: 4.8); arm64 (done for the
+   functions of the kernel: 4.13; what is left: modules as targets,
+   the switch thread by thread, return addresses left over).
 8. NMIs and machine checks held back while a switch is made (done:
    4.11); what is left: both on real hardware (hwpmc(4) sampling, a
    processor's own machine checks).

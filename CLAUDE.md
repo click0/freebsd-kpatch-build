@@ -23,7 +23,8 @@ ordinary source diffs: the FreeBSD counterpart of Linux `kpatch-build` /
   Keep it labelled so in README.md, README.uk.md, kernel/README.md and
   docs/DESIGN.md. Never present it as a replacement for, or a competitor
   to, the author's subsystem; that subsystem stays the primary target.
-- Status: experimental, amd64 only. Tested on a synthetic kernel, against
+- Status: experimental, amd64; `kernel/` also arm64, for functions of the
+  kernel (since 2026-12-22, QEMU only). Tested on a synthetic kernel, against
   the real upstream `buildpatch(8)`, and in QEMU on real kernels since
   2026-12-05: the upstream branch (with the B10 workaround), the code of
   D59491 and `kernel/` (docs/UPSTREAM.md). Not yet on real hardware or
@@ -42,6 +43,8 @@ kpatch-build          launcher script (python3)
 kpb/elf.py            ELF64 reader/writer, stdlib only
 kpb/x86.py            x86-64 instruction length decoder (PC-relative bias;
                       the entry rule of a switch thread by thread)
+kpb/a64.py            the same for arm64: what a relocation's instruction
+                      addresses, landing pads, the entry rule
 kpb/kernel.py         kernel.full: build-id, compiler, sympos (kernel rules);
                       ModuleImage: a foo.ko as the target of a patch
 kpb/diff.py           per-function object comparison, normalized relocations
@@ -65,7 +68,8 @@ kpb/build.py          FreeBSD pipeline: patch, meta files or make -n
                       compile x2, revert
 kpb/cli.py            subcommands: build, diff, extract, finalize, inspect,
                       kernel-info, hooks-template, snapshot, index
-kernel/               kernel side: sys/ overlay, link_elf_obj.c.diff, apply.sh
+kernel/               kernel side: sys/ overlay, link_elf_obj.c.diff
+                      (link_elf.c.diff: the same hooks for arm64), apply.sh
                       (sys/kern/subr_textown.c, sys/sys/textown.h: the
                       patched entries, which other writers of kernel
                       text ask about; patches/sdt_machdep.c.diff puts
@@ -107,7 +111,8 @@ tests/fuzz/           fuzz tests (README.md there): test_fuzz_*.py, one
 tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       LIVEPATCH-DEBUG, LIVEPATCH-GENERIC, LIVEPATCH-NOP
                       (a nop at every function's entry,
-                      -fpatchable-function-entry=5) configs; patches
+                      -fpatchable-function-entry=5), LIVEPATCH-ARM64
+                      configs; patches
                       (hostname, nanosleep, shadow, cumulative, module,
                       module-kernel, module-two, module-statics,
                       module-hold, module-hold-all, module-hold-two,
@@ -189,7 +194,8 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       sdt-upstream.vm: sdt probes in the new code of
                       a patch on the upstream sides (-k KPATCH-DEBUG,
                       which builds DTrace and sdt; not in a suite);
-                      boot.vm, included by all; suite*.vm: all in one boot)
+                      boot.vm, included by all; suite*.vm: all in one
+                      boot; suite-arm64.vm: those an arm64 kernel runs)
 tools/vmtest/vm.py    drives a FreeBSD VM in QEMU over the serial console
                       (`@nmi N`: NMIs from QEMU while a command runs;
                       `@mce N`: machine checks; `@reboot` boots in a
@@ -339,7 +345,8 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   (0x55). clang shrink-wrapping breaks the latter; such kernels should use
   `makeoptions CONF_CFLAGS="-mllvm -enable-shrink-wrap=false"`.
   `kernel-info --functions` counts what each rule accepts.
-- `kernel/` (docs/DESIGN.md): hooks only in `link_elf_obj.c`; transitions
+- `kernel/` (docs/DESIGN.md): hooks only in `link_elf_obj.c` and, for
+  arm64, `link_elf.c`; transitions
   stop every CPU with `smp_rendezvous()` and scan every kernel stack for
   return addresses (call-preceded) and trap-frame PCs in the affected
   code; disable checks the module's functions. Test changes there with
@@ -363,6 +370,21 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   malformed records, not against a hostile module (a module is kernel
   code anyway). Keep its sysctl names compatible with the upstream
   branch (`kern.patch.<set>.enable`, `kern.patch.trampolines`).
+- arm64 (docs/DESIGN.md 4.13): `kern_livepatch.c` is shared, what differs
+  is in the two `livepatch_machdep.c` behind the MD interface of
+  `sys/livepatch.h` (`livepatch_md_head()`, `livepatch_md_veneer()`,
+  `livepatch_md_relocate()`, `livepatch_md_switch_pc()`): a change to
+  that interface is a change to both files, and
+  `tests/test_kernel_side.py` runs both on the host
+  (`Arm64MachineTest`). An entry gets one `b` behind its landing pad
+  (`bti c`, `paciasp`), to a veneer in the kernel's text, because modules
+  are loaded gigabytes away; the veneer undoes a `paciasp` that has run.
+  Which entries can be patched is decided twice, by
+  `livepatch_md_check()` there and `a64.entry_problem()`: change the two
+  together. `livepatch_md_untouchable()` returns the reason a function
+  cannot be patched, or NULL; its arm64 list is `kernel.SWITCH_PATH_ARM64`
+  in the tool (a test compares them). Run it with `run-cycle.sh --arch
+  arm64 --overlay --suite` (docs/CLOUD-TEST.md; a `WORK` of its own).
 - Extensions of `kernel/` that the upstream branch does not have: a
   cumulative set (`build --replace`, `LIVEPATCH_SET_REPLACE` =
   `module.SET_REPLACE`, bit 0 of the set flags, which upstream ignores;

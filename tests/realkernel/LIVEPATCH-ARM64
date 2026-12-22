@@ -5,7 +5,7 @@
 # debug options, plus 'options LIVEPATCH' from kernel/ (apply it to a stock
 # source tree with kernel/apply.sh first).  UFS and MSDOSFS, for the root
 # of the CI image and the transfer disk, are in VIRT already.  The modules
-# built with it are those of tests/realkernel/arm64.vm.
+# built with it wait for a test of patches for modules (docs/DESIGN.md 6).
 #
 # Author: Vladyslav V. Prodan
 # Contact: github.com/click0

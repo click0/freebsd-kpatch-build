@@ -490,6 +490,7 @@ flowchart TD
   `EBUSY` and names the thread, or, thread by thread, stays open until
   it is turned round (a thread whose sleep a signal could end can be
   woken: `kern.patch.transition_wake`).
-- Other architectures than amd64.
+- Other architectures than amd64 and, with less of it, arm64: there only
+  functions of the kernel itself, all threads switched at once.
 
 The full list, with reasons, is in [DESIGN.md](DESIGN.md), section 6.

@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- arm64, for functions of the kernel. The tool compares, extracts and
+  links arm64 objects (`kpb/a64.py`: the kernel's data is reached
+  through a table of addresses, because a module is loaded further from
+  the kernel than an instruction reaches), and `kernel/` has an arm64
+  part (`livepatch_machdep.c`, hooks in `link_elf.c`): the entry of a
+  function gets a branch to a veneer in the kernel's text, which leads
+  to the new code and takes back the signature of the return address
+  (PAC) where the function had made one. Patches for modules and
+  switches thread by thread are not there yet on arm64. Run in QEMU:
+  `tests/realkernel/suite-arm64.vm`, configuration `LIVEPATCH-ARM64`,
+  `run-cycle.sh --arch arm64`; docs/DESIGN.md 4.13.
+- `kernel/` sees a thread that is asleep below a call which has a probe
+  of DTrace's kinst on it. The breakpoint of the probe took the place
+  of the byte that tells a return address, so the function could be
+  switched under the thread. `tests/realkernel/dtrace.vm`.
 - The port (`port/sysutils/kpatch-build`) follows release 0.3.0 and
   installs `docs/PUBLISHING.md` with the other documents.
 

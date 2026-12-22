@@ -116,6 +116,30 @@ SRC=$WORK/src SMP=4 tools/vmtest/run-cycle.sh -k KPATCH-DEBUG \
     -s tests/realkernel/sdt-upstream.vm
 ```
 
+arm64 (`--arch arm64`, `LIVEPATCH-ARM64`) needs a `WORK` of its own,
+with an arm64 image in it, and a tree or worktree of its own is best
+(`--overlay` changes the tree):
+
+```sh
+mkdir -p $WORK/arm64 && cd $WORK/arm64
+U=https://download.freebsd.org/snapshots/VM-IMAGES/15.2-STABLE/aarch64/Latest
+F=FreeBSD-15.2-STABLE-arm64-aarch64-BASIC-CLOUDINIT-ufs.raw
+curl -fLO $U/$F.xz && curl -fLO $U/CHECKSUM.SHA256 && sha256sum $F.xz
+grep $F.xz CHECKSUM.SHA256                               # compare
+unxz -k $F.xz && cp --sparse=always $F vm.raw
+cd $KPB
+WORK=$WORK/arm64 SRC=$WORK/src-arm64 MAKEOBJDIRPREFIX=$WORK/obj SMP=4 \
+    tools/vmtest/run-cycle.sh --arch arm64 --overlay --suite
+```
+
+There is no BASIC-CI image for arm64; the BASIC-CLOUDINIT one has a
+serial console and `root` without a password, too. QEMU runs its `virt`
+machine from UEFI (`qemu-efi-aarch64`) with a processor that has BTI
+and PAC (`-cpu max`). The suite is `suite-arm64.vm`: the scripts whose
+patches change the kernel alone. The first run builds a toolchain for
+arm64 (some minutes); a run of `hostname.vm` takes about five after
+that, of which the kernel is less than two.
+
 The VM image is not reset between runs; scripts that leave files behind
 should remove them first (`stress.vm` does).
 

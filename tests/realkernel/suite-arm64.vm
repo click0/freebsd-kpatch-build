@@ -1,0 +1,23 @@
+# suite-arm64.vm — the VM tests of kernel/ that an arm64 kernel runs (kpatch-build)
+#
+# Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh --suite
+# with --arch arm64 on a tree with kernel/ (LIVEPATCH-ARM64), in one boot.
+# These are the scripts of suite.vm whose patches change the kernel alone:
+# patches for modules, switches thread by thread and the DTrace modules
+# are not there yet on arm64, NMIs and machine checks have no counterpart
+# (docs/DESIGN.md).
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.3.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+
+@include hostname.vm
+@include nanosleep.vm
+@include callout.vm
+@include shadow.vm
+@include follow.vm
+@include veto.vm
+@include replace.vm
+@include replace-set.vm
+@include stress.vm

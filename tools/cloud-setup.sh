@@ -8,7 +8,8 @@
 # or run it by hand in a session.  Installs what docs/CLOUD-TEST.md needs:
 # the toolchain FreeBSD itself uses to cross-build its kernel on Ubuntu
 # (.github/workflows/cross-bootstrap-tools.yml in freebsd-src), libelf for
-# buildpatch(8), QEMU and helpers for booting a FreeBSD VM.  Idempotent.
+# buildpatch(8), QEMU (amd64 and arm64) and helpers for booting a FreeBSD VM.
+# Idempotent.
 #
 # Author: Vladyslav V. Prodan
 # Contact: github.com/click0
@@ -24,6 +25,7 @@ PKGS="
 	bmake libarchive-dev clang-18 lld-18 llvm-18
 	libelf-dev
 	qemu-system-x86 qemu-utils
+	qemu-system-arm qemu-efi-aarch64
 	xz-utils mtools dosfstools
 	python3-pexpect expect
 	patch curl ca-certificates time flex
@@ -45,6 +47,7 @@ echo "cloud-setup: done"
 echo "  clang:   $(clang --version | head -1)"
 echo "  bmake:   $(command -v bmake)"
 echo "  qemu:    $(qemu-system-x86_64 --version | head -1)"
+echo "           $(qemu-system-aarch64 --version | head -1)"
 if [ -e /dev/kvm ]; then
 	echo "  kvm:     /dev/kvm present"
 else

@@ -107,7 +107,10 @@ if [ -f "$SRC/sys/kern/kern_livepatch.c" ]; then
 	amd64) : "${KERNCONF:=LIVEPATCH-MINI}" ;;
 	arm64) : "${KERNCONF:=LIVEPATCH-ARM64}" ;;
 	esac
-	[ "$SUITE" = 1 ] && SCRIPT=$KPB/tests/realkernel/suite.vm
+	case $SUITE$ARCH in
+	1amd64) SCRIPT=$KPB/tests/realkernel/suite.vm ;;
+	1arm64) SCRIPT=$KPB/tests/realkernel/suite-arm64.vm ;;
+	esac
 elif [ -f "$SRC/sys/kern/kern_kpatch.c" ]; then
 	: "${KERNCONF:=KPATCH-MINI}"
 	[ "$SUITE" = 1 ] && SCRIPT=$KPB/tests/realkernel/suite-upstream.vm
