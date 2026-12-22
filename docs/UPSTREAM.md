@@ -2750,3 +2750,15 @@ probe in the module.
 | `--suite` on `LIVEPATCH-GENERIC` and on `LIVEPATCH-NOP` | 579 checks each, passed |
 | `nop.vm` on `LIVEPATCH-NOP` | 116 checks, passed |
 | `sdt-upstream.vm` on `KPATCH-DEBUG`, `gsoc-livepatch` | 17 checks, passed: nothing changes for the probes of the kernel there |
+
+### 2026-12-22: release 0.3.0 and the port
+
+Release 0.3.0 is the code of the runs of 2026-12-21 with another version
+in it. `port/sysutils/kpatch-build` follows it, and installs
+`docs/PUBLISHING.md` with the other documents: the guide to the commands
+`snapshot` and `index`, which are new in this release.
+`tools/vmtest/port-check.sh` (15.2-STABLE, the framework of the ports
+tree of this day) passed its 29 checks: the release file is the one of
+`distinfo`, the port stages, and `make check-plist` finds no issues with
+and without the `DOCS` option. What was not tested for 0.2.0
+(2026-12-09) was not tested for this release either.

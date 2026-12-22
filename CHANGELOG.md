@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- The port (`port/sysutils/kpatch-build`) follows release 0.3.0 and
+  installs `docs/PUBLISHING.md` with the other documents.
+
 ## 0.3.0 (2026-12-22)
 
 The newest change comes first, so an entry can extend one further down.

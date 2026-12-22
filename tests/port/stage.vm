@@ -55,6 +55,7 @@ cd work/stage/usr/local && find . -type f | sort; cd /usr/ports/sysutils/kpatch-
 @expect (?m)^\./share/kpatch-build/kernel/apply\.sh\s*$
 @expect (?m)^\./share/kpatch-build/kernel/sys/kern/kern_livepatch\.c\s*$
 @expect (?m)^\./share/doc/kpatch-build/README\.md\s*$
+@expect (?m)^\./share/doc/kpatch-build/PUBLISHING\.md\s*$
 @expect (?m)^\./share/doc/kpatch-build/how-it-works\.html\s*$
 find work/stage/usr/local -name '*.pyc' -o -name '*.orig' -o -name '*.bak' | wc -l
 @expect (?m)^\s*0\s*$
