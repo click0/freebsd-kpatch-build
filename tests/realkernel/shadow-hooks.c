@@ -11,13 +11,13 @@
  *
  * Author: Vladyslav V. Prodan
  * Contact: github.com/click0
- * Version: 0.2.0
+ * Version: 0.3.0
  * Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
  */
 
 /*
  * Callbacks of the live patch 'kpbtest'.
- * Template written by kpatch-build 0.2.0: edit it, then build with
+ * Template written by kpatch-build 0.3.0: edit it, then build with
  *
  *	kpatch-build build --hooks THIS_FILE.c \
  *	    --pre-patch kpbtest_pre_patch --post-patch kpbtest_post_patch \

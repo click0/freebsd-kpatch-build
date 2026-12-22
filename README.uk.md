@@ -450,7 +450,7 @@ check і латає функцію, яку виконує їхній оброб�
 * Ідея та підсистема live patching ядра: **Federico Angelilli**
   ([проєкт FreeBSD GSoC 2026 «Live-patching for the FreeBSD kernel»](https://wiki.freebsd.org/SummerOfCode2026Projects),
   Phabricator [D59491](https://reviews.freebsd.org/D59491))
-* Версія: 0.2.0
+* Версія: 0.3.0
 * Ліцензія: BSD 3-Clause "New" or "Revised" License ([LICENSE](LICENSE));
   ядерна частина в `kernel/` — BSD 2-Clause ([kernel/LICENSE](kernel/LICENSE)),
   ліцензія, якої FreeBSD вимагає для нових внесків

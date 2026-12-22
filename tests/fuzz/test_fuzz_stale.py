@@ -11,7 +11,7 @@ of docs/DESIGN.md 4.12 do, worked out by the harness on its own.
 
 Author: Vladyslav V. Prodan
 Contact: github.com/click0
-Version: 0.2.0
+Version: 0.3.0
 Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 """
 

@@ -7,7 +7,7 @@ has a section in CHANGELOG.md, and the workflow uses the script.
 
 Author: Vladyslav V. Prodan
 Contact: github.com/click0
-Version: 0.2.0
+Version: 0.3.0
 Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 """
 
