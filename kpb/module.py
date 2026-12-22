@@ -31,7 +31,7 @@ Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 import os
 import struct
 
-from . import __version__, elf
+from . import __version__, a64, elf
 from .meta import SET_NAME_RE
 
 C_NAME_RE = SET_NAME_RE
@@ -73,7 +73,7 @@ MAX_FUNCS = 256
 MAX_RELOCS = 4096
 KERNEL = "kernel"
 
-# amd64 layout: (size, {field: offset})
+# The layout, that of amd64 and arm64: (size, {field: offset})
 LAYOUT = {
     "info": (80, {"version": 0, "build_id_len": 8, "build_id": 16,
                   "sets": 48, "sets_count": 56, "relocs": 64,
@@ -281,7 +281,7 @@ def render_meta_c(set_name, extractions, build_id, hooks=None, sources=None,
         out.append(" * Source patch: %s" % os.path.basename(s))
     out += [" *",
             " * Self-contained on purpose: the layout below is the module",
-            " * format (size_t is unsigned long on amd64) and is checked with",
+            " * format (size_t is unsigned long there) and is checked with",
             " * _Static_assert.",
             " */", "", _STRUCTS]
     out += _asserts() + [""]
@@ -407,8 +407,8 @@ def finalize(ko_path, names):
     Returns the number of symbols marked.
     """
     ko = elf.ElfFile(ko_path)
-    if ko.e_type != elf.ET_REL or ko.symtab is None:
-        raise ModuleError("%s: not a relocatable kernel module" % ko_path)
+    if ko.e_type not in (elf.ET_REL, elf.ET_DYN) or ko.symtab is None:
+        raise ModuleError("%s: not a kernel module" % ko_path)
     info = [s for s in ko.symbols if s.name == METADATA_SYMBOL]
     if len(info) != 1 or not info[0].defined or \
             info[0].bind != elf.STB_GLOBAL:
@@ -419,8 +419,31 @@ def finalize(ko_path, names):
         if n in want:
             raise ModuleError("relocation symbol %s listed twice" % n)
         want[n] = i
+    marks = [(ko.symtab.offset, _to_mark(ko_path, ko.symbols, want))]
+    if ko.e_type == elf.ET_DYN:
+        # A module of arm64 is a linked file: the kernel relocates it by
+        # .dynsym, .symtab is for the debugger.
+        if ko.dynsym is None and want:
+            raise ModuleError("%s: no .dynsym" % ko_path)
+        if want:
+            marks.append((ko.dynsym.offset,
+                          _to_mark(ko_path, ko.dynsymbols, want)))
+    del ko
+    with open(ko_path, "r+b") as fh:
+        for sym_off, found in marks:
+            for name, s in found.items():
+                pos = sym_off + s.index * 24
+                fh.seek(pos + 4)
+                fh.write(bytes([(elf.STB_GLOBAL << 4) | elf.STT_NOTYPE]))
+                fh.seek(pos + 6)
+                fh.write(struct.pack("<HQ", SHN_FREEBSD_KPATCH, want[name]))
+    return len(want)
+
+
+def _to_mark(ko_path, symbols, want):
+    """{name: Symbol} of the relocation symbols in a symbol table."""
     found = {}
-    for s in ko.symbols:
+    for s in symbols:
         if s.name not in want:
             continue
         if s.name in found:
@@ -442,16 +465,7 @@ def finalize(ko_path, names):
     if missing:
         raise ModuleError("%s: symbols not found: %s" % (ko_path,
                                                          ", ".join(missing)))
-    sym_off = ko.symtab.offset
-    del ko
-    with open(ko_path, "r+b") as fh:
-        for name, s in found.items():
-            pos = sym_off + s.index * 24
-            fh.seek(pos + 4)
-            fh.write(bytes([(elf.STB_GLOBAL << 4) | elf.STT_NOTYPE]))
-            fh.seek(pos + 6)
-            fh.write(struct.pack("<HQ", SHN_FREEBSD_KPATCH, want[name]))
-    return len(found)
+    return found
 
 
 def read_list(path):
@@ -477,8 +491,14 @@ class PatchModule:
         if not syms or not syms[0].defined:
             raise ModuleError("%s: no '%s' symbol" % (path, METADATA_SYMBOL))
         info = syms[0]
-        self._info_sec = self.elf.sec(info.shndx)
-        base = info.value
+        # An arm64 module is a linked file, with addresses where an amd64
+        # one has offsets in sections, and the relocations left for the
+        # kernel instead of the compiler's.
+        self._linked = self.elf.e_type != elf.ET_REL
+        self._dynrelas = {}
+        if self._linked:
+            self._dynrelas = {r.offset: r for r in self.elf.dyn_relas()}
+        self._info_sec, base = self._where(info)
         # Where each record lies: (kind of LAYOUT, section, offset).
         self.spans = [("info", self._info_sec, base)]
         f = LAYOUT["info"][1]
@@ -530,8 +550,8 @@ class PatchModule:
         if sym.shndx >= elf.SHN_LORESERVE:
             raise ModuleError("%s: '%s' is in no section" %
                               (self.path, STUBS_SYMBOL))
-        sec = self.elf.sec(sym.shndx)
-        if sym.value + sym.size > sec.size:
+        sec, off = self._where(sym)
+        if off + sym.size > sec.size:
             raise ModuleError("%s: '%s' does not fit in section %s" %
                               (self.path, STUBS_SYMBOL, sec.name))
         return {"size": sym.size,
@@ -546,7 +566,16 @@ class PatchModule:
         if syms[0].shndx >= elf.SHN_LORESERVE:
             raise ModuleError("%s: '%s' is in no section" %
                               (self.path, symbol))
-        return self.elf.sec(syms[0].shndx), syms[0].value
+        return self._where(syms[0])
+
+    def _where(self, sym, addend=0):
+        """(section, offset) of a defined symbol."""
+        sec = self.elf.sec(sym.shndx)
+        off = sym.value + addend - (sec.addr if self._linked else 0)
+        if off < 0:
+            raise ModuleError("%s: '%s' lies before its section %s" %
+                              (self.path, sym.name, sec.name))
+        return sec, off
 
     def _replaces(self):
         """[{set, old}]: the sets that cumulative sets of the patch
@@ -619,6 +648,8 @@ class PatchModule:
                           (self.path, MAX_OBJS, OBJS_SYMBOL))
 
     def _rela(self, sec, off):
+        if self._linked:
+            return self._dynrelas.get(sec.addr + off)
         for r in self.elf.relas_for(sec.index):
             if r.offset == off:
                 return r
@@ -629,12 +660,32 @@ class PatchModule:
         if r is None:
             raise ModuleError("%s: no pointer at %s+%#x" % (self.path,
                                                             sec.name, off))
-        sym = self.elf.symbols[r.sym]
-        return self.elf.sec(sym.shndx), sym.value + r.addend
+        if not self._linked:
+            return self._where(self.elf.symbols[r.sym], r.addend)
+        if r.type != a64.R_RELATIVE:
+            return self._where(self.elf.dynsymbols[r.sym], r.addend)
+        tsec = self.elf.section_at(r.addend)
+        if tsec is None:
+            raise ModuleError("%s: the pointer at %s+%#x leads nowhere" %
+                              (self.path, sec.name, off))
+        return tsec, r.addend - tsec.addr
 
     def _sym(self, sec, off):
+        """The symbol a pointer names, or None."""
         r = self._rela(sec, off)
-        return None if r is None else self.elf.symbols[r.sym]
+        if r is None:
+            return None
+        if not self._linked:
+            return self.elf.symbols[r.sym]
+        if r.type != a64.R_RELATIVE:
+            return self.elf.dynsymbols[r.sym]
+        for s in self.elf.symbols:
+            # '$x' and '$d' only mark code and data.
+            if s.value == r.addend and s.name and s.defined and \
+                    not s.name.startswith("$") and s.type in (
+                        elf.STT_NOTYPE, elf.STT_OBJECT, elf.STT_FUNC):
+                return s
+        return None
 
     def _str(self, sec, off):
         r = self._rela(sec, off)

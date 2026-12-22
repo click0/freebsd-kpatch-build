@@ -466,10 +466,20 @@ class VmConsoleTest(unittest.TestCase):
             m.reboot("reboot")
 
     def test_qemu_does_not_reboot(self):
-        a = vm.argparse.Namespace(mem=2048, smp=2, kvm=False, cpu="qemu64",
-                                  image="vm.raw", xfer=None, log="vm.log")
-        m = vm.VM(a, io.StringIO())
-        self.assertIn("-no-reboot", m.qemu_argv())
+        for arch, prog in (("amd64", "qemu-system-x86_64"),
+                           ("arm64", "qemu-system-aarch64")):
+            a = vm.argparse.Namespace(mem=2048, smp=2, kvm=False, cpu=None,
+                                      arch=arch, image="vm.raw", xfer=None,
+                                      log="vm.log")
+            argv = vm.VM(a, io.StringIO()).qemu_argv()
+            self.assertIn("-no-reboot", argv)
+            self.assertEqual(argv[0], prog)
+            # A guest of arm64 has no firmware of its own in QEMU.
+            self.assertEqual("-bios" in argv, arch == "arm64")
+            self.assertEqual(argv[argv.index("-cpu") + 1],
+                             vm.MACHINES[arch][2])
+            a.cpu = "neoverse-n1"
+            self.assertIn("neoverse-n1", vm.VM(a, io.StringIO()).qemu_argv())
 
     def test_hang_guest_answers(self):
         m = self.machine([re.escape(vm.PROMPT), vm.RC.pattern])

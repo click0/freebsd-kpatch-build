@@ -35,11 +35,12 @@ import sys
 import threading
 import time
 
-from . import bmeta, diff, elf, extract, meta, module, patchmap, snapshot
+from . import (a64, bmeta, diff, elf, extract, meta, module, patchmap,
+               snapshot)
 from .kernel import KernelError, KernelImage, ModuleImage, comment_strings
 
 COMPILERS = re.compile(r"(^|/)(cc|c\+\+|clang(\+\+)?(-\d+)?|gcc\d*|"
-                       r"x86_64-[\w.-]+-(cc|gcc|clang))$")
+                       r"(x86_64|aarch64)-[\w.-]+-(cc|gcc|clang))$")
 DROP_WITH_ARG = {"-MF", "-MT", "-MQ", "-o"}
 DROP_FLAGS = {"-MD", "-MMD", "-MP", "-Werror"}
 EXTRA_FLAGS = ["-ffunction-sections", "-fdata-sections", "-Wno-error"]
@@ -880,6 +881,7 @@ def other_functions(path, image):
     from another of its name is not looked at, nor a weak one, which
     another file's may stand in for."""
     ef = elf.ElfFile(path)
+    arm64 = ef.e_machine == elf.EM_AARCH64
     files = [s.name for s in ef.symbols if s.type == elf.STT_FILE]
     res = []
     for sym in ef.symbols:
@@ -907,9 +909,10 @@ def other_functions(path, image):
             at = r.offset - sym.value
             if not 0 <= at < sym.size:
                 continue
-            first, last = at, at + (8 if r.type in (
-                elf.R_X86_64_64, elf.R_X86_64_PC64) else 4)
-            if r.type in elf.RELAXABLE_GOT_RELOCS:
+            wide = a64.WIDE_RELOCS if arm64 else (elf.R_X86_64_64,
+                                                  elf.R_X86_64_PC64)
+            first, last = at, at + (8 if r.type in wide else 4)
+            if not arm64 and r.type in elf.RELAXABLE_GOT_RELOCS:
                 first = max(at - 3, 0)      # the instruction may be another
             for code_ in (mine, code):
                 code_[first:last] = bytes(len(code_[first:last]))

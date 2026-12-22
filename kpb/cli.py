@@ -31,10 +31,13 @@ def default_objdir(srcdir, kernconf):
     if env:
         return env
     machine = os.uname().machine
-    arch = {"x86_64": "amd64"}.get(machine, machine)
+    # MACHINE.MACHINE_ARCH of the build.
+    arch = {"x86_64": "amd64.amd64", "amd64": "amd64.amd64",
+            "arm64": "arm64.aarch64"}.get(machine, "%s.%s" % (machine,
+                                                              machine))
     prefix = os.environ.get("MAKEOBJDIRPREFIX", "/usr/obj")
     return os.path.join(prefix + os.path.abspath(srcdir),
-                        "%s.%s" % (arch, arch), "sys", kernconf)
+                        arch, "sys", kernconf)
 
 
 def default_name(patches):
@@ -699,7 +702,7 @@ def cmd_kernel_info(args):
                 pos, "" if not probs else " (" + "; ".join(probs) + ")"))
     if args.functions:
         print("side:      %s" % (kimg.live_patch_side or "none"))
-        for side in ([args.side] if args.side else SIDES):
+        for side in ([args.side] if args.side else kimg.sides):
             print_function_stats(kimg.function_stats(side))
     return 0
 
@@ -707,7 +710,7 @@ def cmd_kernel_info(args):
 FUNCTION_RULES = {
     "kpatch": "gsoc-livepatch: more than 5 bytes, first byte 'push %rbp'",
     "kpatch-jmp": "D59491: more than 5 bytes",
-    "livepatch": "kernel/: at least 5 bytes"}
+    "livepatch": "kernel/: room for its jump"}
 PROBLEM_NAMES = [("push-rbp", "no 'push %rbp' first"),
                  ("small", "too small"),
                  ("protected", "the side's own functions"),

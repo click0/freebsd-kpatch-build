@@ -22,6 +22,7 @@ input in a directory it prints.
 | File | Target | Must hold |
 |---|---|---|
 | `test_fuzz_elf.py` | objects, kernel image and patch module, damaged: `ElfFile`, `KernelImage`, `ModuleImage` (with `foo.ko.full`, and by the objects next to a module that has none), `PatchModule`, `finalize`, `diff`, `extract`, the command line | ends in one of the tool's own errors, printed as one line |
+| `test_fuzz_a64.py` | the same for arm64, where a module is a linked file: object, kernel image and patch module, damaged; the instructions that are rewritten, on any word | the tool's own errors; nothing but the immediate of an instruction changes |
 | `test_fuzz_elfwriter.py` | `ElfWriter` on random objects | what is written reads back the same |
 | `test_fuzz_x86.py` | the instruction length decoder on random bytes and random encodings | contiguous instructions of 1 to 15 bytes or `DecodeError`; the lengths of llvm-objdump |
 | `test_fuzz_patchmap.py` | line maps of random edits; damaged diffs and sources | the map of `difflib`; nothing but `ValueError` |

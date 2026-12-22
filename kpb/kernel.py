@@ -25,7 +25,7 @@ import re
 import struct
 import zlib
 
-from . import elf, x86
+from . import a64, elf, x86
 from .diff import SDT_TRACEPOINT_SET, SDT_TRACEPOINT_SIZE
 
 AMD64_JMP_LEN = 5
@@ -47,6 +47,31 @@ NMI_PATH = ("trap", "trap_fred_k", "trap_fred_u", "nmi_handle_intr",
 
 class KernelError(Exception):
     pass
+
+
+def insns_of(ef):
+    """What reads the instructions of an ELF file: x86 or a64."""
+    return a64 if ef.e_machine == elf.EM_AARCH64 else x86
+
+
+def problems_arm64(sym, code):
+    """KernelImage.problems() for an arm64 kernel or module: kernel/ is
+    the only kernel side there.  It writes one instruction; no NMI or
+    machine check runs code while the CPUs are stopped."""
+    problems = []
+    if code is None or len(code) < a64.INSN:
+        need = a64.INSN
+    else:
+        need = a64.entry_len(code)
+    if sym.size < need:
+        problems.append(("small", "too small (%d bytes, need %d)" %
+                         (sym.size, need)))
+    elif code is None:
+        problems.append(("no-code", "code bytes not found in image"))
+    if sym.name.startswith("livepatch_"):
+        problems.append(("protected", "livepatch_* functions are "
+                         "protected by the kernel"))
+    return problems
 
 
 def comment_strings(ef):
@@ -72,6 +97,7 @@ class KernelImage:
         if self.elf.symtab is None:
             raise KernelError("%s: no .symtab; static symbols cannot be "
                               "resolved (was the kernel stripped?)" % path)
+        self.insns = insns_of(self.elf)
         self._by_name = {}
         for sym in self.elf.symbols:
             if sym.name and sym.value != 0:
@@ -157,6 +183,11 @@ class KernelImage:
         return sym.file if sym.local else None
 
     @property
+    def sides(self):
+        """The kernel sides (SIDES) there are for the kernel's machine."""
+        return SIDES if self.insns is x86 else ("livepatch",)
+
+    @property
     def live_patch_side(self):
         """Which kernel side the image contains.
 
@@ -192,13 +223,15 @@ class KernelImage:
         Codes: 'type', 'small', 'push-rbp', 'no-code', 'protected'.
         """
         if side is None:
-            side = self.live_patch_side or "kpatch"
+            side = self.live_patch_side or self.sides[0]
         if side not in SIDES:
             raise ValueError("unknown kernel side %r" % side)
         problems = []
         if sym.type != elf.STT_FUNC:
             problems.append(("type", "not a function (type %d)" % sym.type))
             return problems
+        if self.insns is a64:
+            return problems_arm64(sym, self.code(sym))
         if side == "livepatch":
             if sym.size < AMD64_JMP_LEN:
                 problems.append(("small", "too small (%d bytes, need %d)" %
@@ -237,13 +270,13 @@ class KernelImage:
         code = self.code(sym)
         if code is None:
             return "code bytes not found in image"
-        return x86.per_thread_problem(code)
+        return self.insns.per_thread_problem(code)
 
     def entry_single(self, sym):
         """Whether one instruction makes room for the jump at the start
         of the function (x86.entry_single())."""
         code = self.code(sym)
-        return code is not None and x86.entry_single(code)
+        return code is not None and self.insns.entry_single(code)
 
     def functions(self):
         """STT_FUNC symbols with an address, in symbol table order."""

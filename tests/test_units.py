@@ -391,7 +391,7 @@ class ModuleWriterTest(TmpCase):
         undef = ("__kpb_0_a", 0, 0, elf.STT_NOTYPE, GLOBAL, "undef")
         cases = (
             (self.ko("exec", [info, undef], elf.ET_EXEC), ["__kpb_0_a"],
-             "not a relocatable kernel module"),
+             "not a kernel module"),
             (self.ko("noinfo", [undef]), ["__kpb_0_a"],
              "no global 'kpatch_info'"),
             (self.ko("localinfo", [("kpatch_info", 0, 80, OBJECT, LOCAL),
@@ -516,8 +516,8 @@ class ReaderCornersTest(TmpCase):
         with self.assertRaisesRegex(diff.DiffError, "not a relocatable"):
             diff.ObjInfo(image(self.path("exec"), []))
         with self.assertRaisesRegex(diff.DiffError, "only x86-64"):
-            diff.ObjInfo(image(self.path("arm"), [], etype=elf.ET_REL,
-                               machine=183))
+            diff.ObjInfo(image(self.path("riscv"), [], etype=elf.ET_REL,
+                               machine=243))
         with self.assertRaisesRegex(diff.DiffError,
                                     "function (a|b) shares section .text "
                                     "with (a|b); compile with "
@@ -2865,7 +2865,7 @@ class CommandLineTest(unittest.TestCase):
                 mock.patch.object(os, "uname", return_value=types.
                                   SimpleNamespace(machine="arm64")):
             self.assertEqual(cli.default_objdir("/usr/src", "GENERIC"),
-                             "/usr/obj/usr/src/arm64.arm64/sys/GENERIC")
+                             "/usr/obj/usr/src/arm64.aarch64/sys/GENERIC")
 
     def test_finalize_and_inspect(self):
         # Not finalized yet: the reloc records have no users.
