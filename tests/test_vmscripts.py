@@ -13,6 +13,7 @@ Version: 0.3.0
 Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 """
 
+import contextlib
 import io
 import json
 import os
@@ -389,6 +390,9 @@ class FakeGuest:
     def close(self):
         self.closed = True
 
+    def terminate(self, force=False):
+        self.closed = True
+
 
 class VmConsoleTest(unittest.TestCase):
     """What vm.VM sends to the guest."""
@@ -470,9 +474,15 @@ class VmConsoleTest(unittest.TestCase):
         for arch, prog in (("amd64", "qemu-system-x86_64"),
                            ("arm64", "qemu-system-aarch64")):
             a = vm.argparse.Namespace(mem=2048, smp=2, kvm=False, cpu=None,
-                                      arch=arch, image="vm.raw", xfer=None,
-                                      log="vm.log")
+                                      arch=arch, image="vm.raw", xfer=["x"],
+                                      snapshot=False, log="vm.log")
             argv = vm.VM(a, io.StringIO()).qemu_argv()
+            self.assertIn("file=vm.raw,format=raw,if=virtio", argv)
+            # --snapshot is for the image, not for the other disks.
+            a.snapshot = True
+            self.assertEqual([x for x in vm.VM(a, io.StringIO()).qemu_argv()
+                              if x.endswith(",snapshot=on")],
+                             ["file=vm.raw,format=raw,if=virtio,snapshot=on"])
             self.assertIn("-no-reboot", argv)
             self.assertEqual(argv[0], prog)
             # A guest of arm64 has no firmware of its own in QEMU.
@@ -481,6 +491,54 @@ class VmConsoleTest(unittest.TestCase):
                              vm.MACHINES[arch][2])
             a.cpu = "neoverse-n1"
             self.assertIn("neoverse-n1", vm.VM(a, io.StringIO()).qemu_argv())
+
+    @unittest.skipIf(vm.pexpect is None, "needs python3-pexpect")
+    def test_how_a_run_ends(self):
+        """The guest is shut down when it answered to the last, also when
+        what it answered was wrong: its image is used again."""
+        tmp = tempfile.mkdtemp(prefix="kpb-vm.")
+        self.addCleanup(shutil.rmtree, tmp)
+        script = os.path.join(tmp, "s.vm")
+        ran = []
+
+        class Guest(vm.VM):
+            def start(self):
+                self.child = FakeGuest([vm.pexpect.EOF])
+                ran.append(self)
+
+            def login(self):
+                pass
+
+            def run(self, cmd, timeout):
+                if cmd == "silent":
+                    raise vm.VMError("timeout after 1s")
+                return 0, "out\n"
+
+            def hang(self):
+                self.child.sendline("(hang)")
+        self.addCleanup(setattr, vm, "VM", vm.VM)
+        vm.VM = Guest
+
+        def end(text, *more):
+            with open(script, "w") as fh:
+                fh.write(text)
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                try:
+                    status = vm.main(["--image", "x", "--log", script + ".log"]
+                                     + list(more) + [script])
+                except SystemExit as e:
+                    return e.code, err.getvalue()
+            return status, "".join(ran[-1].child.sent)
+        down = "shutdown -p now\n"
+        self.assertEqual(end("true\n@expect out\n"), (0, down))
+        self.assertEqual(end("true\n@expect no\n"), (1, down))
+        self.assertEqual(end("true\n@expect-rc 1\n"), (1, down))
+        self.assertEqual(end("silent\n"), (2, "(hang)\n"))
+        self.assertEqual(end("true\n", "--snapshot"), (0, down))
+        # What the guest wrote would be gone after the reboot.
+        status, err = end("true\n@reboot\n", "--snapshot")
+        self.assertEqual(status, 2)
+        self.assertIn("has @reboot", err)
 
     def test_hang_guest_answers(self):
         m = self.machine([re.escape(vm.PROMPT), vm.RC.pattern])

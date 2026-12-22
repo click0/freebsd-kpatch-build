@@ -276,7 +276,8 @@ class VM:
             argv += ["-enable-kvm", "-cpu", "host"]
         else:
             argv += ["-cpu", a.cpu or cpu]
-        argv += ["-drive", "file=%s,format=raw,if=virtio" % a.image]
+        argv += ["-drive", "file=%s,format=raw,if=virtio%s" %
+                 (a.image, ",snapshot=on" if a.snapshot else "")]
         for x in a.xfer or ():
             argv += ["-drive", "file=%s,format=raw,if=virtio" % x]
         argv += ["-netdev", "user,id=n0",
@@ -565,6 +566,9 @@ def parse_script(path, seen=None, modules=None, fuzz=None):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--image", help="boot disk (raw)")
+    p.add_argument("--snapshot", action="store_true",
+                   help="leave the image as it is: what the guest writes to "
+                        "it goes with QEMU (not for a script with @reboot)")
     p.add_argument("--xfer", action="append",
                    help="extra raw disk(s), e.g. a FAT transfer disk")
     p.add_argument("--log", default="vm.log", help="console log file")
@@ -601,6 +605,9 @@ def main(argv=None):
         return 0
     if not a.image:
         p.error("--image is required")
+    if a.snapshot and any(line.strip().startswith("@reboot")
+                          for _label, line in items):
+        p.error("--snapshot: %s has @reboot" % a.script)
     if pexpect is None:
         sys.exit("vm.py: python3-pexpect is required (tools/cloud-setup.sh)")
     with open(a.log, "a") as logfh:
@@ -680,7 +687,9 @@ def main(argv=None):
                 vm.hang()
             status = 2
         finally:
-            if status == 0:
+            # A guest that answered to the last is shut down also when it
+            # answered wrongly: its file system is not left half written.
+            if status in (0, 1):
                 try:
                     vm.child.sendline("shutdown -p now")
                     vm.child.expect([pexpect.EOF], timeout=300)
