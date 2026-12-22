@@ -714,7 +714,8 @@ FUNCTION_RULES = {
 PROBLEM_NAMES = [("push-rbp", "no 'push %rbp' first"),
                  ("small", "too small"),
                  ("protected", "the side's own functions"),
-                 ("no-code", "code not in the image")]
+                 ("no-code", "code not in the image"),
+                 ("entry", "branches to its entry")]
 
 
 def print_function_stats(st):

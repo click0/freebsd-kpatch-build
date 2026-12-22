@@ -198,12 +198,14 @@ struct livepatch_md {
  *	it, before its code runs; an error keeps the module from loading.
  * livepatch_link_unload(): the module is going away (or failed to load).
  *
- * And one function of the module linker for this code:
+ * And one function of each module linker for this code:
  *
  * link_elf_obj_livepatch_relocate(): applies once more the relocations of
  *	a loaded live patch against SHN_FREEBSD_KPATCH symbols, after a
  *	module they refer to has been loaded.  Those with an addend only:
  *	one that keeps its addend in place cannot be applied twice.
+ * link_elf_livepatch_relocate(): the same for a module that is a shared
+ *	object, as they are on arm64.
  *
  * The sets become visible under kern.patch once the module is fully
  * loaded (kld_load event, or at boot for preloaded modules).
@@ -213,6 +215,7 @@ int	livepatch_link_lookup(linker_file_t lf, Elf_Size index, Elf_Addr *res);
 int	livepatch_link_finish(linker_file_t lf);
 void	livepatch_link_unload(linker_file_t lf);
 int	link_elf_obj_livepatch_relocate(linker_file_t lf);
+int	link_elf_livepatch_relocate(linker_file_t lf);
 
 /*
  * Shadow variables, for the code of a patch: data that a fix has to add
@@ -357,9 +360,20 @@ extern u_int	livepatch_marking;
 } while (0)
 
 /*
- * Machine-dependent part (e.g. sys/amd64/amd64/livepatch_machdep.c).
+ * Machine-dependent part (sys/amd64/amd64/livepatch_machdep.c,
+ * sys/arm64/arm64/livepatch_machdep.c).
  */
 #define	LIVEPATCH_TEXT_MAX	16
+
+/*
+ * Whether a module has code outside its functions: a shared object calls
+ * the kernel through stubs of the linker (.plt), which have no symbols.
+ */
+#ifdef __aarch64__
+#define	LIVEPATCH_CODE_WHOLE	1
+#else
+#define	LIVEPATCH_CODE_WHOLE	0
+#endif
 
 /*
  * Can the first len bytes of the function at addr (size bytes) be
@@ -375,10 +389,43 @@ bool	livepatch_md_tracepoint_on(uintptr_t addr);
 bool	livepatch_md_tracepoint_made(uintptr_t addr);
 /* That nop, LIVEPATCH_TEXT_MAX bytes at most; returns its length. */
 size_t	livepatch_md_tracepoint_nop(uint8_t *insn);
-/* Is byte the first of the jump sdt writes at a tracepoint? */
-bool	livepatch_md_jump(int byte);
-/* Instruction that redirects from to to; returns its length or 0. */
+/*
+ * What are the len bytes that sdt writes, or would, at a tracepoint: 1 the
+ * jump, 0 the nops, -1 neither (a breakpoint of fbt or kinst).
+ */
+int	livepatch_md_tracepoint_write(const uint8_t *bytes, size_t len);
+/*
+ * What makes the code at from lead to to; returns its length or 0.  An
+ * instruction that an indirect branch may land on stays in front of the
+ * jump (livepatch_md_head()): the first bytes are then those at from.
+ */
 size_t	livepatch_md_redirect(uint8_t *insn, uintptr_t from, uintptr_t to);
+/*
+ * How many bytes at the start of the function at addr its redirection
+ * leaves as they are: a thread stopped after them has run nothing that the
+ * function and its replacement do not share.
+ */
+size_t	livepatch_md_head(uintptr_t addr);
+/*
+ * On arm64 a branch reaches 128 MB, and a module is loaded further from
+ * the kernel than that: what is redirected goes through a veneer, a few
+ * instructions in the kernel's own text (sys/arm64/arm64/
+ * livepatch_machdep.c).  livepatch_md_veneer() makes one from the function
+ * from to to: 0 and its address, or an errno and a reason.  *via is 0
+ * where none is needed (amd64).  livepatch_md_veneer_free(): nothing leads
+ * there and no thread is in it any more.  livepatch_md_veneers(): where
+ * they all are, [*lo, *hi); empty without any.  Under the lock of the
+ * subsystem.
+ */
+int	livepatch_md_veneer(uintptr_t from, uintptr_t to, uintptr_t *via,
+	    const char **why);
+void	livepatch_md_veneer_free(uintptr_t via);
+void	livepatch_md_veneers(uintptr_t *lo, uintptr_t *hi);
+/*
+ * Apply the relocations of a patch against its references by position once
+ * more (link_elf_obj_livepatch_relocate(), link_elf_livepatch_relocate()).
+ */
+int	livepatch_md_relocate(linker_file_t lf);
 /*
  * Write text, with interrupts disabled: with every CPU stopped, or where
  * no CPU runs those bytes meanwhile (a stub; livepatch_md_poke()).
@@ -454,7 +501,8 @@ bool	livepatch_md_mc_enter(void);
 void	livepatch_md_mc_exit(void);
 bool	livepatch_md_mc_late(u_int cpu);
 void	livepatch_md_mc_again(void);
-bool	livepatch_md_untouchable(const char *name);
+/* NULL, or why a patch cannot have the kernel's function of that name. */
+const char *livepatch_md_untouchable(const char *name);
 /*
  * Live part of a thread's kernel stack, [*lo, *hi).  running_sp is the
  * stack pointer recorded for a thread on a CPU, or 0 for one that is
@@ -462,6 +510,21 @@ bool	livepatch_md_untouchable(const char *name);
  */
 void	livepatch_md_stack(struct thread *td, uintptr_t running_sp,
 	    uintptr_t *lo, uintptr_t *hi);
+/*
+ * A word of a stack as an address: arm64 may sign the return addresses it
+ * saves (PAC), in the bits that every address of the kernel has set.
+ */
+#ifdef __aarch64__
+#define	LIVEPATCH_ADDR(v)	ADDR_MAKE_CANONICAL((uintptr_t)(v))
+#else
+#define	LIVEPATCH_ADDR(v)	((uintptr_t)(v))
+#endif
+/*
+ * The address a thread that is switched out goes on at, where its switch
+ * has not left it on the stack (arm64: the link register, in the pcb); 0
+ * on amd64, where livepatch_md_switch_ret() finds it.
+ */
+uintptr_t livepatch_md_switch_pc(struct thread *td);
 /*
  * Does a word found on a stack place the thread in code?  v (> lo) is a
  * return address after a call that lies in [lo, v); the word at w, on a

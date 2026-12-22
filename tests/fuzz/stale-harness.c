@@ -54,6 +54,9 @@ typedef unsigned long u_long;
 #define	PSL_RESERVED_DEFAULT	0x00000002
 #define	PSL_ID		0x00200000
 
+/* No signed addresses there (sys/livepatch.h). */
+#define	LIVEPATCH_ADDR(v)	((uintptr_t)(v))
+
 struct livepatch_range {
 	uintptr_t	lo, hi;
 };

@@ -317,8 +317,9 @@ mcopy -s -i "$WORK/xfer.img" "$WORK"/xfer/* ::/
 [ -f "$IMAGE" ] || fail "no VM image $IMAGE (docs/CLOUD-TEST.md, step 6)"
 log "running $(basename "$SCRIPT") in the VM (log: $WORK/vm.log)"
 rc=0
-KPB_BUILD_ID=$BUILD_ID python3 "$KPB/tools/vmtest/vm.py" --arch "$ARCH" --image "$IMAGE" \
-    --xfer "$WORK/xfer.img" --log "$WORK/vm.log" --smp "${SMP:-2}" \
+KPB_BUILD_ID=$BUILD_ID python3 "$KPB/tools/vmtest/vm.py" --arch "$ARCH" \
+    --image "$IMAGE" --xfer "$WORK/xfer.img" --log "$WORK/vm.log" \
+    --smp "${SMP:-2}" \
     "$SCRIPT" || rc=$?
 log "vm.py exit status $rc"
 exit $rc

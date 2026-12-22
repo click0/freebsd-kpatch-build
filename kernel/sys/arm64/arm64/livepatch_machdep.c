@@ -1,0 +1,616 @@
+/*
+ * Copyright (c) 2026 Vladyslav V. Prodan
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+/*
+ * livepatch_machdep.c — kernel live patching: arm64 text redirection (kpatch-build)
+ *
+ * Author: Vladyslav V. Prodan
+ * Contact: github.com/click0
+ * Version: 0.3.0
+ * Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+ */
+
+/*
+ * One instruction of a patched function is replaced: a branch, which is
+ * written by one CPU while every other CPU spins in a rendezvous with
+ * interrupts disabled (sys/kern/kern_livepatch.c).
+ *
+ * A branch reaches 128 MB, and modules are loaded gigabytes away from the
+ * kernel.  So it leads to a veneer in the kernel's own text, one for each
+ * function record of a patch:
+ *
+ *	autiasp			(or nop)
+ *	ldr	x16, 1f
+ *	br	x16		(or ret x16)
+ *	brk	#0
+ * 1:	.quad	<the replacement>
+ *
+ * x16 is a register that a veneer between a call and the function called
+ * may use (AAPCS64: IP0), so it holds nothing at the entry of a function.
+ *
+ * With branch target identification a function that is called through a
+ * pointer starts with an instruction such a call may land on: 'bti c', or
+ * the 'paciasp' that signs the return address with the stack pointer.  It
+ * has to stay where it is, so the branch is written behind it.  A thread
+ * that is stopped between the two has done nothing that the replacement
+ * would not do again, but for the signature: a function that starts with
+ * paciasp has a veneer that starts with autiasp, which takes it back, and
+ * the replacement finds the return address as the caller left it.
+ *
+ * 'br x16' may land on 'bti c' and 'paciasp' alike.  A replacement that
+ * starts with neither (a static function whose address the compiler saw
+ * nobody take) is reached by 'ret x16', which may land anywhere.
+ *
+ * There are no NMIs here, and an SError stops the kernel: no code runs on
+ * a CPU that is stopped.
+ */
+
+#include <sys/param.h>
+#include <sys/systm.h>
+#include <sys/errno.h>
+#include <sys/kernel.h>
+#include <sys/linker.h>
+#include <sys/pcpu.h>
+#include <sys/proc.h>
+#include <sys/sysctl.h>
+#include <sys/livepatch.h>
+
+#include <vm/vm.h>
+#include <vm/pmap.h>
+#include <vm/vm_param.h>
+
+#include <machine/armreg.h>
+#include <machine/atomic.h>
+#include <machine/cpu.h>
+#include <machine/cpufunc.h>
+#include <machine/frame.h>
+#include <machine/pcb.h>
+#include <machine/vmparam.h>
+
+#define	A64_LEN			4
+#define	A64_NOP			0xd503201fU
+#define	A64_BTI_C		0xd503245fU
+#define	A64_BTI_JC		0xd50324dfU
+#define	A64_PACIASP		0xd503233fU
+#define	A64_PACIBSP		0xd503237fU
+#define	A64_AUTIASP		0xd50323bfU
+#define	A64_AUTIBSP		0xd50323ffU
+#define	A64_LDR_X16_12		0x58000070U	/* ldr x16, .+12 */
+#define	A64_BR_X16		0xd61f0200U
+#define	A64_RET_X16		0xd65f0200U
+#define	A64_BRK			0xd4200000U
+#define	A64_B			0x14000000U
+#define	A64_BL			0x94000000U
+#define	A64_B_MASK		0xfc000000U
+#define	A64_B_IMM		0x03ffffffU
+#define	A64_B_RANGE		(128L * 1024 * 1024)
+
+/* brk of any number: DTrace's fbt and kinst, a debugger, a trap(). */
+#define	A64_IS_BRK(i)		(((i) & 0xffe0001fU) == A64_BRK)
+/* blr, blraa(z), blrab(z) */
+#define	A64_IS_BLR(i)		(((i) & 0xfefff000U) == 0xd63f0000U)
+
+static inline uint32_t
+livepatch_md_insn(uintptr_t addr)
+{
+	return (*(const volatile uint32_t *)addr);
+}
+
+/* Where the branch instruction i at the address at leads. */
+static inline uintptr_t
+livepatch_md_b_target(uint32_t i, uintptr_t at)
+{
+	return (at + ((int64_t)(int32_t)(i << 6) >> 6) * A64_LEN);
+}
+
+/* May 'blr' and 'br x16' land on it? */
+static bool
+livepatch_md_landing(uint32_t i)
+{
+	return (i == A64_BTI_C || i == A64_BTI_JC || i == A64_PACIASP ||
+	    i == A64_PACIBSP);
+}
+
+size_t
+livepatch_md_head(uintptr_t addr)
+{
+	return (livepatch_md_landing(livepatch_md_insn(addr)) ? A64_LEN : 0);
+}
+
+/*
+ * DTrace's sdt: a nop that becomes a branch, and a nop again.
+ */
+bool
+livepatch_md_tracepoint_on(uintptr_t addr)
+{
+	return ((livepatch_md_insn(addr) & A64_B_MASK) == A64_B);
+}
+
+bool
+livepatch_md_tracepoint_made(uintptr_t addr)
+{
+	return (livepatch_md_insn(addr) == A64_NOP);
+}
+
+size_t
+livepatch_md_tracepoint_nop(uint8_t *insn)
+{
+	uint32_t i;
+
+	i = A64_NOP;
+	memcpy(insn, &i, sizeof(i));
+	return (sizeof(i));
+}
+
+int
+livepatch_md_tracepoint_write(const uint8_t *bytes, size_t len)
+{
+	uint32_t i;
+
+	if (len != sizeof(i))
+		return (-1);
+	memcpy(&i, bytes, sizeof(i));
+	if ((i & A64_B_MASK) == A64_B)
+		return (1);
+	return (i == A64_NOP ? 0 : -1);
+}
+
+size_t
+livepatch_md_redirect(uint8_t *insn, uintptr_t from, uintptr_t to)
+{
+	uint32_t i;
+	intptr_t rel;
+	size_t head;
+
+	head = livepatch_md_head(from);
+	memcpy(insn, (const void *)from, head);
+	rel = (intptr_t)(to - (from + head));
+	if (rel < -A64_B_RANGE || rel >= A64_B_RANGE ||
+	    (rel & (A64_LEN - 1)) != 0)
+		return (0);
+	i = A64_B | ((uint32_t)(rel / A64_LEN) & A64_B_IMM);
+	memcpy(insn + head, &i, sizeof(i));
+	return (head + sizeof(i));
+}
+
+/*
+ * Veneers.  The slots are part of the kernel's text; one that is free
+ * holds breakpoints.
+ */
+#define	LIVEPATCH_VENEERS	1024
+struct livepatch_md_slot {
+	uint32_t	auth;		/* autiasp, autibsp or nop */
+	uint32_t	load;
+	uint32_t	jump;
+	uint32_t	stop;
+	uint64_t	to;
+};
+#define	LIVEPATCH_SLOT_SIZE	24
+_Static_assert(sizeof(struct livepatch_md_slot) == LIVEPATCH_SLOT_SIZE,
+    "livepatch_md_slot");
+
+extern const struct livepatch_md_slot livepatch_md_slots[LIVEPATCH_VENEERS];
+
+__asm(
+"	.pushsection .text\n"
+"	.balign	64\n"
+"	.globl	livepatch_md_slots\n"
+"	.type	livepatch_md_slots, %object\n"
+"livepatch_md_slots:\n"
+"	.fill	" __XSTRING(LIVEPATCH_VENEERS * LIVEPATCH_SLOT_SIZE / 4)
+", 4, 0xd4200000\n"
+"	.size	livepatch_md_slots, . - livepatch_md_slots\n"
+"	.popsection\n");
+
+static bool livepatch_md_taken[LIVEPATCH_VENEERS];
+static u_int livepatch_md_ntaken;
+
+SYSCTL_DECL(_kern_patch);
+SYSCTL_UINT(_kern_patch, OID_AUTO, veneers, CTLFLAG_RD,
+    &livepatch_md_ntaken, 0,
+    "Functions of the loaded patches that lead to their replacement "
+    "through a veneer");
+
+static void
+livepatch_md_slot_write(size_t n, const struct livepatch_md_slot *slot)
+{
+	register_t intr;
+
+	intr = intr_disable();
+	livepatch_md_write((uintptr_t)&livepatch_md_slots[n],
+	    (const uint8_t *)slot, sizeof(*slot));
+	intr_restore(intr);
+}
+
+/*
+ * No CPU runs the slot before a branch leads to it.  That is written with
+ * every CPU stopped, and each executes an isb afterwards.
+ */
+int
+livepatch_md_veneer(uintptr_t from, uintptr_t to, uintptr_t *via,
+    const char **why)
+{
+	struct livepatch_md_slot slot;
+	size_t n;
+
+	for (n = 0; n < LIVEPATCH_VENEERS && livepatch_md_taken[n]; n++)
+		;
+	if (n == LIVEPATCH_VENEERS) {
+		*why = "every veneer is taken";
+		return (ENOSPC);
+	}
+	switch (livepatch_md_insn(from)) {
+	case A64_PACIASP:
+		slot.auth = A64_AUTIASP;
+		break;
+	case A64_PACIBSP:
+		slot.auth = A64_AUTIBSP;
+		break;
+	default:
+		slot.auth = A64_NOP;
+		break;
+	}
+	slot.load = A64_LDR_X16_12;
+	slot.jump = livepatch_md_landing(livepatch_md_insn(to)) ? A64_BR_X16 :
+	    A64_RET_X16;
+	slot.stop = A64_BRK;
+	slot.to = to;
+	livepatch_md_slot_write(n, &slot);
+	livepatch_md_taken[n] = true;
+	livepatch_md_ntaken++;
+	*via = (uintptr_t)&livepatch_md_slots[n];
+	return (0);
+}
+
+void
+livepatch_md_veneer_free(uintptr_t via)
+{
+	struct livepatch_md_slot slot;
+	size_t n;
+
+	n = (via - (uintptr_t)livepatch_md_slots) / LIVEPATCH_SLOT_SIZE;
+	KASSERT(n < LIVEPATCH_VENEERS && livepatch_md_taken[n],
+	    ("%s: %#lx is no veneer", __func__, via));
+	slot.auth = slot.load = slot.jump = slot.stop = A64_BRK;
+	slot.to = (uint64_t)A64_BRK << 32 | A64_BRK;
+	livepatch_md_slot_write(n, &slot);
+	livepatch_md_taken[n] = false;
+	livepatch_md_ntaken--;
+}
+
+void
+livepatch_md_veneers(uintptr_t *lo, uintptr_t *hi)
+{
+	*lo = (uintptr_t)&livepatch_md_slots[0];
+	*hi = (uintptr_t)&livepatch_md_slots[LIVEPATCH_VENEERS];
+}
+
+int
+livepatch_md_relocate(linker_file_t lf)
+{
+	return (link_elf_livepatch_relocate(lf));
+}
+
+/*
+ * Kernel text is mapped read-only: it is written through the direct map,
+ * as DTrace and the debugger do.  Each instruction is one store.
+ */
+void
+livepatch_md_write(uintptr_t addr, const uint8_t *bytes, size_t len)
+{
+	void *alias;
+	uint32_t i;
+	size_t n;
+
+	KASSERT((addr & (A64_LEN - 1)) == 0 && (len & (A64_LEN - 1)) == 0,
+	    ("%s: %zu bytes at %#lx", __func__, len, addr));
+	/* Page by page they may be anywhere. */
+	for (n = 0; n < len; n += A64_LEN) {
+		if (!arm64_get_writable_addr((void *)(addr + n), &alias))
+			panic("livepatch: cannot write the text at %#lx",
+			    addr + n);
+		memcpy(&i, bytes + n, sizeof(i));
+		*(volatile uint32_t *)alias = i;
+	}
+	cpu_icache_sync_range((void *)addr, len);
+}
+
+void
+livepatch_md_sync(void)
+{
+	isb();
+}
+
+/*
+ * NMIs and machine checks (sys/livepatch.h): there are none.
+ */
+void
+livepatch_md_nmi_hold(void)
+{
+}
+
+void
+livepatch_md_nmi_release(void)
+{
+}
+
+void
+livepatch_md_nmi_resend(void)
+{
+}
+
+bool
+livepatch_md_mc_late(u_int cpu __unused)
+{
+	return (false);
+}
+
+void
+livepatch_md_mc_again(void)
+{
+}
+
+/* What livepatch_md_write() calls between the writes of one switch. */
+const char *
+livepatch_md_untouchable(const char *name)
+{
+	static const char *const names[] = {
+		"arm64_get_writable_addr", "pmap_klookup",
+	};
+	size_t i;
+
+	for (i = 0; i < nitems(names); i++) {
+		if (strcmp(name, names[i]) == 0)
+			return ("the switch itself calls it");
+	}
+	return (NULL);
+}
+
+uintptr_t
+livepatch_md_sp(void)
+{
+	uintptr_t sp;
+
+	__asm __volatile("mov %0, sp" : "=r" (sp));
+	return (sp);
+}
+
+void
+livepatch_md_stack(struct thread *td, uintptr_t running_sp, uintptr_t *lo,
+    uintptr_t *hi)
+{
+	uintptr_t base, top, sp;
+
+	base = (uintptr_t)td->td_kstack;
+	top = (uintptr_t)td_kstack_top(td);
+	sp = running_sp != 0 ? running_sp : td->td_pcb->pcb_sp;
+	/* Outside the stack (a thread that never ran): all of it. */
+	if (sp < base || sp >= top)
+		sp = base;
+	*lo = sp;
+	*hi = top;
+}
+
+/*
+ * cpu_switch() is called with its return address in the link register and
+ * keeps it in the pcb with the other registers.  Whatever else a function
+ * has in a register when it calls the switch, it is no return address.
+ */
+uintptr_t
+livepatch_md_switch_pc(struct thread *td)
+{
+	return (LIVEPATCH_ADDR(td->td_pcb->pcb_x[PCB_LR]));
+}
+
+uintptr_t
+livepatch_md_switch_ret(struct thread *td __unused, uintptr_t lo __unused,
+    uintptr_t hi __unused)
+{
+	return (0);
+}
+
+/*
+ * Frame records: the frame pointer addresses the frame pointer of the
+ * caller, and the word above it is the address the function returns to.
+ */
+uintptr_t
+livepatch_md_frame(struct thread *td)
+{
+	return (td->td_pcb->pcb_x[PCB_FP]);
+}
+
+uintptr_t
+livepatch_md_frame_up(uintptr_t fp, uintptr_t top)
+{
+	uintptr_t up;
+
+	/* Compared without a sum, which could wrap. */
+	up = *(const uintptr_t *)fp;
+	if (up <= fp || (up & (sizeof(uintptr_t) - 1)) != 0 || up >= top ||
+	    top - up < 2 * sizeof(uintptr_t))
+		return (0);
+	if (LIVEPATCH_ADDR(((const uintptr_t *)up)[1]) < VM_MIN_KERNEL_ADDRESS)
+		return (0);
+	return (up);
+}
+
+/*
+ * Unlike on amd64, the place of the frame record says nothing about the
+ * words next to it: the compiler puts it below a function's variables or
+ * above them.  No return address is told to be left over by the frames:
+ * every one counts (livepatch_stale()).
+ */
+bool
+livepatch_md_framed(const uint8_t *p __unused, size_t n __unused)
+{
+	return (false);
+}
+
+bool
+livepatch_md_text(uintptr_t addr, size_t len)
+{
+	extern char etext[];
+
+	return (addr >= VM_MIN_KERNEL_ADDRESS && addr < (uintptr_t)etext &&
+	    len <= (uintptr_t)etext - addr);
+}
+
+/*
+ * Whether the word at w is the program counter of a context interrupted
+ * in the kernel: struct trapframe has the saved program status behind it
+ * (tf_elr, tf_spsr), with a mode of EL1 or, where the kernel runs as a
+ * host of virtual machines, EL2, in the 64-bit state and with nothing in
+ * the bits that are reserved.  The other registers of the context are
+ * words of the stack like any other: the link register of a function that
+ * has not saved it is found there.
+ */
+#define	LIVEPATCH_SPSR_RES0	(PSR_M_32 | PSR_T | 0x000fc000UL |	\
+    0x0c000000UL | ~0x1fffffffffUL)
+
+bool
+livepatch_md_trappc(const uintptr_t *w, uintptr_t top)
+{
+	uintptr_t spsr;
+
+	if ((uintptr_t)(w + 2) > top)
+		return (false);
+	spsr = w[1];
+	if ((spsr & LIVEPATCH_SPSR_RES0) != 0)
+		return (false);
+	switch (spsr & PSR_M_MASK) {
+	case PSR_M_EL1t:
+	case PSR_M_EL1h:
+	case PSR_M_EL2t:
+	case PSR_M_EL2h:
+		return (true);
+	default:
+		return (false);
+	}
+}
+
+/*
+ * Can the function be redirected?  Its first bytes are read, and all of it
+ * when it is asked about for the first time (len 0): a branch of its own
+ * to the instruction that is replaced would lead a thread to the
+ * replacement with whatever it has in the registers by then.
+ */
+int
+livepatch_md_check(uintptr_t addr, size_t size, size_t len, const char **why)
+{
+	uintptr_t at, p, to;
+	uint32_t i;
+	size_t head;
+
+	if ((addr & (A64_LEN - 1)) != 0 || size < A64_LEN) {
+		*why = "no instruction at its entry";
+		return (EINVAL);
+	}
+	head = livepatch_md_head(addr);
+	if (size < head + A64_LEN) {
+		*why = "function of one instruction";
+		return (EINVAL);
+	}
+	at = addr + head;
+	if (A64_IS_BRK(livepatch_md_insn(addr)) ||
+	    A64_IS_BRK(livepatch_md_insn(at))) {
+		*why = "breakpoint at the entry (DTrace probe?)";
+		return (EBUSY);
+	}
+	if (len != 0) {
+		if (len == head + A64_LEN)
+			return (0);
+		*why = "more bytes to replace than can be";
+		return (EINVAL);
+	}
+	for (p = at; p < addr + (size & ~(size_t)(A64_LEN - 1));
+	    p += A64_LEN) {
+		i = livepatch_md_insn(p);
+		if ((i & A64_B_MASK) == A64_B)			/* b */
+			to = livepatch_md_b_target(i, p);
+		else if ((i & 0xff000000U) == 0x54000000U ||	/* b.cond */
+		    (i & 0x7e000000U) == 0x34000000U)		/* cb(n)z */
+			to = p + ((int64_t)(int32_t)(i << 8) >> 13) * A64_LEN;
+		else if ((i & 0x7e000000U) == 0x36000000U)	/* tb(n)z */
+			to = p + ((int64_t)(int32_t)(i << 13) >> 18) * A64_LEN;
+		else
+			continue;
+		if (to == at) {
+			*why = "it branches back to its entry";
+			return (EINVAL);
+		}
+	}
+	return (0);
+}
+
+/*
+ * Whether v is a return address: the instruction before it is a call and
+ * lies in [lo, v).  A breakpoint counts as one: DTrace's kinst may have
+ * put it over a call.
+ */
+bool
+livepatch_md_retaddr(uintptr_t v, uintptr_t lo)
+{
+	uint32_t i;
+
+	if ((v & (A64_LEN - 1)) != 0 || v < lo + A64_LEN)
+		return (false);
+	i = livepatch_md_insn(v - A64_LEN);
+	return ((i & A64_B_MASK) == A64_BL || A64_IS_BLR(i) || A64_IS_BRK(i));
+}
+
+uintptr_t
+livepatch_md_call_target(uintptr_t v, uintptr_t lo)
+{
+	uint32_t i;
+
+	if ((v & (A64_LEN - 1)) != 0 || v < lo + A64_LEN)
+		return (0);
+	i = livepatch_md_insn(v - A64_LEN);
+	if ((i & A64_B_MASK) != A64_BL)
+		return (0);
+	return (livepatch_md_b_target(i, v - A64_LEN));
+}
+
+/*
+ * A switch thread by thread is not made here yet: no function can be
+ * entered through a stub, so a set that asks for one is switched with all
+ * threads at once (livepatch_tr_new()).
+ */
+struct livepatch_md_poke *volatile livepatch_md_pokes;
+
+int
+livepatch_md_poke(struct livepatch_md_poke *v __unused, size_t n __unused)
+{
+	return (EOPNOTSUPP);
+}
+
+size_t
+livepatch_md_entry(const uint8_t *text __unused, size_t size __unused)
+{
+	return (0);
+}
+
+bool
+livepatch_md_entry_single(const uint8_t *text __unused, size_t n __unused)
+{
+	return (false);
+}
+
+const char *
+livepatch_md_entry_jumps(const uint8_t *text __unused, size_t size __unused,
+    size_t len __unused)
+{
+	return ("no switch thread by thread on arm64");
+}
+
+int
+livepatch_md_stub(uint8_t *code __unused, uintptr_t at __unused,
+    uintptr_t on __unused, uintptr_t off __unused,
+    const uint8_t *entry __unused, size_t len __unused,
+    uintptr_t resume __unused)
+{
+	return (EOPNOTSUPP);
+}

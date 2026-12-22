@@ -157,16 +157,20 @@ text_deferred_run(void (*write)(uintptr_t, const uint8_t *, size_t))
 	}
 }
 
-int
-text_deferred_byte(uintptr_t addr)
+size_t
+text_deferred_bytes(uintptr_t addr, uint8_t bytes[TEXT_DEFERRED_LEN])
 {
+	const struct text_deferred *d;
 	u_int i;
 
 	for (i = 0; i < text_ndeferrals; i++) {
-		if (text_deferrals[i].addr == addr)
-			return (text_deferrals[i].bytes[0]);
+		d = &text_deferrals[i];
+		if (d->addr == addr) {
+			memcpy(bytes, d->bytes, d->len);
+			return (d->len);
+		}
 	}
-	return (-1);
+	return (0);
 }
 
 void

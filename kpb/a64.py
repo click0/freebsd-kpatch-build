@@ -142,6 +142,37 @@ def entry_len(code):
     return 2 * INSN if landing_pad(code) else INSN
 
 
+def branch_target(code, off):
+    """Where the branch at off leads (b, b.cond, cbz, cbnz, tbz, tbnz; not
+    a call), as an offset like off; None for any other instruction."""
+    w = word(code, off)
+    if w & 0xFC000000 == 0x14000000:                    # b
+        shift, bits = 0, 26
+    elif w & 0xFF000000 == 0x54000000 or \
+            w & 0x7E000000 == 0x34000000:               # b.cond, cb(n)z
+        shift, bits = 5, 19
+    elif w & 0x7E000000 == 0x36000000:                  # tb(n)z
+        shift, bits = 5, 14
+    else:
+        return None
+    rel = w >> shift & (1 << bits) - 1
+    if rel >> bits - 1:
+        rel -= 1 << bits
+    return off + INSN * rel
+
+
+def entry_problem(code):
+    """Why the first instruction (behind a landing pad) cannot be replaced
+    by a branch: the function branches back to it, with whatever it has in
+    the registers by then.  None when it can.  livepatch_md_check() has the
+    same rule."""
+    at = entry_len(code) - INSN
+    for off in range(at, len(code) - INSN + 1, INSN):
+        if branch_target(code, off) == at:
+            return "branches back to its entry"
+    return None
+
+
 def per_thread_problem(code):
     """Why kernel/ cannot switch the function thread by thread."""
     return "kernel/ has no switch thread by thread on arm64"

@@ -1,0 +1,23 @@
+#
+# LIVEPATCH-ARM64 — arm64 kernel with the kernel side of this repository (kpatch-build)
+#
+# VIRT (virtual machines: QEMU's 'virt' board with UEFI) without the
+# debug options, plus 'options LIVEPATCH' from kernel/ (apply it to a stock
+# source tree with kernel/apply.sh first).  UFS and MSDOSFS, for the root
+# of the CI image and the transfer disk, are in VIRT already.  The modules
+# built with it are those of tests/realkernel/arm64.vm.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.3.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+#
+
+include		VIRT
+ident		LIVEPATCH-ARM64
+include		"std.nodebug"
+
+nomakeoptions	WITH_CTF		# no ctfconvert pass: faster builds
+makeoptions	MODULES_OVERRIDE="cc/cc_dctcp cc/cc_htcp"
+
+options 	LIVEPATCH		# kernel live patching (kernel/)

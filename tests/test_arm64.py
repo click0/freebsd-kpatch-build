@@ -28,6 +28,7 @@ sys.path.insert(0, os.path.dirname(HERE))
 
 from kpb import (a64, build, diff, elf, extract, module,  # noqa: E402
                  patchmap)
+from kpb import kernel  # noqa: E402
 from kpb.kernel import KernelImage  # noqa: E402
 
 FIX = os.path.join(HERE, "fixtures")
@@ -321,6 +322,30 @@ class Arm64Test(unittest.TestCase):
             self.assertEqual(self.kimg.problems(sym)[0][0], "small")
         finally:
             sym.size = size
+        # Not a function that branches back to what is replaced, nor one
+        # the switch itself calls.
+        code = struct.pack("<3I", a64.BTI_C, 0xF9400000, 0xB5FFFFE0)
+        self.assertEqual(kernel.problems_arm64(sym, code), [
+            ("entry", "branches back to its entry")])
+        name, sym.name = sym.name, "pmap_klookup"
+        try:
+            self.assertEqual([c for c, _ in self.kimg.problems(sym)],
+                             ["protected"])
+        finally:
+            sym.name = name
+
+    def test_branches(self):
+        def at(word, off=8):
+            return a64.branch_target(bytes(off) + struct.pack("<I", word),
+                                     off)
+        for word, want in (
+                (0x14000001, 12), (0x17FFFFFE, 0),      # b
+                (0x54000041, 16), (0x54FFFFC0, 0),      # b.cond
+                (0x34000020, 12), (0xB5FFFFE3, 4),      # cbz, cbnz
+                (0x36000020, 12), (0xB7FFFFE1, 4),      # tbz, tbnz
+                (0x94000001, None), (0xD503201F, None),     # bl, nop
+                (0xD61F0200, None), (0xD65F03C0, None)):    # br, ret
+            self.assertEqual(at(word), want, hex(word))
 
     def test_functions_of_an_object_are_the_kernel_s(self):
         for name in ("kern_demo.c", "refs.c"):

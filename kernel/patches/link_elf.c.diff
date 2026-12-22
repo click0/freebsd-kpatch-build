@@ -1,0 +1,207 @@
+# link_elf.c.diff — module linker hooks for options LIVEPATCH on arm64 (kpatch-build)
+#
+# Applied by kernel/apply.sh to sys/kern/link_elf.c of a FreeBSD source
+# tree (made against main, 2026).  A module is a shared object there, and
+# this file loads it; the hooks are those of link_elf_obj.c.diff: after the
+# local relocations, for SHN_FREEBSD_KPATCH symbols, when the module is
+# linked and at unload, and one function that applies the relocations
+# against those symbols once more.  Everything is under #ifdef LIVEPATCH
+# and left out on amd64, except that a SHN_FREEBSD_KPATCH symbol never
+# resolves to its index.
+#
+# License: the changed file is BSD-2-Clause (Doug Rabson); these changes
+# are contributed under the same terms, as the FreeBSD license guide
+# expects for changes to an existing file, without a copyright line of
+# their own.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.3.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+#
+diff --git a/sys/kern/link_elf.c b/sys/kern/link_elf.c
+index d7aeefa25..62c24160b 100644
+--- a/sys/kern/link_elf.c
++++ b/sys/kern/link_elf.c
+@@ -28,6 +28,7 @@
+ 
+ #include "opt_ddb.h"
+ #include "opt_gdb.h"
++#include "opt_livepatch.h"
+ 
+ #include <sys/param.h>
+ #include <sys/systm.h>
+@@ -68,6 +69,12 @@
+ 
+ #include "linker_if.h"
+ 
++/* A live patch is a relocatable object on amd64 (link_elf_obj.c). */
++#if defined(LIVEPATCH) && !defined(__amd64__)
++#include <sys/livepatch.h>
++#define	LINK_ELF_LIVEPATCH
++#endif
++
+ #ifdef DDB_CTF
+ #include <ddb/db_ctf.h>
+ #endif
+@@ -975,12 +982,23 @@ link_elf_link_preload_finish(linker_file_t lf)
+ 	int error;
+ 
+ 	ef = (elf_file_t) lf;
++#ifdef LINK_ELF_LIVEPATCH
++	/* Live patch records; local relocations are done. */
++	error = livepatch_link_prepare(lf);
++	if (error != 0)
++		return (error);
++#endif
+ 	error = relocate_file(ef);
+ 	if (error == 0)
+ 		error = preload_protect(ef, VM_PROT_NONE);
+ 	if (error != 0)
+ 		return (error);
+ 	(void)link_elf_preload_parse_symbols(ef);
++#ifdef LINK_ELF_LIVEPATCH
++	error = livepatch_link_finish(lf);
++	if (error != 0)
++		return (error);
++#endif
+ 
+ 	return (link_elf_link_common_finish(lf));
+ }
+@@ -1245,6 +1263,12 @@ link_elf_load_file(linker_class_t cls, const char* filename,
+ 		goto out;
+ #endif
+ 	link_elf_reloc_local(lf);
++#ifdef LINK_ELF_LIVEPATCH
++	/* Live patch records; they only need the local relocations. */
++	error = livepatch_link_prepare(lf);
++	if (error != 0)
++		goto out;
++#endif
+ 
+ 	VOP_UNLOCK(nd.ni_vp);
+ 	error = linker_load_dependencies(lf);
+@@ -1357,6 +1381,13 @@ link_elf_load_file(linker_class_t cls, const char* filename,
+ 	link_elf_locate_exidx(lf, shdr, hdr->e_shnum);
+ #endif
+ 
++#ifdef LINK_ELF_LIVEPATCH
++	/* It looks functions up: with the whole symbol table. */
++	error = livepatch_link_finish(lf);
++	if (error != 0)
++		goto out;
++#endif
++
+ 	error = link_elf_link_common_finish(lf);
+ 	if (error != 0)
+ 		goto out;
+@@ -1398,6 +1429,9 @@ link_elf_unload_file(linker_file_t file)
+ {
+ 	elf_file_t ef = (elf_file_t) file;
+ 
++#ifdef LINK_ELF_LIVEPATCH
++	livepatch_link_unload(file);
++#endif
+ 	if (ef->pcpu_base != 0) {
+ 		dpcpu_free((void *)ef->pcpu_base,
+ 		    ef->pcpu_stop - ef->pcpu_start);
+@@ -1530,6 +1564,49 @@ relocate_file(elf_file_t ef)
+ 	return (error);
+ }
+ 
++#ifdef LINK_ELF_LIVEPATCH
++/*
++ * Apply once more the relocations of a live patch against its references
++ * by position: a module they point into has been loaded after the patch.
++ * livepatch_link_lookup() gives the addresses, as it did the first time.
++ * Only relocations with an addend can be applied again (ENOEXEC for the
++ * others).
++ */
++int
++link_elf_livepatch_relocate(linker_file_t lf)
++{
++	elf_file_t ef = (elf_file_t)lf;
++	const Elf_Rela *rela, *relalim;
++	Elf_Size symidx;
++	int error, i;
++
++	if (ef->relsize != 0 || ef->pltrelsize != 0)
++		return (ENOEXEC);
++	/* What the boot loader has loaded is protected by now. */
++	error = ef->preloaded ? preload_protect(ef, VM_PROT_ALL) : 0;
++	for (i = 0; i < 2 && error == 0; i++) {
++		rela = i == 0 ? ef->rela : ef->pltrela;
++		if (rela == NULL)
++			continue;
++		relalim = rela + (i == 0 ? ef->relasize : ef->pltrelasize) /
++		    sizeof(*rela);
++		for ( ; rela < relalim && error == 0; rela++) {
++			symidx = ELF_R_SYM(rela->r_info);
++			if (symidx >= ef->nchains ||
++			    ef->symtab[symidx].st_shndx != SHN_FREEBSD_KPATCH)
++				continue;
++			if (elf_reloc(lf, (Elf_Addr)ef->address, rela,
++			    ELF_RELOC_RELA, elf_lookup) != 0)
++				error = ENOEXEC;
++		}
++	}
++	if (ef->preloaded && preload_protect(ef, VM_PROT_NONE) != 0 &&
++	    error == 0)
++		error = ENOEXEC;
++	return (error);
++}
++#endif
++
+ /*
+  * SysV hash function for symbol table lookup.  It is specified by the
+  * System V ABI.
+@@ -1582,7 +1659,8 @@ link_elf_lookup_symbol1(linker_file_t lf, const char *name, c_linker_sym_t *sym,
+ 		strp = ef->strtab + symp->st_name;
+ 
+ 		if (strcmp(name, strp) == 0) {
+-			if (symp->st_shndx != SHN_UNDEF ||
++			if ((symp->st_shndx != SHN_UNDEF &&
++			    symp->st_shndx != SHN_FREEBSD_KPATCH) ||
+ 			    (symp->st_value != 0 &&
+ 			    (ELF_ST_TYPE(symp->st_info) == STT_FUNC ||
+ 			    ELF_ST_TYPE(symp->st_info) == STT_GNU_IFUNC))) {
+@@ -1624,7 +1702,8 @@ link_elf_lookup_debug_symbol(linker_file_t lf, const char *name,
+ 	for (i = 0, symp = ef->ddbsymtab; i < ef->ddbsymcnt; i++, symp++) {
+ 		strp = ef->ddbstrtab + symp->st_name;
+ 		if (strcmp(name, strp) == 0) {
+-			if (symp->st_shndx != SHN_UNDEF ||
++			if ((symp->st_shndx != SHN_UNDEF &&
++			    symp->st_shndx != SHN_FREEBSD_KPATCH) ||
+ 			    (symp->st_value != 0 &&
+ 			    (ELF_ST_TYPE(symp->st_info) == STT_FUNC ||
+ 			    ELF_ST_TYPE(symp->st_info) == STT_GNU_IFUNC))) {
+@@ -1650,7 +1729,8 @@ link_elf_lookup_debug_symbol_ctf(linker_file_t lf, const char *name,
+ 	for (i = 0, symp = ef->ddbsymtab; i < ef->ddbsymcnt; i++, symp++) {
+ 		strp = ef->ddbstrtab + symp->st_name;
+ 		if (strcmp(name, strp) == 0) {
+-			if (symp->st_shndx != SHN_UNDEF ||
++			if ((symp->st_shndx != SHN_UNDEF &&
++			    symp->st_shndx != SHN_FREEBSD_KPATCH) ||
+ 			    (symp->st_value != 0 &&
+ 				(ELF_ST_TYPE(symp->st_info) == STT_FUNC ||
+ 				    ELF_ST_TYPE(symp->st_info) ==
+@@ -1937,6 +2017,19 @@ elf_lookup(linker_file_t lf, Elf_Size symidx, int deps, Elf_Addr *res)
+ 
+ 	sym = ef->symtab + symidx;
+ 
++	/*
++	 * A reference of a live patch to a symbol of the running kernel,
++	 * by position (st_value indexes the patch's reloc records).
++	 */
++	if (sym->st_shndx == SHN_FREEBSD_KPATCH) {
++#ifdef LINK_ELF_LIVEPATCH
++		return (livepatch_link_lookup(lf, sym->st_value, res));
++#else
++		*res = 0;
++		return (ENOENT);
++#endif
++	}
++
+ 	/*
+ 	 * Don't do a full lookup when the symbol is local. It may even
+ 	 * fail because it may not be found through the hash table.

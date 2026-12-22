@@ -106,10 +106,19 @@ livepatch_md_tracepoint_nop(uint8_t *insn)
 	return (sizeof(livepatch_md_made));
 }
 
-bool
-livepatch_md_jump(int byte)
+int
+livepatch_md_tracepoint_write(const uint8_t *bytes, size_t len)
 {
-	return (byte == LIVEPATCH_JMP);
+	size_t i;
+
+	/* The breakpoints of fbt and kinst are shorter. */
+	if (len != LIVEPATCH_JMP_LEN)
+		return (-1);
+	if (bytes[0] == LIVEPATCH_JMP)
+		return (1);
+	for (i = 0; i < len && bytes[i] == 0x90; i++)
+		;
+	return (i == len ? 0 : -1);
 }
 
 size_t
@@ -123,6 +132,38 @@ livepatch_md_redirect(uint8_t *insn, uintptr_t from, uintptr_t to)
 	insn[0] = LIVEPATCH_JMP;
 	le32enc(insn + 1, (uint32_t)(int32_t)rel);
 	return (LIVEPATCH_JMP_LEN);
+}
+
+/* The jump is the function's first instruction, and reaches a module. */
+size_t
+livepatch_md_head(uintptr_t addr __unused)
+{
+	return (0);
+}
+
+int
+livepatch_md_veneer(uintptr_t from __unused, uintptr_t to __unused,
+    uintptr_t *via, const char **why __unused)
+{
+	*via = 0;
+	return (0);
+}
+
+void
+livepatch_md_veneer_free(uintptr_t via __unused)
+{
+}
+
+void
+livepatch_md_veneers(uintptr_t *lo, uintptr_t *hi)
+{
+	*lo = *hi = 0;
+}
+
+int
+livepatch_md_relocate(linker_file_t lf)
+{
+	return (link_elf_obj_livepatch_relocate(lf));
 }
 
 /*
@@ -530,6 +571,13 @@ livepatch_md_stack(struct thread *td, uintptr_t running_sp, uintptr_t *lo,
 		sp = base;
 	*lo = sp;
 	*hi = top;
+}
+
+/* cpu_switch() leaves the address it returns to on the stack. */
+uintptr_t
+livepatch_md_switch_pc(struct thread *td __unused)
+{
+	return (0);
 }
 
 /*
@@ -1440,7 +1488,7 @@ livepatch_md_framed(const uint8_t *p, size_t n)
  * (what answers is livepatch_*, which is never patched).  Names of the
  * kernel's own functions; the tool has the same list (kernel.NMI_PATH).
  */
-bool
+const char *
 livepatch_md_untouchable(const char *name)
 {
 	static const char *const names[] = {
@@ -1451,7 +1499,8 @@ livepatch_md_untouchable(const char *name)
 
 	for (i = 0; i < nitems(names); i++) {
 		if (strcmp(name, names[i]) == 0)
-			return (true);
+			return ("an NMI or a machine check runs it during a "
+			    "switch");
 	}
-	return (false);
+	return (NULL);
 }

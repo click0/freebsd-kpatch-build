@@ -43,6 +43,9 @@ SIDES = ("kpatch", "kpatch-jmp", "livepatch")
 # has the same list).
 NMI_PATH = ("trap", "trap_fred_k", "trap_fred_u", "nmi_handle_intr",
             "mca_intr")
+# And on arm64 those that write the kernel's text: the switch itself calls
+# them (the same function in kernel/sys/arm64/arm64/livepatch_machdep.c).
+SWITCH_PATH_ARM64 = ("arm64_get_writable_addr", "pmap_klookup")
 
 
 class KernelError(Exception):
@@ -68,9 +71,16 @@ def problems_arm64(sym, code):
                          (sym.size, need)))
     elif code is None:
         problems.append(("no-code", "code bytes not found in image"))
+    else:
+        why = a64.entry_problem(code)
+        if why:
+            problems.append(("entry", why))
     if sym.name.startswith("livepatch_"):
         problems.append(("protected", "livepatch_* functions are "
                          "protected by the kernel"))
+    if sym.name in SWITCH_PATH_ARM64:
+        problems.append(("protected", "the switch of a live patch itself "
+                         "calls it"))
     return problems
 
 
@@ -220,7 +230,8 @@ class KernelImage:
     def problems(self, sym, side=None):
         """check_patchable() as (code, message) pairs.
 
-        Codes: 'type', 'small', 'push-rbp', 'no-code', 'protected'.
+        Codes: 'type', 'small', 'push-rbp', 'no-code', 'protected',
+        'entry' (arm64: a64.entry_problem()).
         """
         if side is None:
             side = self.live_patch_side or self.sides[0]

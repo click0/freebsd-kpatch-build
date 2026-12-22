@@ -21,6 +21,7 @@ Version: 0.3.0
 Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 """
 
+import errno
 import os
 import random
 import re
@@ -34,14 +35,17 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 
-from kpb import elf, module, x86  # noqa: E402
+from kpb import a64, elf, module, x86  # noqa: E402
 
 KERNEL = os.path.join(ROOT, "kernel")
 HEADER = os.path.join(KERNEL, "sys", "sys", "livepatch.h")
 MI = os.path.join(KERNEL, "sys", "kern", "kern_livepatch.c")
 MD = os.path.join(KERNEL, "sys", "amd64", "amd64", "livepatch_machdep.c")
+MD64 = os.path.join(KERNEL, "sys", "arm64", "arm64", "livepatch_machdep.c")
 DIFF = os.path.join(KERNEL, "patches", "link_elf_obj.c.diff")
+DIFF64 = os.path.join(KERNEL, "patches", "link_elf.c.diff")
 SDT_DIFF = os.path.join(KERNEL, "patches", "sdt_machdep.c.diff")
+SDT64_DIFF = os.path.join(KERNEL, "patches", "sdt_machdep-arm64.c.diff")
 NMI_DIFF = os.path.join(KERNEL, "patches", "cpu_machdep.c.diff")
 MC_DIFF = os.path.join(KERNEL, "patches", "mca.c.diff")
 FREE_DIFFS = tuple((rel, os.path.join(KERNEL, "patches", os.path.basename(
@@ -137,21 +141,36 @@ class KernelSideTest(unittest.TestCase):
                          % module.MAX_RELOCS)
 
     def test_hooks_declared_and_defined(self):
-        diff = read(DIFF)
         header = read(HEADER)
         mi = read(MI)
-        called = set(re.findall(r"^\+.*\b(livepatch_link_\w+)\(", diff,
-                                re.M))
-        self.assertEqual(called, {"livepatch_link_prepare",
-                                  "livepatch_link_lookup",
-                                  "livepatch_link_finish",
-                                  "livepatch_link_unload"})
-        for name in called:
-            self.assertRegex(header, r"\b%s\(" % name)
-            self.assertRegex(mi, r"(?m)^%s\(" % name)
-        md = read(MD)
-        for name in re.findall(r"\b(livepatch_md_\w+)\(", header):
-            self.assertRegex(md, r"(?m)^%s\(" % name)
+        for path, again in ((DIFF, "link_elf_obj_livepatch_relocate"),
+                            (DIFF64, "link_elf_livepatch_relocate")):
+            diff = read(path)
+            called = re.findall(r"^\+.*\b(livepatch_link_\w+)\(", diff,
+                                re.M)
+            self.assertEqual(set(called), {"livepatch_link_prepare",
+                                           "livepatch_link_lookup",
+                                           "livepatch_link_finish",
+                                           "livepatch_link_unload"})
+            # Loaded by the kernel and by the boot loader.
+            for name in ("livepatch_link_prepare", "livepatch_link_finish"):
+                self.assertEqual(called.count(name), 2, path)
+            for name in set(called):
+                self.assertRegex(header, r"\b%s\(" % name)
+                self.assertRegex(mi, r"(?m)^%s\(" % name)
+            self.assertRegex(diff, r"(?m)^\+%s\(linker_file_t lf\)$" % again)
+            self.assertRegex(header, r"\b%s\(" % again)
+            self.assertIn("SHN_FREEBSD_KPATCH", diff)
+        # What the trap code of amd64 calls has no other caller.
+        amd64 = {"livepatch_md_nmi_enter", "livepatch_md_nmi_exit",
+                 "livepatch_md_mc_enter", "livepatch_md_mc_exit",
+                 "livepatch_md_bpt", "livepatch_md_poke_first"}
+        for path, but in ((MD, set()), (MD64, amd64)):
+            md = read(path)
+            for name in set(re.findall(r"\b(livepatch_md_\w+)\(",
+                                       header)) - but:
+                self.assertTrue(re.search(r"(?m)^%s\(" % name, md),
+                                (path, name))
         # What a patch can call: declared, defined, and not static.
         shadow = set(re.findall(
             r"(?m)^(?:void\t\*?|int\t)(livepatch_shadow_\w+)\(", header))
@@ -165,7 +184,6 @@ class KernelSideTest(unittest.TestCase):
             self.assertRegex(mi, r"(?m)^(void|void \*|int)\n%s\(" % name)
         self.assertRegex(header, r"#define\tLIVEPATCH_SET_REPLACE\t0x%x\b" %
                          module.SET_REPLACE)
-        self.assertIn("SHN_FREEBSD_KPATCH", diff)
         # SHN_LOOS + 1, as apply.sh defines it when the tree lacks it.
         self.assertEqual(module.SHN_FREEBSD_KPATCH, 0xff20 + 1)
         self.assertIn("SHN_FREEBSD_KPATCH\t(SHN_LOOS + 1)", read(APPLY))
@@ -318,7 +336,7 @@ int main(void)
 	unsigned long lo, hi;
 	unsigned b;
 	char *p;
-	size_t n;
+	size_t i, n;
 	int used;
 
 	sysinit_text_left(NULL);
@@ -347,8 +365,10 @@ int main(void)
 			text_deferred_run(put);
 			printf("\\n");
 		} else if (sscanf(line, "B %%lu", &lo) == 1) {
-			printf("%%d\\n", text_deferred_byte((uintptr_t)text +
-			    lo));
+			n = text_deferred_bytes((uintptr_t)text + lo, bytes);
+			for (i = 0; i < n; i++)
+				printf("%%02x", bytes[i]);
+			printf("%%s\\n", n == 0 ? "-" : "");
 		} else if (sscanf(line, "F %%lu %%lu", &lo, &hi) == 2) {
 			text_deferred_forget((uintptr_t)text + lo,
 			    (uintptr_t)text + hi);
@@ -396,26 +416,26 @@ int main(void)
             ("S", "0 0 0"), ("W 40 " + jump, "0"), ("S", "1 40 0"),
             # A claimed place: kept out and noted; the last write counts.
             ("C 16 21 100 105", "2"),
-            ("W 16 " + jump, "1"), ("B 16", "233"), ("N", "1 0 1 0 0"),
+            ("W 16 " + jump, "1"), ("B 16", jump), ("N", "1 0 1 0 0"),
             ("S", "2 16 0"),
-            ("W 16 " + nops, "1"), ("B 16", "144"), ("N", "1 0 2 0 0"),
+            ("W 16 " + nops, "1"), ("B 16", nops), ("N", "1 0 2 0 0"),
             ("W 16 " + jump, "1"),
             # A byte of another writer at the same place is one more.
             ("W 16 cc", "1"), ("W 100 cc", "1"), ("N", "3 0 5 0 0"),
             # One that overlaps a claim without starting in it.
-            ("W 14 " + jump, "1"), ("B 14", "233"), ("B 15", "-1"),
+            ("W 14 " + jump, "1"), ("B 14", jump), ("B 15", "-"),
             # Still claimed: nothing is made.
             ("R", "run"), ("N", "4 0 6 0 0"),
             # One claim goes: its writes are made, the other waits.
             ("C 100 105", "1"),
             ("R", "run 16:%s 14:%s 16:cc" % (jump, jump)),
-            ("N", "1 0 6 0 0"), ("B 16", "-1"), ("B 100", "204"),
+            ("N", "1 0 6 0 0"), ("B 16", "-"), ("B 100", "cc"),
             # What is there already is not written again, and forgotten.
             ("C 16 21 100 105", "2"), ("W 16 cc", "1"), ("C 100 105", "1"),
             ("R", "run"), ("N", "1 0 7 0 0"),
             # Text that goes away takes its notes along.
             ("C 100 105 200 205", "2"), ("W 200 cc", "1"),
-            ("F 100 101", "ok"), ("N", "1 0 8 0 0"), ("B 200", "204"),
+            ("F 100 101", "ok"), ("N", "1 0 8 0 0"), ("B 200", "cc"),
             ("F 0 4096", "ok"), ("N", "0 0 8 0 0"),
             # More than a note holds: kept out, and counted as lost.
             ("W 200 " + "90" * 9, "1"), ("N", "0 1 9 0 0"),
@@ -424,8 +444,8 @@ int main(void)
         script.append(("C 1000 2000", "1"))
         script += [("W %d cc" % (1000 + i), "1") for i in range(65)]
         script += [("N", "64 2 74 0 0"), ("W 1000 90", "1"),
-                   ("N", "64 2 75 0 0"), ("B 1000", "144"),
-                   ("B 1064", "-1"), ("C", "0")]
+                   ("N", "64 2 75 0 0"), ("B 1000", "90"),
+                   ("B 1064", "-"), ("C", "0")]
         script += [
             # A provider walks the kernel while two entries are claimed:
             # three functions are left out (two names of one), and noted
@@ -1132,10 +1152,14 @@ static int smp_ipi_mtx;
 static uintptr_t kept;
 static int keptbyte;
 
-static int
-text_deferred_byte(uintptr_t addr)
+#define	TEXT_DEFERRED_LEN	16
+static size_t
+text_deferred_bytes(uintptr_t addr, uint8_t bytes[TEXT_DEFERRED_LEN])
 {
-	return (addr == kept ? keptbyte : -1);
+	if (addr != kept)
+		return (0);
+	memset(bytes, keptbyte, 5);
+	return (5);
 }
 static void
 le32enc(void *p, uint32_t v)
@@ -1321,7 +1345,7 @@ main(void)
         parts = [md[i:md.index(";\n", i) + 2]]
         parts += [body(MD, n) for n in (
             "livepatch_md_tracepoint_on", "livepatch_md_tracepoint_made",
-            "livepatch_md_tracepoint_nop", "livepatch_md_jump",
+            "livepatch_md_tracepoint_nop", "livepatch_md_tracepoint_write",
             "livepatch_md_redirect")]
         parts += [body(MI, n) for n in (
             "livepatch_in_file", "livepatch_modsites", "livepatch_site_jump",
@@ -1437,7 +1461,8 @@ int main(void)
 			printf("%%d\\n", livepatch_md_check((uintptr_t)in, size,
 			    len, &why));
 		} else if (sscanf(line, "U %%255s", hex) == 1) {
-			printf("%%d\\n", (int)livepatch_md_untouchable(hex));
+			printf("%%d\\n", livepatch_md_untouchable(hex) !=
+			    NULL);
 		} else if (sscanf(line, "R %%255s", hex) == 1) {
 			n = unhex(hex, in, sizeof(in));
 			at = (unsigned long)in + n;
@@ -1604,6 +1629,7 @@ int main(void)
 #define	V_PTR		0x20025UL	/* after a call through a pointer */
 #define	TRAP		0x7777UL	/* where a saved context lies */
 
+#define	LIVEPATCH_ADDR(v)	((uintptr_t)(v))
 struct livepatch_range {
 	uintptr_t lo, hi;
 };
@@ -2463,6 +2489,356 @@ int main(void)
             shutil.rmtree(tmp)
 
 
+@unittest.skipUnless(shutil.which(CC), "needs clang")
+class Arm64MachineTest(unittest.TestCase):
+    """The code of kernel/sys/arm64/arm64/livepatch_machdep.c that reads
+    and makes instructions, on the host: against the assembler and
+    kpb/a64.py."""
+
+    HARNESS = r"""
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+typedef unsigned int u_int;
+#define nitems(x) (sizeof(x) / sizeof((x)[0]))
+#define __unused __attribute__((unused))
+#define KASSERT(c, m) do { if (!(c)) return; } while (0)
+%(psr)s
+%(defines)s
+static struct livepatch_md_slot {
+	uint32_t auth, load, jump, stop;
+	uint64_t to;
+} livepatch_md_slots[LIVEPATCH_VENEERS];
+static bool livepatch_md_taken[LIVEPATCH_VENEERS];
+static u_int livepatch_md_ntaken;
+static void
+livepatch_md_slot_write(size_t n, const struct livepatch_md_slot *slot)
+{
+	livepatch_md_slots[n] = *slot;
+}
+size_t livepatch_md_head(uintptr_t addr);
+%(body)s
+static _Alignas(4096) uint8_t text[8192], other[64];
+static size_t unhex(const char *s, uint8_t *out, size_t max)
+{
+	size_t n;
+	unsigned b;
+
+	for (n = 0; n < max && sscanf(s + 2 * n, "%%2x", &b) == 1; n++)
+		out[n] = b;
+	return (n);
+}
+static void hex(const void *p, size_t n)
+{
+	size_t i;
+
+	for (i = 0; i < n; i++)
+		printf("%%02x", ((const uint8_t *)p)[i]);
+	printf("\n");
+}
+/*
+ * 'C LEN HEX': livepatch_md_check() of a function of these bytes.
+ * 'R HEX': livepatch_md_retaddr() of the address behind them, and where
+ * the call goes, from their start.  'J OFF HEX': the redirection of a
+ * function to a place OFF bytes from its start.  'V FROM TO': a veneer.
+ * 'F N': N veneers more, none given back: the errors.  'G': all given
+ * back.  'T HEX': what sdt writes, a site as made, a site that is on.
+ * 'P SPSR': a program counter with that behind it.  'U NAME'.
+ */
+int main(void)
+{
+	static char line[20000], a[9000], b[200];
+	uint64_t w[2];
+	uintptr_t t, via;
+	const char *why;
+	unsigned long long v;
+	uint8_t insn[16];
+	size_t len, n;
+	long off;
+	int error;
+
+	while (fgets(line, sizeof(line), stdin) != NULL) {
+		if (sscanf(line, "C %%zu %%8999s", &len, a) == 2) {
+			n = unhex(a, text, sizeof(text));
+			why = "-";
+			error = livepatch_md_check((uintptr_t)text, n, len,
+			    &why);
+			printf("%%d %%s\n", error, error == 0 ? "-" : why);
+		} else if (sscanf(line, "R %%8999s", a) == 1) {
+			n = unhex(a, text, sizeof(text));
+			t = livepatch_md_call_target((uintptr_t)text + n,
+			    (uintptr_t)text);
+			printf("%%d ", (int)livepatch_md_retaddr(
+			    (uintptr_t)text + n, (uintptr_t)text));
+			if (t == 0)
+				printf("-\n");
+			else
+				printf("%%ld\n", (long)(t - (uintptr_t)text));
+		} else if (sscanf(line, "J %%ld %%8999s", &off, a) == 2) {
+			unhex(a, text, sizeof(text));
+			len = livepatch_md_redirect(insn, (uintptr_t)text,
+			    (uintptr_t)text + off);
+			printf("%%zu ", livepatch_md_head((uintptr_t)text));
+			hex(insn, len);
+		} else if (sscanf(line, "V %%8999s %%199s", a, b) == 2) {
+			unhex(a, text, sizeof(text));
+			unhex(b, other, sizeof(other));
+			error = livepatch_md_veneer((uintptr_t)text,
+			    (uintptr_t)other, &via, &why);
+			if (error != 0 || via !=
+			    (uintptr_t)&livepatch_md_slots[0] ||
+			    livepatch_md_slots[0].to != (uintptr_t)other)
+				return (3);
+			hex(&livepatch_md_slots[0], 16);
+			livepatch_md_veneer_free(via);
+		} else if (sscanf(line, "F %%zu", &n) == 1) {
+			for (error = 0; n > 0; n--)
+				error += livepatch_md_veneer((uintptr_t)text,
+				    (uintptr_t)other, &via, &why) != 0;
+			printf("%%d %%u\n", error, livepatch_md_ntaken);
+		} else if (line[0] == 'G') {
+			for (n = 0; n < LIVEPATCH_VENEERS; n++) {
+				via = (uintptr_t)&livepatch_md_slots[n];
+				livepatch_md_veneer_free(via);
+			}
+			printf("%%u ", livepatch_md_ntaken);
+			hex(&livepatch_md_slots[7], 24);
+		} else if (sscanf(line, "T %%8999s", a) == 1) {
+			n = unhex(a, text, sizeof(text));
+			printf("%%d %%d %%d\n",
+			    livepatch_md_tracepoint_write(text, n),
+			    (int)livepatch_md_tracepoint_made((uintptr_t)text),
+			    (int)livepatch_md_tracepoint_on((uintptr_t)text));
+		} else if (sscanf(line, "P %%llx", &v) == 1) {
+			w[1] = v;
+			printf("%%d %%d\n",
+			    (int)livepatch_md_trappc((uintptr_t *)w,
+			    (uintptr_t)&w[2]),
+			    (int)livepatch_md_trappc((uintptr_t *)w,
+			    (uintptr_t)&w[1]));
+		} else if (sscanf(line, "U %%8999s", a) == 1) {
+			printf("%%d\n", livepatch_md_untouchable(a) != NULL);
+		}
+	}
+	return (0);
+}
+"""
+    # sys/arm64/include/armreg.h, as far as it is used.
+    PSR = """\
+#define PSR_T 0x20UL
+#define PSR_M_EL1t 4UL
+#define PSR_M_EL1h 5UL
+#define PSR_M_EL2t 8UL
+#define PSR_M_EL2h 9UL
+#define PSR_M_32 0x10UL
+#define PSR_M_MASK 0xfUL"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="kpb-md64.")
+        try:
+            md = read(MD64)
+            defines = re.findall(
+                r"(?m)^#define\t(?:A64|LIVEPATCH)_(?:[^\\\n]|\\\n)*$", md)
+
+            def body(name):
+                m = re.search(r"(?m)^[a-z][a-z_0-9 *]*\n%s\(" % name, md)
+                return md[m.start():md.index("\n}\n", m.start()) + 3]
+
+            src = os.path.join(cls.tmp, "md.c")
+            with open(src, "w") as f:
+                f.write(cls.HARNESS % {
+                    "psr": cls.PSR, "defines": "\n".join(defines),
+                    "body": "\n".join(body(n) for n in (
+                        "livepatch_md_insn", "livepatch_md_b_target",
+                        "livepatch_md_landing", "livepatch_md_head",
+                        "livepatch_md_tracepoint_on",
+                        "livepatch_md_tracepoint_made",
+                        "livepatch_md_tracepoint_write",
+                        "livepatch_md_redirect", "livepatch_md_veneer",
+                        "livepatch_md_veneer_free",
+                        "livepatch_md_untouchable", "livepatch_md_trappc",
+                        "livepatch_md_check", "livepatch_md_retaddr",
+                        "livepatch_md_call_target"))})
+            cls.exe = os.path.join(cls.tmp, "md")
+            p = subprocess.run([CC, "-std=gnu11", "-O1", "-Wall", "-Werror",
+                                "-fsanitize=undefined",
+                                "-fsanitize-trap=undefined", "-o",
+                                cls.exe, src], stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT,
+                               universal_newlines=True)
+            if p.returncode != 0:
+                raise AssertionError(p.stdout)
+        except BaseException:
+            shutil.rmtree(cls.tmp, True)
+            raise
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, True)
+
+    def ask(self, lines):
+        p = subprocess.run([self.exe], input="\n".join(lines) + "\n",
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           universal_newlines=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stdout)
+        out = p.stdout.splitlines()
+        self.assertEqual(len(out), len(lines))
+        return out
+
+    def asm(self, text):
+        """The bytes of some instructions, in hex."""
+        src = os.path.join(self.tmp, "a.s")
+        with open(src, "w") as f:
+            f.write(".text\n" + "\n".join(text.split(";")) + "\n")
+        obj = os.path.join(self.tmp, "a.o")
+        p = subprocess.run([CC, "--target=aarch64-unknown-freebsd",
+                            "-march=armv8.5-a", "-c", "-o", obj, src],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           universal_newlines=True)
+        if "unknown target" in p.stdout or "No available" in p.stdout:
+            self.skipTest("needs clang for aarch64")
+        self.assertEqual(p.returncode, 0, p.stdout)
+        return bytes(elf.ElfFile(obj).section(".text").data).hex()
+
+    def test_redirection(self):
+        pads = {"bti c": 4, "bti jc": 4, "paciasp": 4, "pacibsp": 4,
+                "bti j": 0, "nop": 0, "autiasp": 0}
+        lines, want = [], []
+        for pad, head in sorted(pads.items()):
+            for rel in (0x1000, -0x2000, 0x7fffffc, -0x8000000):
+                code = self.asm(pad + "; stp x29, x30, [sp, #-16]!")
+                self.assertEqual(a64.landing_pad(bytes.fromhex(code)),
+                                 head == 4)
+                lines.append("J %d %s" % (head + rel, code))
+                want.append("%d %s" % (head, self.asm(
+                    "%sb .%+d" % (pad + "; " if head else "", rel))))
+        # One instruction further than a branch goes, and between two.
+        code = self.asm("nop; ret")
+        lines += ["J %d %s" % (off, code)
+                  for off in (0x8000000, -0x8000004, 0x1002)]
+        want += ["0 "] * 3
+        self.assertEqual(self.ask(lines), want)
+
+    def test_veneers(self):
+        take_back = {"paciasp": "autiasp", "pacibsp": "autibsp",
+                     "bti c": "nop", "ret": "nop"}
+        lines, want = [], []
+        for old, back in sorted(take_back.items()):
+            for new, jump in (("bti c", "br x16"), ("bti jc", "br x16"),
+                              ("paciasp", "br x16"), ("bti j", "ret x16"),
+                              ("mov x0, x1", "ret x16")):
+                lines.append("V %s %s" % (self.asm(old), self.asm(new)))
+                want.append(self.asm("%s; ldr x16, .+12; %s; brk #0" %
+                                     (back, jump)))
+        self.assertEqual(self.ask(lines), want)
+        trap = self.asm("brk #0")
+        self.assertEqual(self.ask(["F 1000", "F 30", "G", "F 1"]), [
+            "0 1000", "6 1024", "0 " + trap * 6, "0 1"])
+
+    def test_calls(self):
+        cases = (("nop; bl .+64", "1 68"), ("bl .-8", "1 -8"),
+                 ("blr x3", "1 -"), ("blraa x3, sp", "1 -"),
+                 ("blrabz x9", "1 -"), ("b .+64", "0 -"), ("br x3", "0 -"),
+                 ("ret", "0 -"), ("nop", "0 -"), ("svc #0", "0 -"),
+                 # kinst's breakpoint over what may have been a call.
+                 ("brk #0x40d", "1 -"), ("hlt #1", "0 -"))
+        self.assertEqual(self.ask(["R " + self.asm(c) for c, _ in cases]),
+                         [w for _, w in cases])
+
+    def test_tracepoints(self):
+        cases = (("b .+64", "1 0 1"), ("nop", "0 1 0"),
+                 ("brk #0x40d", "-1 0 0"), ("bl .+64", "-1 0 0"),
+                 ("nop; nop", "-1 1 0"))
+        self.assertEqual(self.ask(["T " + self.asm(c) for c, _ in cases]),
+                         [w for _, w in cases])
+
+    def test_interrupted_contexts(self):
+        ok = [0x4, 0x5, 0x8, 0x9, 0x3c5, 0x60000005, 0x80400009,
+              0xa1c00c05]
+        bad = [0, 0x10, 0x15, 0x1d3, 0x6, 0x7, 0xd, 0x25, 0x4005,
+               0x08000005, 0xffff0000004c5c25, 0xffffffffffffffff]
+        self.assertEqual(self.ask(["P %x" % v for v in ok + bad]),
+                         ["1 0"] * len(ok) + ["0 0"] * len(bad))
+
+    def test_check_is_the_tool_s(self):
+        # By hand first: what each rule is for.
+        back = "it branches back to its entry"
+        brk = "breakpoint at the entry (DTrace probe?)"
+        cases = (
+            (0, "paciasp; mov x0, x1; ret", "0 -"),
+            (8, "paciasp; mov x0, x1; ret", "0 -"),
+            (4, "mov x0, x1; ret", "0 -"),
+            (8, "mov x0, x1; ret", "%d more bytes to replace than can be" %
+             errno.EINVAL),
+            (0, "ret", "0 -"),
+            (0, "bti c", "%d function of one instruction" % errno.EINVAL),
+            (0, "bti c; brk #0x40d; ret", "%d %s" % (errno.EBUSY, brk)),
+            (0, "brk #1; ret", "%d %s" % (errno.EBUSY, brk)),
+            (0, "nop; brk #1; ret", "0 -"),
+            # The landing pad itself may be branched to.
+            (0, "bti c; ldr x0, [x0]; cbnz x0, .-8; ret", "0 -"),
+            (0, "bti c; ldr x0, [x0]; cbnz x0, .-4; ret",
+             "%d %s" % (errno.EINVAL, back)),
+            (0, "ldr x0, [x0]; cbz w0, .-4; ret",
+             "%d %s" % (errno.EINVAL, back)),
+            (0, "nop; tbnz x0, #40, .-4", "%d %s" % (errno.EINVAL, back)),
+            (0, "nop; nop; b.ne .-8", "%d %s" % (errno.EINVAL, back)),
+            (0, "nop; nop; b .-8", "%d %s" % (errno.EINVAL, back)),
+            (0, "nop; nop; bl .-8", "0 -"), (0, "b .", "%d %s" % (
+                errno.EINVAL, back)))
+        got = self.ask(["C %d %s" % (n, self.asm(c)) for n, c, _ in cases])
+        for (n, c, want), g in zip(cases, got):
+            self.assertEqual(g, want, (n, c))
+        # Then random code, mostly branches: a64.entry_problem().
+        rng = random.Random(64)
+        codes = []
+        for _ in range(3000):
+            n = rng.randrange(1, 12)
+            words = [rng.choice(sorted(a64.LANDING_PADS) + [0xd503201f] * 4)]
+            for i in range(1, n):
+                rel = rng.randrange(-i - 1, n - i + 1)
+                words.append(rng.choice((
+                    0x14000000 | rel & 0x3ffffff,
+                    0x94000000 | rel & 0x3ffffff,
+                    rng.choice((0x54000000, 0x34000000, 0xb5000000)) |
+                    (rel & 0x7ffff) << 5 | rng.randrange(16),
+                    rng.choice((0x36000000, 0xb7000000)) |
+                    rng.randrange(32) << 19 | (rel & 0x3fff) << 5,
+                    rng.getrandbits(32), 0xd503201f, 0xd503201f)))
+            codes.append(b"".join(w.to_bytes(4, "little") for w in words))
+        refused = 0
+        for code, got in zip(codes, self.ask(["C 0 " + c.hex()
+                                              for c in codes])):
+            if len(code) < a64.entry_len(code):
+                want = "%d function of one instruction" % errno.EINVAL
+            elif a64.word(code, a64.entry_len(code) - 4) & 0xffe0001f == \
+                    0xd4200000:
+                want = "%d %s" % (errno.EBUSY, brk)
+            elif a64.entry_problem(code):
+                want = "%d %s" % (errno.EINVAL, back)
+                refused += 1
+            else:
+                want = "0 -"
+            self.assertEqual(got, want, code.hex())
+        self.assertGreater(refused, 500)
+        self.assertLess(refused, 2500)
+
+    def test_what_the_switch_calls(self):
+        from kpb import kernel
+        names = list(kernel.SWITCH_PATH_ARM64)
+        self.assertEqual(self.ask(["U " + n for n in names + [
+            "pmap_klooku", "sysctl_hostname"]]), ["1"] * len(names) +
+            ["0"] * 2)
+        md = read(MD64)
+        listed = md[md.index("\nlivepatch_md_untouchable("):]
+        listed = listed[listed.index("{"):listed.index("};")]
+        self.assertEqual(re.findall(r'"(\w+)"', listed), names)
+
+
 class ApplyTest(unittest.TestCase):
     """kernel/apply.sh on a tree made up here: what it does to the other
     writers of kernel text (sys/sys/textown.h)."""
@@ -2471,6 +2847,10 @@ class ApplyTest(unittest.TestCase):
     FBTC = "sys/cddl/dev/fbt/fbt.c"
     KINST = "sys/cddl/dev/kinst/amd64/kinst_isa.c"
     SDT = "sys/x86/x86/sdt_machdep.c"
+    FBT64 = "sys/cddl/dev/fbt/aarch64/fbt_isa.c"
+    KINST64 = "sys/cddl/dev/kinst/aarch64/kinst_isa.c"
+    SDT64 = "sys/arm64/arm64/sdt_machdep.c"
+    LINK64 = "sys/kern/link_elf.c"
     NMI = "sys/x86/x86/cpu_machdep.c"
     MC = "sys/x86/x86/mca.c"
     # The lines apply.sh looks for, in something like their places.
@@ -2491,6 +2871,31 @@ int
 {
 	instr = (uint8_t *)symval->value;
 	limit = (uint8_t *)%(sp)ssymval->value + symval->size;
+	return (walk(instr, limit));
+}
+"""
+    # And for arm64, where the store goes through another address, with
+    # interrupts enabled.
+    PROVIDER64 = """\
+#include <sys/param.h>
+#include <sys/other.h>
+
+void
+patch(struct probe *%(p)s, %(t)s val)
+{
+	void *addr;
+
+	if (!writable(%(p)s->%(f)s, &addr))
+		panic("no");
+	*(%(t)s *)addr = val;
+	sync(%(p)s->%(f)s, 4);
+}
+
+int
+%(fn)s
+{
+	instr = (%(i)s *)(symval->value);
+	limit = (%(i)s *)(symval->value + symval->size);
 	return (walk(instr, limit));
 }
 """
@@ -2530,6 +2935,7 @@ fbt_unload(void)
         self.put("sys/kern/link_elf_obj.c",
                  "/* link_elf_obj_livepatch_relocate() is here */\n")
         self.put("sys/conf/files.amd64", "")
+        self.put("sys/conf/files.arm64", "")
         self.put("sys/conf/files", "kern/subr_trap.c\t\tstandard\n")
         self.put("sys/conf/options", "")
         self.put("sys/sys/elf_common.h",
@@ -2544,8 +2950,20 @@ fbt_unload(void)
         self.put(self.KINST, self.PROVIDER % {
             "p": "kp", "f": "kp_patchpoint", "sp": "",
             "fn": "provide(linker_symval_t *symval)"})
+        self.put(self.FBT64, self.PROVIDER64 % {
+            "p": "fbt", "f": "fbtp_patchpoint", "t": "fbt_patchval_t",
+            "i": "uint32_t",
+            "fn": "fbt_provide_module_function(linker_file_t lf, "
+                  "int symindx,\n    linker_symval_t *symval, "
+                  "void *opaque)"})
+        self.put(self.KINST64, self.PROVIDER64 % {
+            "p": "kp", "f": "kp_patchpoint", "t": "kinst_patchval_t",
+            "i": "kinst_patchval_t",
+            "fn": "provide(linker_symval_t *symval)"})
         # The files the diffs were made against, as far as they show.
         for rel, diff in ((self.SDT, SDT_DIFF),
+                          (self.SDT64, SDT64_DIFF),
+                          (self.LINK64, DIFF64),
                           (self.NMI, NMI_DIFF),
                           (self.MC, MC_DIFF)) + FREE_DIFFS + POKE_DIFFS:
             before = []
@@ -2577,9 +2995,12 @@ fbt_unload(void)
         self.assertEqual(rc, 0, out)
         self.assertIn("DTrace sdt: todo, fbt: todo, kinst: todo; "
                       "NMI handler: todo; machine check handler: todo; "
+                      "arm64: linker hooks: todo, sdt: todo, fbt: todo, "
+                      "kinst: todo; "
                       "allocators: todo; breakpoints and new threads: "
                       "todo)", out)
-        self.assertNotIn("text_claimed", self.get(self.FBT))
+        for rel in (self.FBT, self.FBT64, self.KINST64, self.SDT64):
+            self.assertNotIn("text_claimed", self.get(rel))
         rc, out = self.apply()
         self.assertEqual(rc, 0, out)
         for rel, ptr in ((self.FBT, "fbt->fbtp_patchpoint"),
@@ -2605,6 +3026,40 @@ fbt_unload(void)
                     "text_claimed((uintptr_t)instr, 1)"), rel)
             self.assertFalse(os.path.exists(
                 os.path.join(self.tmp, rel + ".orig")))
+        # On arm64 interrupts are off from the question to the store.
+        for rel, ptr, t in (
+                (self.FBT64, "fbt->fbtp_patchpoint", "fbt_patchval_t"),
+                (self.KINST64, "kp->kp_patchpoint", "kinst_patchval_t")):
+            text = self.get(rel)
+            self.assertIn("#include <sys/param.h>\n"
+                          "#include <sys/textown.h>\n", text, rel)
+            self.assertIn("{\n\tvoid *addr;\n\tregister_t intr;\n", text)
+            self.assertIn(
+                "\tintr = intr_disable();\n"
+                "\tif (!text_claimed_write((uintptr_t)%s, &val, "
+                "sizeof(val)))\n"
+                "\t\t*(%s *)addr = val;\n\tintr_restore(intr);\n"
+                "\tsync(" % (ptr, t), text, rel)
+            self.assertRegex(
+                text, r"\tlimit = .*;\n\tif \(%s\)\n"
+                r"\t\treturn \(0\);\n\treturn \(walk" % re.escape(
+                    "text_claimed_func(lf, symindx, symval)"
+                    if rel == self.FBT64 else
+                    "text_claimed((uintptr_t)instr, 1)"), rel)
+            self.assertFalse(os.path.exists(
+                os.path.join(self.tmp, rel + ".orig")))
+        self.assertEqual(self.get(self.SDT64).count(
+            "\tif (text_claimed_write(patchpoint, &instr, sizeof(instr)))\n"
+            "\t\treturn;\n"), 2)
+        self.assertIn("\nlink_elf_livepatch_relocate(linker_file_t lf)\n",
+                      self.get(self.LINK64))
+        for arch in ("amd64", "arm64"):
+            self.assertEqual(self.get("sys/conf/files." + arch).split(), [
+                arch + "/%s/livepatch_machdep.c" % arch, "optional",
+                "livepatch", "kern/kern_livepatch.c", "optional",
+                "livepatch"])
+            rel = "sys/%s/%s/livepatch_machdep.c" % (arch, arch)
+            self.assertEqual(self.get(rel), read(os.path.join(KERNEL, rel)))
         # fbt makes their probes when DTrace asks it for probes, walks
         # files as the notes want it, and has them forgotten when it
         # goes.
@@ -2693,12 +3148,16 @@ fbt_unload(void)
                 os.path.join(self.tmp, rel + ".orig")))
         # Again: nothing changes.
         files = (self.FBT, self.FBTC, self.KINST, self.SDT, self.NMI,
-                 self.MC, "sys/conf/files") + tuple(
+                 self.MC, self.FBT64, self.KINST64, self.SDT64,
+                 self.LINK64, "sys/conf/files", "sys/conf/files.amd64",
+                 "sys/conf/files.arm64") + tuple(
                      rel for rel, _ in FREE_DIFFS + POKE_DIFFS)
         first = [self.get(rel) for rel in files]
         rc, out = self.apply("-n")
         self.assertIn("DTrace sdt: done, fbt: done, kinst: done; "
                       "NMI handler: done; machine check handler: done; "
+                      "arm64: linker hooks: done, sdt: done, fbt: done, "
+                      "kinst: done; "
                       "allocators: done; breakpoints and new threads: "
                       "done)", out)
         rc, out = self.apply()
