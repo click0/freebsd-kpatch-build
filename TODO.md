@@ -410,11 +410,9 @@ not a plan to replace the author's subsystem.
 - [x] arm64, functions of the kernel and of modules (see above).
 - [x] arm64: the patch loaded by the boot loader (`preload.vm`),
       `dtrace.vm`, `fuzz.vm`, switches thread by thread of functions of
-      the kernel (2026-12-22; `perthread-kernel.vm`; docs/DESIGN.md
-      4.13).
-- [ ] arm64, what is left: an arm64 machine that is not QEMU; a set
-      switched thread by thread that changes a module (more than one
-      instruction leads out of a function there).
+      the kernel and of modules (2026-12-22; `perthread-kernel.vm`,
+      `perthread-module.vm`, `perthread-arm64.vm`; docs/DESIGN.md 4.13).
+- [ ] arm64, what is left: an arm64 machine that is not QEMU.
 
 ## Upstream items worth tracking
 

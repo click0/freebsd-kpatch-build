@@ -127,7 +127,8 @@ class ElfFuzzTest(fuzzlib.FuzzCase):
         self.assertEqual(len(module.PatchModule(self.ko).sets), 1)
         pm = module.PatchModule(self.stubs_ko)
         self.assertEqual(pm.stubs["size"],
-                         len(pm.sets[0]["funcs"]) * module.STUB_SIZE)
+                         len(pm.sets[0]["funcs"]) *
+                         module.stub_room(pm.elf.e_machine))
         self.assertEqual(module.stub_problems(pm), [])
         self.walk_kernel(self.kernel)
         self.assertEqual(self.walk_module(self.module), 4)

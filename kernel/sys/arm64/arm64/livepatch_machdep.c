@@ -44,11 +44,14 @@
  * starts with neither (a static function whose address the compiler saw
  * nobody take) is reached by 'ret x16', which may land anywhere.
  *
- * A function of a module is out of reach of those veneers, and there is no
- * memory that is sure to be near it.  What the veneer holds is written into
- * the function itself, behind the landing pad: up to five instructions are
- * replaced.  No thread is stopped between them, because no switch is made
- * while one is in the function.
+ * A function of a module is out of reach of those veneers.  Modules are
+ * loaded next to each other, though, and a patch with room for veneers
+ * (LIVEPATCH_STUBS_SYMBOL) has them there.  Nothing says that a patch is
+ * always near the module it changes, and not every patch brings the room:
+ * then what the veneer holds is written into the function itself, behind
+ * the landing pad, and up to five instructions are replaced.  No thread is
+ * stopped between them, because no switch is made while one is in the
+ * function.
  *
  * There are no NMIs here, and an SError stops the kernel: no code runs on
  * a CPU that is stopped.
@@ -203,14 +206,14 @@ livepatch_md_br(uintptr_t to)
 	    A64_RET_X16);
 }
 
-/* Is the function at addr in reach of the veneers? */
+/* Is the function at addr sure to be in reach of the veneers? */
 static bool
 livepatch_md_near(uintptr_t addr)
 {
 	return (livepatch_md_text(addr, A64_LEN));
 }
 
-/* How long the redirection of the function at addr is. */
+/* How long the redirection of the function at addr is at most. */
 static size_t
 livepatch_md_need(uintptr_t addr)
 {
@@ -241,17 +244,20 @@ livepatch_md_site_jump(uint8_t *insn, uintptr_t from, uintptr_t to)
 }
 
 size_t
-livepatch_md_redirect(uint8_t *insn, uintptr_t from, uintptr_t to)
+livepatch_md_redirect(uint8_t *insn, uintptr_t from, uintptr_t to,
+    uintptr_t via)
 {
 	uint32_t code[LIVEPATCH_TEXT_MAX / A64_LEN];
 	size_t head, len, n;
 
 	head = livepatch_md_head(from);
-	if (livepatch_md_near(from)) {
+	if (via != 0) {
 		memcpy(insn, (const void *)from, head);
-		len = livepatch_md_site_jump(insn + head, from + head, to);
+		len = livepatch_md_site_jump(insn + head, from + head, via);
 		return (len == 0 ? 0 : head + len);
 	}
+	if (livepatch_md_near(from))
+		return (0);
 	n = 0;
 	if (head != 0)
 		code[n++] = livepatch_md_insn(from);
@@ -277,8 +283,7 @@ struct livepatch_md_slot {
 	uint32_t	stop;
 	uint64_t	to;
 };
-#define	LIVEPATCH_SLOT_SIZE	24
-_Static_assert(sizeof(struct livepatch_md_slot) == LIVEPATCH_SLOT_SIZE,
+_Static_assert(sizeof(struct livepatch_md_slot) == LIVEPATCH_VENEER_SIZE,
     "livepatch_md_slot");
 
 extern const struct livepatch_md_slot livepatch_md_slots[LIVEPATCH_VENEERS];
@@ -289,7 +294,7 @@ __asm(
 "	.globl	livepatch_md_slots\n"
 "	.type	livepatch_md_slots, %object\n"
 "livepatch_md_slots:\n"
-"	.fill	" __XSTRING(LIVEPATCH_VENEERS * LIVEPATCH_SLOT_SIZE / 4)
+"	.fill	" __XSTRING(LIVEPATCH_VENEERS * LIVEPATCH_VENEER_SIZE / 4)
 ", 4, 0xd4200000\n"
 "	.size	livepatch_md_slots, . - livepatch_md_slots\n"
 "	.popsection\n");
@@ -302,50 +307,68 @@ SYSCTL_UINT(_kern_patch, OID_AUTO, veneers, CTLFLAG_RD,
     &livepatch_md_ntaken, 0,
     "Ways from functions of the kernel to the loaded patches, one to each "
     "replacement and one to each stub");
+static u_int livepatch_md_nrooms;
+SYSCTL_UINT(_kern_patch, OID_AUTO, veneers_patch, CTLFLAG_RD,
+    &livepatch_md_nrooms, 0,
+    "Such ways from functions of modules, in the memory of the patches");
 
 static void
-livepatch_md_slot_write(size_t n, const struct livepatch_md_slot *slot)
+livepatch_md_slot_write(uintptr_t at, const struct livepatch_md_slot *slot)
 {
 	register_t intr;
 
 	intr = intr_disable();
-	livepatch_md_write((uintptr_t)&livepatch_md_slots[n],
-	    (const uint8_t *)slot, sizeof(*slot));
+	livepatch_md_write(at, (const uint8_t *)slot, sizeof(*slot));
 	intr_restore(intr);
 }
 
+/* Does the branch in the function at from reach to? */
+static bool
+livepatch_md_reach(uintptr_t from, uintptr_t to)
+{
+	uint8_t insn[A64_LEN];
+
+	return (livepatch_md_site_jump(insn, from + livepatch_md_head(from),
+	    to) != 0);
+}
+
 /*
- * A function of a module has none.
+ * One of the kernel's slots where it is in reach, which it is for a module
+ * that the boot loader has put behind the kernel, too; else the room in
+ * the patch.
  *
  * No CPU runs the slot before a branch leads to it.  That is written with
  * every CPU stopped, and each executes an isb afterwards.
  */
 int
-livepatch_md_veneer(uintptr_t from, uintptr_t to, uintptr_t *via,
-    const char **why)
+livepatch_md_veneer(uintptr_t from, uintptr_t to, uintptr_t room,
+    uintptr_t *via, const char **why)
 {
 	struct livepatch_md_slot slot;
 	size_t n;
 
-	if (!livepatch_md_near(from)) {
-		*via = 0;
-		return (0);
-	}
+	*via = 0;
 	for (n = 0; n < LIVEPATCH_VENEERS && livepatch_md_taken[n]; n++)
 		;
-	if (n == LIVEPATCH_VENEERS) {
+	if (n < LIVEPATCH_VENEERS &&
+	    livepatch_md_reach(from, (uintptr_t)&livepatch_md_slots[n])) {
+		livepatch_md_taken[n] = true;
+		livepatch_md_ntaken++;
+		*via = (uintptr_t)&livepatch_md_slots[n];
+	} else if (livepatch_md_near(from)) {
 		*why = "every veneer is taken";
 		return (ENOSPC);
-	}
+	} else if (room != 0 && livepatch_md_reach(from, room)) {
+		livepatch_md_nrooms++;
+		*via = room;
+	} else
+		return (0);
 	slot.auth = livepatch_md_auth(from);
 	slot.load = A64_LDR_X16_12;
 	slot.jump = livepatch_md_br(to);
 	slot.stop = A64_BRK;
 	slot.to = to;
-	livepatch_md_slot_write(n, &slot);
-	livepatch_md_taken[n] = true;
-	livepatch_md_ntaken++;
-	*via = (uintptr_t)&livepatch_md_slots[n];
+	livepatch_md_slot_write(*via, &slot);
 	return (0);
 }
 
@@ -355,12 +378,16 @@ livepatch_md_veneer_free(uintptr_t via)
 	struct livepatch_md_slot slot;
 	size_t n;
 
-	n = (via - (uintptr_t)livepatch_md_slots) / LIVEPATCH_SLOT_SIZE;
-	KASSERT(n < LIVEPATCH_VENEERS && livepatch_md_taken[n],
-	    ("%s: %#lx is no veneer", __func__, via));
 	slot.auth = slot.load = slot.jump = slot.stop = A64_BRK;
 	slot.to = (uint64_t)A64_BRK << 32 | A64_BRK;
-	livepatch_md_slot_write(n, &slot);
+	livepatch_md_slot_write(via, &slot);
+	n = (via - (uintptr_t)livepatch_md_slots) / LIVEPATCH_VENEER_SIZE;
+	if (via < (uintptr_t)livepatch_md_slots || n >= LIVEPATCH_VENEERS) {
+		livepatch_md_nrooms--;
+		return;
+	}
+	KASSERT(livepatch_md_taken[n],
+	    ("%s: %#lx is no veneer", __func__, via));
 	livepatch_md_taken[n] = false;
 	livepatch_md_ntaken--;
 }
@@ -618,7 +645,9 @@ livepatch_md_trappc(const uintptr_t *w, uintptr_t top)
  * when it is asked about for the first time (len 0): a branch of its own
  * to the first instruction that is replaced could have a thread stopped
  * there, where it is taken for one that has just entered, and lead it to
- * the replacement with whatever it has in the registers by then.
+ * the replacement with whatever it has in the registers by then.  A
+ * function of a module has to be long enough for the longer redirection
+ * then: whether a veneer will be near it is not known yet.
  */
 int
 livepatch_md_check(uintptr_t addr, size_t size, size_t len, const char **why)
@@ -632,6 +661,8 @@ livepatch_md_check(uintptr_t addr, size_t size, size_t len, const char **why)
 		return (EINVAL);
 	}
 	need = livepatch_md_need(addr);
+	if (len != 0 && !livepatch_md_long(addr, len))
+		need = livepatch_md_head(addr) + A64_LEN;
 	if (size < need) {
 		*why = "function too short to be redirected";
 		return (EINVAL);

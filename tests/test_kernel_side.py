@@ -103,6 +103,13 @@ class KernelSideTest(unittest.TestCase):
                      'sizeof("%s"), "stubs");' % module.STUBS_SYMBOL)
         lines.append("_Static_assert(LIVEPATCH_STUB_SIZE == %d, \"s\");"
                      % module.STUB_SIZE)
+        lines.append("#ifdef __aarch64__")
+        lines.append("_Static_assert(LIVEPATCH_STUB_ROOM == %d, \"o\");"
+                     % module.stub_room(elf.EM_AARCH64))
+        lines.append("#else")
+        lines.append("_Static_assert(LIVEPATCH_STUB_ROOM == %d, \"o\");"
+                     % module.stub_room(elf.EM_X86_64))
+        lines.append("#endif")
         lines.append("_Static_assert(LIVEPATCH_MD_VERSION == %d, \"v\");" %
                      module.FORMAT_VERSION)
         lines.append("_Static_assert(LIVEPATCH_BUILD_ID_MAX == %d, \"id\");"
@@ -1121,6 +1128,7 @@ main(int argc, char **argv)
 #define	LIVEPATCH_TEXT_MAX	16
 #define	LIVEPATCH_JMP		0xe9
 #define	LIVEPATCH_JMP_LEN	5
+#define	__unused	__attribute__((unused))
 #define	smp_started	1
 #define	mtx_owned(m)	((void)(m), inside)
 
@@ -1221,7 +1229,7 @@ sdt(size_t at, bool on)
 	uint8_t b[5];
 
 	if (on)
-		livepatch_md_redirect(b, A(mod.text + at), A(mod.text + 60));
+		livepatch_md_redirect(b, A(mod.text + at), A(mod.text + 60), 0);
 	else
 		memset(b, 0x90, 5);
 	inside = true;
@@ -1248,7 +1256,8 @@ show(const char *what)
 
 	printf("%%s ", what);
 	for (i = 0; i < NOURS; i++) {
-		livepatch_md_redirect(jump, ours[i].patchpoint, ours[i].target);
+		livepatch_md_redirect(jump, ours[i].patchpoint, ours[i].target,
+		    0);
 		putchar(livepatch_md_tracepoint_made(ours[i].patchpoint) ? 'n' :
 		    memcmp((void *)ours[i].patchpoint, jump, 5) == 0 ? 'j' :
 		    'x');
@@ -2664,13 +2673,15 @@ struct pcpu {
 static struct livepatch_md_slot {
 	uint32_t auth, load, jump, stop;
 	uint64_t to;
-} livepatch_md_slots[LIVEPATCH_VENEERS];
+} slots[LIVEPATCH_VENEERS];
+/* Where the kernel has them: here, or out of reach of text[]. */
+static struct livepatch_md_slot *livepatch_md_slots = slots;
 static bool livepatch_md_taken[LIVEPATCH_VENEERS];
-static u_int livepatch_md_ntaken;
+static u_int livepatch_md_ntaken, livepatch_md_nrooms;
 static void
-livepatch_md_slot_write(size_t n, const struct livepatch_md_slot *slot)
+livepatch_md_slot_write(uintptr_t at, const struct livepatch_md_slot *slot)
 {
-	livepatch_md_slots[n] = *slot;
+	memcpy((void *)at, slot, sizeof(*slot));
 }
 size_t livepatch_md_head(uintptr_t addr);
 /* Whether text[] is the kernel's, or a module's. */
@@ -2713,8 +2724,11 @@ static void hex(const void *p, size_t n)
  * it what would be the stack pointer, two words before; with the stack
  * ending behind the two, and one word earlier; and the same where a page
  * begins that has none before it.  'U NAME'.
- * 'M HEX HEX': the redirection of a module's function to another, and
- * whether it has a veneer.  'K 0|1': the text is a module's, the kernel's.
+ * 'M ROOM HEX HEX': the redirection of a function to another, with room
+ * for a veneer ROOM bytes from it (0: none), and where its veneer is: 0
+ * (none), S (one of the kernel's) or R (the room); then what is in it.
+ * 'K 0|1|2': the text is a module's, the kernel's, or a module's that is
+ * near the kernel.
  * 'E HEX': livepatch_md_framed() of these bytes.
  * 'L OFF HEX': livepatch_md_plt() of these bytes, OFF from the start of a
  * page, and from there.
@@ -2788,7 +2802,7 @@ int main(void)
 				printf("%%ld\n", (long)(t - (uintptr_t)text));
 		} else if (sscanf(line, "J %%ld %%8999s", &off, a) == 2) {
 			unhex(a, text, sizeof(text));
-			len = livepatch_md_redirect(insn, (uintptr_t)text,
+			len = livepatch_md_redirect(insn, (uintptr_t)text, 0,
 			    (uintptr_t)text + off);
 			printf("%%zu ", livepatch_md_head((uintptr_t)text));
 			hex(insn, len);
@@ -2796,7 +2810,7 @@ int main(void)
 			unhex(a, text, sizeof(text));
 			unhex(b, other, sizeof(other));
 			error = livepatch_md_veneer((uintptr_t)text,
-			    (uintptr_t)other, &via, &why);
+			    (uintptr_t)other, 0, &via, &why);
 			if (error != 0 || via !=
 			    (uintptr_t)&livepatch_md_slots[0] ||
 			    livepatch_md_slots[0].to != (uintptr_t)other)
@@ -2806,7 +2820,7 @@ int main(void)
 		} else if (sscanf(line, "F %%zu", &n) == 1) {
 			for (error = 0; n > 0; n--)
 				error += livepatch_md_veneer((uintptr_t)text,
-				    (uintptr_t)other, &via, &why) != 0;
+				    (uintptr_t)other, 0, &via, &why) != 0;
 			printf("%%d %%u\n", error, livepatch_md_ntaken);
 		} else if (line[0] == 'G') {
 			for (n = 0; n < LIVEPATCH_VENEERS; n++) {
@@ -2844,21 +2858,49 @@ int main(void)
 			else
 				printf("%%ld\n", (long)(t - (uintptr_t)text));
 		} else if (sscanf(line, "K %%zu", &n) == 1) {
-			kernel = n != 0;
+			kernel = n == 1;
+			livepatch_md_slots = n != 0 ? slots :
+			    (void *)((uintptr_t)slots + (1UL << 30));
 			printf("-\n");
-		} else if (sscanf(line, "M %%8999s %%199s", a, b) == 2) {
+		} else if (sscanf(line, "M %%ld %%8999s %%199s", &off, a,
+		    b) == 3) {
 			unhex(a, text, sizeof(text));
 			unhex(b, other, sizeof(other));
+			t = off == 0 ? 0 : (uintptr_t)text + off;
 			error = livepatch_md_veneer((uintptr_t)text,
-			    (uintptr_t)other, &via, &why);
+			    (uintptr_t)other, t, &via, &why);
 			len = livepatch_md_redirect(insn, (uintptr_t)text,
-			    (uintptr_t)other);
-			if (len < 8 || (memcpy(&t, insn + len - 8, 8),
-			    t != (uintptr_t)other))
+			    (uintptr_t)other, via);
+			n = livepatch_md_long((uintptr_t)text, len);
+			if (error != 0 || via == 0) {
+				if (error == 0 && (len < 8 ||
+				    (memcpy(&t, insn + len - 8, 8),
+				    t != (uintptr_t)other)))
+					return (3);
+				printf("%%d 0 %%zu ", error, n);
+				hex(insn, error == 0 ? len - 8 : 0);
+				continue;
+			}
+			printf("%%d %%c %%zu ", error, via == t ? 'R' : 'S', n);
+			if (via != t)
+				via = (uintptr_t)text + 64;
+			livepatch_md_redirect(insn, (uintptr_t)text, 0, via);
+			for (n = 0; n < len; n++)
+				printf("%%02x", insn[n]);
+			if (via != t)
+				via = (uintptr_t)&livepatch_md_slots[0];
+			if (((struct livepatch_md_slot *)via)->to !=
+			    (uintptr_t)other || livepatch_md_ntaken +
+			    livepatch_md_nrooms != 1)
 				return (3);
-			printf("%%d %%d %%d ", error, via != 0,
-			    (int)livepatch_md_long((uintptr_t)text, len));
-			hex(insn, len - 8);
+			printf(" ");
+			for (n = 0; n < 16; n++)
+				printf("%%02x", ((uint8_t *)via)[n]);
+			livepatch_md_veneer_free(via);
+			if (livepatch_md_ntaken + livepatch_md_nrooms != 0)
+				return (3);
+			printf(" ");
+			hex((uint8_t *)via, LIVEPATCH_VENEER_SIZE);
 		} else if (sscanf(line, "U %%8999s", a) == 1) {
 			printf("%%d\n", livepatch_md_untouchable(a) != NULL);
 		}
@@ -2887,8 +2929,8 @@ int main(void)
             defines = re.findall(
                 r"(?m)^#define\t(?:A64|LIVEPATCH)_(?:[^\\\n]|\\\n)*$", md)
             defines += re.findall(r"(?m)^#ifdef __aarch64__\n(#define\t"
-                                  r"LIVEPATCH_(?:TEXT|FRAME)_MAX\t.*)$",
-                                  read(HEADER))
+                                  r"LIVEPATCH_(?:(?:TEXT|FRAME)_MAX|"
+                                  r"VENEER_SIZE)\t.*)$", read(HEADER))
             defines += re.findall(r"(?m)^#define\t(?:LIVEPATCH_STUB_SIZE|"
                                   r"TDF_LIVEPATCH)\t.*$", read(HEADER))
 
@@ -2910,7 +2952,8 @@ int main(void)
                         "livepatch_md_tracepoint_on",
                         "livepatch_md_tracepoint_made",
                         "livepatch_md_tracepoint_write",
-                        "livepatch_md_redirect", "livepatch_md_veneer",
+                        "livepatch_md_redirect", "livepatch_md_reach",
+                        "livepatch_md_veneer",
                         "livepatch_md_veneer_free",
                         "livepatch_md_untouchable", "livepatch_md_trappc",
                         "livepatch_md_check", "livepatch_md_retaddr",
@@ -2995,19 +3038,37 @@ int main(void)
             "0 1000", "6 1024", "0 " + trap * 6, "0 1"])
 
     def test_far_redirection(self):
-        """A function of a module: no veneer, what one holds is written
-        into it."""
+        """A function of a module: a veneer in the room that the patch
+        has, when that is in reach; else what one holds is written into
+        it."""
         lines, want = ["K 0"], ["-"]
+        brk = self.asm("; ".join(["brk #0"] * 6))
         for old, back in (("paciasp", "autiasp"), ("pacibsp", "autibsp"),
                           ("bti c", None), ("bti jc", None),
                           ("sub sp, sp, #16", "")):
             code = self.asm(old + "; ret; ret; ret; ret; ret")
             for new, jump in (("bti c", "br x16"), ("paciasp", "br x16"),
                               ("mov x0, x1", "ret x16")):
-                lines.append("M %s %s" % (code, self.asm(new)))
                 insns = ([old] if back != "" else []) + (
                     [back] if back else []) + ["ldr x16, .+8", jump]
-                want.append("0 0 1 " + self.asm("; ".join(insns)))
+                for room in (0, 1 << 28, -(1 << 28), 4098):
+                    lines.append("M %d %s %s" % (room, code, self.asm(new)))
+                    want.append("0 0 1 " + self.asm("; ".join(insns)))
+                head = [old] if back != "" else []
+                slot = self.asm("%s; ldr x16, .+12; %s; brk #0" % (
+                    back or "nop", jump))
+                for room in (4096, 4096 + 24):
+                    lines.append("M %d %s %s" % (room, code, self.asm(new)))
+                    want.append("0 R 0 %s %s %s" % (self.asm("; ".join(
+                        head + ["b .+%d" % (room - 4 * len(head))])), slot,
+                        brk))
+                # The kernel's own first, where they are in reach, as for
+                # a module that the boot loader has loaded.
+                lines += ["K 2", "M 4096 %s %s" % (code, self.asm(new)),
+                          "K 0"]
+                want += ["-", "0 S 0 %s %s %s" % (self.asm("; ".join(
+                    head + ["b .+%d" % (64 - 4 * len(head))])), slot, brk),
+                    "-"]
                 self.assertEqual(
                     a64.entry_len(bytes.fromhex(code), far=True),
                     4 * len(insns) + 8)
@@ -3291,12 +3352,16 @@ int main(void)
                 self.assertEqual(got, want, (far, code.hex()))
             self.assertGreater(refused, 400)
             self.assertLess(refused, 2500)
-        # What is asked at the write: as many bytes as there are.
+        # What is asked at the write: the longer redirection of a module's
+        # function, or the one to a veneer, for which a breakpoint behind
+        # it is in nobody's way.
         code = self.asm("paciasp" + "; nop" * 6)
-        self.assertEqual(self.ask(["K 0"] + ["C %d %s" % (n, code)
-                                             for n in (24, 20, 8)]), [
-            "-", "0 -"] + ["%d more bytes to replace than can be" %
-                           errno.EINVAL] * 2)
+        probed = self.asm("paciasp; nop; brk #1" + "; nop" * 4)
+        self.assertEqual(self.ask(
+            ["K 0"] + ["C %d %s" % (n, code) for n in (24, 20, 8)] +
+            ["C %d %s" % (n, probed) for n in (24, 8)]), [
+            "-", "0 -", "%d more bytes to replace than can be" %
+            errno.EINVAL, "0 -", "%d %s" % (errno.EBUSY, brk), "0 -"])
 
     def test_what_the_switch_calls(self):
         from kpb import kernel

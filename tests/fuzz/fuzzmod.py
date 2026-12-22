@@ -139,6 +139,7 @@ class Seed:
         # section whose contents are at file offset O, self.base[O] is
         # what its offsets start from.
         self.linked = ef.e_type == elf.ET_DYN
+        self.room = module.stub_room(ef.e_machine)
         self.base = {s.offset: s.addr if self.linked else 0
                      for s in ef.sections if s.type == elf.SHT_PROGBITS and
                      s.size}
@@ -512,8 +513,8 @@ def m_stubs(seed, buf, rng):
         off = seed.sym(index, SYM_SIZE_OFF)
         old = _get(buf, off, 64)
         new = rng.choice([v for v in (
-            0, 1, module.STUB_SIZE - 1, module.STUB_SIZE,
-            old - module.STUB_SIZE, old - 1, old + 1, old + module.STUB_SIZE,
+            0, 1, seed.room - 1, seed.room,
+            old - seed.room, old - 1, old + 1, old + seed.room,
             4096, 1 << 32, 1 << 63, (1 << 64) - 1, rng.getrandbits(64))
             if 0 <= v != old])
         _put(buf, off, 64, new)
@@ -522,8 +523,8 @@ def m_stubs(seed, buf, rng):
         off = seed.sym(index, SYM_VALUE)
         old = _get(buf, off, 64)
         new = rng.choice([v for v in (
-            old + 1, old + 8, old + module.STUB_SIZE, 4096, 1 << 32, 1 << 47,
-            1 << 63, 0xFFFFFFFF80000000, (1 << 64) - module.STUB_SIZE,
+            old + 1, old + 8, old + seed.room, 4096, 1 << 32, 1 << 47,
+            1 << 63, 0xFFFFFFFF80000000, (1 << 64) - seed.room,
             (1 << 64) - 1, rng.getrandbits(64)) if v != old])
         _put(buf, off, 64, new)
         return "%s: value %#x -> %#x" % (name, old, new)

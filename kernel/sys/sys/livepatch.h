@@ -67,8 +67,10 @@
  * new code.  The kernel writes the stubs, but the patch brings the room
  * for them, as its code has to be near the kernel's: the global symbol
  * LIVEPATCH_STUBS_SYMBOL names executable bytes of the module, at least
- * LIVEPATCH_STUB_SIZE for each function record of the patch (the size of
- * the symbol says how many).
+ * LIVEPATCH_STUB_ROOM for each function record of the patch (the size of
+ * the symbol says how many): the stub, and on arm64 behind it two veneers,
+ * to the replacement and to the stub, for a function of a module, which
+ * the kernel's own veneers are too far from.
  *
  * A patch for a module may have DTrace SDT tracepoints of the probes that
  * the module defines in its code.  sdt cannot have them, because they stay
@@ -98,6 +100,12 @@
 #define	LIVEPATCH_SET_PERTHREAD	0x2
 #define	LIVEPATCH_STUBS_SYMBOL	"livepatch_stubs"
 #define	LIVEPATCH_STUB_SIZE	48
+#ifdef __aarch64__
+#define	LIVEPATCH_VENEER_SIZE	24
+#else
+#define	LIVEPATCH_VENEER_SIZE	0
+#endif
+#define	LIVEPATCH_STUB_ROOM	(LIVEPATCH_STUB_SIZE + 2 * LIVEPATCH_VENEER_SIZE)
 #define	LIVEPATCH_OBJS_SYMBOL	"livepatch_objs"
 #define	LIVEPATCH_REPLACES_SYMBOL "livepatch_replaces"
 #define	LIVEPATCH_OBJHOOKS_SYMBOL "livepatch_objhooks"
@@ -419,11 +427,13 @@ int	livepatch_md_tracepoint_write(const uint8_t *bytes, size_t len);
 /* The jump that sdt writes at the tracepoint from; its length or 0. */
 size_t	livepatch_md_site_jump(uint8_t *insn, uintptr_t from, uintptr_t to);
 /*
- * What makes the code at from lead to to; returns its length or 0.  An
- * instruction that an indirect branch may land on stays in front of the
- * jump (livepatch_md_head()): the first bytes are then those at from.
+ * What makes the code at from lead to to, through the veneer via when that
+ * is not 0; returns its length or 0.  An instruction that an indirect
+ * branch may land on stays in front of the jump (livepatch_md_head()): the
+ * first bytes are then those at from.
  */
-size_t	livepatch_md_redirect(uint8_t *insn, uintptr_t from, uintptr_t to);
+size_t	livepatch_md_redirect(uint8_t *insn, uintptr_t from, uintptr_t to,
+	    uintptr_t via);
 /*
  * How many bytes at the start of the function at addr its redirection
  * leaves as they are: a thread stopped after them has run nothing that the
@@ -439,15 +449,17 @@ bool	livepatch_md_long(uintptr_t addr, size_t len);
  * On arm64 a branch reaches 128 MB, and a module is loaded further from
  * the kernel than that: a function of the kernel leads to its replacement
  * through a veneer, a few instructions in the kernel's own text
- * (sys/arm64/arm64/livepatch_machdep.c).  livepatch_md_veneer() makes one
- * from the function from to to: 0 and its address, or an errno and a
- * reason.  *via is 0 where none is used (a module's function, amd64).
+ * (sys/arm64/arm64/livepatch_machdep.c), and a function of a module
+ * through one at room, LIVEPATCH_VENEER_SIZE executable bytes that the
+ * patch brings, or 0.  livepatch_md_veneer() makes one from the function
+ * from to to: 0 and its address, or an errno and a reason.  *via is 0
+ * where none is used (a module's function without room in reach, amd64).
  * livepatch_md_veneer_free(): nothing leads there and no thread is in it
- * any more.  livepatch_md_veneers(): where they all are, [*lo, *hi);
- * empty without any.  Under the lock of the subsystem.
+ * any more.  livepatch_md_veneers(): where those of the kernel are,
+ * [*lo, *hi); empty without any.  Under the lock of the subsystem.
  */
-int	livepatch_md_veneer(uintptr_t from, uintptr_t to, uintptr_t *via,
-	    const char **why);
+int	livepatch_md_veneer(uintptr_t from, uintptr_t to, uintptr_t room,
+	    uintptr_t *via, const char **why);
 void	livepatch_md_veneer_free(uintptr_t via);
 void	livepatch_md_veneers(uintptr_t *lo, uintptr_t *hi);
 /*

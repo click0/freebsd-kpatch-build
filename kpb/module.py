@@ -51,6 +51,9 @@ SET_REPLACE = 0x1
 SET_PERTHREAD = 0x2
 STUBS_SYMBOL = "livepatch_stubs"
 STUB_SIZE = 48
+# Behind each stub, for a function of an arm64 module: the way to the
+# replacement and the way to the stub (LIVEPATCH_VENEER_SIZE).
+VENEER_SIZE_ARM64 = 24
 # What the linker calls the two ends of a section, before its name.
 SET_ENDS = ("__start_", "__stop_")
 REPLACES_SYMBOL = "livepatch_replaces"
@@ -231,10 +234,18 @@ def check_obj_hooks(obj_hooks, targets):
     return res
 
 
+def stub_room(machine):
+    """The bytes a patch for that machine brings for each function it
+    switches thread by thread (LIVEPATCH_STUB_ROOM)."""
+    return STUB_SIZE + (2 * VENEER_SIZE_ARM64
+                        if machine == elf.EM_AARCH64 else 0)
+
+
 def render_stubs(count):
     """Room for the stubs of count functions: executable bytes behind
     STUBS_SYMBOL, whose size tells the kernel how many there are."""
-    size = count * STUB_SIZE
+    size = count * stub_room(elf.EM_X86_64)
+    size64 = count * stub_room(elf.EM_AARCH64)
     return ["/* Room for the stubs of a switch thread by thread; the "
             "kernel writes them. */",
             "__asm__(",
@@ -245,11 +256,11 @@ def render_stubs(count):
             '"\t.p2align\t4\\n"',
             '"%s:\\n"' % STUBS_SYMBOL,
             "#ifdef __aarch64__",
-            '"\t.fill\t%d, 4, 0xd4200000\\n"' % (size // 4),
+            '"\t.fill\t%d, 4, 0xd4200000\\n"' % (size64 // 4),
             "#else",
             '"\t.fill\t%d, 1, 0xcc\\n"' % size,
             "#endif",
-            '"\t.size\t%s, %d\\n"' % (STUBS_SYMBOL, size),
+            '"\t.size\t%s, . - %s\\n"' % (STUBS_SYMBOL, STUBS_SYMBOL),
             '"\t.popsection\\n");', ""]
 
 
@@ -751,9 +762,10 @@ def stub_problems(pm):
                 "no room for stubs ('%s')" % (name, STUBS_SYMBOL)
                 for name in per_thread]
     problems = []
-    if pm.stubs["size"] // STUB_SIZE < nfuncs:
+    room = pm.stubs["size"] // stub_room(pm.elf.e_machine)
+    if room < nfuncs:
         problems.append("room for %d stub(s) (%d bytes), but %d "
-                        "function(s)" % (pm.stubs["size"] // STUB_SIZE,
+                        "function(s)" % (room,
                                          pm.stubs["size"], nfuncs))
     if not pm.stubs["exec"]:
         problems.append("the room for stubs ('%s') is not in a section "

@@ -364,15 +364,19 @@ class ModuleWriterTest(TmpCase):
                                              replaces=True))
 
     def test_render_per_thread(self):
-        # The set flag, and room for one stub for each function.
+        # The set flag, and room for one stub for each function; on arm64
+        # with that for two veneers of 24 bytes.
         ex = fake_extraction(funcs=(("f", 0), ("g", 1), ("h", 0)))
         text = module.render_meta_c("p", [ex], bytes(20), per_thread=True)
         self.assertIn('{ "p", kpb_funcs, 3, 2, 0, 0, 0, 0 },', text)
         self.assertIn('.pushsection .text.livepatch_stubs,\\"ax\\",'
                       '@progbits\\n"', text)
         self.assertIn('"\t.globl\tlivepatch_stubs\\n"', text)
-        self.assertIn('"\t.fill\t144, 1, 0xcc\\n"', text)
-        self.assertIn('"\t.size\tlivepatch_stubs, 144\\n"', text)
+        self.assertIn('#ifdef __aarch64__\n'
+                      '"\t.fill\t72, 4, 0xd4200000\\n"\n#else\n'
+                      '"\t.fill\t144, 1, 0xcc\\n"\n#endif\n', text)
+        self.assertIn('"\t.size\tlivepatch_stubs, . - livepatch_stubs\\n"',
+                      text)
         both = module.render_meta_c("p", [ex], bytes(20), replace=True,
                                     per_thread=True)
         self.assertIn('{ "p", kpb_funcs, 3, 3, 0, 0, 0, 0 },', both)

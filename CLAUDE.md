@@ -171,8 +171,10 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       that comes and goes;
                       perthread.vm: sets switched thread by thread,
                       over sleeping threads and turned round, and
-                      perthread-kernel.vm, its half without a module,
-                      which arm64 runs too;
+                      perthread-module.vm (a module's functions) and
+                      perthread-kernel.vm, its parts that arm64 runs
+                      too; perthread-arm64.vm: the two ways out of a
+                      module's function there, one after the other;
                       nop.vm: the same on LIVEPATCH-NOP, with the
                       stacks read while the CPUs were stopped
                       (-k LIVEPATCH-NOP -s tests/realkernel/nop.vm;
@@ -385,17 +387,22 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   (`Arm64MachineTest`). An entry gets one `b` behind its landing pad
   (`bti c`, `paciasp`), to a veneer in the kernel's text, because
   modules are loaded gigabytes away; the veneer undoes a `paciasp` that
-  has run. A function of a module gets the veneer's instructions and the
-  address in place (`livepatch_md_need()`, `a64.entry_len(code,
-  far=True)`); a thread behind the first of them is a thread in the code
-  that is left (`livepatch_md_long()`, `livepatch_range_jumps()`). Which
-  entries can be patched is decided twice, by `livepatch_md_check()`
-  there and `a64.entry_problem()`: change the two together. A return
-  address left over is told by the frame records
-  (`livepatch_md_framed()`; the chain ends at a context that an
-  interrupt saved), and `tests/fuzz/test_fuzz_stale.py` runs
-  `livepatch_stale()` with the machine code of both architectures.
-  A switch thread by thread takes functions of the kernel only: a
+  has run. A function of a module gets the `b` to a veneer that a patch
+  built with `--per-thread` has room for, behind the room for its stub
+  (`LIVEPATCH_STUB_ROOM`, 96 bytes there, `module.stub_room()`), when
+  that is in reach (`livepatch_md_reach()`), or to one of the kernel's
+  where those are (a module of the boot loader); else the veneer's
+  instructions and the address in place (`livepatch_md_need()`,
+  `a64.entry_len(code, far=True)`, which every function of a module has
+  to have room for: the tool cannot know the distance); a thread behind
+  the first of them is a thread in the code that is left
+  (`livepatch_md_long()`, `livepatch_range_jumps()`). Which entries can
+  be patched is decided twice, by `livepatch_md_check()` there and
+  `a64.entry_problem()`: change the two together. A return address left
+  over is told by the frame records (`livepatch_md_framed()`; the chain
+  ends at a context that an interrupt saved), and
+  `tests/fuzz/test_fuzz_stale.py` runs `livepatch_stale()` with the
+  machine code of both architectures. In a switch thread by thread a
   second veneer leads to the stub, which does the `paciasp` again and
   runs the one instruction that the branch replaces
   (`livepatch_md_movable()` and `a64.movable()`, changed together: a

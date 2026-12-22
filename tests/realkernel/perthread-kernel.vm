@@ -1,7 +1,7 @@
 # perthread-kernel.vm — functions of the kernel switched thread by thread
 #
-# The second half of perthread.vm, which includes it, and all of it that an
-# arm64 kernel runs: there a function of a module is not switched so.
+# The last part of perthread.vm, which includes it, and one that an arm64
+# kernel runs too.
 #
 # A patch for a function that many threads run all the time, enabled and
 # disabled in a loop; and the patch of nanosleep.vm for

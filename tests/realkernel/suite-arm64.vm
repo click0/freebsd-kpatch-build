@@ -3,10 +3,10 @@
 # Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh --suite
 # with --arch arm64 on a tree with kernel/ (LIVEPATCH-ARM64), in one boot,
 # and two more for preload.vm.
-# Left out of suite.vm: switches thread by thread of the functions of a
-# module, which arm64 has not (docs/DESIGN.md 6); NMIs and machine checks,
-# which have no counterpart there; the driver of a port, which is for PCI
-# devices of a PC.
+# Left out of suite.vm: the part of perthread.vm with instructions of
+# amd64, for which perthread-arm64.vm has the ways out of a module's
+# functions; NMIs and machine checks, which have no counterpart there; the
+# driver of a port, which is for PCI devices of a PC.
 #
 # Author: Vladyslav V. Prodan
 # Contact: github.com/click0
@@ -27,6 +27,8 @@
 @include busy.vm
 @include stale.vm
 @include objhooks.vm
+@include perthread-module.vm
+@include perthread-arm64.vm
 @include perthread-kernel.vm
 @include dtrace.vm
 @include stress.vm

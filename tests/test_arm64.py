@@ -468,7 +468,8 @@ class Arm64Test(unittest.TestCase):
         build.check_module(ko, "arm_demo", [ex], self.kimg, True)
         lo = Loaded(ko, self.kimg)
         at, size = lo.code(module.STUBS_SYMBOL)
-        self.assertEqual(size, 2 * module.STUB_SIZE)
+        self.assertEqual(size, 2 * (module.STUB_SIZE +
+                                    2 * module.VENEER_SIZE_ARM64))
         self.assertEqual({lo.word(a) for a in range(at, at + size, 4)},
                          {0xD4200000})
         self.assertIn(module.STUBS_SYMBOL,
@@ -639,7 +640,7 @@ class Arm64ModuleTest(unittest.TestCase):
         self.assertEqual(a64.entry_len(code, far=True), 24)
         self.assertEqual(m.check_patchable(sym), [])
         self.assertIsNone(a64.per_thread_problem(code))
-        self.assertIn("function of a module", m.per_thread_problem(sym))
+        self.assertIsNone(m.per_thread_problem(sym))
         need = "%d" % 24
         text = kernel.problems_arm64(types.SimpleNamespace(
             name="f", size=20, type=elf.STT_FUNC), code[:20], far=True)

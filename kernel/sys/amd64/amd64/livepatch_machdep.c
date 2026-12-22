@@ -122,7 +122,8 @@ livepatch_md_tracepoint_write(const uint8_t *bytes, size_t len)
 }
 
 size_t
-livepatch_md_redirect(uint8_t *insn, uintptr_t from, uintptr_t to)
+livepatch_md_redirect(uint8_t *insn, uintptr_t from, uintptr_t to,
+    uintptr_t via __unused)
 {
 	int64_t rel;
 
@@ -137,7 +138,7 @@ livepatch_md_redirect(uint8_t *insn, uintptr_t from, uintptr_t to)
 size_t
 livepatch_md_site_jump(uint8_t *insn, uintptr_t from, uintptr_t to)
 {
-	return (livepatch_md_redirect(insn, from, to));
+	return (livepatch_md_redirect(insn, from, to, 0));
 }
 
 /* The jump is the function's first instruction, and reaches a module. */
@@ -155,7 +156,7 @@ livepatch_md_long(uintptr_t addr __unused, size_t len __unused)
 
 int
 livepatch_md_veneer(uintptr_t from __unused, uintptr_t to __unused,
-    uintptr_t *via, const char **why __unused)
+    uintptr_t room __unused, uintptr_t *via, const char **why __unused)
 {
 	*via = 0;
 	return (0);

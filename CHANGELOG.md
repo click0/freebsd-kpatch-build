@@ -11,12 +11,13 @@
   the kernel's text, which leads to the new code and takes back the
   signature of the return address (PAC) where the function had made one.
   A function of a module, too far from that text, gets what the veneer
-  holds. A return address that a call long over has left on a stack is
-  told from a live one by the frame records. A set of functions of the
-  kernel can be switched thread by thread (`--per-thread`). Run in QEMU:
-  `tests/realkernel/suite-arm64.vm`, configurations `LIVEPATCH-ARM64` and
-  `LIVEPATCH-ARM64-DEBUG`, `run-cycle.sh --arch arm64`; docs/DESIGN.md
-  4.13.
+  holds, or the branch to a veneer in the patch when the patch is built
+  with `--per-thread`: such a set is switched thread by thread there,
+  too. A return address that a call long over has left on a stack is
+  told from a live one by the frame records. Run in QEMU:
+  `tests/realkernel/suite-arm64.vm`, configurations `LIVEPATCH-ARM64`
+  and `LIVEPATCH-ARM64-DEBUG`, `run-cycle.sh --arch arm64`;
+  docs/DESIGN.md 4.13.
 - `kernel/` sees a thread that is asleep below a call which has a probe
   of DTrace's kinst on it. The breakpoint of the probe took the place
   of the byte that tells a return address, so the function could be

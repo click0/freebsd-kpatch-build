@@ -870,7 +870,7 @@ livepatch_read_stubs(struct livepatch_file *f)
 	for (i = 0; i < f->nsets; i++)
 		n += f->sets[i].nfuncs;
 	if (!livepatch_in_file(lf, val.value, val.size) ||
-	    val.size / LIVEPATCH_STUB_SIZE < n) {
+	    val.size / LIVEPATCH_STUB_ROOM < n) {
 		printf("livepatch: %s: bad room for stubs (%zu bytes for %zu "
 		    "function(s))\n", lf->filename, val.size, n);
 		return (EINVAL);
@@ -881,9 +881,34 @@ livepatch_read_stubs(struct livepatch_file *f)
 	for (i = 0; i < f->nsets; i++) {
 		for (j = 0; j < f->sets[i].nfuncs; j++)
 			f->sets[i].funcs[j].stub = f->stubs +
-			    n++ * LIVEPATCH_STUB_SIZE;
+			    n++ * LIVEPATCH_STUB_ROOM;
 	}
 	return (0);
+}
+
+/*
+ * Is the room for the stubs of a patch memory that can be executed?  A
+ * symbol can point anywhere in the module.
+ */
+static bool
+livepatch_stubs_exec(const struct livepatch_file *f)
+{
+	vm_map_entry_t entry;
+	vm_offset_t a, end;
+	bool ok;
+
+	a = f->stubs;
+	end = a + f->nstubs * LIVEPATCH_STUB_ROOM;
+	ok = f->nstubs != 0;
+	vm_map_lock_read(kernel_map);
+	while (ok && a < end) {
+		ok = vm_map_lookup_entry(kernel_map, a, &entry) &&
+		    (entry->protection & VM_PROT_EXECUTE) != 0;
+		if (ok)
+			a = entry->end;
+	}
+	vm_map_unlock_read(kernel_map);
+	return (ok);
 }
 
 /*
@@ -985,17 +1010,24 @@ static int
 livepatch_redirect(struct livepatch_set *s, struct livepatch_func *fn)
 {
 	const char *why;
+	uintptr_t room;
 	int error;
 
+	/* Where it matters, the module's protections are in place by now. */
+	room = 0;
+	if (LIVEPATCH_VENEER_SIZE != 0 && fn->stub != 0 &&
+	    livepatch_stubs_exec(s->file))
+		room = fn->stub + LIVEPATCH_STUB_SIZE;
 	livepatch_veneer_free(fn);
-	error = livepatch_md_veneer(fn->old_addr, fn->new_addr, &fn->veneer,
-	    &why);
+	error = livepatch_md_veneer(fn->old_addr, fn->new_addr, room,
+	    &fn->veneer, &why);
 	if (error == 0 && fn->stub != 0)
 		error = livepatch_md_veneer(fn->old_addr, fn->stub,
+		    room != 0 ? room + LIVEPATCH_VENEER_SIZE : 0,
 		    &fn->stub_veneer, &why);
 	if (error == 0) {
 		fn->len = livepatch_md_redirect(fn->insn, fn->old_addr,
-		    fn->veneer != 0 ? fn->veneer : fn->new_addr);
+		    fn->new_addr, fn->veneer);
 		if (fn->len == 0 || fn->len > fn->old_size) {
 			why = "its replacement is out of reach";
 			error = ERANGE;
@@ -1035,14 +1067,18 @@ livepatch_tracepoints(linker_file_t tlf, struct livepatch_func *fn)
 #endif
 }
 
-/* Is one of them a jump now, in the len bytes that would be replaced? */
+/*
+ * Is one of them a jump now, in the len bytes that would be replaced, the
+ * first of which, skip, are not the function's own?
+ */
 static bool
-livepatch_tracepoint_on(const struct livepatch_func *fn, size_t len)
+livepatch_tracepoint_on(const struct livepatch_func *fn, size_t skip,
+    size_t len)
 {
 	u_int i;
 
 	for (i = 0; i < fn->ntps; i++) {
-		if (fn->tps[i] < len &&
+		if (fn->tps[i] >= skip && fn->tps[i] < len &&
 		    livepatch_md_tracepoint_on(fn->old_addr + fn->tps[i]))
 			return (true);
 	}
@@ -1714,7 +1750,8 @@ livepatch_rv_coming(struct livepatch_rv *rv)
 				if (pass == 0) {
 					if (livepatch_md_check(fn->old_addr,
 					    fn->old_size, fn->len, &why) == 0 &&
-					    !livepatch_tracepoint_on(fn, fn->len))
+					    !livepatch_tracepoint_on(fn, 0,
+					    fn->len))
 						continue;
 					rv->busy.what = fn->name;
 					return (EIO);
@@ -2503,11 +2540,15 @@ livepatch_rv_master(struct livepatch_rv *rv)
 			ok = livepatch_text_is(fn, fn->insn);
 		else if ((o = livepatch_replaced_func(rv->replaced,
 		    rv->nreplaced, fn->old_addr)) != NULL)
-			ok = o->len == fn->len && livepatch_text_is(o, o->insn);
+			ok = livepatch_text_is(o, o->insn) &&
+			    (fn->len <= o->len ||
+			    (livepatch_md_check(fn->old_addr, fn->old_size,
+			    fn->len, &why) == 0 &&
+			    !livepatch_tracepoint_on(fn, o->len, fn->len)));
 		else
 			ok = livepatch_md_check(fn->old_addr, fn->old_size,
 			    fn->len, &why) == 0 &&
-			    !livepatch_tracepoint_on(fn, fn->len);
+			    !livepatch_tracepoint_on(fn, 0, fn->len);
 		if (!ok) {
 			rv->busy.what = fn->name;
 			return (EIO);
@@ -2532,9 +2573,16 @@ livepatch_rv_master(struct livepatch_rv *rv)
 			livepatch_md_write(fn->old_addr, fn->saved, fn->len);
 			continue;
 		}
-		/* The original bytes: the replaced set has them. */
+		/*
+		 * The original bytes: the replaced set has them.  They go back
+		 * first when the two redirections are not of one length.
+		 */
 		o = livepatch_replaced_func(rv->replaced, rv->nreplaced,
 		    fn->old_addr);
+		if (o != NULL && o->len != fn->len) {
+			livepatch_md_write(o->old_addr, o->saved, o->len);
+			o = NULL;
+		}
 		memcpy(fn->saved, o != NULL ? (void *)o->saved :
 		    (void *)fn->old_addr, fn->len);
 		livepatch_md_write(fn->old_addr, fn->insn, fn->len);
@@ -2869,7 +2917,7 @@ livepatch_range_stubs(struct livepatch_range *ranges, size_t *n,
 	if (f->nstubs == 0)
 		return;
 	livepatch_range_add(ranges, n, f->stubs, f->stubs +
-	    f->nstubs * LIVEPATCH_STUB_SIZE, f->lf->filename, true);
+	    f->nstubs * LIVEPATCH_STUB_ROOM, f->lf->filename, true);
 	livepatch_range_veneers(ranges, n);
 }
 
@@ -3135,31 +3183,6 @@ livepatch_tr_heading(const struct livepatch_tr *tr)
 	return (tr->enable != tr->back);
 }
 
-/*
- * Is the room for the stubs of a patch memory that can be executed?  A
- * symbol can point anywhere in the module.
- */
-static bool
-livepatch_stubs_exec(const struct livepatch_file *f)
-{
-	vm_map_entry_t entry;
-	vm_offset_t a, end;
-	bool ok;
-
-	a = f->stubs;
-	end = a + f->nstubs * LIVEPATCH_STUB_SIZE;
-	ok = f->nstubs != 0;
-	vm_map_lock_read(kernel_map);
-	while (ok && a < end) {
-		ok = vm_map_lookup_entry(kernel_map, a, &entry) &&
-		    (entry->protection & VM_PROT_EXECUTE) != 0;
-		if (ok)
-			a = entry->end;
-	}
-	vm_map_unlock_read(kernel_map);
-	return (ok);
-}
-
 /* Fill in a site whose from and to are set; NULL, or what is in the way. */
 static const char *
 livepatch_site_init(struct livepatch_site *st, const char *name,
@@ -3180,18 +3203,19 @@ livepatch_site_init(struct livepatch_site *st, const char *name,
 	memcpy(st->own, (const void *)addr, st->nown);
 	if (st->from != NULL)
 		memcpy(st->own, st->from->saved, st->from->len);
-	st->len = livepatch_md_redirect(st->jmp, addr, fn->stub_veneer != 0 ?
-	    fn->stub_veneer : st->stub);
+	st->len = livepatch_md_redirect(st->jmp, addr, st->stub,
+	    fn->stub_veneer);
 	/*
 	 * A thread could be stopped between them, with one of them done,
 	 * at any time of the switch.
 	 */
 	if (livepatch_md_long(addr, st->len))
 		return ("more than one instruction leads to its stub");
-	if (st->len == 0 || st->len > size ||
-	    (st->from != NULL && st->from->len != st->len) ||
-	    (st->to != NULL && st->to->len != st->len))
+	if (st->len == 0 || st->len > size)
 		return ("its stub is out of reach");
+	if ((st->from != NULL && st->from->len != st->len) ||
+	    (st->to != NULL && st->to->len != st->len))
+		return ("more than one instruction leads to a replacement");
 	n = 0;
 	if (st->from == NULL || st->to == NULL) {
 		n = livepatch_md_entry(st->own, size);
