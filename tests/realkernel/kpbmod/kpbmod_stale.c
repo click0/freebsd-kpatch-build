@@ -121,6 +121,13 @@ kpbmod_stale_clear(void)
 	KPBMOD_KEEP(deep);
 }
 
+/* The words at the low end of its buffer that _wait() may write. */
+#ifdef __aarch64__
+#define	KPBMOD_STALE_WORDS	6
+#else
+#define	KPBMOD_STALE_WORDS	3
+#endif
+
 /*
  * Whether the buffer of kpbmod_stale_wait() holds what the calls left
  * there and nothing else: the leaf's return address, and nothing below
@@ -142,8 +149,8 @@ kpbmod_stale_intact(const char *buf)
 		return (true);	/* not under the buffer: stale.vm says so */
 	if (KPBMOD_ADDR(*slot) != kpbmod_stale_ret)
 		return (false);
-	for (w = (const uintptr_t *)roundup2((uintptr_t)buf, sizeof(*w)) + 3;
-	    w < slot - 1; w++)
+	for (w = (const uintptr_t *)roundup2((uintptr_t)buf, sizeof(*w)) +
+	    KPBMOD_STALE_WORDS; w < slot - 1; w++)
 		if (*w != 0)
 			return (false);
 	return (true);
@@ -161,15 +168,19 @@ kpbmod_stale_wait(void)
 		/*
 		 * But for these, at its low end, far from the address:
 		 * the words an interrupt of kernel code pushes first
-		 * (%rip, %cs, %rflags; on arm64 the program counter and
-		 * the program status).
+		 * (%rip, %cs, %rflags; on arm64 the stack pointer, x30,
+		 * the program counter and the program status).
 		 */
+#ifdef __aarch64__
+		saved = (uintptr_t *)roundup2((uintptr_t)buf + 1,
+		    2 * sizeof(uintptr_t));
+		saved[0] = (uintptr_t)saved;
+		saved[1] = saved[2] = 0;
+		saved[3] = PSR_M_EL1h;
+#else
 		saved = (uintptr_t *)roundup2((uintptr_t)buf,
 		    sizeof(uintptr_t));
 		saved[0] = 0;
-#ifdef __aarch64__
-		saved[1] = PSR_M_EL1h;
-#else
 		saved[1] = GSEL(GCODE_SEL, SEL_KPL);
 		saved[2] = PSL_KERNEL | PSL_I;
 #endif
