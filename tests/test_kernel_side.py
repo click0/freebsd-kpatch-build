@@ -1581,6 +1581,15 @@ int main(void)
             ("e8ff5510", 1, "-"),
             ("e800ff5510", 1, "-"),
             ("e8ff942400010000", 1, "-"),
+            # A probe of kinst on a call: the breakpoint is a call whose
+            # function is not known.
+            ("cc00010000", 1, "-"), ("ccd0", 1, "-"),
+            ("41ccd3", 1, "-"), ("41ffd3", 1, "-"),
+            ("cc1500010000", 1, "-"), ("cc942400010000", 1, "-"),
+            ("e80000ccd0", 1, "-"),
+            # On another instruction, or between functions.
+            ("ccc3", 0, "-"), ("cc", 0, "-"), ("cc55", 0, "-"),
+            ("cccccccccc", 0, "-"), ("90cccccccccc", 0, "-"),
         )
         frames = (
             ("554889e5", 1), ("554889e54157", 1),

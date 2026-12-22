@@ -32,6 +32,7 @@
 @module priv_note priv-check.patch
 @module dctcp_shift module.patch
 @module own_probes module-sdt.patch
+@module mod_hold module-hold.patch
 @include boot.vm
 
 kldload fbt && kldload kinst && kldload sdt
@@ -390,6 +391,41 @@ sysctl kern.patch.own_probes.enable=0 && kldunload own_probes && kldunload kpbmo
 @expect-rc 0
 sysctl -n kern.text_deferred kern.text_claims
 @expect (?m)^0\s+0\s*$
+
+# A thread asleep in a function (busy.vm) with a probe of kinst on the call
+# it sleeps in.  Where that call is, the kernel says when it refuses the
+# set without a probe; where the function starts, the list of redirections
+# when the set is enabled with nobody inside.
+hold() { daemon -f sysctl debug.kpbmod.hold=$1; i=0; until [ "$(sysctl -n debug.kpbmod.hold)" = $1 ] || [ $i -ge 100 ]; do sleep 0.1; i=$((i + 1)); done; sysctl -n debug.kpbmod.hold; }
+where() { dmesg | sed -n 's/.*mod_hold: thread .* is in kpbmod_hold (\(0x[0-9a-f]*\)).*/\1/p' | tail -1; }
+kldload kpbmod && kldload /mnt/mod_hold.ko && sysctl kern.patch.mod_hold.enable=1
+@expect-rc 0
+a=$(sysctl -n kern.patch.trampolines | sed -n 's/^kpbmod_hold:0 \(0x[0-9a-f]*\) .*/\1/p'); echo "at $a"
+@expect at 0x[0-9a-f]+
+sysctl kern.patch.mod_hold.enable=0
+@expect-rc 0
+hold 1
+@expect (?m)^1\s*$
+sysctl kern.patch.mod_hold.enable=1
+@expect-rc 1
+v=$(where); off=$((v - a - 5)); echo "asleep at $v, call at $off"
+@expect asleep at 0x[0-9a-f]+, call at \d+
+@timeout 120
+dt_on "kinst::kpbmod_hold:$off"
+@expect (?m)^1\s*$
+dmesg -c > /dev/null; sysctl kern.patch.mod_hold.enable=1
+@expect-rc 1
+@expect Device busy
+[ "$(where)" = "$v" ] && echo "the same call"
+@expect the same call
+dt_off
+@expect fired=[1-9]
+hold 0
+@expect (?m)^0\s*$
+sysctl kern.patch.mod_hold.enable=1 && sysctl kern.patch.mod_hold.enable=0
+@expect-rc 0
+kldunload mod_hold && kldunload kpbmod
+@expect-rc 0
 
 # dtrace.ko and opensolaris.ko came with fbt and go with the last of the
 # three.

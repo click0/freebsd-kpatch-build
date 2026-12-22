@@ -1403,7 +1403,8 @@ livepatch_md_stub(uint8_t *code, uintptr_t at, uintptr_t on, uintptr_t off,
 
 /*
  * Whether a 'call *r/m' (ff /2, 2 to 7 bytes, with or without a prefix)
- * ends at v and lies in [lo, v).  Only bytes of that range are read.
+ * ends at v and lies in [lo, v).  Only bytes of that range are read.  The
+ * breakpoint of a kinst probe may stand in place of the first byte.
  */
 static bool
 livepatch_md_call_indirect(uintptr_t v, uintptr_t lo)
@@ -1413,7 +1414,8 @@ livepatch_md_call_indirect(uintptr_t v, uintptr_t lo)
 
 	for (k = 2; k <= 7 && v >= lo + k; k++) {
 		p = (const uint8_t *)(v - k);
-		if (p[0] != LIVEPATCH_GRP5 || ((p[1] >> 3) & 7) != 2)
+		if ((p[0] != LIVEPATCH_GRP5 && p[0] != LIVEPATCH_INT3) ||
+		    ((p[1] >> 3) & 7) != 2)
 			continue;
 		mod = p[1] >> 6;
 		rm = p[1] & 7;
@@ -1440,13 +1442,30 @@ livepatch_md_call_indirect(uintptr_t v, uintptr_t lo)
 /*
  * Whether v is a return address: the bytes before it are a call, 'call
  * rel32' (e8) or 'call *r/m', and the call lies in [lo, v).
+ *
+ * A probe of DTrace's kinst on a call puts a breakpoint over its first
+ * byte and makes the call itself, with the return address the call would
+ * leave.  So a breakpoint there counts as a call, unless the four bytes
+ * behind it are breakpoints as well: that is what lies between functions,
+ * in front of an address that is not a return address (as the distance of
+ * a call they would be -820 MB, further than the kernel is large).
  */
 bool
 livepatch_md_retaddr(uintptr_t v, uintptr_t lo)
 {
-	return ((v >= lo + LIVEPATCH_CALL_LEN &&
-	    *(const uint8_t *)(v - LIVEPATCH_CALL_LEN) == LIVEPATCH_CALL) ||
-	    livepatch_md_call_indirect(v, lo));
+	static const uint8_t pad[LIVEPATCH_CALL_LEN] = {
+		LIVEPATCH_INT3, LIVEPATCH_INT3, LIVEPATCH_INT3,
+		LIVEPATCH_INT3, LIVEPATCH_INT3,
+	};
+	const uint8_t *p;
+
+	if (v >= lo + LIVEPATCH_CALL_LEN) {
+		p = (const uint8_t *)(v - LIVEPATCH_CALL_LEN);
+		if (*p == LIVEPATCH_CALL || (*p == LIVEPATCH_INT3 &&
+		    memcmp(p, pad, sizeof(pad)) != 0))
+			return (true);
+	}
+	return (livepatch_md_call_indirect(v, lo));
 }
 
 /*
