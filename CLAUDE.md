@@ -683,11 +683,12 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   `text_write_seen` first, claimed or not, and `livepatch_write_seen()`
   makes the same write in the patch, from sdt's rendezvous, so
   `livepatch_files` and the arrays of these sites are changed only
-  between `spinlock_enter()` and `spinlock_exit()`
-  (`kern.patch.probe_follows`; `test_sites_of_a_module_s_probes` runs
-  those functions on the host). `fuzz.vm` damages
-  these records without sdt in the kernel, and never the probe a
-  record of sdt's set names.
+  between `spinlock_enter()` and `spinlock_exit()`. A write outside a
+  rendezvous is not followed: on arm64 kinst puts back a branch or a
+  nop that is as long as sdt's (`kern.patch.probe_follows`;
+  `test_sites_of_a_module_s_probes` runs those functions on the host).
+  `fuzz.vm` damages these records without sdt in the kernel, and never
+  the probe a record of sdt's set names.
 - The address of a changed function is the original's in the patch's
   code and data, its new code is only branched to
   (`extract.takes_address()`, `func_at()`): the kernel keeps such

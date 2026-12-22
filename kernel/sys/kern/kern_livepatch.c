@@ -1598,13 +1598,16 @@ livepatch_write_seen(uintptr_t addr, const void *bytes, size_t len)
 	int write;
 	bool on;
 
-	/* A breakpoint of fbt or kinst is none of the two. */
+	/*
+	 * A breakpoint of fbt or kinst is none of the two.  But kinst puts
+	 * instructions back, too, and on arm64 one of them can be a branch
+	 * or a nop as long as sdt's.  It does that with the other CPUs
+	 * running, and the sites follow sdt only.
+	 */
 	write = livepatch_md_tracepoint_write(bytes, len);
-	if (write < 0 || len != livepatch_md_tracepoint_nop(nop))
+	if (write < 0 || len != livepatch_md_tracepoint_nop(nop) ||
+	    (smp_started && !mtx_owned(&smp_ipi_mtx)))
 		return;
-	KASSERT(!smp_started || mtx_owned(&smp_ipi_mtx),
-	    ("%s: %#jx is written while other CPUs run", __func__,
-	    (uintmax_t)addr));
 	on = write != 0;
 	TAILQ_FOREACH(f, &livepatch_files, link) {
 		tp = f->modsites;

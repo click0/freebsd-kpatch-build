@@ -1283,14 +1283,17 @@ that does is to tell the live-patching code the place and the bytes
 `livepatch_write_seen()` writes those as well, the jump to their own
 code or the nop. It may: sdt writes from a rendezvous with all other
 CPUs waiting in it, so nobody is inside the site, and the lists it goes
-through are changed only with interrupts disabled. It does so before
-the question whether the place is claimed, so a probe whose only site
-is in the bytes of the patch's own jump works in the new code while sdt
-is kept from writing the old one. Off, the site becomes the single nop
-of the compiler again, not the five of sdt. A probe that was on before
-the patch came is seen at the end of the stop, like one of the kernel.
-When the module goes the sites forget it, and when it comes again they
-follow its new probe. `kern.patch.probe_follows` counts the writes.
+through are changed only with interrupts disabled. A write made in any
+other way is not followed: on arm64 kinst, when a probe is disabled,
+puts back an instruction that can be a branch or a nop as long as sdt's,
+with the other CPUs running. `livepatch_write_seen()` runs before the
+question whether the place is claimed, so a probe whose only site is in
+the bytes of the patch's own jump works in the new code while sdt is
+kept from writing the old one. Off, the site becomes the single nop of
+the compiler again, not the five of sdt. A probe that was on before the
+patch came is seen at the end of the stop, like one of the kernel. When
+the module goes the sites forget it, and when it comes again they follow
+its new probe. `kern.patch.probe_follows` counts the writes.
 
 Two kinds of sites stay out, and the build says so: those of a probe
 that the module defines and has no site of (nothing there would show

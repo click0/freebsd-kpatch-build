@@ -28,6 +28,10 @@
   pointers could not tell that word for a left-over one, every further
   try failed because of it and the message named the wrong thread. Seen
   on an arm64 debug kernel; the amd64 code had it too.
+- On arm64 a probe of DTrace's kinst that is disabled no longer passes
+  for a write of sdt when the instruction it puts back is a branch or a
+  `nop`: `kernel/` went through its list of patches then while other
+  CPUs could change it, and a debug kernel stopped there.
 - The port (`port/sysutils/kpatch-build`) follows release 0.3.0 and
   installs `docs/PUBLISHING.md` with the other documents.
   `tools/vmtest/port-check.sh` goes on to `portlint -A`, `make package`,

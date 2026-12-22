@@ -1274,7 +1274,7 @@ main(void)
 	    .code_hi = A(patch) + sizeof(patch), .modsites = ours };
 	struct text_claim claim = { A(mod.text + 32), A(mod.text + 37) };
 	uintptr_t own[NOURS] = { 0 };
-	uint8_t trap = 0xcc;
+	uint8_t jump[16], trap = 0xcc;
 	size_t i;
 
 	for (i = 0; i < NOURS; i++)
@@ -1294,6 +1294,9 @@ main(void)
 	sdt(70, true);			/* the probe's other site */
 	sdt(70, false);
 	livepatch_write_seen(A(mod.text + 32), &trap, 1);	/* fbt */
+	/* kinst, which puts back a branch: no other CPU waits for it. */
+	livepatch_md_redirect(jump, A(mod.text + 32), A(mod.text + 60), 0);
+	livepatch_write_seen(A(mod.text + 32), jump, 5);
 	show("others");
 	sdt(32, true);
 	show("on");
