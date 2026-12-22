@@ -201,10 +201,21 @@ class VmScriptsTest(unittest.TestCase):
                           "hold_all", "mod_stale", "priv_note",
                           "mod_objhook", "pt_hold",
                           "pt_all",
-                          "pt_two", "host_pt", "nano_pt", "pt_entry",
-                          "pt_back", "pt_forms",
+                          "pt_two", "pt_back", "pt_forms", "host_pt",
+                          "nano_pt", "pt_entry",
                           "purge_null", "own_probes",
                           "nmi_step", "mca_quiet"])
+        # On arm64 that without what is not there: a patch for a function
+        # of a module is not switched thread by thread, no port's driver,
+        # no NMIs and no machine checks.
+        amd64 = mods
+        items, mods = vm.parse_script(os.path.join(RK, "suite-arm64.vm"))
+        self.assertEqual([m[0] for m in amd64
+                          if m[0] not in {m[0] for m in mods}],
+                         ["re_probe", "pt_hold", "pt_all", "pt_two",
+                          "pt_back", "pt_forms", "nmi_step", "mca_quiet"])
+        self.assertEqual([m[0] for m in mods if "--per-thread" in m],
+                         ["host_pt", "nano_pt", "pt_entry"])
         items, mods = vm.parse_script(os.path.join(RK, "suite-upstream.vm"))
         self.assertEqual([m[0] for m in mods],
                          ["hostname_tag", "loadav_often"])

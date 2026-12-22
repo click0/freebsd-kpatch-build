@@ -386,6 +386,18 @@ extern u_int	livepatch_marking;
 #endif
 
 /*
+ * Whether livepatch_md_poke() writes jumps while the other CPUs run.  On
+ * arm64 a CPU may run an instruction that another one replaces only when
+ * both are of a few kinds (branches, nop, breakpoints), which the first
+ * instruction of a function is not.
+ */
+#ifdef __aarch64__
+#define	LIVEPATCH_MD_POKE	0
+#else
+#define	LIVEPATCH_MD_POKE	1
+#endif
+
+/*
  * Can the first len bytes of the function at addr (size bytes) be
  * replaced?  0, or an errno and a reason: a function too short, or a
  * breakpoint of somebody else in those bytes.  With a len of 0, the
@@ -617,7 +629,9 @@ const char *livepatch_md_entry_jumps(const uint8_t *text, size_t size,
  * function at resume.  An instruction among them that addresses memory by
  * the program counter gets the displacement that reaches the same place
  * from the stub, and a jump on a condition a distance of 32 bits to where
- * it aimed.  0, or ERANGE for a target out of reach.
+ * it aimed.  On arm64 the stub is reached through a veneer, like a
+ * replacement, and what that took back of the entry is done again before
+ * them.  0, or ERANGE for a target out of reach.
  */
 int	livepatch_md_stub(uint8_t *code, uintptr_t at, uintptr_t on,
 	    uintptr_t off, const uint8_t *entry, size_t len, uintptr_t resume);

@@ -300,8 +300,8 @@ static u_int livepatch_md_ntaken;
 SYSCTL_DECL(_kern_patch);
 SYSCTL_UINT(_kern_patch, OID_AUTO, veneers, CTLFLAG_RD,
     &livepatch_md_ntaken, 0,
-    "Functions of the loaded patches that lead to their replacement "
-    "through a veneer");
+    "Ways from functions of the kernel to the loaded patches, one to each "
+    "replacement and one to each stub");
 
 static void
 livepatch_md_slot_write(size_t n, const struct livepatch_md_slot *slot)
@@ -725,11 +725,7 @@ livepatch_md_plt(uintptr_t at)
 	return ((at & ~(uintptr_t)0xfff) + page + (i >> 10 & 0xfff) * 8);
 }
 
-/*
- * A switch thread by thread is not made here yet: no function can be
- * entered through a stub, so a set that asks for one is switched with all
- * threads at once (livepatch_tr_new()).
- */
+/* No text is written while other CPUs may run it (LIVEPATCH_MD_POKE). */
 struct livepatch_md_poke *volatile livepatch_md_pokes;
 
 int
@@ -738,30 +734,175 @@ livepatch_md_poke(struct livepatch_md_poke *v __unused, size_t n __unused)
 	return (EOPNOTSUPP);
 }
 
-size_t
-livepatch_md_entry(const uint8_t *text __unused, size_t size __unused)
+/*
+ * The first instruction that is replaced, when a stub runs it in the
+ * function's place (sys/livepatch.h).  It has to do the same there: no
+ * branch, nothing that takes the program counter (an address relative to
+ * it, a signature made with it), no system instruction and no exclusive
+ * access.  And the stub uses x16, before it
+ * and to go on behind it: an instruction that names x16 or x17 stays where
+ * it is.  a64.movable() of the tool has the same rule.
+ */
+static bool
+livepatch_md_ip(uint32_t reg)
 {
-	return (0);
+	return ((reg & 31) == 16 || (reg & 31) == 17);
 }
 
+static bool
+livepatch_md_movable(uint32_t i)
+{
+	bool rm, ra;
+
+	rm = ra = false;
+	if (i == A64_NOP)
+		return (true);
+	if ((i & 0x1c000000U) == 0x10000000U) {
+		/* Data processing, immediate; not adr, adrp. */
+		if ((i & 0x1f000000U) == 0x10000000U)
+			return (false);
+		if ((i & 0x1f800000U) == 0x12800000U)	/* movz, movk */
+			return (!livepatch_md_ip(i));
+		if ((i & 0x1f800000U) == 0x13800000U) {	/* extr */
+			if ((i & 0x60000000U) != 0)	/* autiasppc */
+				return (false);
+			rm = true;
+		}
+	} else if ((i & 0x0e000000U) == 0x0a000000U) {
+		/* Data processing, register; a fourth to multiply and add. */
+		if ((i & 0xffff0000U) == 0xdac10000U)	/* paciasppc */
+			return (false);
+		rm = true;
+		ra = (i & 0x1f000000U) == 0x1b000000U;
+	} else if ((i & 0x3a000000U) == 0x28000000U) {
+		/* A pair of registers. */
+		ra = true;
+	} else if ((i & 0x3a000000U) == 0x38000000U) {
+		/* One register; by an offset of 12 bits, or in other ways. */
+		rm = (i & 0x01200000U) == 0x00200000U;
+	} else
+		return (false);
+	return (!livepatch_md_ip(i) && !livepatch_md_ip(i >> 5) &&
+	    !(rm && livepatch_md_ip(i >> 16)) &&
+	    !(ra && livepatch_md_ip(i >> 10)));
+}
+
+size_t
+livepatch_md_entry(const uint8_t *text, size_t size)
+{
+	size_t head;
+	uint32_t i;
+
+	if (size < A64_LEN)
+		return (0);
+	memcpy(&i, text, sizeof(i));
+	head = livepatch_md_landing(i) ? A64_LEN : 0;
+	/* The function goes on behind it. */
+	if (size < head + 2 * A64_LEN)
+		return (0);
+	memcpy(&i, text + head, sizeof(i));
+	return (livepatch_md_movable(i) ? head + A64_LEN : 0);
+}
+
+/* It is one. */
 bool
 livepatch_md_entry_single(const uint8_t *text __unused, size_t n __unused)
 {
-	return (false);
+	return (true);
 }
 
+/* livepatch_md_check() has refused such a function when it was bound. */
 const char *
 livepatch_md_entry_jumps(const uint8_t *text __unused, size_t size __unused,
     size_t len __unused)
 {
-	return ("no switch thread by thread on arm64");
+	return (NULL);
+}
+
+/*
+ *	ldr	x16, [x18, #pc_curthread]
+ *	ldr	w16, [x16, #td_flags]
+ *	tbnz	w16, #TDF_LIVEPATCH, 1f		(or tbz)
+ *	<to one side>
+ * 1:	<to the other>
+ *
+ * To the replacement that the stub's own patch brings, when the other side
+ * is the function's own code: a branch.  To a replacement else, that of
+ * another patch may be anywhere:
+ *
+ *	ldr	x16, 2f
+ *	br	x16		(or ret x16)
+ * 2:	.quad	<the replacement>
+ *
+ * To the function's own code: what the veneer before the stub took back
+ * (autiasp) is done again, then the instruction that is replaced, and the
+ * way to the one behind it, where only 'ret x16' may land.
+ */
+_Static_assert(powerof2(TDF_LIVEPATCH) && TDF_LIVEPATCH != 0,
+    "TDF_LIVEPATCH is one bit");
+_Static_assert(offsetof(struct pcpu, pc_curthread) % 8 == 0 &&
+    offsetof(struct pcpu, pc_curthread) < 8 * 4096, "pc_curthread");
+_Static_assert(offsetof(struct thread, td_flags) % 4 == 0 &&
+    offsetof(struct thread, td_flags) < 4 * 4096, "td_flags");
+_Static_assert(sizeof(((struct thread *)NULL)->td_flags) == 4, "td_flags");
+
+#define	A64_STUB_WORDS	(LIVEPATCH_STUB_SIZE / A64_LEN)
+_Static_assert(A64_STUB_WORDS >= 11, "a stub fits its room");
+
+static size_t
+livepatch_md_far(uint32_t *w, uint32_t branch, uintptr_t to)
+{
+
+	w[0] = A64_LDR_X16_8;
+	w[1] = branch;
+	w[2] = (uint32_t)to;
+	w[3] = (uint32_t)(to >> 32);
+	return (4);
 }
 
 int
-livepatch_md_stub(uint8_t *code __unused, uintptr_t at __unused,
-    uintptr_t on __unused, uintptr_t off __unused,
-    const uint8_t *entry __unused, size_t len __unused,
-    uintptr_t resume __unused)
+livepatch_md_stub(uint8_t *code, uintptr_t at, uintptr_t on, uintptr_t off,
+    const uint8_t *entry, size_t len, uintptr_t resume)
 {
-	return (EOPNOTSUPP);
+	uint32_t w[A64_STUB_WORDS], i;
+	uintptr_t to;
+	size_t n;
+	bool own;
+
+	own = on == 0 || off == 0;
+	if ((on == 0 && off == 0) ||
+	    (own && len != A64_LEN && len != 2 * A64_LEN))
+		return (EINVAL);
+	for (n = 0; n < A64_STUB_WORDS; n++)
+		w[n] = A64_BRK;
+	n = 0;
+	w[n++] = 0xf9400250U |				/* ldr x16, [x18] */
+	    (uint32_t)(offsetof(struct pcpu, pc_curthread) / 8) << 10;
+	w[n++] = 0xb9400210U |				/* ldr w16, [x16] */
+	    (uint32_t)(offsetof(struct thread, td_flags) / 4) << 10;
+	/* What follows is for the threads that do not take this branch. */
+	to = own ? (on != 0 ? on : off) : off;
+	w[n] = (to == on ? 0x36000010U : 0x37000010U) |	/* tbz, tbnz w16 */
+	    (uint32_t)(ffs(TDF_LIVEPATCH) - 1) << 19 |
+	    (uint32_t)(own ? 2 : 5) << 5;
+	n++;
+	if (own) {
+		if (livepatch_md_site_jump((uint8_t *)&w[n],
+		    at + n * A64_LEN, to) == 0)
+			return (ERANGE);
+		n++;
+		if (len == 2 * A64_LEN) {
+			memcpy(&i, entry, sizeof(i));
+			if (i == A64_PACIASP || i == A64_PACIBSP)
+				w[n++] = i;
+		}
+		memcpy(&w[n++], entry + len - A64_LEN, A64_LEN);
+		n += livepatch_md_far(&w[n], A64_RET_X16, resume);
+	} else {
+		n += livepatch_md_far(&w[n], livepatch_md_br(off), off);
+		n += livepatch_md_far(&w[n], livepatch_md_br(on), on);
+	}
+	KASSERT(n <= A64_STUB_WORDS, ("%s: %zu instructions", __func__, n));
+	memcpy(code, w, LIVEPATCH_STUB_SIZE);
+	return (0);
 }

@@ -625,6 +625,9 @@ class ModuleImage:
 
     def per_thread_problem(self, sym):
         """Like KernelImage.per_thread_problem()."""
+        if self.linked:
+            return ("is a function of a module: on arm64 more than one "
+                    "instruction leads out of it")
         code = self.code(sym)
         if code is None:
             return "code bytes not found in image"

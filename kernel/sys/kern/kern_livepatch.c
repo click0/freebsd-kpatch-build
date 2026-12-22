@@ -150,6 +150,7 @@ struct livepatch_func {
 	uintptr_t	new_addr;
 	uintptr_t	stub;		/* its room for a stub; 0: none */
 	uintptr_t	veneer;		/* the way to new_addr; 0: direct */
+	uintptr_t	stub_veneer;	/* and the way to stub */
 	size_t		len;		/* bytes replaced */
 	uint8_t		insn[LIVEPATCH_TEXT_MAX];
 	uint8_t		saved[LIVEPATCH_TEXT_MAX];
@@ -229,11 +230,11 @@ SYSCTL_INT(_kern_patch, OID_AUTO, transition_tries, CTLFLAG_RWTUN,
 SYSCTL_INT(_kern_patch, OID_AUTO, transition_period, CTLFLAG_RWTUN,
     &livepatch_period, 0,
     "Milliseconds between two scans of a switch thread by thread");
-static int livepatch_poke = 1;
+static int livepatch_poke = LIVEPATCH_MD_POKE;
 SYSCTL_INT(_kern_patch, OID_AUTO, transition_poke, CTLFLAG_RWTUN,
     &livepatch_poke, 0,
     "Start a switch thread by thread that reads no stack without stopping "
-    "the CPUs: its entries are written a breakpoint first");
+    "the CPUs: its entries are written a breakpoint first (not on arm64)");
 /* What the switches have cost the rest of the system. */
 static u_long livepatch_stops;
 static u_long livepatch_stop_stacks;
@@ -619,6 +620,9 @@ livepatch_veneer_free(struct livepatch_func *fn)
 	if (fn->veneer != 0)
 		livepatch_md_veneer_free(fn->veneer);
 	fn->veneer = 0;
+	if (fn->stub_veneer != 0)
+		livepatch_md_veneer_free(fn->stub_veneer);
+	fn->stub_veneer = 0;
 }
 
 static void
@@ -981,6 +985,9 @@ livepatch_redirect(struct livepatch_set *s, struct livepatch_func *fn)
 	livepatch_veneer_free(fn);
 	error = livepatch_md_veneer(fn->old_addr, fn->new_addr, &fn->veneer,
 	    &why);
+	if (error == 0 && fn->stub != 0)
+		error = livepatch_md_veneer(fn->old_addr, fn->stub,
+		    &fn->stub_veneer, &why);
 	if (error == 0) {
 		fn->len = livepatch_md_redirect(fn->insn, fn->old_addr,
 		    fn->veneer != 0 ? fn->veneer : fn->new_addr);
@@ -2840,6 +2847,18 @@ livepatch_range_add(struct livepatch_range *ranges, size_t *n, uintptr_t lo,
 	r->module = module;
 }
 
+/* A thread on its way to a patch or to a stub, whichever of them it is. */
+static void
+livepatch_range_veneers(struct livepatch_range *ranges, size_t *n)
+{
+	uintptr_t lo, hi;
+
+	livepatch_md_veneers(&lo, &hi);
+	if (lo < hi)
+		livepatch_range_add(ranges, n, lo, hi, "the way to a patch",
+		    true);
+}
+
 /*
  * The code of a module that a transition leaves, once per module, and its
  * room for stubs: a thread stopped in a stub is on its way into that code
@@ -2849,25 +2868,22 @@ static void
 livepatch_range_stubs(struct livepatch_range *ranges, size_t *n,
     const struct livepatch_file *f)
 {
-	if (f->nstubs != 0)
-		livepatch_range_add(ranges, n, f->stubs, f->stubs +
-		    f->nstubs * LIVEPATCH_STUB_SIZE, f->lf->filename, true);
+	if (f->nstubs == 0)
+		return;
+	livepatch_range_add(ranges, n, f->stubs, f->stubs +
+	    f->nstubs * LIVEPATCH_STUB_SIZE, f->lf->filename, true);
+	livepatch_range_veneers(ranges, n);
 }
 
 static void
 livepatch_range_module(struct livepatch_range *ranges, size_t *n,
     const struct livepatch_file *f)
 {
-	uintptr_t lo, hi;
 
 	livepatch_range_add(ranges, n, f->code_lo, f->code_hi,
 	    f->lf->filename, true);
 	livepatch_range_stubs(ranges, n, f);
-	/* And one on its way there, whichever of them it is. */
-	livepatch_md_veneers(&lo, &hi);
-	if (lo < hi)
-		livepatch_range_add(ranges, n, lo, hi, "the way to a patch",
-		    true);
+	livepatch_range_veneers(ranges, n);
 }
 
 /* The most ranges livepatch_range_module() adds for n modules. */
@@ -3173,7 +3189,14 @@ livepatch_site_init(struct livepatch_site *st, const char *name,
 	memcpy(st->own, (const void *)addr, st->nown);
 	if (st->from != NULL)
 		memcpy(st->own, st->from->saved, st->from->len);
-	st->len = livepatch_md_redirect(st->jmp, addr, st->stub);
+	st->len = livepatch_md_redirect(st->jmp, addr, fn->stub_veneer != 0 ?
+	    fn->stub_veneer : st->stub);
+	/*
+	 * A thread could be stopped between them, with one of them done,
+	 * at any time of the switch.
+	 */
+	if (livepatch_md_long(addr, st->len))
+		return ("more than one instruction leads to its stub");
 	if (st->len == 0 || st->len > size ||
 	    (st->from != NULL && st->from->len != st->len) ||
 	    (st->to != NULL && st->to->len != st->len))
@@ -3749,7 +3772,8 @@ livepatch_tr_run(struct livepatch_tr *tr, uintptr_t self_sp)
 	rv->self_sp = self_sp;
 	rv->self_td = curthread;
 	if (!tr->started) {
-		if (tr->ngate == tr->nstubs && livepatch_poke != 0)
+		if (tr->ngate == tr->nstubs && LIVEPATCH_MD_POKE &&
+		    livepatch_poke != 0)
 			error = livepatch_tr_poke(rv);
 		else {
 			rv->work = livepatch_tr_start;

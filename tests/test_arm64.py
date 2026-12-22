@@ -269,12 +269,12 @@ class Arm64Test(unittest.TestCase):
         p = diff.ObjInfo(self.compile(d + "_p", name, new, KFLAGS + SPLIT))
         return diff.diff_objects(o, p), o, p
 
-    def link(self, d, exs, obj_hooks=None, more=()):
+    def link(self, d, exs, obj_hooks=None, more=(), per_thread=False):
         """The module of extractions (and the objects more), linked as
         kmod.mk does it."""
         mo = self.compile(d, "kpb_meta.c", module.render_meta_c(
-            "arm_demo", exs, self.kimg.build_id, obj_hooks=obj_hooks),
-            MFLAGS)
+            "arm_demo", exs, self.kimg.build_id, obj_hooks=obj_hooks,
+            per_thread=per_thread), MFLAGS)
         kld = os.path.join(self.tmp, d, "arm_demo.kld")
         ko = os.path.join(self.tmp, d, "arm_demo.ko")
         sh([LD, "-m", "aarch64elf", "--no-relax", "-z", "bti-report=error",
@@ -282,7 +282,7 @@ class Arm64Test(unittest.TestCase):
         # kmod_syms.awk makes everything local but what is exported.
         cut = [s.name for s in elf.ElfFile(kld).symbols
                if s.defined and not s.local and
-               s.name != module.METADATA_SYMBOL]
+               s.name not in (module.METADATA_SYMBOL, module.STUBS_SYMBOL)]
         objcopy = shutil.which("llvm-objcopy")
         if objcopy is None:
             self.skipTest("needs llvm-objcopy")
@@ -339,7 +339,11 @@ class Arm64Test(unittest.TestCase):
         self.assertEqual(self.kimg.sides, ("livepatch",))
         stats = self.kimg.function_stats("livepatch")
         self.assertEqual(stats["patchable"], stats["functions"])
-        self.assertEqual(stats["per_thread"], 0)
+        self.assertEqual(
+            (stats["per_thread"], stats["entry_single"]),
+            (sum(self.kimg.per_thread_problem(s) is None
+                 for s in self.kimg.functions()),) * 2)
+        self.assertGreater(stats["per_thread"], stats["functions"] // 2)
         sym = self.kimg.find("demo_handler")[1]
         self.assertTrue(a64.landing_pad(self.kimg.code(sym)))
         self.assertEqual(self.kimg.check_patchable(sym), [])
@@ -450,6 +454,32 @@ class Arm64Test(unittest.TestCase):
                       [lo.plt(c) for c in calls
                        if c not in (lo.code("demo_validate")[0],
                                     lo.code("__kpb_new_0_demo_helper")[0])])
+
+    def test_per_thread(self):
+        # Room for the stubs, where the kernel finds it and may write code.
+        with open(os.path.join(FIX, "patched", "kern_demo.c")) as fh:
+            _d, ex, _ko = self.build_patch("pt", "kern_demo.c", fh.read())
+        # The one makes a frame first, the other the address of a page.
+        self.assertEqual({f.name: f.per_thread_problem for f in ex.funcs},
+                         {"demo_helper": None, "demo_handler":
+                          "starts with an instruction that cannot run "
+                          "elsewhere"})
+        ko = self.link("pt2", [ex], per_thread=True)
+        build.check_module(ko, "arm_demo", [ex], self.kimg, True)
+        lo = Loaded(ko, self.kimg)
+        at, size = lo.code(module.STUBS_SYMBOL)
+        self.assertEqual(size, 2 * module.STUB_SIZE)
+        self.assertEqual({lo.word(a) for a in range(at, at + size, 4)},
+                         {0xD4200000})
+        self.assertIn(module.STUBS_SYMBOL,
+                      [s.name for s in lo.elf.dynsymbols if s.defined])
+        # Why a function is not switched so.
+        for code, why in (
+                ((a64.BTI_C, 0xA9BF7BFD), "ends with the instruction"),
+                ((0x90000000, 0xD65F03C0), "cannot run elsewhere"),
+                ((a64.BTI_C, 0xB4000040, 0xD65F03C0), "cannot run elsew")):
+            self.assertIn(why, a64.per_thread_problem(
+                struct.pack("<%dI" % len(code), *code)))
 
     def test_references(self):
         _d, ex, ko = self.build_patch("refs", "refs.c",
@@ -608,6 +638,8 @@ class Arm64ModuleTest(unittest.TestCase):
         # paciasp, what undoes it, a load, a branch, the address.
         self.assertEqual(a64.entry_len(code, far=True), 24)
         self.assertEqual(m.check_patchable(sym), [])
+        self.assertIsNone(a64.per_thread_problem(code))
+        self.assertIn("function of a module", m.per_thread_problem(sym))
         need = "%d" % 24
         text = kernel.problems_arm64(types.SimpleNamespace(
             name="f", size=20, type=elf.STT_FUNC), code[:20], far=True)

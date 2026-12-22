@@ -182,9 +182,51 @@ def entry_problem(code):
     return None
 
 
+def movable(w):
+    """May a stub run the instruction w in the function's place
+    (livepatch_md_movable() of kernel/sys/arm64/arm64/livepatch_machdep.c)?
+    It does the same wherever it is: no branch, nothing that takes the
+    program counter, no system instruction, no exclusive access.  And it
+    names neither x16 nor x17: the stub uses x16."""
+    regs = [w, w >> 5]
+    if w == 0xD503201F:                 # nop
+        return True
+    if w & 0x1C000000 == 0x10000000:    # data processing, immediate
+        if w & 0x1F000000 == 0x10000000:            # adr, adrp
+            return False
+        if w & 0x1F800000 == 0x12800000:            # movz, movn, movk
+            regs = [w]
+        elif w & 0x1F800000 == 0x13800000:          # extr
+            if w & 0x60000000:                      # autiasppc
+                return False
+            regs.append(w >> 16)
+    elif w & 0x0E000000 == 0x0A000000:  # data processing, register
+        if w & 0xFFFF0000 == 0xDAC10000:            # paciasppc
+            return False
+        regs.append(w >> 16)
+        if w & 0x1F000000 == 0x1B000000:            # multiply and add
+            regs.append(w >> 10)
+    elif w & 0x3A000000 == 0x28000000:  # a pair of registers
+        regs.append(w >> 10)
+    elif w & 0x3A000000 == 0x38000000:  # one register
+        if w & 0x01200000 == 0x00200000:            # by a register; atomics
+            regs.append(w >> 16)
+    else:
+        return False
+    return not any(r & 31 in (16, 17) for r in regs)
+
+
 def per_thread_problem(code):
-    """Why kernel/ cannot switch the function thread by thread."""
-    return "kernel/ has no switch thread by thread on arm64"
+    """Why kernel/ cannot switch the function of the kernel thread by
+    thread, or None (livepatch_md_entry() there): a stub runs the one
+    instruction that is replaced in the function's place, and goes on
+    behind it."""
+    at = INSN if landing_pad(code) else 0
+    if len(code) < at + 2 * INSN:
+        return "ends with the instruction that is replaced"
+    if not movable(word(code, at)):
+        return "starts with an instruction that cannot run elsewhere"
+    return None
 
 
 def entry_single(code):

@@ -3,9 +3,10 @@
 # Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh --suite
 # with --arch arm64 on a tree with kernel/ (LIVEPATCH-ARM64), in one boot,
 # and two more for preload.vm.
-# Left out of suite.vm: switches thread by thread, which arm64 has not
-# (docs/DESIGN.md 6); NMIs and machine checks, which have no counterpart
-# there; the driver of a port, which is for PCI devices of a PC; DTrace.
+# Left out of suite.vm: switches thread by thread of the functions of a
+# module, which arm64 has not (docs/DESIGN.md 6); NMIs and machine checks,
+# which have no counterpart there; the driver of a port, which is for PCI
+# devices of a PC.
 #
 # Author: Vladyslav V. Prodan
 # Contact: github.com/click0
@@ -26,5 +27,7 @@
 @include busy.vm
 @include stale.vm
 @include objhooks.vm
+@include perthread-kernel.vm
+@include dtrace.vm
 @include stress.vm
 @include preload.vm

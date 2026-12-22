@@ -244,7 +244,11 @@ def render_stubs(count):
             '"\t.type\t%s, @object\\n"' % STUBS_SYMBOL,
             '"\t.p2align\t4\\n"',
             '"%s:\\n"' % STUBS_SYMBOL,
+            "#ifdef __aarch64__",
+            '"\t.fill\t%d, 4, 0xd4200000\\n"' % (size // 4),
+            "#else",
             '"\t.fill\t%d, 1, 0xcc\\n"' % size,
+            "#endif",
             '"\t.size\t%s, %d\\n"' % (STUBS_SYMBOL, size),
             '"\t.popsection\\n");', ""]
 

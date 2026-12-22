@@ -2516,9 +2516,22 @@ class Arm64MachineTest(unittest.TestCase):
 typedef unsigned int u_int;
 #define nitems(x) (sizeof(x) / sizeof((x)[0]))
 #define __unused __attribute__((unused))
-#define KASSERT(c, m) do { if (!(c)) return; } while (0)
+#define KASSERT(c, m) do { if (!(c)) return KASSERT_FAILED; } while (0)
+#define KASSERT_FAILED
+#define powerof2(x) ((((x) - 1) & (x)) == 0)
+/* sys/sys/proc.h */
+#define TDF_UNUSED12 0x00400000
 %(psr)s
 %(defines)s
+/* What a stub reads: which side the running thread is on. */
+struct thread {
+	char td_pad[0x104];
+	int td_flags;
+};
+struct pcpu {
+	char pc_pad[0x18];
+	struct thread *pc_curthread;
+};
 static struct livepatch_md_slot {
 	uint32_t auth, load, jump, stop;
 	uint64_t to;
@@ -2539,6 +2552,9 @@ livepatch_md_text(uintptr_t addr __unused, size_t len __unused)
 	return (kernel);
 }
 %(body)s
+#undef KASSERT_FAILED
+#define KASSERT_FAILED (-1)
+%(stub)s
 static _Alignas(4096) uint8_t text[8192], other[64];
 static size_t unhex(const char *s, uint8_t *out, size_t max)
 {
@@ -2570,21 +2586,54 @@ static void hex(const void *p, size_t n)
  * 'E HEX': livepatch_md_framed() of these bytes.
  * 'L OFF HEX': livepatch_md_plt() of these bytes, OFF from the start of a
  * page, and from there.
+ * 'Y HEX': livepatch_md_entry() of a function of these bytes.
+ * 'S ON OFF HEX HEX HEX': a stub that leads the threads with the flag to
+ * ON and the others to OFF (from the stub; 0: to the function itself, of
+ * which these are the first bytes, and which is 4096 bytes away); what is
+ * at ON and at OFF.  The addresses in it are printed as distances.
  */
 int main(void)
 {
-	static char line[20000], a[9000], b[200];
+	static char line[20000], a[9000], b[200], c[200];
+	uint8_t code[LIVEPATCH_STUB_SIZE];
 	uint64_t w[2];
 	uintptr_t t, via;
 	const char *why;
 	unsigned long long v;
 	uint8_t insn[LIVEPATCH_TEXT_MAX];
 	size_t len, n;
-	long off;
+	long off, on;
 	int error;
 
 	while (fgets(line, sizeof(line), stdin) != NULL) {
-		if (sscanf(line, "C %%zu %%8999s", &len, a) == 2) {
+		if (sscanf(line, "Y %%8999s", a) == 1) {
+			n = unhex(a, text, sizeof(text));
+			printf("%%zu\n", livepatch_md_entry(text, n));
+		} else if (sscanf(line, "S %%ld %%ld %%199s %%199s %%199s", &on,
+		    &off, a, b, c) == 5) {
+			t = (uintptr_t)text;
+			len = unhex(a, insn, sizeof(insn));
+			if (on != 0)
+				unhex(b, text + on, 4);
+			if (off != 0)
+				unhex(c, text + off, 4);
+			error = livepatch_md_stub(code, t, on == 0 ? 0 : t + on,
+			    off == 0 ? 0 : t + off, insn, len, t + 4096 + len);
+			if (error != 0) {
+				printf("%%d\n", error);
+				continue;
+			}
+			/* An address stands behind 'ldr x16, .+8'. */
+			for (n = 0; n + 16 <= sizeof(code); n += 4) {
+				if (memcmp(code + n, "\x50\0\0\x58", 4) != 0)
+					continue;
+				memcpy(w, code + n + 8, 8);
+				w[0] -= t;
+				memcpy(code + n + 8, w, 8);
+				n += 12;
+			}
+			hex(code, sizeof(code));
+		} else if (sscanf(line, "C %%zu %%8999s", &len, a) == 2) {
 			n = unhex(a, text, sizeof(text));
 			why = "-";
 			error = livepatch_md_check((uintptr_t)text, n, len,
@@ -2696,6 +2745,8 @@ int main(void)
             defines += re.findall(r"(?m)^#ifdef __aarch64__\n(#define\t"
                                   r"LIVEPATCH_(?:TEXT|FRAME)_MAX\t.*)$",
                                   read(HEADER))
+            defines += re.findall(r"(?m)^#define\t(?:LIVEPATCH_STUB_SIZE|"
+                                  r"TDF_LIVEPATCH)\t.*$", read(HEADER))
 
             def body(name):
                 m = re.search(r"(?m)^[a-z][a-z_0-9 *]*\n%s\(" % name, md)
@@ -2719,7 +2770,10 @@ int main(void)
                         "livepatch_md_veneer_free",
                         "livepatch_md_untouchable", "livepatch_md_trappc",
                         "livepatch_md_check", "livepatch_md_retaddr",
-                        "livepatch_md_call_target", "livepatch_md_plt"))})
+                        "livepatch_md_call_target", "livepatch_md_plt",
+                        "livepatch_md_ip", "livepatch_md_movable",
+                        "livepatch_md_entry", "livepatch_md_far")),
+                    "stub": body("livepatch_md_stub")})
             cls.exe = os.path.join(cls.tmp, "md")
             p = subprocess.run([CC, "-std=gnu11", "-O1", "-Wall", "-Werror",
                                 "-fsanitize=undefined",
@@ -2817,6 +2871,121 @@ int main(void)
         got = self.ask(lines + ["K 1", "J 4096 " + self.asm("bti c")])
         self.assertEqual(got[:-2], want)
         self.assertEqual(got[-1], "4 " + self.asm("bti c; b .+4092"))
+
+    def test_what_a_stub_may_run(self):
+        """The first instruction that is replaced runs in the stub: by
+        hand, then the rule of the tool on random instructions."""
+        may = ("nop", "mov x8, x0", "mov w9, #7", "movk x0, #1, lsl #16",
+               "movn x5, #0", "sub sp, sp, #0x40", "add x0, x1, #1, lsl #12",
+               "and x2, x3, #0xff", "orr w8, wzr, #0xffff", "cmp x0, #0",
+               "ubfx x0, x1, #3, #5", "extr x0, x1, x2, #3", "tst w1, #1",
+               "add x0, x1, x2", "madd x0, x1, x2, x3", "udiv x0, x1, x2",
+               "cset w0, ne", "csel x0, x1, x2, eq", "ccmp x0, x1, #4, ne",
+               "clz x0, x0", "eor w0, w1, w2, lsr #4", "add x0, sp, w1, uxtw",
+               "stp x29, x30, [sp, #-48]!", "stp x20, x19, [sp, #16]",
+               "ldp w2, w1, [x0], #8", "stp q0, q1, [sp, #-32]!",
+               "ldr x8, [x0]", "ldr w8, [x0, #0x40]", "str x30, [sp, #-16]!",
+               "ldrb w0, [x0, x1]", "ldrsw x0, [x1, #4]", "ldur x0, [x1, #-8]",
+               "prfm pldl1keep, [x0]", "ldadd x0, x1, [x2]",
+               "ldr d0, [x0]", "str q1, [sp, #16]", "ldtr x0, [x1]")
+        not_ = ("ret", "b .", "bl .", "br x3", "blr x3", "b.eq .+8",
+                "cbz x0, .+8", "tbnz w0, #3, .+8", "adr x0, .+8",
+                "adrp x0, #4096", "ldr x0, .+8", "ldrsw x0, .+8",
+                "ldr q0, .+16", "prfm pldl1keep, .+8", "mrs x8, sp_el0",
+                "msr daifset, #2", "isb", "dsb sy", "svc #0", "brk #1",
+                "hint #34", "xpaclri", "autiasp", "paciasp", "bti c",
+                "wfi", "at s1e1r, x0",
+                # A pair of a read and a write that belong together.
+                "ldxr x0, [x1]", "stxr w0, x1, [x2]", "ldaxr w0, [x1]",
+                "ldar x0, [x1]", "ld1 { v0.16b }, [x0]", "udf #0",
+                "fmov d0, x0", "fadd d0, d1, d2",
+                # A signature made with the program counter (autiasppc,
+                # paciasppc), or with a key at all.
+                ".inst 0xf380001f", ".inst 0xdac1a3fe", "pacia x30, sp",
+                # What the stub uses itself.
+                "mov x16, x0", "mov w17, #1", "movk x17, #1", "mov x0, x17",
+                "add x0, x16, #1", "add x0, x1, w16, uxtw",
+                "madd x0, x1, x2, x16", "extr x0, x1, x16, #3",
+                "ldr x0, [x16]", "ldr x17, [x0]", "ldrb w0, [x0, x16]",
+                "ldp x0, x17, [x1]", "stp x16, x17, [sp, #-16]!",
+                "ldadd x16, x1, [x2]", "sub x16, sp, #16")
+        for pad, head in (("", 0), ("paciasp; ", 4), ("bti c; ", 4)):
+            got = self.ask(["Y " + self.asm(pad + i + "; ret")
+                            for i in may + not_])
+            for ins, g in zip(may + not_, got):
+                if pad == "" and ins in ("paciasp", "bti c"):
+                    want = "0"      # ret is what is replaced
+                else:
+                    want = str(head + 4) if ins in may else "0"
+                self.assertEqual(g, want, (pad, ins))
+        # Nothing behind it.
+        self.assertEqual(self.ask(["Y " + self.asm(c) for c in (
+            "bti c", "nop", "bti c; nop", "nop; nop", "bti c; nop; nop")]),
+            ["0", "0", "0", "4", "8"])
+        rng = random.Random(1600)
+        codes = []
+        for _ in range(20000):
+            w = rng.getrandbits(32)
+            if rng.random() < 0.7:      # the classes with a rule
+                w = w & ~0x1E000000 | rng.choice((0x10, 0x12, 0x8, 0xA, 0xC,
+                                                  0x18, 0x1A)) << 24
+            if rng.random() < 0.3:      # a name that must not be there
+                at = rng.choice((0, 5, 10, 16))
+                w = w & ~(31 << at) | rng.choice((16, 17)) << at
+            code = w.to_bytes(4, "little") + bytes(4 * rng.randrange(3))
+            codes.append(rng.choice((b"", b"\x3f\x23\x03\xd5")) + code)
+        taken = 0
+        for code, got in zip(codes, self.ask(["Y " + c.hex()
+                                              for c in codes])):
+            want = 0
+            if a64.per_thread_problem(code) is None:
+                want = a64.entry_len(code)
+                taken += 1
+            self.assertEqual(got, str(want), code.hex())
+        self.assertGreater(taken, 4000)
+        self.assertLess(taken, 16000)
+
+    def test_stubs(self):
+        from kpb import module
+        bit = 22                    # TDF_UNUSED12 of the harness
+        look = "ldr x16, [x18, #0x18]; ldr w16, [x16, #0x104]; "
+        pads = (("bti c", "br x16"), ("paciasp", "br x16"),
+                ("sub sp, sp, #16", "ret x16"), ("bti j", "ret x16"))
+        lines, want = [], []
+
+        def add(on, off, entry, at_on, at_off, text):
+            lines.append("S %d %d %s %s %s" % (
+                on, off, self.asm(entry), self.asm(at_on), self.asm(at_off)))
+            code = self.asm(text)
+            want.append(code + self.asm("brk #0") *
+                        (module.STUB_SIZE // 4 - len(code) // 8))
+        # One side is the function itself: an enable, a disable.
+        for entry, again in (("stp x29, x30, [sp, #-32]!", ""),
+                             ("mov x8, x0", ""),
+                             ("bti c; mov w0, #1", ""),
+                             ("paciasp; stp x29, x30, [sp, #-32]!",
+                              "paciasp; "),
+                             ("pacibsp; sub sp, sp, #64", "pacibsp; ")):
+            own = "%s%s; ldr x16, .+8; ret x16; .quad %d" % (
+                again, entry.split("; ")[-1],
+                4096 + 4 * len(entry.split("; ")))
+            for on, off, test, to in ((0, 256, "tbnz", 256),
+                                      (512, 0, "tbz", 512)):
+                add(on, off, entry, "nop", "nop",
+                    "%s%s w16, #%d, .+8; b .+%d; %s" % (
+                        look, test, bit, to - 12, own))
+        # Both are replacements: of two patches, wherever they are.
+        for (at_on, j_on) in pads:
+            for (at_off, j_off) in pads:
+                add(2048, 1024, "nop", at_on, at_off,
+                    "%stbnz w16, #%d, .+20; ldr x16, .+8; %s; .quad 1024; "
+                    "ldr x16, .+8; %s; .quad 2048" % (look, bit, j_off,
+                                                      j_on))
+        lines += ["S 0 0 1f2003d5 00 00",
+                  # Not what livepatch_md_entry() says.
+                  "S 0 256 " + "1f2003d5" * 3 + " 00 00", "S 0 256 zz 00 00"]
+        want += [str(errno.EINVAL)] * 3
+        self.assertEqual(self.ask(lines), want)
 
     def test_plt(self):
         # An entry of a module's PLT, and what is not one.
