@@ -94,7 +94,7 @@ sysctl kern.patch.ext_fix.enable=0 && kldunload ext_fix && kldunload kpbext
 # One patch for the kernel and the module.  The kernel's function is
 # switched at once, the module's when the module comes.
 sysctl -n kern.supported_archs
-@expect (?m)^amd64
+@expect (?m)^(amd64|aarch64)
 kldload /mnt/ext_both.ko
 @expect-rc 0
 dmesg | grep 'livepatch: ext_both' | tail -1
@@ -102,7 +102,7 @@ dmesg | grep 'livepatch: ext_both' | tail -1
 sysctl kern.patch.ext_both.enable=1
 @expect-rc 0
 sysctl -n kern.supported_archs
-@expect (?m)^kpatched amd64
+@expect (?m)^kpatched (amd64|aarch64)
 sysctl -n kern.patch.ext_both.pending
 @expect (?m)^1\s*$
 sysctl kern.patch.trampolines
@@ -120,26 +120,26 @@ sysctl -n kern.patch.trampolines | grep -c '(ext_both)'
 sysctl kern.patch.ext_both.enable=0
 @expect-rc 0
 sysctl -n kern.supported_archs
-@expect (?m)^amd64
+@expect (?m)^(amd64|aarch64)
 sysctl -n debug.kpbext.b
 @expect (?m)^52\s*$
 sysctl kern.patch.ext_both.enable=1
 @expect-rc 0
 sysctl -n kern.supported_archs
-@expect (?m)^kpatched amd64
+@expect (?m)^kpatched (amd64|aarch64)
 sysctl -n debug.kpbext.b
 @expect (?m)^7372\s*$
 # The module goes; the kernel's function stays as the patch has it.
 kldunload kpbext
 @expect-rc 0
 sysctl -n kern.supported_archs
-@expect (?m)^kpatched amd64
+@expect (?m)^kpatched (amd64|aarch64)
 sysctl -n kern.patch.ext_both.pending
 @expect (?m)^1\s*$
 sysctl kern.patch.ext_both.enable=0 && kldunload ext_both
 @expect-rc 0
 sysctl -n kern.supported_archs
-@expect (?m)^amd64
+@expect (?m)^(amd64|aarch64)
 kldstat
 sysctl kern.patch
 dmesg | tail -20

@@ -563,6 +563,24 @@ class TestModuleTest(unittest.TestCase):
         with open(os.path.join(self.MOD, name)) as f:
             return f.read()
 
+    def sources(self, arch):
+        """The files the module is made of on arch, in order."""
+        res, on = [], [True]
+        for line in self.read("Makefile").splitlines():
+            m = re.match(r'\.if \$\{MACHINE_CPUARCH\} == "(\w+)"$', line)
+            if m:
+                on.append(m.group(1) == arch)
+            elif line == ".endif":
+                on.pop()
+            elif line.startswith("."):
+                self.assertRegex(line, r"^\.include ")
+            elif re.match(r"SRCS\+?=", line):
+                self.assertFalse(line.endswith("\\"), line)
+                if all(on):
+                    res += line.split("=", 1)[1].split()
+        self.assertEqual(on, [True])
+        return res
+
     def test_same_static_names_in_both_files(self):
         for name in ("kpbmod_a.c", "kpbmod_b.c"):
             text = self.read(name)
@@ -573,13 +591,16 @@ class TestModuleTest(unittest.TestCase):
         # A global of the objects, used across the files.
         self.assertRegex(self.read("kpbmod_a.c"), r"(?m)^int\nkpbmod_scale\(")
         self.assertIn("kpbmod_scale(3)", self.read("kpbmod_b.c"))
-        self.assertIn("kpbmod_a.c kpbmod_b.c", self.read("Makefile"))
+        for arch in ("amd64", "aarch64"):
+            self.assertEqual(self.sources(arch)[:2],
+                             ["kpbmod_a.c", "kpbmod_b.c"])
 
     def test_it_takes_nmis(self):
         """nmi.vm: a handler of NMIs in a third file (the lines of the
         other two stay where the patches for them expect them), which
         counts in a function of its own that module-nmi.patch changes."""
-        self.assertIn("kpbmod_b.c kpbmod_nmi.c ", self.read("Makefile"))
+        self.assertIn("kpbmod_nmi.c", self.sources("amd64"))
+        self.assertNotIn("kpbmod_nmi.c", self.sources("aarch64"))
         text = self.read("kpbmod_nmi.c")
         self.assertIn("nmi_register_handler(kpbmod_nmi);", text)
         self.assertRegex(text, r"(?m)^static __noinline void\n"
@@ -622,7 +643,8 @@ class TestModuleTest(unittest.TestCase):
         """stale.vm: a sleeper with the return address of a call that is
         over on its stack, under a buffer that the compiler must keep
         whole and that nobody writes."""
-        self.assertIn("kpbmod_nmi.c kpbmod_stale.c ", self.read("Makefile"))
+        for arch in ("amd64", "aarch64"):
+            self.assertIn("kpbmod_stale.c", self.sources(arch))
         text = self.read("kpbmod_stale.c")
         for fn in ("kpbmod_stale_leaf", "kpbmod_stale_work",
                    "kpbmod_stale_wait"):
@@ -880,7 +902,8 @@ class TestModuleTest(unittest.TestCase):
         """perthread.vm: a function written by hand, whose bytes the
         module's sysctl and its comment count on, and what the tool says
         of it with the jump either way."""
-        self.assertIn("kpbmod_stale.c kpbmod_back.c ", self.read("Makefile"))
+        self.assertIn("kpbmod_back.c", self.sources("amd64"))
+        self.assertNotIn("kpbmod_back.c", self.sources("aarch64"))
         text = self.read("kpbmod_back.c")
         asm = re.search(r"(?s)\n(__asm__\(.*?\);)\n", text).group(1)
         where = {k: int(v) for k, v in re.findall(
@@ -925,8 +948,8 @@ class TestModuleTest(unittest.TestCase):
         count of a global, with sixteen bytes before a loop, with
         rdtsc, with a push of an immediate: as the module's comment
         says they do."""
-        self.assertIn("kpbmod_back.c \\\n\tkpbmod_entry.c ",
-                      self.read("Makefile"))
+        self.assertIn("kpbmod_entry.c", self.sources("amd64"))
+        self.assertNotIn("kpbmod_entry.c", self.sources("aarch64"))
         text = self.read("kpbmod_entry.c")
         asm = re.findall(r"(?s)\n(__asm__\(.*?\);)\n", text)
         self.assertEqual(len(asm), 6)
@@ -1030,7 +1053,8 @@ class TestModuleTest(unittest.TestCase):
         """dtrace.vm: two DTrace SDT probes that the module defines, one
         with its only site at the start of a function, where the patch
         puts its jump."""
-        self.assertIn("kpbmod_entry.c kpbmod_sdt.c\n", self.read("Makefile"))
+        for arch in ("amd64", "aarch64"):
+            self.assertIn("kpbmod_sdt.c", self.sources(arch))
         text = self.read("kpbmod_sdt.c")
         self.assertIn("SDT_PROVIDER_DEFINE(kpbmod);\n", text)
         self.assertEqual(re.findall(r"(?m)^SDT_PROBE_DEFINE\d\(kpbmod, , , "
