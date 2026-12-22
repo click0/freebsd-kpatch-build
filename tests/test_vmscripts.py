@@ -111,7 +111,7 @@ class VmScriptsTest(unittest.TestCase):
         for name in scripts():
             path = os.path.join(RK, name)
             with open(path) as f:
-                head = f.read(1500)
+                head = f.read(2500)
             self.assertTrue(head.startswith("# %s — " % name), name)
             for field in ("Author: Vladyslav V. Prodan",
                           "Contact: github.com/click0", "Version: ",
@@ -940,7 +940,8 @@ class TestModuleTest(unittest.TestCase):
 
     def test_configs_name_it(self):
         for conf in ("LIVEPATCH-MINI", "LIVEPATCH-DEBUG",
-                     "LIVEPATCH-GENERIC", "LIVEPATCH-NOP"):
+                     "LIVEPATCH-GENERIC", "LIVEPATCH-NOP",
+                     "LIVEPATCH-ARM64"):
             with open(os.path.join(RK, conf)) as f:
                 text = f.read()
             m = re.search(r'(?m)^makeoptions\s+MODULES_OVERRIDE="([^"]*)"',

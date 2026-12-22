@@ -677,6 +677,18 @@ class Arm64ModuleTest(unittest.TestCase):
         relas = sorted(new.relas_for(sec.index), key=lambda x: x.offset)
         self.assertEqual([(x.offset, x.type) for x in relas],
                          [(n, a64.R_ABS64) for n in (0, 8, 16)])
+        # The kernel finds the set in the linked module by its ends.
+        pm = module.PatchModule(Arm64Test.link(self, "probe", [ex]))
+        ends = {s.name: s.value for s in pm.elf.dynsymbols if s.defined}
+        there = pm.elf.section(extract.LIVEPATCH_SITES_SET)
+        self.assertEqual([ends[e + there.name] - there.addr
+                          for e in module.SET_ENDS],
+                         [0, diff.SDT_TRACEPOINT_SIZE])
+        self.assertEqual(module.set_problems(pm), [])
+        there.name = "set_of_an_object"
+        self.assertEqual(module.set_problems(pm), [
+            "the kernel does not find the set 'set_of_an_object': no "
+            "symbol '%sset_of_an_object'" % e for e in module.SET_ENDS])
 
 
 if __name__ == "__main__":

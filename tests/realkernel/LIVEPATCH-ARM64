@@ -18,6 +18,6 @@ ident		LIVEPATCH-ARM64
 include		"std.nodebug"
 
 nomakeoptions	WITH_CTF		# no ctfconvert pass: faster builds
-makeoptions	MODULES_OVERRIDE="cc/cc_dctcp cc/cc_htcp kpbmod"
+makeoptions	MODULES_OVERRIDE="cc/cc_dctcp cc/cc_htcp kpbmod opensolaris dtrace/dtrace dtrace/fbt dtrace/kinst dtrace/sdt"
 
 options 	LIVEPATCH		# kernel live patching (kernel/)

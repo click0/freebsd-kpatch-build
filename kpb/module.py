@@ -51,6 +51,8 @@ SET_REPLACE = 0x1
 SET_PERTHREAD = 0x2
 STUBS_SYMBOL = "livepatch_stubs"
 STUB_SIZE = 48
+# What the linker calls the two ends of a section, before its name.
+SET_ENDS = ("__start_", "__stop_")
 REPLACES_SYMBOL = "livepatch_replaces"
 MAX_REPLACES = 64
 # kernel/ only: hooks of the set for a module the patch changes, run when
@@ -719,6 +721,19 @@ class PatchModule:
                 hooks[h] = s.name
         return {"name": self._str(sec, off + f["name"]), "flags": flags,
                 "funcs": funcs, "hooks": hooks}
+
+
+def set_problems(pm):
+    """The linker sets that the kernel would not find in a linked module
+    (a PatchModule): link_elf_lookup_set() of sys/kern/link_elf.c looks
+    for the symbols of their ends, and takes a set without them for none."""
+    if pm.elf.e_type != elf.ET_DYN:
+        return []       # link_elf_obj.c goes by the names of the sections
+    there = {s.name for s in pm.elf.dynsymbols if s.defined}
+    return ["the kernel does not find the set '%s': no symbol '%s'" %
+            (sec.name, end + sec.name) for sec in pm.elf.sections
+            if sec.name.startswith("set_") and sec.size
+            for end in SET_ENDS if end + sec.name not in there]
 
 
 def stub_problems(pm):

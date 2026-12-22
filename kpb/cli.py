@@ -445,7 +445,8 @@ def cmd_inspect(args):
            "relocs": pm.relocs, "marked": pm.marked, "objs": pm.objs,
            "replaces": pm.replaces, "objhooks": pm.objhooks,
            "stubs": pm.stubs}
-    problems, notes = module.stub_problems(pm), []
+    problems = module.set_problems(pm) + module.stub_problems(pm)
+    notes = []
     recs = [("func", f["old_sym"], f["sympos"], f["old_obj"])
             for st in pm.sets for f in st["funcs"]] + \
            [("reloc", r["sym"], r["sympos"], r["obj"]) for r in pm.relocs]

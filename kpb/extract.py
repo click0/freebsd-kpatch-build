@@ -36,6 +36,7 @@ from . import a64, elf
 from .diff import (DiffError, POSSIBLE_BIASES, SDT_TRACEPOINT_PLACE,
                    SDT_TRACEPOINT_SET, SDT_TRACEPOINT_SIZE)
 from .kernel import KernelError
+from .module import SET_ENDS
 
 
 class ExtractError(Exception):
@@ -646,6 +647,13 @@ class _Extractor:
             self.check_align(sec)
             self.tpsecs[name] = self.w.add_section(
                 name, sec.type, sec.flags, b"", sec.addralign, sec.entsize)
+            if self.arm64:
+                # The kernel finds a set of a linked module by two symbols,
+                # which the linker makes only when an object asks for them
+                # (__WEAK() of sys/linker_set.h).
+                for end in SET_ENDS:
+                    self.w.add_symbol(end + name, 0, 0, elf.STB_WEAK,
+                                      elf.STT_NOTYPE)
         return self.tpsecs[name]
 
     def carry_sites(self):

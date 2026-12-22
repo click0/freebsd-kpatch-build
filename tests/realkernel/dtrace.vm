@@ -20,7 +20,10 @@
 # On a kernel built with a nop at every entry (LIVEPATCH-NOP) the jump
 # replaces that nop alone: the entry probe of fbt and the tracepoint come
 # after it and are in nobody's way.  The checks that differ there print
-# what they found and what the kernel's name says to expect.
+# what they found and what the kernel's name says to expect.  On arm64 the
+# jump is one instruction behind the landing pad, where fbt has its entry
+# probe and the compiler the tracepoint, too: nothing differs but the
+# length of a call.
 #
 # Author: Vladyslav V. Prodan
 # Contact: github.com/click0
@@ -50,6 +53,8 @@ printf '%s\n' 'mkdir /tmp/kpb-dt && rmdir /tmp/kpb-dt' 'sysctl kern.hostname=fre
 @expect-rc 0
 nop=$(sysctl -n kern.ident | grep -c NOP); echo "nop=$nop"
 @expect nop=[01]
+case $(uname -p) in aarch64) call=4 ;; *) call=5 ;; esac; echo "call=$call"
+@expect call=[45]
 sysctl -n kern.text_claims
 @expect (?m)^0\s*$
 
@@ -408,7 +413,7 @@ hold 1
 @expect (?m)^1\s*$
 sysctl kern.patch.mod_hold.enable=1
 @expect-rc 1
-v=$(where); off=$((v - a - 5)); echo "asleep at $v, call at $off"
+v=$(where); off=$((v - a - call)); echo "asleep at $v, call at $off"
 @expect asleep at 0x[0-9a-f]+, call at \d+
 @timeout 120
 dt_on "kinst::kpbmod_hold:$off"

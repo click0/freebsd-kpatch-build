@@ -1189,7 +1189,7 @@ def check_module(ko, name, extractions, kimg, per_thread=False):
     want = {r.local_name: i for i, r in enumerate(relocs)}
     if pm.marked != want:
         problems.append("marked symbols %r, expected %r" % (pm.marked, want))
-    problems += module.stub_problems(pm)
+    problems += module.set_problems(pm) + module.stub_problems(pm)
     if per_thread and pm.stubs is None:
         problems.append("no room for stubs")
     if per_thread != any(st["flags"] & module.SET_PERTHREAD
