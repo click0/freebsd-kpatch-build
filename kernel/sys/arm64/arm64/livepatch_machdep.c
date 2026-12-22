@@ -88,6 +88,7 @@
 #define	A64_LDR_X16_12		0x58000070U	/* ldr x16, .+12 */
 #define	A64_BR_X16		0xd61f0200U
 #define	A64_RET_X16		0xd65f0200U
+#define	A64_BR_X17		0xd61f0220U
 #define	A64_BRK			0xd4200000U
 #define	A64_B			0x14000000U
 #define	A64_BL			0x94000000U
@@ -690,6 +691,38 @@ livepatch_md_call_target(uintptr_t v, uintptr_t lo)
 	if ((i & A64_B_MASK) != A64_BL)
 		return (0);
 	return (livepatch_md_b_target(i, v - A64_LEN));
+}
+
+/*
+ * An entry of a module's PLT, as ld.lld makes it (with a landing pad in
+ * front or not):
+ *
+ *	adrp	x16, slot
+ *	ldr	x17, [x16, :lo12:slot]
+ *	add	x16, x16, :lo12:slot
+ *	br	x17
+ */
+uintptr_t
+livepatch_md_plt(uintptr_t at)
+{
+	uint32_t i;
+	int64_t page;
+
+	if ((at & (A64_LEN - 1)) != 0)
+		return (0);
+	if (livepatch_md_insn(at) == A64_BTI_C)
+		at += A64_LEN;
+	i = livepatch_md_insn(at);
+	if ((i & 0x9f00001fU) != 0x90000010U ||
+	    livepatch_md_insn(at + 3 * A64_LEN) != A64_BR_X17)
+		return (0);
+	/* 21 bits: the low two in 30:29, the others in 23:5. */
+	page = (int64_t)((uint64_t)((i >> 5 & 0x7ffff) << 2 | (i >> 29 & 3)) <<
+	    43) >> 31;
+	i = livepatch_md_insn(at + A64_LEN);
+	if ((i & 0xffc003ffU) != 0xf9400211U)
+		return (0);
+	return ((at & ~(uintptr_t)0xfff) + page + (i >> 10 & 0xfff) * 8);
 }
 
 /*

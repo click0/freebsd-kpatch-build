@@ -2063,6 +2063,28 @@ livepatch_code_ok(uintptr_t addr, size_t len)
 }
 
 /*
+ * The function that the call before v calls, in the code from lo on, or 0.
+ * A module that is a shared object (arm64) calls functions of other files
+ * through its procedure linkage table.
+ */
+static uintptr_t
+livepatch_call_target(uintptr_t v, uintptr_t lo)
+{
+	uintptr_t slot, t;
+
+	t = livepatch_md_call_target(v, lo);
+	if (t == 0 || !livepatch_code_ok(t, LIVEPATCH_PLT_LEN))
+		return (t);
+	slot = livepatch_md_plt(t);
+	if (slot == 0)
+		return (t);
+	if ((slot & (sizeof(slot) - 1)) != 0 ||
+	    !livepatch_code_ok(slot, sizeof(slot)))
+		return (0);
+	return (*(const uintptr_t *)slot);
+}
+
+/*
  * Whether the function at t makes its frame before anything else.  Where
  * an enabled patch has put its jump, what the jump replaced and the code
  * it leads to must both do so.
@@ -2241,7 +2263,7 @@ livepatch_stale(const struct livepatch_range *r, uintptr_t w, uintptr_t v,
 		}
 	}
 	if (!trap) {
-		t = livepatch_md_call_target(v, r->lo);
+		t = livepatch_call_target(v, r->lo);
 		if (t != 0 && livepatch_entry_framed(t))
 			return (true);
 	}

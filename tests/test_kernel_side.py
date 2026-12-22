@@ -1426,6 +1426,7 @@ struct pcpu { struct thread *pc_curthread; };
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
 #define nitems(x) (sizeof(x) / sizeof((x)[0]))
+#define __unused __attribute__((unused))
 typedef unsigned int u_int;
 static void le32enc(void *p, uint32_t v) { memcpy(p, &v, 4); }
 static uint32_t le32dec(const void *p) { uint32_t v; memcpy(&v, p, 4); return (v); }
@@ -1653,7 +1654,7 @@ livepatch_md_trappc(const uintptr_t *w, uintptr_t top)
 }
 
 static uintptr_t
-livepatch_md_call_target(uintptr_t v, uintptr_t lo)
+livepatch_call_target(uintptr_t v, uintptr_t lo)
 {
 	(void)lo;
 	return (v == V_DIRECT ? LEAF : 0);
@@ -2567,6 +2568,8 @@ static void hex(const void *p, size_t n)
  * 'M HEX HEX': the redirection of a module's function to another, and
  * whether it has a veneer.  'K 0|1': the text is a module's, the kernel's.
  * 'E HEX': livepatch_md_framed() of these bytes.
+ * 'L OFF HEX': livepatch_md_plt() of these bytes, OFF from the start of a
+ * page, and from there.
  */
 int main(void)
 {
@@ -2642,6 +2645,14 @@ int main(void)
 		} else if (sscanf(line, "E %%8999s", a) == 1) {
 			n = unhex(a, text, LIVEPATCH_FRAME_MAX);
 			printf("%%d\n", (int)livepatch_md_framed(text, n));
+		} else if (sscanf(line, "L %%zu %%8999s", &len, a) == 2) {
+			memset(text, 0, sizeof(text));
+			unhex(a, text + len, sizeof(text) - len);
+			t = livepatch_md_plt((uintptr_t)text + len);
+			if (t == 0)
+				printf("-\n");
+			else
+				printf("%%ld\n", (long)(t - (uintptr_t)text));
 		} else if (sscanf(line, "K %%zu", &n) == 1) {
 			kernel = n != 0;
 			printf("-\n");
@@ -2708,7 +2719,7 @@ int main(void)
                         "livepatch_md_veneer_free",
                         "livepatch_md_untouchable", "livepatch_md_trappc",
                         "livepatch_md_check", "livepatch_md_retaddr",
-                        "livepatch_md_call_target"))})
+                        "livepatch_md_call_target", "livepatch_md_plt"))})
             cls.exe = os.path.join(cls.tmp, "md")
             p = subprocess.run([CC, "-std=gnu11", "-O1", "-Wall", "-Werror",
                                 "-fsanitize=undefined",
@@ -2806,6 +2817,32 @@ int main(void)
         got = self.ask(lines + ["K 1", "J 4096 " + self.asm("bti c")])
         self.assertEqual(got[:-2], want)
         self.assertEqual(got[-1], "4 " + self.asm("bti c; b .+4092"))
+
+    def test_plt(self):
+        # An entry of a module's PLT, and what is not one.
+        asked, want = [], []
+
+        def add(text, slot, off=0):
+            asked.append("L %d %s" % (off, self.asm(text)))
+            want.append("-" if slot is None else str(slot))
+        entry = "adrp x16, #%d; ldr x17, [x16, #%d]; " \
+            "add x16, x16, #%d; br x17"
+        for page in (0x10000, 0, -0x1000, 0x7ffff000, -0x80000000):
+            for low in (0, 0x958, 0xff8):
+                add(entry % (page, low, low), page + low)
+                add("bti c; " + entry % (page, low, low), page + low, 0xff0)
+        add(entry % (0x1000, 8, 8) + "; nop; nop", 0x1008, 0x120)
+        add("bti c; stp x16, x30, [sp, #-16]!; " + entry % (0, 0, 0), None)
+        add("adrp x17, #0; ldr x17, [x16, #0]; add x16, x16, #0; br x17",
+            None)
+        add("adrp x16, #0; ldr x17, [x16, #0]; add x16, x16, #0; br x16",
+            None)
+        add("adrp x16, #0; ldr w17, [x16, #0]; add x16, x16, #0; br x17",
+            None)
+        add("adr x16, #0; ldr x17, [x16, #0]; add x16, x16, #0; br x17",
+            None)
+        add("paciasp; stp x29, x30, [sp, #-16]!; mov x29, sp; bl .", None)
+        self.assertEqual(self.ask(asked), want)
 
     def test_frame_first(self):
         """Which functions save the link register in a frame record

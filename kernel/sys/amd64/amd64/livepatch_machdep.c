@@ -1499,6 +1499,13 @@ livepatch_md_call_target(uintptr_t v, uintptr_t lo)
 	return (v + (intptr_t)rel);
 }
 
+/* A module is an object here, and its calls go where they lead. */
+uintptr_t
+livepatch_md_plt(uintptr_t at __unused)
+{
+	return (0);
+}
+
 /*
  * Whether a function that starts with the n bytes at p makes its frame
  * before anything else: push %rbp; mov %rsp,%rbp.

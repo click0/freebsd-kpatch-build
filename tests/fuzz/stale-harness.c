@@ -126,7 +126,7 @@ livepatch_md_retaddr(uintptr_t v, uintptr_t lo)
 }
 
 static uintptr_t
-livepatch_md_call_target(uintptr_t v, uintptr_t lo)
+livepatch_call_target(uintptr_t v, uintptr_t lo)
 {
 	int f, k;
 
