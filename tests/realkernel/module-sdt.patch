@@ -1,0 +1,22 @@
+--- a/sys/modules/kpbmod/kpbmod_sdt.c
++++ b/sys/modules/kpbmod/kpbmod_sdt.c
+@@ -50,7 +50,8 @@
+ {
+ 
+ 	SDT_PROBE0(kpbmod, , , enter);
+-	kpbmod_sdt_calls += 1;
++	/* kpatch-build test: the new code counts 1000. */
++	kpbmod_sdt_calls += 1000;
+ }
+ 
+ static __noinline int
+@@ -60,7 +61,8 @@
+ 	kpbmod_sdt_sum += v;
+ 	if ((v & 1) != 0)
+ 		SDT_PROBE1(kpbmod, , , odd, v);
+-	return (v + 1);
++	/* kpatch-build test: the new code adds 1000. */
++	return (v + 1001);
+ }
+ 
+ static __noinline void

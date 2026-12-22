@@ -87,6 +87,16 @@ int	text_deferred_byte(uintptr_t addr);
 void	text_deferred_forget(uintptr_t lo, uintptr_t hi);
 
 /*
+ * What text_claimed_write() is asked about, claimed or not, is told to
+ * this function first (NULL: to nobody).  The owner of the claims sets it
+ * once, before anybody writes, for places it keeps a copy of: a function
+ * that a live patch replaces may have a tracepoint of DTrace's sdt, whose
+ * twin in the new code has to become a jump with it.
+ */
+typedef void text_write_seen_t(uintptr_t addr, const void *bytes, size_t len);
+extern text_write_seen_t *text_write_seen;
+
+/*
  * A provider that makes its probes for a file when the file is loaded
  * (DTrace's fbt) makes none for a function whose entry is claimed: what
  * it would read there is not the function's code.  It walks the file's

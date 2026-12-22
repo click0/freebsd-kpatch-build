@@ -130,7 +130,9 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       written by hand whose jump a sysctl points
                       into its first instructions (module-back),
                       and a sixth with six such functions
-                      (kpbmod_entry.c, module-entry), which run-cycle.sh
+                      (kpbmod_entry.c, module-entry) and a seventh
+                      with DTrace SDT probes the module defines
+                      (kpbmod_sdt.c, module-sdt), which run-cycle.sh
                       copies to sys/modules/kpbmod of the tree
                       + .vm scripts (callout.vm: a function that gives
                       the kernel its own address; shadow.vm: shadow
@@ -170,7 +172,8 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       not in the suite);
                       dtrace.vm: probes of fbt, kinst and sdt on a
                       function before and after its patch, and sdt
-                      probes in the new code of one, with the
+                      probes in the new code of one, those of the
+                      test module too, with the
                       DTrace modules the LIVEPATCH-* configs build;
                       nmi.vm: sets switched under NMIs that QEMU
                       sends, one a patch for the function the test
@@ -347,8 +350,8 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   boot, then preload with two more. After a
   change to what it reads from a module (`livepatch_read()`, the link
   hooks), also run
-  `-s tests/fuzz/fuzz.vm`: 1500 damaged modules (those of the module
-  patch twice, the module loaded before and after them; those of a
+  `-s tests/fuzz/fuzz.vm`: 1800 damaged modules (those of the two
+  module patches twice, the module loaded before and after them; those of a
   patch built with `--per-thread`, enabled through stubs), none may panic,
   stay loaded or leak, and one whose replacement or hook is not the
   start of a function must be refused (kind `r` of `fuzzmod.py`; kind
@@ -612,16 +615,27 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   that move with its code. `diff.diff_tracepoints()` compares that set
   function by function, and `extract` carries the records of the
   functions the patch defines (`carry_sites()`) when the probe is a
-  global symbol of the kernel; for another probe `build` warns that
+  global symbol of the kernel, or of the module the patch changes when
+  that has a site of it; for another probe `build` warns that
   it is silent in the new code. sdt reads the set of every file at
   its load and trusts it. It does not write the sites of a probe that
   is enabled already: `livepatch_sites()` does at the end of every
   stop, only in the code of a patch, and only where the one
   instruction the compiler made still is
   (`livepatch_md_tracepoint_made()`; a test compares those bytes with
-  what the assembler makes of sys/sdt.h's `nopw`). `fuzz.vm` damages
+  what the assembler makes of sys/sdt.h's `nopw`). The records of a
+  module's own probes are in `set_livepatch_sites`, never in sdt's
+  set: sdt refuses the unload of a module whose probe has a site in
+  another file. Each follows a site of its probe in the module's code
+  (`livepatch_modsites()`, `modsite_own`): `text_claimed_write()` calls
+  `text_write_seen` first, claimed or not, and `livepatch_write_seen()`
+  makes the same write in the patch, from sdt's rendezvous, so
+  `livepatch_files` and the arrays of these sites are changed only
+  between `spinlock_enter()` and `spinlock_exit()`
+  (`kern.patch.probe_follows`; `test_sites_of_a_module_s_probes` runs
+  those functions on the host). `fuzz.vm` damages
   these records without sdt in the kernel, and never the probe a
-  record names.
+  record of sdt's set names.
 - The address of a changed function is the original's in the patch's
   code and data, its new code is only branched to
   (`extract.takes_address()`, `func_at()`): the kernel keeps such

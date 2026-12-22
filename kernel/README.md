@@ -225,7 +225,10 @@ reads them like those of any module. For a probe that was enabled
 before the patch was loaded, which sdt does not write then, the stop
 that enables the set writes the site (`kern.patch.probe_sites`), when a
 site of the same probe in the kernel shows that it is on. The sites of
-a probe that a module defines are not carried (the build says so).
+a probe that the patched module defines itself are kept from sdt, which
+would not let the module go while a patch has one: they are in a set of
+their own (`livepatch_sites`) and are written together with a site of
+the same probe in the module's own code (`kern.patch.probe_follows`).
 On a kernel with a `nop` at every entry (above) the jump
 takes the place of that `nop` alone, and fbt's entry probe and a patch
 do not meet. See `../docs/DESIGN.md`, 4.10.

@@ -95,6 +95,8 @@ text_claimed(uintptr_t addr, size_t len)
 	return (true);
 }
 
+text_write_seen_t *text_write_seen;
+
 /*
  * The last write that was kept out of a place is the one that counts: a
  * probe that was enabled and disabled again leaves its own bytes, which
@@ -106,6 +108,8 @@ text_claimed_write(uintptr_t addr, const void *bytes, size_t len)
 	struct text_deferred *d;
 	u_int i;
 
+	if (text_write_seen != NULL)
+		text_write_seen(addr, bytes, len);
 	if (!text_claimed(addr, len))
 		return (false);
 	if (len == 0 || len > TEXT_DEFERRED_LEN) {

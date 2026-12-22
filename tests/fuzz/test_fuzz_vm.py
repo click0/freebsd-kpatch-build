@@ -369,10 +369,17 @@ class ModuleMutantTest(unittest.TestCase):
         for k in "eklr":
             self.assertGreater(kinds.count(k), 0, k)
         self.assertIn("(a hook, marked)", "\n".join(lines))
+        # One change alone is a 'k' when it is a hook's symbol, now a marked
+        # one, whether m_hook() or m_symbol() made it.
         for line in lines:
             name, k, what = line.split(" ", 2)
-            self.assertEqual(k == "k", what.endswith("(a hook, marked)") and
-                             ";" not in what, line)
+            if ";" in what:
+                continue
+            m = re.match(r"relocation at (0x[0-9a-f]+): symbol \d+ -> (\d+)"
+                         r"( \(a hook, marked\))?$", what)
+            self.assertEqual(k == "k", m is not None and
+                             int(m.group(1), 16) in seed.hook_relas and
+                             int(m.group(2)) in seed.marked, line)
 
     def test_room_for_stubs(self):
         # The symbol of the room is damaged in a module that has one;
@@ -470,6 +477,45 @@ class ModuleMutantTest(unittest.TestCase):
                 pm.elf.close()
         self.assertGreater(alone, 20)
 
+    def test_probe_sites_of_a_module(self):
+        # The same records in the set that only the kernel side reads:
+        # there the probe of a record is damaged like the rest.
+        with open(self.sites_ko, "rb") as fh:
+            data = fh.read()
+        old = fuzzmod.SITE_SECTION.encode() + b"\0"
+        name = fuzzmod.OWN_SITE_SECTION.encode()
+        self.assertEqual(name.decode(), extract.LIVEPATCH_SITES_SET)
+        self.assertIn(old, data)
+        ko = os.path.join(self.tmp, "mutants-own-sites.ko")
+        with open(ko, "wb") as fh:
+            fh.write(data.replace(old, name.ljust(len(old), b"\0")))
+        seed = fuzzmod.Seed(ko)
+        self.assertEqual(seed.sites, fuzzmod.Seed(self.sites_ko).sites)
+        self.assertEqual(sorted(
+            struct.unpack_from("<Q", seed.data, off)[0]
+            for off, _target in seed.site_relas), [0, 8, 16])
+        off = [o for o, _t in seed.site_relas
+               if struct.unpack_from("<Q", seed.data, o)[0] == 0][0]
+        out = os.path.join(self.tmp, "mutants-own-sites-out")
+        lines = fuzzmod.write_mutants(ko, out, max(fuzzlib.N, 300),
+                                      fuzzlib.SEED)
+        changed = moved = 0
+        for line in lines:
+            name, kind, what = line.split(" ", 2)
+            if not all(p.startswith("probe site: ")
+                       for p in what.split("; ")):
+                continue
+            self.assertEqual(kind, "e", line)
+            with open(os.path.join(out, name), "rb") as fh:
+                got = fh.read()
+            changed += got[off:off + fuzzmod.RELA_SIZE] != \
+                seed.data[off:off + fuzzmod.RELA_SIZE]
+            moved += any(
+                struct.unpack_from("<Q", got, o)[0] == 0
+                for o, _t in seed.site_relas if o != off)
+        self.assertGreater(changed, 0)
+        self.assertGreater(moved, 0)
+
     def test_command_line(self):
         out = os.path.join(self.tmp, "mutants-cli")
         script = os.path.join(HERE, "fuzzmod.py")
@@ -498,7 +544,8 @@ class FuzzScriptTest(unittest.TestCase):
         items, mods = vm.parse_script(os.path.join(HERE, "fuzz.vm"), fuzz=fuzz)
         declared = [m[0] for m in mods]
         self.assertEqual(declared, ["hostname_tag", "nanosleep_edom",
-                                    "dctcp_shift", "host_pt", "priv_note"])
+                                    "dctcp_shift", "host_pt", "priv_note",
+                                    "own_probes"])
         # One is switched thread by thread: it has room for stubs, behind
         # a symbol that is damaged too, and its sets go through stubs.
         self.assertEqual([m[0] for m in mods if "--per-thread" in m],
@@ -518,17 +565,19 @@ class FuzzScriptTest(unittest.TestCase):
             # the mutants of each module are run, with room to finish
             run = [i for i, line in enumerate(lines)
                    if "fuzz-guest.sh /mnt/fuzz/%s %s " % (name, name) in line]
-            # (those of the module patch twice: the module loaded before
-            # them, and after each of them)
-            self.assertEqual(len(run), 2 if name == "dctcp_shift" else 1,
-                             name)
+            # (those of a patch for a module twice: the module loaded
+            # before them, and after each of them)
+            target = {"dctcp_shift": "cc_dctcp",
+                      "own_probes": "kpbmod"}.get(name)
+            self.assertEqual(len(run), 2 if target else 1, name)
             for i in run:
                 self.assertRegex(lines[i - 1], r"^@timeout \d{4}$")
                 self.assertEqual(lines[i + 1], "@expect-rc 0")
                 self.assertRegex(lines[i + 2],
                                  r"^@expect FUZZ: %s: .* 0 bad$" % name)
-            self.assertEqual([lines[i].endswith(" cc_dctcp") for i in run],
-                             [False, True][:len(run)])
+            if target:
+                self.assertEqual([lines[i].endswith(" " + target)
+                                  for i in run], [False, True])
         # The module patch has mutants whose hook takes its address from
         # the module; the script looks for them, and for the message of
         # the check that keeps the module out.

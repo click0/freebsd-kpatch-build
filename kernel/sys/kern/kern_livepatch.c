@@ -188,6 +188,9 @@ struct livepatch_file {
 	size_t			nstubs;
 	const void		*sites;		/* DTrace SDT tracepoints of */
 	const void		*sites_end;	/* the module's own code */
+	const void		*modsites;	/* those whose probe a module */
+	uintptr_t		*modsite_own;	/* it changes defines, a site */
+	size_t			nmodsites;	/* of each probe there, or 0 */
 	bool			linked;		/* livepatch_link_finish() passed */
 	bool			registered;	/* sysctls exist */
 	bool			dying;		/* unload under way */
@@ -252,6 +255,11 @@ SYSCTL_ULONG(_kern_patch, OID_AUTO, probe_sites, CTLFLAG_RD,
     &livepatch_sites_written, 0,
     "DTrace SDT probe sites in the code of patches that were written for "
     "a probe enabled before them");
+static u_long livepatch_sites_followed;
+SYSCTL_ULONG(_kern_patch, OID_AUTO, probe_follows, CTLFLAG_RD,
+    &livepatch_sites_followed, 0,
+    "Writes of such sites that followed one in the module that defines the "
+    "probe");
 static u_long livepatch_stale_seen;
 SYSCTL_INT(_kern_patch, OID_AUTO, unwind, CTLFLAG_RWTUN, &livepatch_unwind, 0,
     "Tell a return address left over on a stack from a live one: 1 by "
@@ -590,6 +598,7 @@ livepatch_file_free(struct livepatch_file *f)
 	}
 	free(f->reloc_addr, M_LIVEPATCH);
 	free(f->reloc_target, M_LIVEPATCH);
+	free(f->modsite_own, M_LIVEPATCH);
 	free(f, M_LIVEPATCH);
 }
 
@@ -1262,8 +1271,12 @@ livepatch_link_prepare(linker_file_t lf)
 	f->md = (struct livepatch_md *)val.value;
 	sx_xlock(&livepatch_lock);
 	error = livepatch_read(f);
-	if (error == 0)
+	if (error == 0) {
+		/* For livepatch_write_seen(). */
+		spinlock_enter();
 		TAILQ_INSERT_TAIL(&livepatch_files, f, link);
+		spinlock_exit();
+	}
 	sx_xunlock(&livepatch_lock);
 	if (error != 0)
 		livepatch_file_free(f);
@@ -1357,6 +1370,14 @@ livepatch_code_range(struct livepatch_file *f)
  * module is loaded, and from then on writes the sites as it enables and
  * disables their probes.  A probe that was enabled before that is not
  * written by it; livepatch_sites() is.
+ *
+ * sdt keeps the sites of a probe in a list of the probe.  When a module
+ * defines the probe, the list goes with the module, and sdt lets no module
+ * go whose list has a site left: one of a patch, which stays when the
+ * module goes, must not be there.  Such sites are in a set of ours
+ * (LIVEPATCH_SITES_SET) that sdt does not know.  They follow a site of the
+ * same probe in the module's own code: sdt says what it writes there
+ * (text_write_seen), and livepatch_write_seen() does the same to them.
  */
 #if defined(KDTRACE_HOOKS) && defined(_SDT_TRACEPOINT_SET)
 static const struct sdt_tracepoint *livepatch_ksites, *livepatch_ksites_end;
@@ -1365,6 +1386,8 @@ static void
 livepatch_sites_find(struct livepatch_file *f)
 {
 	struct sdt_tracepoint *start, *stop;
+	uintptr_t *own;
+	size_t n;
 
 	if (livepatch_ksites == NULL && linker_file_lookup_set(
 	    linker_kernel_file, __XSTRING(_SDT_TRACEPOINT_SET), &start, &stop,
@@ -1379,36 +1402,154 @@ livepatch_sites_find(struct livepatch_file *f)
 		f->sites = start;
 		f->sites_end = stop;
 	}
+	if (linker_file_lookup_set(f->lf, LIVEPATCH_SITES_SET, &start, &stop,
+	    NULL) == 0 &&
+	    livepatch_in_file(f->lf, start, (uintptr_t)stop -
+	    (uintptr_t)start)) {
+		n = ((uintptr_t)stop - (uintptr_t)start) / sizeof(*start);
+		own = mallocarray(n + 1, sizeof(*own), M_LIVEPATCH,
+		    M_WAITOK | M_ZERO);
+		spinlock_enter();
+		f->modsites = start;
+		f->modsite_own = own;
+		f->nmodsites = n;
+		spinlock_exit();
+	}
+}
+
+/*
+ * The module lf, which f changes, has been linked (bind) or goes: find a
+ * site in its code for each probe of its own that has one in the code of
+ * the patch, or forget them.
+ */
+static void
+livepatch_modsites(struct livepatch_file *f, linker_file_t lf, bool bind)
+{
+	const struct sdt_tracepoint *ms;
+	struct sdt_tracepoint *tp, *start, *stop;
+	size_t i;
+
+	ms = f->modsites;
+	if (!bind) {
+		for (i = 0; i < f->nmodsites; i++) {
+			if (livepatch_in_file(lf,
+			    (const void *)f->modsite_own[i], 1))
+				f->modsite_own[i] = 0;
+		}
+		return;
+	}
+	if (f->nmodsites == 0 || linker_file_lookup_set(lf,
+	    __XSTRING(_SDT_TRACEPOINT_SET), &start, &stop, NULL) != 0)
+		return;
+	for (i = 0; i < f->nmodsites; i++) {
+		if (!livepatch_in_file(lf, ms[i].probe, sizeof(*ms[i].probe)))
+			continue;
+		for (tp = start; tp < stop; tp++) {
+			/* One that sdt writes. */
+			if (tp->probe == ms[i].probe &&
+			    sdt_tracepoint_valid(tp->patchpoint, tp->target))
+				break;
+		}
+		if (tp < stop)
+			f->modsite_own[i] = tp->patchpoint;
+	}
+}
+
+/*
+ * The jump sdt makes of the site tp when its probe is enabled; its length,
+ * or 0 when the record does not lead from the code of the patch into it.
+ */
+static size_t
+livepatch_site_jump(const struct livepatch_file *f,
+    const struct sdt_tracepoint *tp, uint8_t *insn)
+{
+	size_t len;
+
+	if (tp->patchpoint < f->code_lo || tp->patchpoint >= f->code_hi ||
+	    tp->target < f->code_lo || tp->target >= f->code_hi)
+		return (0);
+	len = livepatch_md_redirect(insn, tp->patchpoint, tp->target);
+	return (len <= f->code_hi - tp->patchpoint ? len : 0);
+}
+
+/*
+ * What is written at addr, in the kernel's text or a module's, before it
+ * is: by sdt at a site that some of ours follow?  sdt writes with every
+ * other CPU waiting in its rendezvous, so no thread is inside the site,
+ * and whoever changes the list of the patches or their sites is at a place
+ * where it has its interrupts enabled, before the change or after it.
+ *
+ * Off, the site becomes the one instruction it was, not the five sdt puts
+ * at its own: a thread is still before it or after it when the probe is
+ * enabled the next time.
+ */
+static void
+livepatch_write_seen(uintptr_t addr, const void *bytes, size_t len)
+{
+	const struct sdt_tracepoint *tp;
+	struct livepatch_file *f;
+	uint8_t jump[LIVEPATCH_TEXT_MAX], nop[LIVEPATCH_TEXT_MAX];
+	uintptr_t site;
+	size_t i;
+	bool on;
+
+	/* The breakpoints of fbt and kinst are shorter. */
+	if (len != livepatch_md_tracepoint_nop(nop))
+		return;
+	KASSERT(!smp_started || mtx_owned(&smp_ipi_mtx),
+	    ("%s: %#jx is written while other CPUs run", __func__,
+	    (uintmax_t)addr));
+	on = livepatch_md_jump(*(const uint8_t *)bytes);
+	TAILQ_FOREACH(f, &livepatch_files, link) {
+		tp = f->modsites;
+		for (i = 0; i < f->nmodsites; i++) {
+			if (f->modsite_own[i] != addr ||
+			    livepatch_site_jump(f, &tp[i], jump) != len)
+				continue;
+			site = tp[i].patchpoint;
+			if (on ? !livepatch_md_tracepoint_made(site) :
+			    memcmp((const void *)site, jump, len) != 0)
+				continue;
+			livepatch_md_write(site, on ? jump : nop, len);
+			livepatch_sites_followed++;
+		}
+	}
+}
+
+/*
+ * Is the site a jump, or was it to be one?  One that we keep sdt out of
+ * shows it by the write sdt wanted to make there; without such a write it
+ * does not tell (-1).
+ */
+static int
+livepatch_site_on(uintptr_t site, const struct text_claim *c, size_t n)
+{
+	size_t i;
+	int byte;
+
+	byte = text_deferred_byte(site);
+	if (byte >= 0)
+		return (livepatch_md_jump(byte) ? 1 : -1);
+	for (i = 0; i < n; i++) {
+		if (site >= c[i].lo && site < c[i].hi)
+			return (-1);
+	}
+	return (livepatch_md_tracepoint_on(site) ? 1 : 0);
 }
 
 /*
  * Is the probe enabled?  sdt keeps no such state; its sites in the kernel
- * show it.  One that we keep sdt out of shows it by the write sdt wanted
- * to make there.
+ * show it.
  */
 static bool
 livepatch_probe_on(const struct sdt_probe *probe, const struct text_claim *c,
     size_t n)
 {
 	const struct sdt_tracepoint *tp;
-	size_t i;
-	int byte;
 
 	for (tp = livepatch_ksites; tp < livepatch_ksites_end; tp++) {
-		if (tp->probe != probe)
-			continue;
-		byte = text_deferred_byte(tp->patchpoint);
-		if (byte >= 0) {
-			if (livepatch_md_jump(byte))
-				return (true);
-			continue;
-		}
-		for (i = 0; i < n; i++) {
-			if (tp->patchpoint >= c[i].lo &&
-			    tp->patchpoint < c[i].hi)
-				break;
-		}
-		if (i == n && livepatch_md_tracepoint_on(tp->patchpoint))
+		if (tp->probe == probe &&
+		    livepatch_site_on(tp->patchpoint, c, n) > 0)
 			return (true);
 	}
 	return (false);
@@ -1419,7 +1560,8 @@ livepatch_probe_on(const struct sdt_probe *probe, const struct text_claim *c,
  * never written, and whose probe is enabled, becomes the jump sdt would
  * have written.  The site is one instruction until then, so a thread in
  * the new code is before it or after it.  sdt puts nops back itself when
- * the probe is disabled, the record being in its list by then.
+ * the probe is disabled, the record being in its list by then, and
+ * livepatch_write_seen() does at a site of a module's probe.
  */
 static void
 livepatch_sites(const struct text_claim *c, size_t n)
@@ -1427,23 +1569,29 @@ livepatch_sites(const struct text_claim *c, size_t n)
 	const struct sdt_tracepoint *tp;
 	struct livepatch_file *f;
 	uint8_t insn[LIVEPATCH_TEXT_MAX];
-	size_t len;
+	size_t i, len;
 
 	TAILQ_FOREACH(f, &livepatch_files, link) {
 		for (tp = f->sites; tp < (const struct sdt_tracepoint *)
 		    f->sites_end; tp++) {
-			if (tp->patchpoint < f->code_lo ||
-			    tp->patchpoint >= f->code_hi ||
-			    tp->target < f->code_lo ||
-			    tp->target >= f->code_hi)
-				continue;
-			len = livepatch_md_redirect(insn, tp->patchpoint,
-			    tp->target);
-			if (len == 0 || len > f->code_hi - tp->patchpoint ||
+			len = livepatch_site_jump(f, tp, insn);
+			if (len == 0 ||
 			    !livepatch_md_tracepoint_made(tp->patchpoint) ||
 			    !livepatch_probe_on(tp->probe, c, n))
 				continue;
 			livepatch_md_write(tp->patchpoint, insn, len);
+			livepatch_sites_written++;
+		}
+		tp = f->modsites;
+		for (i = 0; i < f->nmodsites; i++) {
+			if (f->modsite_own[i] == 0 ||
+			    livepatch_site_on(f->modsite_own[i], c, n) <= 0)
+				continue;
+			len = livepatch_site_jump(f, &tp[i], insn);
+			if (len == 0 ||
+			    !livepatch_md_tracepoint_made(tp[i].patchpoint))
+				continue;
+			livepatch_md_write(tp[i].patchpoint, insn, len);
 			livepatch_sites_written++;
 		}
 	}
@@ -1451,6 +1599,12 @@ livepatch_sites(const struct text_claim *c, size_t n)
 #else
 static void
 livepatch_sites_find(struct livepatch_file *f __unused)
+{
+}
+
+static void
+livepatch_modsites(struct livepatch_file *f __unused,
+    linker_file_t lf __unused, bool bind __unused)
 {
 }
 
@@ -1677,6 +1831,8 @@ livepatch_coming(linker_file_t lf)
 			return (EBUSY);
 		}
 		t->lf = lf;
+		if (f->linked)
+			livepatch_modsites(f, lf, true);
 		printf("livepatch: %s: %s is loaded, %zu function(s) "
 		    "redirected\n", f->lf->filename, lf->filename, n);
 		for (i = 0; i < f->nsets; i++) {
@@ -1712,6 +1868,7 @@ livepatch_going(linker_file_t lf)
 					    &f->targets[i], false);
 			}
 			livepatch_unbind(f, &f->targets[i]);
+			livepatch_modsites(f, lf, false);
 			f->targets[i].lf = NULL;
 			claims = true;
 			printf("livepatch: %s: %s is unloaded\n",
@@ -1755,6 +1912,10 @@ livepatch_link_finish(linker_file_t lf)
 	if (f != NULL && error == 0) {
 		livepatch_code_range(f);
 		livepatch_sites_find(f);
+		for (i = 0; i < f->ntargets; i++) {
+			if (f->targets[i].lf != NULL)
+				livepatch_modsites(f, f->targets[i].lf, true);
+		}
 		f->linked = true;
 	}
 	if (f == NULL)
@@ -4179,7 +4340,9 @@ livepatch_link_unload(linker_file_t lf)
 			panic("livepatch: %s unloaded while set %s is being "
 			    "switched", lf->filename, livepatch_tr->set->name);
 		f->dying = true;
+		spinlock_enter();
 		TAILQ_REMOVE(&livepatch_files, f, link);
+		spinlock_exit();
 	} else
 		livepatch_going(lf);
 	sx_xunlock(&livepatch_lock);
@@ -4206,6 +4369,9 @@ livepatch_init(void *arg __unused)
 	    EVENTHANDLER_PRI_ANY);
 	EVENTHANDLER_REGISTER(kld_unload_try, livepatch_kld_unload_try, NULL,
 	    EVENTHANDLER_PRI_LAST);
+#if defined(KDTRACE_HOOKS) && defined(_SDT_TRACEPOINT_SET)
+	text_write_seen = livepatch_write_seen;
+#endif
 	/* Modules loaded by the boot loader. */
 	linker_file_foreach(livepatch_preloaded, NULL);
 }

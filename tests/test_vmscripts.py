@@ -201,7 +201,7 @@ class VmScriptsTest(unittest.TestCase):
                           "pt_all",
                           "pt_two", "host_pt", "nano_pt", "pt_entry",
                           "pt_back", "pt_forms",
-                          "purge_null",
+                          "purge_null", "own_probes",
                           "nmi_step", "mca_quiet"])
         items, mods = vm.parse_script(os.path.join(RK, "suite-upstream.vm"))
         self.assertEqual([m[0] for m in mods],
@@ -915,7 +915,7 @@ class TestModuleTest(unittest.TestCase):
         count of a global, with sixteen bytes before a loop, with
         rdtsc, with a push of an immediate: as the module's comment
         says they do."""
-        self.assertIn("kpbmod_back.c \\\n\tkpbmod_entry.c\n",
+        self.assertIn("kpbmod_back.c \\\n\tkpbmod_entry.c ",
                       self.read("Makefile"))
         text = self.read("kpbmod_entry.c")
         asm = re.findall(r"(?s)\n(__asm__\(.*?\);)\n", text)
@@ -1016,6 +1016,31 @@ class TestModuleTest(unittest.TestCase):
         self.assertEqual(text.count("\n@mce "), 5)
         self.assertNotIn("\n@nmi ", text)
 
+    def test_probes_of_its_own(self):
+        """dtrace.vm: two DTrace SDT probes that the module defines, one
+        with its only site at the start of a function, where the patch
+        puts its jump."""
+        self.assertIn("kpbmod_entry.c kpbmod_sdt.c\n", self.read("Makefile"))
+        text = self.read("kpbmod_sdt.c")
+        self.assertIn("SDT_PROVIDER_DEFINE(kpbmod);\n", text)
+        self.assertEqual(re.findall(r"(?m)^SDT_PROBE_DEFINE\d\(kpbmod, , , "
+                                    r"(\w+)", text), ["enter", "odd"])
+        self.assertEqual(re.findall(r"\tSDT_PROBE\d\(kpbmod, , , (\w+)",
+                                    text), ["enter", "odd", "odd"])
+        self.assertIn("\nkpbmod_sdt_enter(void)\n{\n\n"
+                      "\tSDT_PROBE0(kpbmod, , , enter);\n", text)
+        for name in self.STATICS:
+            self.assertNotRegex(text, r"\b%s\b" % name)
+        with open(os.path.join(RK, "module-sdt.patch")) as f:
+            patch = f.read()
+        self.assertIn("+\tkpbmod_sdt_calls += 1000;\n", patch)
+        self.assertIn("+\treturn (v + 1001);\n", patch)
+        with open(os.path.join(RK, "dtrace.vm")) as f:
+            script = f.read()
+        self.assertIn("@module own_probes module-sdt.patch\n", script)
+        for probe in ("kpbmod:::enter", "kpbmod:::odd"):
+            self.assertIn("\ndt_on '%s'\n" % probe, script)
+
     @unittest.skipUnless(shutil.which("patch"), "needs patch")
     def test_patches_apply(self):
         """The parts of the patches for the module apply to its files,
@@ -1024,7 +1049,8 @@ class TestModuleTest(unittest.TestCase):
         for name in ("module-statics.patch", "module-two.patch",
                      "module-hold.patch", "module-hold-all.patch",
                      "module-nmi.patch", "module-stale.patch",
-                     "module-back.patch", "module-entry.patch"):
+                     "module-back.patch", "module-entry.patch",
+                     "module-sdt.patch"):
             with open(os.path.join(RK, name)) as f:
                 parts = re.split(r"(?m)^(?=--- a/)", f.read())
             for part in parts:
@@ -1047,7 +1073,8 @@ class TestModuleTest(unittest.TestCase):
                 seen.add(m.group(2))
         self.assertEqual(seen, {"kpbmod_a.c", "kpbmod_b.c",
                                 "kpbmod_nmi.c", "kpbmod_stale.c",
-                                "kpbmod_back.c", "kpbmod_entry.c"})
+                                "kpbmod_back.c", "kpbmod_entry.c",
+                                "kpbmod_sdt.c"})
 
 
 class ExternalTestModuleTest(unittest.TestCase):

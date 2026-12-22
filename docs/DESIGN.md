@@ -267,11 +267,13 @@ kern.patch.poke_wait          milliseconds those breakpoints stand (tests; defau
 kern.text_claims              entries DTrace is kept out of now (4.10)
 kern.text_refusals            times it was
 kern.text_left                functions fbt left out so, whose probes wait
+kern.patch.probe_sites        sdt sites of new code written for a probe that was on before
+kern.patch.probe_follows      writes of such sites that followed one of the module's
 ```
 
 The names follow the upstream branch, so its tests and habits carry
 over; `replace`, `replaces`, `shadow_count`, the ones of 4.9 and 4.4
-and the two of 4.10 are additions. A function
+and those of 4.10 are additions. A function
 can be patched by one enabled set at a time; enabling a second one fails
 with `EBUSY` and names the first, unless the second is a cumulative set
 (4.6) that takes the place of the first.
@@ -1214,11 +1216,7 @@ copies the records of the functions a patch replaces or adds into the
 patch object, bound to the new code (`extract.carry_sites()`), so the
 patch module has the set like any module with probes, on any kernel
 side. It carries a record whose probe is a global symbol of the
-kernel, which the linker binds by name at the load. A probe that a
-module defines would have to be found by position when that module
-comes, after sdt has read the record, and its list would hold the site
-of a patch that outlives the module: those sites stay out, and the
-build says so.
+kernel, which the linker binds by name at the load.
 
 sdt does not write the sites of a file that is loaded while their probe
 is enabled already. `kernel/` does it for the patch: at the end of
@@ -1228,12 +1226,47 @@ before it or after it) is made the jump sdt would have written when a
 site of the same probe in the kernel is a jump (`livepatch_sites()`,
 `kern.patch.probe_sites`), or when the last write noted for such a
 site in a claimed entry is one. sdt puts nops back itself when the
-probe is disabled: the record is in its list by then. A probe with no site in the kernel that could
-tell (all of them in modules) is written by sdt the next time it is
-enabled. The upstream sides have nothing of this: there the carried
-sites are written when their probe is enabled after the patch module
-was loaded, and stay silent for one that was on before, until it is
-enabled again (`sdt-upstream.vm`, on both upstream codes).
+probe is disabled: the record is in its list by then. A probe of the
+kernel with no site in the kernel that could tell (all of them in
+modules) is written by sdt the next time it is enabled. The upstream
+sides have nothing of this: there the carried sites are written when
+their probe is enabled after the patch module was loaded, and stay
+silent for one that was on before, until it is enabled again
+(`sdt-upstream.vm`, on both upstream codes).
+
+**The probes of a module.** A module that a patch changes may define
+the probe itself (`kpbmod:::odd` of the test module; `sdt:::set-error`
+of zfs has sites all over it). sdt keeps the sites of a probe in a list
+whose head is in the probe, and refuses to unload a module as long as
+such a list has a site of another file. A site of the patch must
+therefore not be in it: the patch stays when the module goes, and a
+record that sdt had read would keep the module loaded for as long as
+the patch is, or point into it afterwards. The tool puts these records
+into a linker set of its own, `livepatch_sites`, which sdt does not
+read; each names its probe by position (`PATCH_RELOC`), as everything
+of a module is named.
+
+The kernel side looks after them. When the module has been linked, each
+of these sites is given one of the same probe in the module's own code
+(`livepatch_modsites()`), and it does from then on what that one does:
+sdt asks `text_claimed_write()` before it writes, and the first thing
+that does is to tell the live-patching code the place and the bytes
+(`text_write_seen`). For a site that others follow
+`livepatch_write_seen()` writes those as well, the jump to their own
+code or the nop. It may: sdt writes from a rendezvous with all other
+CPUs waiting in it, so nobody is inside the site, and the lists it goes
+through are changed only with interrupts disabled. It does so before
+the question whether the place is claimed, so a probe whose only site
+is in the bytes of the patch's own jump works in the new code while sdt
+is kept from writing the old one. Off, the site becomes the single nop
+of the compiler again, not the five of sdt. A probe that was on before
+the patch came is seen at the end of the stop, like one of the kernel.
+When the module goes the sites forget it, and when it comes again they
+follow its new probe. `kern.patch.probe_follows` counts the writes.
+
+Two kinds of sites stay out, and the build says so: those of a probe
+that the module defines and has no site of (nothing there would show
+that it is on), and those of a probe that yet another module defines.
 
 On a kernel with a nop at every entry (4.9) the jump replaces that nop
 and nothing else. fbt's entry probe and a tracepoint at the start of a
@@ -1511,9 +1544,9 @@ open; the branch's form has neither.
 - **DTrace on a patched function** (4.10). A probe in the bytes of the
   jump does not fire while the function is patched. fbt and kinst
   loaded while a function is patched have no probes for it until the
-  patch is gone. The sdt
-  sites of a probe that a module defines are not carried into a patch.
-  Only the three
+  patch is gone. The sdt sites of a probe that a module defines are
+  carried into a patch only when it is the module the function is in,
+  and has a site of the probe in its own code. Only the three
   providers of the base system ask before they write; anything else
   that writes kernel text (a debugger's breakpoints, another module's
   hot patching) is not kept out.
@@ -1629,8 +1662,7 @@ open; the branch's form has neither.
 5. Text ownership shared with DTrace fbt, kinst and sdt, the sdt probe
    sites of a changed function in the patch module, and probes that
    come back by themselves when a patch goes, also those fbt left out
-   when it was loaded under the patch (done: 4.10); what is left: the
-   sites of a module's own probes.
+   when it was loaded under the patch (done: 4.10).
 6. Atomic replace (a cumulative patch replaces all earlier ones), shadow
    variables for new data, freed with their objects when the patch
    asks, in a table that grows and shrinks with their number, also
@@ -1860,7 +1892,14 @@ open; the branch's form has neither.
     `priv_check_cred()`, whose sites are in its middle, that is enabled
     before the patch fires in the new code after the stop that enables
     the set (`kern.patch.probe_sites`), one enabled after it does too,
-    and the patch is unloaded under an enabled probe. On
+    and the patch is unloaded under an enabled probe. A patch for the
+    test module carries the sites of two probes the module defines,
+    one of them with its only site in the bytes of the patch's jump:
+    they fire in the new code whether the probe or the patch comes
+    first, sdt's writes are followed (`kern.patch.probe_follows`), the
+    module is refused its unload while its probe is on and goes and
+    comes with the patch enabled when it is off, and its new probes
+    fire in the new code too. On
     `LIVEPATCH-NOP` the jump takes the nop only, and the script
     expects the probes behind it to work;
   - `tests/realkernel/nmi.vm` (4.11): QEMU sends every CPU of the
@@ -1897,10 +1936,11 @@ open; the branch's form has neither.
     (one boot, then two more for `preload.vm`); also
     on `LIVEPATCH-GENERIC` (`GENERIC`: every driver, DTrace hooks);
   - `tests/fuzz/fuzz.vm` on `LIVEPATCH-DEBUG`: 300 damaged copies
-    of each of five modules, one of them the patch for `cc_dctcp.ko`
+    of each of six modules, one of them the patch for `cc_dctcp.ko`
     with its list of modules, tried with the module loaded before it
     and after it, one a patch that is switched thread by thread (4.9),
-    one with SDT probe sites in its code
+    one with SDT probe sites in its code, one with those of probes
+    that a module defines, tried twice as well
     (`tests/fuzz/fuzzmod.py`: record fields,
     counters, build-id, the relocations and symbols of the records,
     the symbol of the room for stubs, strings; the file stays a well-formed object, so the checks of

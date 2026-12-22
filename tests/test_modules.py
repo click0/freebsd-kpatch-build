@@ -34,7 +34,7 @@ sys.path.insert(0, os.path.dirname(HERE))
 
 import test_bmeta as tb  # noqa: E402
 import test_pipeline as tp  # noqa: E402
-from kpb import build, cli, elf, extract, module  # noqa: E402
+from kpb import build, cli, diff, elf, extract, module  # noqa: E402
 from kpb.kernel import KernelError, KernelImage, ModuleImage  # noqa: E402
 
 FIX = os.path.join(HERE, "fixtures")
@@ -324,6 +324,93 @@ class ModuleImageTest(ModuleCase):
         with self.assertRaisesRegex(KernelError, r"demo\.ko\.full does not "
                                     "have the symbols of .*rebuild"):
             ModuleImage(ko)
+
+    def probe_patch(self, sites):
+        """The Extraction of a patch for a module of one file with a DTrace
+        SDT probe of its own, sdt_demo_probe, and the image of the module.
+        demo_first() and demo_second() of the patched source have a site
+        of it; without sites the build of the module has none."""
+        d = self.work()
+        text = tp.SDT_SRC.replace(
+            "extern int sdt_demo_probe;",
+            "int sdt_other = 1, sdt_demo_probe = 7;")
+        for tag, n in (("orig", 1), ("patched", 2)):
+            os.makedirs(os.path.join(d, tag))
+            src = text % (n, "DEMO_PROBE();")
+            if n == 1 and not sites:
+                src = src.replace("{ DEMO_PROBE();", "{")
+            with open(os.path.join(d, tag, "probe.c"), "w") as fh:
+                fh.write(src)
+            tp.sh([tp.CC, "-c"] + tp.KFLAGS + tp.SPLIT + ["probe.c"],
+                  cwd=os.path.join(d, tag))
+        shutil.copy(os.path.join(d, "orig", "probe.o"), d)
+        ko = os.path.join(d, "probe.ko")
+        tp.sh([tp.LD, "-r", "-o", ko, "probe.o"], cwd=d)
+        tp.sh([OBJCOPY, "--strip-debug", "-L", "sdt_demo_probe", ko])
+        m = ModuleImage(ko)
+        self.assertTrue(m.find("sdt_demo_probe", want_local=False)[1].local)
+        pi = diff.ObjInfo(os.path.join(d, "patched", "probe.o"))
+        td = diff.diff_objects(
+            diff.ObjInfo(os.path.join(d, "orig", "probe.o")), pi)
+        self.assertEqual((td.changed, td.errors),
+                         (["demo_first"] + ([] if sites else ["demo_second"]),
+                          []))
+        ex = extract.extract(td, pi, KernelImage(self.kernel), 0,
+                             os.path.join(d, "patch.o"), target=m)
+        self.assertEqual(ex.errors, [])
+        return ex, m
+
+    def test_probe_sites_of_the_module_s_own_probe(self):
+        # The record goes into the set that kernel/ reads, not into
+        # sdt's, and names the probe like any variable of the module.
+        ex, m = self.probe_patch(True)
+        self.assertTrue(m.has_probe_site("sdt_demo_probe"))
+        self.assertFalse(m.has_probe_site("sdt_other"))
+        self.assertEqual(ex.probe_sites, 1)
+        self.assertNotIn("DTrace", "\n".join(ex.warnings))
+        new = elf.ElfFile(ex.out_path)
+        self.addCleanup(new.close)
+        names = [s.name for s in new.sections]
+        self.assertNotIn(diff.SDT_TRACEPOINT_SET, names)
+        self.assertEqual(names.count(extract.LIVEPATCH_SITES_SET), 1)
+        sec = new.sections[names.index(extract.LIVEPATCH_SITES_SET)]
+        self.assertEqual(bytes(sec.data), bytes(diff.SDT_TRACEPOINT_SIZE))
+        self.assertTrue(sec.flags & elf.SHF_WRITE)
+        relas = sorted(new.relas_for(sec.index), key=lambda r: r.offset)
+        self.assertEqual([(r.offset, r.type) for r in relas],
+                         [(0, elf.R_X86_64_64), (8, elf.R_X86_64_64),
+                          (16, elf.R_X86_64_64)])
+        syms = [new.symbols[r.sym] for r in relas]
+        self.assertEqual([s.name for s in syms[1:]],
+                         ["__kpb_new_0_demo_first"] * 2)
+        self.assertEqual((syms[0].shndx, relas[0].addend),
+                         (elf.SHN_UNDEF, 0))
+        self.assertEqual([(r.local_name, r.obj, r.sympos) for r in ex.relocs
+                          if r.real_name == "sdt_demo_probe"],
+                         [(syms[0].name, "probe.ko", 0)])
+        # The kernel side has the same name for the set.
+        with open(os.path.join(os.path.dirname(HERE), "kernel", "sys", "sys",
+                               "livepatch.h")) as fh:
+            self.assertIn('#define\tLIVEPATCH_SITES_SET\t"%s"\n' %
+                          extract.LIVEPATCH_SITES_SET[len("set_"):],
+                          fh.read())
+
+    def test_probe_without_a_site_in_the_module(self):
+        # sdt writes nothing in the module's code when it enables the
+        # probe, and kernel/ would not know.
+        ex, m = self.probe_patch(False)
+        self.assertFalse(m.has_probe_site("sdt_demo_probe"))
+        self.assertEqual(ex.probe_sites, 0)
+        for fn in ("demo_first", "demo_second"):
+            self.assertIn(
+                "1 DTrace SDT probe site(s) in '%s' left out of the patch "
+                "(the module that defines the probe 'sdt_demo_probe' has no "
+                "site of it): no probe fires there in the patched code" % fn,
+                ex.warnings)
+        new = elf.ElfFile(ex.out_path)
+        self.addCleanup(new.close)
+        self.assertNotIn(extract.LIVEPATCH_SITES_SET,
+                         [s.name for s in new.sections])
 
 
 @unittest.skipUnless(NEEDS, "needs clang, ld.lld, objcopy, make, patch")

@@ -41,7 +41,7 @@ new reader of the tool gets a target here.
 
 ## In a VM: the kernel side
 
-`fuzz.vm` gives damaged copies of five test modules to `kldload` on a
+`fuzz.vm` gives damaged copies of six test modules to `kldload` on a
 kernel with `kernel/` of this repository (best a debug kernel); one of
 them is a cumulative patch that names the sets it replaces, so
 that list is damaged too; another patches a kernel module
@@ -58,7 +58,10 @@ changes a function with DTrace SDT probes, so it carries the records of
 the probe sites of its new code, which the kernel side reads at the end
 of every stop: they are damaged too, and such a copy is enabled, which
 makes that stop (without sdt in the kernel: it reads the same records
-and trusts them, as the stock linker trusts a module):
+and trusts them, as the stock linker trusts a module). The sixth, a
+patch for the test module `kpbmod.ko`, carries the sites of probes that
+the module defines, which are in a set of their own and get a partner
+in the module when the two meet; it is tried twice like the third:
 
 ```sh
 SRC=$WORK/src-lp SMP=4 tools/vmtest/run-cycle.sh --overlay \
@@ -73,8 +76,8 @@ transfer disk with `fuzz-guest.sh`, which loads them in the guest.
 only what the kernel side itself reads (record fields, counters,
 build-id, the list of target objects, the list of replaced sets, the
 list of hooks for modules, the relocations and symbols of the record
-sections, strings, the records of probe sites but for the probe they
-name):
+sections, strings, the records of probe sites but for the probe that
+one in sdt's set names):
 the stock module linker trusts section headers and relocation offsets of
 any module. Each copy is of one of four kinds, the first letter of its
 file name:

@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- The DTrace SDT probes that a module defines itself fire in the new
+  code of its functions too (`kernel/` only). sdt would not let the
+  module go while a patch has a site of its probes, so the tool puts
+  the records into a linker set of their own (`livepatch_sites`), and
+  `kernel/` writes such a site when sdt writes one of the same probe in
+  the module's code (`kern.patch.probe_follows`). The module still
+  comes and goes while the patch is loaded. Only the sites of a probe
+  that has none in the module's code, or that another module defines,
+  are left out with a warning. `tests/realkernel/dtrace.vm`,
+  `kpbmod_sdt.c`, `module-sdt.patch`.
 - A review of the whole tool on 2026-12-21 found defects that a patch
   could meet, all fixed here:
   - New code that takes the address of a changed function gets the
