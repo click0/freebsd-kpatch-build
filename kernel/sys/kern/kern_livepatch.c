@@ -314,7 +314,6 @@ struct livepatch_rv {
 	struct livepatch_busy	busy;
 	struct livepatch_busy	seen;
 	struct thread		*cpu_td[MAXCPU];
-	uintptr_t		cpu_sp[MAXCPU];
 	uintptr_t		cpu_fp[MAXCPU];	/* frame of the action */
 	/* Room for the claims on the text after the stop, and the old. */
 	struct text_claim	*claims;
@@ -2403,8 +2402,8 @@ livepatch_on_cpu(const struct livepatch_rv *rv, const struct thread *td)
 
 /*
  * Call fn once for every thread that can have kernel code on its stack,
- * with every other CPU stopped: the threads on a CPU with the stack
- * pointer they were stopped at, then the others (sp 0), which include
+ * with every other CPU stopped: the threads on a CPU with the frame that
+ * they were stopped in, then the others (sp 0), which include
  * threads that never ran or are done (TDS_INACTIVE).  own, for the
  * requester: its own frames, below the sysctl handler's, hold pointers to
  * the hooks it ran and what they left.  EAGAIN, before any call, when a
@@ -2439,7 +2438,7 @@ livepatch_threads(struct livepatch_rv *rv, livepatch_td_fn *fn)
 		td = rv->cpu_td[cpu];
 		if (td == NULL)
 			continue;
-		error = fn(rv, td, rv->cpu_sp[cpu],
+		error = fn(rv, td, rv->cpu_fp[cpu],
 		    td == rv->self_td ? rv->self_sp : 0);
 		if (error != 0)
 			return (error);
@@ -2644,7 +2643,13 @@ livepatch_rv_action(void *arg)
 	rv = arg;
 	cpu = curcpu;
 	rv->cpu_td[cpu] = curthread;
-	rv->cpu_sp[cpu] = livepatch_md_sp();
+	/*
+	 * The scan of this stack begins at the frame of this function, whose
+	 * return address is the first that is under way.  The words below
+	 * are variables of this function: one it has not set yet holds what
+	 * an interrupt after the last stop may have saved there, a register
+	 * with a return address that the last scan had found, for one.
+	 */
 	rv->cpu_fp[cpu] = (uintptr_t)__builtin_frame_address(0);
 	if (cpu != rv->master) {
 		atomic_add_rel_int(&rv->arrived, 1);
@@ -3533,7 +3538,7 @@ livepatch_tr_move(struct livepatch_rv *rv)
 	CPU_FOREACH(cpu) {
 		td = rv->cpu_td[cpu];
 		if (td != NULL)
-			(void)livepatch_tr_move_td(rv, td, rv->cpu_sp[cpu],
+			(void)livepatch_tr_move_td(rv, td, rv->cpu_fp[cpu],
 			    td == rv->self_td ? rv->self_sp : 0);
 	}
 	return (EINPROGRESS);

@@ -556,15 +556,6 @@ livepatch_md_poke(struct livepatch_md_poke *v, size_t n)
 	return (0);
 }
 
-uintptr_t
-livepatch_md_sp(void)
-{
-	uintptr_t sp;
-
-	__asm __volatile("movq %%rsp, %0" : "=r" (sp));
-	return (sp);
-}
-
 void
 livepatch_md_stack(struct thread *td, uintptr_t running_sp, uintptr_t *lo,
     uintptr_t *hi)

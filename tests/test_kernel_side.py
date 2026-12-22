@@ -2245,7 +2245,7 @@ main(int argc, char **argv)
                            header).group(0)
         body = md[md.index("struct livepatch_md_poke *volatile "
                            "livepatch_md_pokes;"):
-                  md.index("uintptr_t\nlivepatch_md_sp(void)")]
+                  md.index("void\nlivepatch_md_stack(")]
         tmp = tempfile.mkdtemp(prefix="kpb-poke.")
         self.addCleanup(shutil.rmtree, tmp, True)
         src = os.path.join(tmp, "poke.c")
@@ -2641,6 +2641,7 @@ class Arm64MachineTest(unittest.TestCase):
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
 typedef unsigned int u_int;
 #define nitems(x) (sizeof(x) / sizeof((x)[0]))
 #define __unused __attribute__((unused))
@@ -2708,7 +2709,10 @@ static void hex(const void *p, size_t n)
  * function to a place OFF bytes from its start.  'V FROM TO': a veneer.
  * 'F N': N veneers more, none given back: the errors.  'G': all given
  * back.  'T HEX': what sdt writes, a site as made, a site that is on.
- * 'P SPSR': a program counter with that behind it.  'U NAME'.
+ * 'P OFF SPSR': a program counter with that behind it, and OFF bytes from
+ * it what would be the stack pointer, two words before; with the stack
+ * ending behind the two, and one word earlier; and the same where a page
+ * begins that has none before it.  'U NAME'.
  * 'M HEX HEX': the redirection of a module's function to another, and
  * whether it has a veneer.  'K 0|1': the text is a module's, the kernel's.
  * 'E HEX': livepatch_md_framed() of these bytes.
@@ -2724,7 +2728,8 @@ int main(void)
 {
 	static char line[20000], a[9000], b[200], c[200];
 	uint8_t code[LIVEPATCH_STUB_SIZE];
-	uint64_t w[2];
+	uint8_t *pages;
+	uint64_t *w;
 	uintptr_t t, via;
 	const char *why;
 	unsigned long long v;
@@ -2733,6 +2738,10 @@ int main(void)
 	long off, on;
 	int error;
 
+	pages = mmap(NULL, 2 * PAGE_SIZE, PROT_READ | PROT_WRITE,
+	    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (pages == MAP_FAILED || mprotect(pages, PAGE_SIZE, PROT_NONE) != 0)
+		return (4);
 	while (fgets(line, sizeof(line), stdin) != NULL) {
 		if (sscanf(line, "Y %%8999s", a) == 1) {
 			n = unhex(a, text, sizeof(text));
@@ -2812,13 +2821,17 @@ int main(void)
 			    livepatch_md_tracepoint_write(text, n),
 			    (int)livepatch_md_tracepoint_made((uintptr_t)text),
 			    (int)livepatch_md_tracepoint_on((uintptr_t)text));
-		} else if (sscanf(line, "P %%llx", &v) == 1) {
+		} else if (sscanf(line, "P %%ld %%llx", &off, &v) == 2) {
+			w = (uint64_t *)(pages + PAGE_SIZE + 64);
+			w[-2] = (uintptr_t)w + off;
 			w[1] = v;
-			printf("%%d %%d\n",
-			    (int)livepatch_md_trappc((uintptr_t *)w,
-			    (uintptr_t)&w[2]),
-			    (int)livepatch_md_trappc((uintptr_t *)w,
-			    (uintptr_t)&w[1]));
+			printf("%%d %%d", (int)livepatch_md_trappc(w,
+			    (uintptr_t)w + 256),
+			    (int)livepatch_md_trappc(w, (uintptr_t)&w[1]));
+			w = (uint64_t *)(pages + PAGE_SIZE);
+			w[1] = v;
+			printf(" %%d\n", (int)livepatch_md_trappc(w,
+			    (uintptr_t)w + 256));
 		} else if (sscanf(line, "E %%8999s", a) == 1) {
 			n = unhex(a, text, LIVEPATCH_FRAME_MAX);
 			printf("%%d\n", (int)livepatch_md_framed(text, n));
@@ -2861,7 +2874,10 @@ int main(void)
 #define PSR_M_EL2t 8UL
 #define PSR_M_EL2h 9UL
 #define PSR_M_32 0x10UL
-#define PSR_M_MASK 0xfUL"""
+#define PSR_M_MASK 0xfUL
+#define STACKALIGNBYTES (16 - 1)
+#define PAGE_SIZE 4096
+#define PAGE_MASK (PAGE_SIZE - 1)"""
 
     @classmethod
     def setUpClass(cls):
@@ -3199,8 +3215,15 @@ int main(void)
               0xa1c00c05]
         bad = [0, 0x10, 0x15, 0x1d3, 0x6, 0x7, 0xd, 0x25, 0x4005,
                0x08000005, 0xffff0000004c5c25, 0xffffffffffffffff]
-        self.assertEqual(self.ask(["P %x" % v for v in ok + bad]),
-                         ["1 0"] * len(ok) + ["0 0"] * len(bad))
+        self.assertEqual(self.ask(["P 224 %x" % v for v in ok + bad]),
+                         ["1 0 1"] * len(ok) + ["0 0 0"] * len(bad))
+        # A small number behind an address is no program status when the
+        # word before is no stack pointer: one of this stack, or below by
+        # what a probe of DTrace can have moved it.
+        sps = ((256, 1), (264, 0), (272, 0), (0, 1), (-4080, 1), (-4096, 1),
+               (-4112, 0), (228, 0), (1 << 40, 0), (-1 << 40, 0))
+        self.assertEqual(self.ask(["P %d 5" % off for off, _ in sps]),
+                         ["%d 0 1" % is_one for _, is_one in sps])
 
     def test_check_is_the_tool_s(self):
         # By hand first: what each rule is for.

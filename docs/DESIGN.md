@@ -294,11 +294,12 @@ writes the sysctl:
 
 1. Take the `livepatch` sx lock and `allproc_lock` (shared), pin to the
    current CPU.
-2. `smp_rendezvous()`: every CPU records its current thread and stack
-   pointer; all but one then spin with interrupts disabled until released.
+2. `smp_rendezvous()`: every CPU records its current thread and the frame
+   it is stopped in; all but one then spin with interrupts disabled until
+   released.
 3. The remaining CPU scans the live part of every kernel stack, from the
-   saved (or recorded) stack pointer to the top, word by word, for a
-   thread inside the affected code:
+   saved stack pointer (or the recorded frame) to the top, word by word,
+   for a thread inside the affected code:
    - enabling: inside an old function;
    - disabling: inside any function of the module (from its first to the
      end of its last function symbol), so that after a later `kldunload`
@@ -337,8 +338,11 @@ Details that keep the scan honest without changing lock semantics
 - New (`PRS_NEW`) processes and inactive threads are skipped (a
   process that has exited keeps its last thread, which may still be on
   its way out, so zombies are walked); a thread that is on a CPU is
-  always scanned from its recorded stack pointer, whatever its process
-  state.
+  always scanned from its recorded frame, whatever its process state.
+- That frame is the one of `livepatch_rv_action()`, whose return address
+  is the first that is under way. The words between the stack pointer
+  and the frame are variables of that function and are not read: one not
+  set yet holds what was there before.
 - What a try found is kept in the record of the switch
   (`struct livepatch_busy`), never in a variable of the thread that
   tries: the next try reads the stack of that thread, and looks for this
@@ -1635,7 +1639,9 @@ and only a function that calls on puts it on the stack. So the scan of
 4.3 has three things to read: the words of the stack that are return
 addresses (the instruction before is a `bl`, a `blr`, or a breakpoint,
 which kinst may have put over a call); the program counter of a trap
-frame, told by the program status next to it; and, for a thread that is
+frame, told by the program status behind it and, because a small number
+can look like one, by the stack pointer saved in front of it, which has
+to be one of this stack; and, for a thread that is
 switched out, the saved `x30` in its `pcb`, which `cpu_switch()` keeps
 there and not on the stack. The `x30` of an interrupted function that
 has not saved it is a word of its trap frame. A signed return address

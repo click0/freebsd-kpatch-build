@@ -497,8 +497,6 @@ int	livepatch_md_poke(struct livepatch_md_poke *v, size_t n);
 struct trapframe;
 extern struct livepatch_md_poke *volatile livepatch_md_pokes;
 int	livepatch_md_bpt(struct trapframe *frame);
-/* Current stack pointer of this CPU. */
-uintptr_t livepatch_md_sp(void);
 /*
  * NMIs and a stop.  An NMI does not wait for the CPUs to be released: its
  * handlers could run a function while its entry is written, or the old
@@ -533,9 +531,9 @@ void	livepatch_md_mc_again(void);
 /* NULL, or why a patch cannot have the kernel's function of that name. */
 const char *livepatch_md_untouchable(const char *name);
 /*
- * Live part of a thread's kernel stack, [*lo, *hi).  running_sp is the
- * stack pointer recorded for a thread on a CPU, or 0 for one that is
- * switched out.
+ * Live part of a thread's kernel stack, [*lo, *hi).  running_sp is where
+ * the live part of a thread on a CPU begins, or 0 for one that is switched
+ * out.
  */
 void	livepatch_md_stack(struct thread *td, uintptr_t running_sp,
 	    uintptr_t *lo, uintptr_t *hi);

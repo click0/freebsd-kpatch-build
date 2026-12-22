@@ -63,6 +63,9 @@ typedef unsigned long u_long;
 #define	PSR_M_32	0x00000010UL
 #define	PSR_M_MASK	0x0000000fUL
 #define	PSR_T		0x00000020UL
+#define	STACKALIGNBYTES	(16 - 1)
+#define	PAGE_SIZE	4096
+#define	PAGE_MASK	(PAGE_SIZE - 1)
 
 /* arm64/include/frame.h */
 struct trapframe {
@@ -264,12 +267,20 @@ frame_above(long c)
 
 /*
  * What an interrupt saves: %rip, %cs of the kernel, %rflags; on arm64 the
- * program counter and the program status, of the kernel's mode.
+ * stack pointer, two words behind it the program counter, at a multiple of
+ * 16, and the program status, of the kernel's mode.  The stack pointer is
+ * one of this stack, or below the context, where a probe has moved it to;
+ * it is not known where the context would lie in the page before.
  */
 static bool
 saved_context(long i)
 {
 #ifdef KPB_ARM64
+	if (ADDR(i) % 16 != 0)
+		return (false);
+	if (ADDR(i) % 4096 != 0 && (st[i - 2] % 16 != 0 ||
+	    st[i - 2] > ADDR(nw) || st[i - 2] < ADDR(i) - 4096))
+		return (false);
 	return (i + 1 < nw && ((st[i + 1] & 0xf) == 4 ||
 	    (st[i + 1] & 0xf) == 5 || (st[i + 1] & 0xf) == 8 ||
 	    (st[i + 1] & 0xf) == 9) && (st[i + 1] >> 37) == 0 &&
@@ -417,9 +428,12 @@ make_stack(void)
 	    0x400002, 0x200, 0x3fffff };
 #endif
 	long frames[16], nf, i, j;
+	bool odd_too;
 
 	nw = 2 + (long)below(chance(80) ? 24 : 120);
-	st = malloc(nw * sizeof(*st));
+	/* A stack begins with a page. */
+	if (posix_memalign((void **)&st, 4096, nw * sizeof(*st)) != 0)
+		st = NULL;
 	MUST(st != NULL);
 	for (i = 0; i < nw; i++)
 		st[i] = noise();
@@ -431,6 +445,9 @@ make_stack(void)
 		if (i + 1 < nw)
 			st[i + 1] = flags[below(sizeof(flags) /
 			    sizeof(flags[0]))];
+		if (i >= 2 && chance(85))
+			st[i - 2] = stack_word() & ~(uintptr_t)(chance(90) ?
+			    15 : 0);
 #else
 		if (i + 1 < nw)
 			st[i + 1] = chance(80) ? 0x20 | (chance(30) ?
@@ -442,10 +459,14 @@ make_stack(void)
 	}
 	/* A chain of frames upward, each a frame pointer and code above it. */
 	nf = 0;
+	odd_too = chance(30);
 	for (i = (long)below(chance(50) ? nw : 4); i + 1 < nw && nf < 16;
 	    i += 2 + (long)below(chance(50) ? 4 : 16) +
-	    (chance(FAR_APART) ? 36 : 0))
+	    (chance(FAR_APART) ? 36 : 0)) {
+		if (!odd_too)
+			i &= ~1L;
 		frames[nf++] = i;
+	}
 	for (j = 0; j < nf; j++) {
 		if (j + 1 < nf)
 			st[frames[j]] = ADDR(frames[j + 1]);
@@ -463,6 +484,8 @@ make_stack(void)
 		i = frames[j] - TF_WORDS;
 		if (i <= frames[j - 1] + 1 || !chance(30))
 			continue;
+		st[i + TF_ELR - 2] = chance(90) ? ADDR(frames[j] + 16 < nw ?
+		    frames[j] + 16 : nw & ~1L) : noise();
 		st[i + TF_ELR - 1] = code_word();
 		st[i + TF_ELR] = code_word();
 		st[i + TF_ELR + 1] = chance(90) ? 0x60400005 : 0;

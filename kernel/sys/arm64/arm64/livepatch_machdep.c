@@ -453,15 +453,6 @@ livepatch_md_untouchable(const char *name)
 	return (NULL);
 }
 
-uintptr_t
-livepatch_md_sp(void)
-{
-	uintptr_t sp;
-
-	__asm __volatile("mov %0, sp" : "=r" (sp));
-	return (sp);
-}
-
 void
 livepatch_md_stack(struct thread *td, uintptr_t running_sp, uintptr_t *lo,
     uintptr_t *hi)
@@ -580,9 +571,16 @@ livepatch_md_framed(const uint8_t *p, size_t n)
  * in the kernel: struct trapframe has the saved program status behind it
  * (tf_elr, tf_spsr), with a mode of EL1 or, where the kernel runs as a
  * host of virtual machines, EL2, in the 64-bit state and with nothing in
- * the bits that are reserved.  The other registers of the context are
- * words of the stack like any other: the link register of a function that
- * has not saved it is found there.
+ * the bits that are reserved.  A small number can look like that, so two
+ * things more.  The processor keeps the stack pointer, and with it the
+ * context, at a multiple of 16.  And the stack pointer of the interrupted
+ * code is saved two words before (tf_sp): the entry code stores the
+ * context right below it, and DTrace, which runs the instruction that a
+ * probe of its replaced, may have moved it by what 'sub sp, sp, #n' can
+ * subtract.  The word is not looked at where it could be below the stack,
+ * in another page than w.  The other registers of the context are words of
+ * the stack like any other: the link register of a function that has not
+ * saved it is found there.
  */
 #define	LIVEPATCH_SPSR_RES0	(PSR_M_32 | PSR_T | 0x000fc000UL |	\
     0x0c000000UL | ~0x1fffffffffUL)
@@ -590,10 +588,17 @@ livepatch_md_framed(const uint8_t *p, size_t n)
 bool
 livepatch_md_trappc(const uintptr_t *w, uintptr_t top)
 {
-	uintptr_t spsr;
+	uintptr_t at, sp, spsr;
 
-	if ((uintptr_t)(w + 2) > top)
+	at = (uintptr_t)w;
+	if ((at & STACKALIGNBYTES) != 0 || (uintptr_t)(w + 2) > top)
 		return (false);
+	if ((at & PAGE_MASK) != 0) {
+		sp = w[-2];
+		if ((sp & STACKALIGNBYTES) != 0 || sp > top ||
+		    sp < at - PAGE_SIZE)
+			return (false);
+	}
 	spsr = w[1];
 	if ((spsr & LIVEPATCH_SPSR_RES0) != 0)
 		return (false);
