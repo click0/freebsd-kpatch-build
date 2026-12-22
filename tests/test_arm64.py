@@ -21,7 +21,9 @@ import struct
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
@@ -78,6 +80,23 @@ ref_all(int x)
 int (*ref_taken(void))(int) { return (%s); }
 void ref_start(void) { ref_all(1); ref_taken(); }
 """
+# A probe as <sys/sdt.h> has it: the probe, the site, where its code is.
+PROBE = """
+int sdt_other = 1, sdt_demo_probe = 7;
+int demo_sink(int);
+int demo_sink(int x) { return (x); }
+#define DEMO_PROBE() do {						\\
+	__asm__ goto("0: nop\\n"						\\
+	    ".pushsection set_sdt_tracepoint_set, \\"aw\\"\\n"		\\
+	    ".quad sdt_demo_probe\\n.quad 0b\\n.quad %%l0\\n.quad 0\\n"	\\
+	    ".popsection" : : : : out);					\\
+	break;								\\
+out:									\\
+	demo_sink(1);							\\
+} while (0)
+int demo_first(int x) { DEMO_PROBE(); return (x + %d); }
+int demo_second(int x) { %s return (x * 3); }
+"""
 OTHER = """
 static int ref_static(int x) { return (x + 1); }
 int (*volatile keep)(int) = ref_static;
@@ -103,12 +122,14 @@ def can_build():
 
 
 class Loaded:
-    """A patch module in memory, as the kernel's linker leaves it."""
+    """A patch module in memory, as the kernel's linker leaves it; with
+    target, the module it changes (at address 0)."""
 
-    def __init__(self, path, kimg):
+    def __init__(self, path, kimg, target=None):
         self.elf = elf.ElfFile(path)
         self.mem = {}               # address -> 8-byte value written
         self.kimg = kimg
+        self.target = target
         pm = module.PatchModule(path)
         self.relocs = pm.relocs
         for r in self.elf.dyn_relas():
@@ -128,7 +149,11 @@ class Loaded:
         records, livepatch_link_lookup() of kernel/."""
         if sym.shndx == module.SHN_FREEBSD_KPATCH:
             rec = self.relocs[sym.value]
-            return self.kimg.matches(rec["sym"])[rec["sympos"]].value
+            image = self.kimg
+            if rec["obj"] != "kernel":
+                image = self.target
+                assert rec["obj"] == image.name, rec
+            return image.matches(rec["sym"])[rec["sympos"]].value
         if sym.shndx != elf.SHN_UNDEF:
             return MODBASE + sym.value
         found = [s for s in self.kimg.matches(sym.name) if not s.local]
@@ -475,6 +500,181 @@ class Arm64Test(unittest.TestCase):
                              os.path.join(self.tmp, "odd.o"))
         self.assertTrue(any("unsupported relocation type 999" in e
                             for e in ex.errors), ex.errors)
+
+
+@unittest.skipUnless(can_build() and shutil.which("llvm-objcopy"),
+                     "needs clang for aarch64, ld.lld and llvm-objcopy")
+class Arm64ModuleTest(unittest.TestCase):
+    """A module as the target of a patch: a shared object on arm64."""
+
+    UNITS = ("mod_main.c", "mod_util.c", "mod_third.c", "mod_probe.c")
+    # All that the module does not export, as kmod_syms.awk leaves it.
+    EXPORTED = "mod_entry"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="kpb-arm64mod.")
+        cls.sources = {}
+        for f in cls.UNITS[:3]:
+            with open(os.path.join(FIX, "module", f)) as fh:
+                cls.sources[f] = fh.read()
+        cls.sources["mod_probe.c"] = PROBE % (1, "DEMO_PROBE();")
+        cls.dir = os.path.join(cls.tmp, "mod")
+        objs = [cls.compile("mod", f, cls.sources[f], MFLAGS)
+                for f in cls.UNITS]
+        cls.ko = cls.module(cls.dir, "demo.ko", objs)
+        cls.kernel = os.path.join(cls.tmp, "kernel.full")
+        obj = cls.compile("k", "start.c", "int printf(const char *, ...);\n"
+                          "int printf(const char *f, ...) { return (*f); }\n"
+                          "void _start(void) { printf(0); }\n", KFLAGS)
+        sh([LD, "-o", cls.kernel, "--build-id=sha1", "-e", "_start",
+            "--image-base=%#x" % KERNBASE, "-z", "norelro", obj])
+        cls.kimg = KernelImage(cls.kernel)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    @classmethod
+    def compile(cls, d, name, text, flags):
+        return Arm64Test.compile.__func__(cls, d, name, text, flags)
+
+    @classmethod
+    def module(cls, d, name, objs):
+        """objs linked as kmod.mk does it for arm64: name.full and name."""
+        ko = os.path.join(d, name)
+        kld = ko[:-3] + ".kld"
+        sh([LD, "-m", "aarch64elf", "-r", "-o", kld] + objs)
+        cut = [s.name for s in elf.ElfFile(kld).symbols if s.defined and
+               not s.local and s.name != cls.EXPORTED]
+        sh(["llvm-objcopy"] + ["--localize-symbol=" + n for n in cut] +
+           [kld])
+        sh([LD, "-m", "aarch64elf", "-shared", "-z", "notext", "-z",
+            "norelro", "--hash-style=sysv", "-o", ko + ".full", kld])
+        sh(["llvm-objcopy", "--strip-debug", ko + ".full", ko])
+        return ko
+
+    def copy(self, d, *names):
+        d = os.path.join(self.tmp, d)
+        os.makedirs(d)
+        for n in names:
+            shutil.copy(os.path.join(self.dir, n), d)
+        return os.path.join(d, "demo.ko")
+
+    def test_the_symbols_of_a_module(self):
+        e = elf.ElfFile(self.ko)
+        self.assertEqual(e.e_type, elf.ET_DYN)
+        self.assertTrue([s for s in e.symbols if s.name.startswith("$x")])
+        # With the unstripped module, and as a port leaves one: only the
+        # objects are there, and the linker's own symbols come last.
+        objs = [f[:-2] + ".o" for f in self.UNITS]
+        for ko in (self.ko, self.copy("port", "demo.ko", *objs)):
+            m = kernel.ModuleImage(ko)
+            self.assertFalse([s for s in m._defined(m.elf)
+                              if s.name[0] == "$"])
+            for name in ("mod_helper", "mod_state"):
+                pos, sym = m.find(name, "mod_main.c", want_local=True)
+                self.assertEqual((pos, m.file_of(sym)), (0, "mod_main.c"))
+                pos, sym = m.find(name, "mod_util.c", want_local=True)
+                self.assertEqual((pos, m.file_of(sym)), (1, "mod_util.c"))
+            self.assertEqual(m.find("mod_scale", want_local=False)[0], 1)
+            self.assertEqual(m.find("mod_run", want_local=False)[0], 0)
+            n, crc = 0, 0
+            for sym in e.symbols:
+                if sym.type == elf.STT_FUNC and sym.defined:
+                    crc = zlib.crc32(sym.name.encode() + b"\0" +
+                                     struct.pack("<Q", sym.size), crc)
+                    n += 1
+            self.assertEqual(m.func_id(), (n, crc))
+        self.assertIsNone(kernel.ModuleImage(
+            self.copy("few", "demo.ko", *objs[1:]))._files)
+
+    def test_a_module_of_the_other_kind(self):
+        # A relocatable object is a module on amd64, not here.
+        with self.assertRaisesRegex(kernel.KernelError,
+                                    r"not a kernel module \(a shared "):
+            kernel.ModuleImage(os.path.join(self.dir, "mod_main.o"))
+        with self.assertRaisesRegex(kernel.KernelError, "not a kernel mod"):
+            kernel.ModuleImage(self.kernel)
+
+    def test_which_functions_can_be_patched(self):
+        m = kernel.ModuleImage(self.ko)
+        _pos, sym = m.find("mod_run", want_local=False)
+        code = m.code(sym)
+        self.assertEqual(len(code), sym.size)
+        self.assertEqual(a64.word(code, 0), a64.PACIASP)
+        # paciasp, what undoes it, a load, a branch, the address.
+        self.assertEqual(a64.entry_len(code, far=True), 24)
+        self.assertEqual(m.check_patchable(sym), [])
+        need = "%d" % 24
+        text = kernel.problems_arm64(types.SimpleNamespace(
+            name="f", size=20, type=elf.STT_FUNC), code[:20], far=True)
+        self.assertEqual([c for c, _t in text], ["small"])
+        self.assertIn(need, text[0][1])
+        # The kernel's functions need one instruction.
+        self.assertEqual(kernel.problems_arm64(types.SimpleNamespace(
+            name="f", size=20, type=elf.STT_FUNC), code[:20]), [])
+        # What the switch calls is the kernel's: a name is not enough.
+        own = types.SimpleNamespace(name=kernel.SWITCH_PATH_ARM64[0],
+                                    size=len(code), type=elf.STT_FUNC)
+        self.assertEqual(kernel.problems_arm64(own, code, far=True), [])
+        self.assertNotEqual(kernel.problems_arm64(own, code), [])
+
+    def extract(self, name, new, m, tag):
+        old = diff.ObjInfo(self.compile(tag + "_o", name,
+                                        self.sources[name], MFLAGS + SPLIT))
+        pat = diff.ObjInfo(self.compile(tag + "_p", name, new,
+                                        MFLAGS + SPLIT))
+        td = diff.diff_objects(old, pat)
+        self.assertEqual(td.errors, [])
+        ex = extract.extract(td, pat, self.kimg, 0, os.path.join(
+            self.tmp, tag + ".o"), target=m)
+        self.assertEqual(ex.errors, [])
+        return ex
+
+    def test_a_patch_for_it(self):
+        with open(os.path.join(FIX, "module_patched", "mod_main.c")) as fh:
+            new = fh.read()
+        m = kernel.ModuleImage(self.ko)
+        ex = self.extract("mod_main.c", new, m, "main")
+        ko = Arm64Test.link(self, "main", [ex])
+        pm = module.PatchModule(ko)
+        self.assertEqual(sorted((f["old_sym"], f["old_obj"], f["sympos"])
+                                for f in pm.sets[0]["funcs"]),
+                         [("mod_helper", "demo.ko", 0),
+                          ("mod_run", "demo.ko", 0)])
+        # What is static in its file, first of that name in the module,
+        # and the globals of the objects, which the build made local.
+        self.assertEqual(sorted((r["sym"], r["sympos"], r["obj"])
+                                for r in pm.relocs),
+                         [("mod_entry", 0, "demo.ko"),
+                          ("mod_scale", 0, "demo.ko"),
+                          ("mod_state", 0, "demo.ko"),
+                          ("mod_util_sum", 0, "demo.ko")])
+        there = Loaded(ko, self.kimg, m)
+        state = m.find("mod_state", "mod_main.c", True)[1].value
+        data, calls = there.reached("__kpb_new_0_mod_helper")
+        self.assertEqual(data, [state])
+        self.assertEqual([there.plt(c) for c in calls],
+                         [m.find("mod_scale", "mod_main.c", True)[1].value])
+
+    def test_probe_sites_of_its_own_probe(self):
+        # The probe is told by the relocations of the linked module's set
+        # of sites.
+        m = kernel.ModuleImage(self.ko)
+        self.assertTrue(m.has_probe_site("sdt_demo_probe"))
+        self.assertFalse(m.has_probe_site("sdt_other"))
+        ex = self.extract("mod_probe.c", PROBE % (2, "DEMO_PROBE();"), m,
+                          "probe")
+        self.assertEqual(ex.probe_sites, 1)
+        new = elf.ElfFile(ex.out_path)
+        self.addCleanup(new.close)
+        names = [x.name for x in new.sections]
+        sec = new.sections[names.index(extract.LIVEPATCH_SITES_SET)]
+        self.assertEqual(len(bytes(sec.data)), diff.SDT_TRACEPOINT_SIZE)
+        relas = sorted(new.relas_for(sec.index), key=lambda x: x.offset)
+        self.assertEqual([(x.offset, x.type) for x in relas],
+                         [(n, a64.R_ABS64) for n in (0, 8, 16)])
 
 
 if __name__ == "__main__":

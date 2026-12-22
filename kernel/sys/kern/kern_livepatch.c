@@ -1524,7 +1524,7 @@ livepatch_site_jump(const struct livepatch_file *f,
 	if (tp->patchpoint < f->code_lo || tp->patchpoint >= f->code_hi ||
 	    tp->target < f->code_lo || tp->target >= f->code_hi)
 		return (0);
-	len = livepatch_md_redirect(insn, tp->patchpoint, tp->target);
+	len = livepatch_md_site_jump(insn, tp->patchpoint, tp->target);
 	return (len <= f->code_hi - tp->patchpoint ? len : 0);
 }
 
@@ -2072,7 +2072,7 @@ livepatch_entry_framed(uintptr_t t)
 {
 	struct livepatch_file *f;
 	struct livepatch_func *fn;
-	uint8_t entry[LIVEPATCH_TEXT_MAX];
+	uint8_t entry[LIVEPATCH_FRAME_MAX];
 	size_t i, j;
 
 	if (!livepatch_code_ok(t, sizeof(entry)))
@@ -2188,12 +2188,12 @@ livepatch_func_of(uintptr_t a)
  *   is no such function; so what looks like one was left over as well.
  * - The same below the innermost frame of a thread that is switched out
  *   (kern.patch.unwind=2), where the call of the switch is the link
- *   below: its return address lies at inner, the lowest word of the
- *   stack, and has no frame of its own.  When the function it returns to
- *   made its frame before anything else, fp is that frame, and the words
- *   between inner and fp are the function's own storage, whose one call
- *   under way returns at inner.  A context that an interrupt saved lies
- *   above the frames of its handler, so above fp.
+ *   below: it returns to swret and has no frame of its own.  When the
+ *   function there made its frame before anything else, fp is that
+ *   frame, and the words from own, where that function's part of the
+ *   stack starts, to fp are its storage, whose one call under way is
+ *   the switch.  A context that an interrupt saved lies above the frames
+ *   of its handler, so above fp.
  *
  * Everything else counts as before: a call through a pointer or of a
  * function without a frame (assembly: it may call on, and what it calls
@@ -2202,24 +2202,26 @@ livepatch_func_of(uintptr_t a)
  * on a CPU, a stack without a chain.  The one thing taken on trust is
  * that a function with a frame does not end in a jump to one without
  * that calls on.
+ *
+ * On arm64 a frame is a record of two words that may lie anywhere in the
+ * storage of its function, so what lies between two links belongs to the
+ * functions of both; the argument is the same (docs/DESIGN.md 4.13).
  */
 static bool
 livepatch_stale(const struct livepatch_range *r, uintptr_t w, uintptr_t v,
-    uintptr_t fp, uintptr_t inner, uintptr_t lo, uintptr_t hi)
+    uintptr_t fp, uintptr_t swret, uintptr_t own, uintptr_t lo, uintptr_t hi)
 {
-	uintptr_t a, below, ret, t, up;
+	uintptr_t a, below, t, up;
 	bool trap;
 
 	if (livepatch_unwind == 0 || fp < lo || fp >= hi ||
 	    (fp & (sizeof(uintptr_t) - 1)) != 0)
 		return (false);
 	if (w < fp) {
-		if (livepatch_unwind < 2 || inner == 0 || w <= inner ||
-		    inner >= fp)
+		if (livepatch_unwind < 2 || swret == 0 || w < own)
 			return (false);
-		ret = LIVEPATCH_ADDR(*(const uintptr_t *)inner);
-		t = livepatch_func_of(ret - 1);
-		return (t != 0 && livepatch_md_retaddr(ret, t) &&
+		t = livepatch_func_of(swret - 1);
+		return (t != 0 && livepatch_md_retaddr(swret, t) &&
 		    livepatch_entry_framed(t));
 	}
 	if (w <= fp + sizeof(uintptr_t))
@@ -2277,7 +2279,7 @@ livepatch_scan(struct livepatch_rv *rv, struct thread *td, uintptr_t sp,
     uintptr_t own_below)
 {
 	const struct livepatch_range *r;
-	uintptr_t fp, inner, lo, hi, w, v;
+	uintptr_t fp, lo, hi, own, swret, w, v;
 	bool ret;
 
 	/* Where a thread that is switched out goes on, if not on its stack. */
@@ -2296,12 +2298,10 @@ livepatch_scan(struct livepatch_rv *rv, struct thread *td, uintptr_t sp,
 	 * that its switch saved.  A thread on a CPU: the frame its CPU noted
 	 * when it was stopped.
 	 */
-	inner = 0;
+	swret = own = 0;
 	if (sp == 0) {
 		fp = livepatch_md_frame(td);
-		inner = livepatch_md_switch_ret(td, lo, hi);
-		if (inner != lo)
-			inner = 0;
+		swret = livepatch_md_switch_ret(td, lo, hi, &own);
 	} else if (livepatch_on_cpu(rv, td))
 		fp = rv->cpu_fp[td->td_oncpu];
 	else
@@ -2312,7 +2312,8 @@ livepatch_scan(struct livepatch_rv *rv, struct thread *td, uintptr_t sp,
 		    &ret);
 		if (r == NULL)
 			continue;
-		if (ret && livepatch_stale(r, w, v, fp, inner, lo, hi)) {
+		if (ret && livepatch_stale(r, w, v, fp, swret, own, lo,
+		    hi)) {
 			livepatch_stale_seen++;
 			continue;
 		}
@@ -2860,6 +2861,27 @@ livepatch_range_func(struct livepatch_range *ranges, size_t *n,
 }
 
 /*
+ * The redirections of a set that a transition leaves, where they are more
+ * than one instruction: a thread stopped behind the first of them would go
+ * on in the middle of what is written there.
+ */
+static void
+livepatch_range_jumps(struct livepatch_range *ranges, size_t *n,
+    const struct livepatch_set *s)
+{
+	const struct livepatch_func *fn;
+	size_t i;
+
+	for (i = 0; i < s->nfuncs; i++) {
+		fn = &s->funcs[i];
+		if (fn->old_addr != 0 && livepatch_md_long(fn->old_addr,
+		    fn->len))
+			livepatch_range_func(ranges, n, fn->old_addr, fn->len,
+			    fn->name);
+	}
+}
+
+/*
  * Enable or disable s with all threads at once.  With replace, enabling
  * also disables the enabled sets that s replaces, in the same stop of the
  * CPUs.
@@ -2869,7 +2891,7 @@ livepatch_transition(struct livepatch_set *s, bool enable, bool replace,
     uintptr_t self_sp)
 {
 	struct livepatch_rv *rv;
-	size_t i;
+	size_t i, n;
 	int error;
 
 	sx_assert(&livepatch_lock, SA_XLOCKED);
@@ -2881,9 +2903,11 @@ livepatch_transition(struct livepatch_set *s, bool enable, bool replace,
 	rv->self_td = curthread;
 	if (enable && replace)
 		rv->replaced = livepatch_replaced(s, &rv->nreplaced);
-	rv->ranges = mallocarray(s->nfuncs +
-	    LIVEPATCH_RANGES(rv->nreplaced + 1),
-	    sizeof(*rv->ranges), M_LIVEPATCH, M_WAITOK | M_ZERO);
+	n = s->nfuncs + LIVEPATCH_RANGES(rv->nreplaced + 1);
+	for (i = 0; i < rv->nreplaced; i++)
+		n += rv->replaced[i]->nfuncs;
+	rv->ranges = mallocarray(n, sizeof(*rv->ranges), M_LIVEPATCH,
+	    M_WAITOK | M_ZERO);
 	if (enable) {
 		for (i = 0; i < s->nfuncs; i++) {
 			if (s->funcs[i].old_addr == 0)
@@ -2892,11 +2916,16 @@ livepatch_transition(struct livepatch_set *s, bool enable, bool replace,
 			    s->funcs[i].old_addr, s->funcs[i].old_size,
 			    s->funcs[i].name);
 		}
-		for (i = 0; i < rv->nreplaced; i++)
+		for (i = 0; i < rv->nreplaced; i++) {
 			livepatch_range_module(rv->ranges, &rv->nranges,
 			    rv->replaced[i]->file);
-	} else
+			livepatch_range_jumps(rv->ranges, &rv->nranges,
+			    rv->replaced[i]);
+		}
+	} else {
 		livepatch_range_module(rv->ranges, &rv->nranges, s->file);
+		livepatch_range_jumps(rv->ranges, &rv->nranges, s);
+	}
 
 	error = livepatch_report(s, rv, livepatch_rendezvous_tries(rv));
 	for (i = 0; error == 0 && i < rv->nreplaced; i++) {

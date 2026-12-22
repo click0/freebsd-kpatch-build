@@ -134,11 +134,23 @@ livepatch_md_redirect(uint8_t *insn, uintptr_t from, uintptr_t to)
 	return (LIVEPATCH_JMP_LEN);
 }
 
+size_t
+livepatch_md_site_jump(uint8_t *insn, uintptr_t from, uintptr_t to)
+{
+	return (livepatch_md_redirect(insn, from, to));
+}
+
 /* The jump is the function's first instruction, and reaches a module. */
 size_t
 livepatch_md_head(uintptr_t addr __unused)
 {
 	return (0);
+}
+
+bool
+livepatch_md_long(uintptr_t addr __unused, size_t len __unused)
+{
+	return (false);
 }
 
 int
@@ -599,16 +611,18 @@ livepatch_md_frame(struct thread *td)
  * A thread that has never run has other values there.
  */
 uintptr_t
-livepatch_md_switch_ret(struct thread *td, uintptr_t lo, uintptr_t hi)
+livepatch_md_switch_ret(struct thread *td, uintptr_t lo, uintptr_t hi,
+    uintptr_t *own)
 {
 	uintptr_t at;
 
 	at = td->td_pcb->pcb_rsp;
-	if (at < lo || at >= hi || hi - at < sizeof(uintptr_t) ||
+	if (at != lo || at >= hi || hi - at < sizeof(uintptr_t) ||
 	    (at & (sizeof(uintptr_t) - 1)) != 0 ||
 	    *(const uintptr_t *)at != td->td_pcb->pcb_rip)
 		return (0);
-	return (at);
+	*own = at + sizeof(uintptr_t);
+	return (td->td_pcb->pcb_rip);
 }
 
 uintptr_t

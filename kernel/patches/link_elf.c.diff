@@ -20,7 +20,7 @@
 # Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 #
 diff --git a/sys/kern/link_elf.c b/sys/kern/link_elf.c
-index d7aeefa25..62c24160b 100644
+index d7aeefa25..b947a50f0 100644
 --- a/sys/kern/link_elf.c
 +++ b/sys/kern/link_elf.c
 @@ -28,6 +28,7 @@
@@ -185,7 +185,7 @@ index d7aeefa25..62c24160b 100644
  			    (symp->st_value != 0 &&
  				(ELF_ST_TYPE(symp->st_info) == STT_FUNC ||
  				    ELF_ST_TYPE(symp->st_info) ==
-@@ -1937,6 +2017,19 @@ elf_lookup(linker_file_t lf, Elf_Size symidx, int deps, Elf_Addr *res)
+@@ -1937,6 +2017,29 @@ elf_lookup(linker_file_t lf, Elf_Size symidx, int deps, Elf_Addr *res)
  
  	sym = ef->symtab + symidx;
  
@@ -195,7 +195,17 @@ index d7aeefa25..62c24160b 100644
 +	 */
 +	if (sym->st_shndx == SHN_FREEBSD_KPATCH) {
 +#ifdef LINK_ELF_LIVEPATCH
-+		return (livepatch_link_lookup(lf, sym->st_value, res));
++		int error;
++
++		error = livepatch_link_lookup(lf, sym->st_value, res);
++		/* As below: a module's sets are not used where they lie. */
++		if (elf_set_find(&set_pcpu_list, *res, &start, &base))
++			*res = *res - start + base;
++#ifdef VIMAGE
++		else if (elf_set_find(&set_vnet_list, *res, &start, &base))
++			*res = *res - start + base;
++#endif
++		return (error);
 +#else
 +		*res = 0;
 +		return (ENOENT);

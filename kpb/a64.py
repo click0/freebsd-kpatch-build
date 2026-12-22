@@ -134,12 +134,21 @@ def landing_pad(code):
     return len(code) >= INSN and word(code, 0) in LANDING_PADS
 
 
-def entry_len(code):
-    """How much of the start of a function its redirection takes: kernel/
-    writes one instruction, a branch, and leaves a landing pad before it
-    as it is (livepatch_md_check() of kernel/sys/arm64/arm64/
-    livepatch_machdep.c)."""
-    return 2 * INSN if landing_pad(code) else INSN
+def entry_len(code, far=False):
+    """How much of the start of a function its redirection takes
+    (livepatch_md_need() of kernel/sys/arm64/arm64/livepatch_machdep.c).
+    A landing pad stays as it is.  Behind it kernel/ writes one
+    instruction, a branch to a veneer in the kernel's text; in a function
+    of a module (far), from where no branch goes there, what the veneer
+    holds: an instruction that takes back the signature of paciasp, a load
+    of the address behind the next instruction, that one, a branch, and
+    the address."""
+    head = INSN if landing_pad(code) else 0
+    if not far:
+        return head + INSN
+    if head and word(code, 0) in (PACIASP, PACIBSP):
+        head += INSN
+    return head + 2 * INSN + 8
 
 
 def branch_target(code, off):
@@ -166,7 +175,7 @@ def entry_problem(code):
     by a branch: the function branches back to it, with whatever it has in
     the registers by then.  None when it can.  livepatch_md_check() has the
     same rule."""
-    at = entry_len(code) - INSN
+    at = INSN if landing_pad(code) else 0
     for off in range(at, len(code) - INSN + 1, INSN):
         if branch_target(code, off) == at:
             return "branches back to its entry"

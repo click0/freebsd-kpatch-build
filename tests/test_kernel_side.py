@@ -1346,7 +1346,7 @@ main(void)
         parts += [body(MD, n) for n in (
             "livepatch_md_tracepoint_on", "livepatch_md_tracepoint_made",
             "livepatch_md_tracepoint_nop", "livepatch_md_tracepoint_write",
-            "livepatch_md_redirect")]
+            "livepatch_md_redirect", "livepatch_md_site_jump")]
         parts += [body(MI, n) for n in (
             "livepatch_in_file", "livepatch_modsites", "livepatch_site_jump",
             "livepatch_write_seen", "livepatch_site_on",
@@ -1406,7 +1406,8 @@ main(void)
         defines = re.findall(r"(?m)^#define\tLIVEPATCH_\w+\t.*$", md)
         header = read(HEADER)
         defines += re.findall(
-            r"(?m)^#define\tLIVEPATCH_(?:TEXT_MAX|STUB_SIZE)\t.*$", header)
+            r"(?m)^#define\tLIVEPATCH_(?:TEXT_MAX\t16|STUB_SIZE\t.*)$",
+            header)
         self.assertEqual(len(defines), 20, defines)
         body = md[md.index("static size_t\nlivepatch_md_pad("):]
         src = os.path.join(tmp, "md.c")
@@ -1723,9 +1724,9 @@ main(void)
 		}
 		livepatch_unwind = unwind;
 		printf("%%d\n", (int)livepatch_stale(&r, (uintptr_t)&st[w],
-		    st[w], (uintptr_t)&st[10],
-		    inner < 0 ? 0 : (uintptr_t)&st[inner], (uintptr_t)&st[0],
-		    (uintptr_t)&st[32]));
+		    st[w], (uintptr_t)&st[10], inner < 0 ? 0 : st[inner],
+		    inner < 0 ? 0 : (uintptr_t)&st[inner + 1],
+		    (uintptr_t)&st[0], (uintptr_t)&st[32]));
 	}
 	return (0);
 }
@@ -2108,7 +2109,7 @@ main(void)
         header = read(HEADER)
         defines = re.findall(
             r"(?m)^#define\tLIVEPATCH_(?:JMP|JMP_LEN|INT3)\t.*$", md)
-        defines += re.findall(r"(?m)^#define\tLIVEPATCH_TEXT_MAX\t.*$",
+        defines += re.findall(r"(?m)^#define\tLIVEPATCH_TEXT_MAX\t16$",
                               header)
         self.assertEqual(len(defines), 4, defines)
         struct = re.search(r"(?ms)^struct livepatch_md_poke \{.*?^\};",
@@ -2529,6 +2530,13 @@ livepatch_md_slot_write(size_t n, const struct livepatch_md_slot *slot)
 	livepatch_md_slots[n] = *slot;
 }
 size_t livepatch_md_head(uintptr_t addr);
+/* Whether text[] is the kernel's, or a module's. */
+static bool kernel = true;
+static bool
+livepatch_md_text(uintptr_t addr __unused, size_t len __unused)
+{
+	return (kernel);
+}
 %(body)s
 static _Alignas(4096) uint8_t text[8192], other[64];
 static size_t unhex(const char *s, uint8_t *out, size_t max)
@@ -2556,6 +2564,9 @@ static void hex(const void *p, size_t n)
  * 'F N': N veneers more, none given back: the errors.  'G': all given
  * back.  'T HEX': what sdt writes, a site as made, a site that is on.
  * 'P SPSR': a program counter with that behind it.  'U NAME'.
+ * 'M HEX HEX': the redirection of a module's function to another, and
+ * whether it has a veneer.  'K 0|1': the text is a module's, the kernel's.
+ * 'E HEX': livepatch_md_framed() of these bytes.
  */
 int main(void)
 {
@@ -2564,7 +2575,7 @@ int main(void)
 	uintptr_t t, via;
 	const char *why;
 	unsigned long long v;
-	uint8_t insn[16];
+	uint8_t insn[LIVEPATCH_TEXT_MAX];
 	size_t len, n;
 	long off;
 	int error;
@@ -2628,6 +2639,25 @@ int main(void)
 			    (uintptr_t)&w[2]),
 			    (int)livepatch_md_trappc((uintptr_t *)w,
 			    (uintptr_t)&w[1]));
+		} else if (sscanf(line, "E %%8999s", a) == 1) {
+			n = unhex(a, text, LIVEPATCH_FRAME_MAX);
+			printf("%%d\n", (int)livepatch_md_framed(text, n));
+		} else if (sscanf(line, "K %%zu", &n) == 1) {
+			kernel = n != 0;
+			printf("-\n");
+		} else if (sscanf(line, "M %%8999s %%199s", a, b) == 2) {
+			unhex(a, text, sizeof(text));
+			unhex(b, other, sizeof(other));
+			error = livepatch_md_veneer((uintptr_t)text,
+			    (uintptr_t)other, &via, &why);
+			len = livepatch_md_redirect(insn, (uintptr_t)text,
+			    (uintptr_t)other);
+			if (len < 8 || (memcpy(&t, insn + len - 8, 8),
+			    t != (uintptr_t)other))
+				return (3);
+			printf("%%d %%d %%d ", error, via != 0,
+			    (int)livepatch_md_long((uintptr_t)text, len));
+			hex(insn, len - 8);
 		} else if (sscanf(line, "U %%8999s", a) == 1) {
 			printf("%%d\n", livepatch_md_untouchable(a) != NULL);
 		}
@@ -2652,6 +2682,9 @@ int main(void)
             md = read(MD64)
             defines = re.findall(
                 r"(?m)^#define\t(?:A64|LIVEPATCH)_(?:[^\\\n]|\\\n)*$", md)
+            defines += re.findall(r"(?m)^#ifdef __aarch64__\n(#define\t"
+                                  r"LIVEPATCH_(?:TEXT|FRAME)_MAX\t.*)$",
+                                  read(HEADER))
 
             def body(name):
                 m = re.search(r"(?m)^[a-z][a-z_0-9 *]*\n%s\(" % name, md)
@@ -2664,6 +2697,10 @@ int main(void)
                     "body": "\n".join(body(n) for n in (
                         "livepatch_md_insn", "livepatch_md_b_target",
                         "livepatch_md_landing", "livepatch_md_head",
+                        "livepatch_md_long", "livepatch_md_framed",
+                        "livepatch_md_auth",
+                        "livepatch_md_br", "livepatch_md_near",
+                        "livepatch_md_need", "livepatch_md_site_jump",
                         "livepatch_md_tracepoint_on",
                         "livepatch_md_tracepoint_made",
                         "livepatch_md_tracepoint_write",
@@ -2748,6 +2785,64 @@ int main(void)
         self.assertEqual(self.ask(["F 1000", "F 30", "G", "F 1"]), [
             "0 1000", "6 1024", "0 " + trap * 6, "0 1"])
 
+    def test_far_redirection(self):
+        """A function of a module: no veneer, what one holds is written
+        into it."""
+        lines, want = ["K 0"], ["-"]
+        for old, back in (("paciasp", "autiasp"), ("pacibsp", "autibsp"),
+                          ("bti c", None), ("bti jc", None),
+                          ("sub sp, sp, #16", "")):
+            code = self.asm(old + "; ret; ret; ret; ret; ret")
+            for new, jump in (("bti c", "br x16"), ("paciasp", "br x16"),
+                              ("mov x0, x1", "ret x16")):
+                lines.append("M %s %s" % (code, self.asm(new)))
+                insns = ([old] if back != "" else []) + (
+                    [back] if back else []) + ["ldr x16, .+8", jump]
+                want.append("0 0 1 " + self.asm("; ".join(insns)))
+                self.assertEqual(
+                    a64.entry_len(bytes.fromhex(code), far=True),
+                    4 * len(insns) + 8)
+        # The kernel's again: a veneer, and one instruction.
+        got = self.ask(lines + ["K 1", "J 4096 " + self.asm("bti c")])
+        self.assertEqual(got[:-2], want)
+        self.assertEqual(got[-1], "4 " + self.asm("bti c; b .+4092"))
+
+    def test_frame_first(self):
+        """Which functions save the link register in a frame record
+        before they do anything else."""
+        rec = "stp x29, x30, [sp, #%d]"
+        cases = (
+            ("paciasp; stp x29, x30, [sp, #-16]!; mov x29, sp; ret", 1),
+            ("stp x29, x30, [sp, #-32]!; stp x20, x19, [sp, #16]; "
+             "mov x29, sp; ret", 1),
+            ("bti c; stp x29, x30, [sp, #-32]!; str x19, [sp, #16]; "
+             "mov x29, sp", 1),
+            ("paciasp; sub sp, sp, #112; " + rec % 16 +
+             "; stp x28, x27, [sp, #32]; stp x26, x25, [sp, #48]"
+             "; stp x24, x23, [sp, #64]; stp x22, x21, [sp, #80]"
+             "; stp x20, x19, [sp, #96]; add x29, sp, #16", 1),
+            ("sub sp, sp, #112; " + rec % 96 + "; add x29, sp, #96", 1),
+            # x29 is not made the address of the record, or not here.
+            ("sub sp, sp, #112; " + rec % 96 + "; add x29, sp, #80", 0),
+            ("paciasp; stp x29, x30, [sp, #-16]!; bl .", 0),
+            ("stp x29, x30, [sp, #-16]!; add x29, sp, #16", 0),
+            ("paciasp; stp x29, x30, [sp, #-16]!" + "; stp x20, x19, "
+             "[sp, #16]" * 8 + "; mov x29, sp", 0),
+            # Something else first, or no record.
+            ("bti c; cbz x0, .+8; paciasp; stp x29, x30, [sp, #-16]!; "
+             "mov x29, sp", 0),
+            ("stp x0, x1, [sp, #-16]!; mov x29, sp", 0),
+            ("stp x29, x30, [x0, #16]; mov x29, sp", 0),
+            ("ldp x29, x30, [sp], #16; ret", 0),
+            ("stp x30, x29, [sp, #-16]!; mov x29, sp", 0),
+            ("bti c", 0), ("bti c; sub sp, sp, #16", 0), ("ret", 0),
+            # What the entry code of an interrupt does.
+            ("stp x0, x1, [sp, #-368]!; stp x28, x29, [sp, #224]; "
+             "add x29, sp, #288", 0),
+        )
+        got = self.ask(["E " + self.asm(c) for c, _ in cases] + ["E zz"])
+        self.assertEqual(got, [str(w) for _, w in cases] + ["0"])
+
     def test_calls(self):
         cases = (("nop; bl .+64", "1 68"), ("bl .-8", "1 -8"),
                  ("blr x3", "1 -"), ("blraa x3, sp", "1 -"),
@@ -2776,6 +2871,7 @@ int main(void)
     def test_check_is_the_tool_s(self):
         # By hand first: what each rule is for.
         back = "it branches back to its entry"
+        short = "function too short to be redirected"
         brk = "breakpoint at the entry (DTrace probe?)"
         cases = (
             (0, "paciasp; mov x0, x1; ret", "0 -"),
@@ -2784,7 +2880,7 @@ int main(void)
             (8, "mov x0, x1; ret", "%d more bytes to replace than can be" %
              errno.EINVAL),
             (0, "ret", "0 -"),
-            (0, "bti c", "%d function of one instruction" % errno.EINVAL),
+            (0, "bti c", "%d %s" % (errno.EINVAL, short)),
             (0, "bti c; brk #0x40d; ret", "%d %s" % (errno.EBUSY, brk)),
             (0, "brk #1; ret", "%d %s" % (errno.EBUSY, brk)),
             (0, "nop; brk #1; ret", "0 -"),
@@ -2819,22 +2915,31 @@ int main(void)
                     rng.randrange(32) << 19 | (rel & 0x3fff) << 5,
                     rng.getrandbits(32), 0xd503201f, 0xd503201f)))
             codes.append(b"".join(w.to_bytes(4, "little") for w in words))
-        refused = 0
-        for code, got in zip(codes, self.ask(["C 0 " + c.hex()
-                                              for c in codes])):
-            if len(code) < a64.entry_len(code):
-                want = "%d function of one instruction" % errno.EINVAL
-            elif a64.word(code, a64.entry_len(code) - 4) & 0xffe0001f == \
-                    0xd4200000:
-                want = "%d %s" % (errno.EBUSY, brk)
-            elif a64.entry_problem(code):
-                want = "%d %s" % (errno.EINVAL, back)
-                refused += 1
-            else:
-                want = "0 -"
-            self.assertEqual(got, want, code.hex())
-        self.assertGreater(refused, 500)
-        self.assertLess(refused, 2500)
+        for far in (False, True):
+            refused = 0
+            for code, got in zip(codes, self.ask(
+                    ["K %d" % (not far)] +
+                    ["C 0 " + c.hex() for c in codes])[1:]):
+                need = a64.entry_len(code, far)
+                if len(code) < need:
+                    want = "%d %s" % (errno.EINVAL, short)
+                elif any(a64.word(code, i) & 0xffe0001f == 0xd4200000
+                         for i in range(0, need, 4)):
+                    want = "%d %s" % (errno.EBUSY, brk)
+                elif a64.entry_problem(code):
+                    want = "%d %s" % (errno.EINVAL, back)
+                    refused += 1
+                else:
+                    want = "0 -"
+                self.assertEqual(got, want, (far, code.hex()))
+            self.assertGreater(refused, 400)
+            self.assertLess(refused, 2500)
+        # What is asked at the write: as many bytes as there are.
+        code = self.asm("paciasp" + "; nop" * 6)
+        self.assertEqual(self.ask(["K 0"] + ["C %d %s" % (n, code)
+                                             for n in (24, 20, 8)]), [
+            "-", "0 -"] + ["%d more bytes to replace than can be" %
+                           errno.EINVAL] * 2)
 
     def test_what_the_switch_calls(self):
         from kpb import kernel

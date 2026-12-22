@@ -14,13 +14,13 @@
  */
 
 /*
- * One instruction of a patched function is replaced: a branch, which is
- * written by one CPU while every other CPU spins in a rendezvous with
- * interrupts disabled (sys/kern/kern_livepatch.c).
+ * One instruction of a patched function of the kernel is replaced: a
+ * branch, which is written by one CPU while every other CPU spins in a
+ * rendezvous with interrupts disabled (sys/kern/kern_livepatch.c).
  *
  * A branch reaches 128 MB, and modules are loaded gigabytes away from the
  * kernel.  So it leads to a veneer in the kernel's own text, one for each
- * function record of a patch:
+ * function record of a patch for the kernel:
  *
  *	autiasp			(or nop)
  *	ldr	x16, 1f
@@ -43,6 +43,12 @@
  * 'br x16' may land on 'bti c' and 'paciasp' alike.  A replacement that
  * starts with neither (a static function whose address the compiler saw
  * nobody take) is reached by 'ret x16', which may land anywhere.
+ *
+ * A function of a module is out of reach of those veneers, and there is no
+ * memory that is sure to be near it.  What the veneer holds is written into
+ * the function itself, behind the landing pad: up to five instructions are
+ * replaced.  No thread is stopped between them, because no switch is made
+ * while one is in the function.
  *
  * There are no NMIs here, and an SError stops the kernel: no code runs on
  * a CPU that is stopped.
@@ -78,6 +84,7 @@
 #define	A64_PACIBSP		0xd503237fU
 #define	A64_AUTIASP		0xd50323bfU
 #define	A64_AUTIBSP		0xd50323ffU
+#define	A64_LDR_X16_8		0x58000050U	/* ldr x16, .+8 */
 #define	A64_LDR_X16_12		0x58000070U	/* ldr x16, .+12 */
 #define	A64_BR_X16		0xd61f0200U
 #define	A64_RET_X16		0xd65f0200U
@@ -120,6 +127,12 @@ livepatch_md_head(uintptr_t addr)
 	return (livepatch_md_landing(livepatch_md_insn(addr)) ? A64_LEN : 0);
 }
 
+bool
+livepatch_md_long(uintptr_t addr, size_t len)
+{
+	return (len > livepatch_md_head(addr) + A64_LEN);
+}
+
 /*
  * DTrace's sdt: a nop that becomes a branch, and a nop again.
  */
@@ -158,22 +171,97 @@ livepatch_md_tracepoint_write(const uint8_t *bytes, size_t len)
 	return (i == A64_NOP ? 0 : -1);
 }
 
+bool
+livepatch_md_text(uintptr_t addr, size_t len)
+{
+	extern char etext[];
+
+	return (addr >= VM_MIN_KERNEL_ADDRESS && addr < (uintptr_t)etext &&
+	    len <= (uintptr_t)etext - addr);
+}
+
+/* What takes back the signature that the function at addr starts with. */
+static uint32_t
+livepatch_md_auth(uintptr_t addr)
+{
+	switch (livepatch_md_insn(addr)) {
+	case A64_PACIASP:
+		return (A64_AUTIASP);
+	case A64_PACIBSP:
+		return (A64_AUTIBSP);
+	default:
+		return (A64_NOP);
+	}
+}
+
+/* The branch to the replacement at to, whose address is in x16. */
+static uint32_t
+livepatch_md_br(uintptr_t to)
+{
+	return (livepatch_md_landing(livepatch_md_insn(to)) ? A64_BR_X16 :
+	    A64_RET_X16);
+}
+
+/* Is the function at addr in reach of the veneers? */
+static bool
+livepatch_md_near(uintptr_t addr)
+{
+	return (livepatch_md_text(addr, A64_LEN));
+}
+
+/* How long the redirection of the function at addr is. */
+static size_t
+livepatch_md_need(uintptr_t addr)
+{
+	size_t len;
+
+	len = livepatch_md_head(addr) + A64_LEN;
+	if (!livepatch_md_near(addr)) {
+		if (livepatch_md_auth(addr) != A64_NOP)
+			len += A64_LEN;
+		len += A64_LEN + sizeof(uint64_t);
+	}
+	return (len);
+}
+
 size_t
-livepatch_md_redirect(uint8_t *insn, uintptr_t from, uintptr_t to)
+livepatch_md_site_jump(uint8_t *insn, uintptr_t from, uintptr_t to)
 {
 	uint32_t i;
 	intptr_t rel;
-	size_t head;
 
-	head = livepatch_md_head(from);
-	memcpy(insn, (const void *)from, head);
-	rel = (intptr_t)(to - (from + head));
+	rel = (intptr_t)(to - from);
 	if (rel < -A64_B_RANGE || rel >= A64_B_RANGE ||
 	    (rel & (A64_LEN - 1)) != 0)
 		return (0);
 	i = A64_B | ((uint32_t)(rel / A64_LEN) & A64_B_IMM);
-	memcpy(insn + head, &i, sizeof(i));
-	return (head + sizeof(i));
+	memcpy(insn, &i, sizeof(i));
+	return (sizeof(i));
+}
+
+size_t
+livepatch_md_redirect(uint8_t *insn, uintptr_t from, uintptr_t to)
+{
+	uint32_t code[LIVEPATCH_TEXT_MAX / A64_LEN];
+	size_t head, len, n;
+
+	head = livepatch_md_head(from);
+	if (livepatch_md_near(from)) {
+		memcpy(insn, (const void *)from, head);
+		len = livepatch_md_site_jump(insn + head, from + head, to);
+		return (len == 0 ? 0 : head + len);
+	}
+	n = 0;
+	if (head != 0)
+		code[n++] = livepatch_md_insn(from);
+	if (livepatch_md_auth(from) != A64_NOP)
+		code[n++] = livepatch_md_auth(from);
+	code[n++] = A64_LDR_X16_8;
+	code[n++] = livepatch_md_br(to);
+	code[n++] = (uint32_t)to;
+	code[n++] = (uint32_t)(to >> 32);
+	memcpy(insn, code, n * A64_LEN);
+	return (n * A64_LEN);
 }
 
 /*
@@ -226,6 +314,8 @@ livepatch_md_slot_write(size_t n, const struct livepatch_md_slot *slot)
 }
 
 /*
+ * A function of a module has none.
+ *
  * No CPU runs the slot before a branch leads to it.  That is written with
  * every CPU stopped, and each executes an isb afterwards.
  */
@@ -236,26 +326,19 @@ livepatch_md_veneer(uintptr_t from, uintptr_t to, uintptr_t *via,
 	struct livepatch_md_slot slot;
 	size_t n;
 
+	if (!livepatch_md_near(from)) {
+		*via = 0;
+		return (0);
+	}
 	for (n = 0; n < LIVEPATCH_VENEERS && livepatch_md_taken[n]; n++)
 		;
 	if (n == LIVEPATCH_VENEERS) {
 		*why = "every veneer is taken";
 		return (ENOSPC);
 	}
-	switch (livepatch_md_insn(from)) {
-	case A64_PACIASP:
-		slot.auth = A64_AUTIASP;
-		break;
-	case A64_PACIBSP:
-		slot.auth = A64_AUTIBSP;
-		break;
-	default:
-		slot.auth = A64_NOP;
-		break;
-	}
+	slot.auth = livepatch_md_auth(from);
 	slot.load = A64_LDR_X16_12;
-	slot.jump = livepatch_md_landing(livepatch_md_insn(to)) ? A64_BR_X16 :
-	    A64_RET_X16;
+	slot.jump = livepatch_md_br(to);
 	slot.stop = A64_BRK;
 	slot.to = to;
 	livepatch_md_slot_write(n, &slot);
@@ -405,16 +488,24 @@ livepatch_md_switch_pc(struct thread *td)
 	return (LIVEPATCH_ADDR(td->td_pcb->pcb_x[PCB_LR]));
 }
 
+/* It keeps nothing on the stack: all of that is its caller's. */
 uintptr_t
-livepatch_md_switch_ret(struct thread *td __unused, uintptr_t lo __unused,
-    uintptr_t hi __unused)
+livepatch_md_switch_ret(struct thread *td, uintptr_t lo,
+    uintptr_t hi __unused, uintptr_t *own)
 {
-	return (0);
+	if (td->td_pcb->pcb_sp != lo)
+		return (0);
+	*own = lo;
+	return (livepatch_md_switch_pc(td));
 }
 
 /*
  * Frame records: the frame pointer addresses the frame pointer of the
  * caller, and the word above it is the address the function returns to.
+ *
+ * The code that takes an interrupt or a trap of the kernel makes none.  It
+ * leaves the frame pointer behind the context it saves (sys/arm64/arm64/
+ * exception.S), at words that hold anything: the chain ends there.
  */
 uintptr_t
 livepatch_md_frame(struct thread *td)
@@ -434,28 +525,53 @@ livepatch_md_frame_up(uintptr_t fp, uintptr_t top)
 		return (0);
 	if (LIVEPATCH_ADDR(((const uintptr_t *)up)[1]) < VM_MIN_KERNEL_ADDRESS)
 		return (0);
+	if (up - fp > sizeof(struct trapframe) && livepatch_md_trappc(
+	    (const uintptr_t *)(up - sizeof(struct trapframe) +
+	    offsetof(struct trapframe, tf_elr)), top))
+		return (0);
 	return (up);
 }
 
 /*
- * Unlike on amd64, the place of the frame record says nothing about the
- * words next to it: the compiler puts it below a function's variables or
- * above them.  No return address is told to be left over by the frames:
- * every one counts (livepatch_stale()).
+ * A function that calls has to save the link register, and compiled code
+ * saves it in a frame record and nowhere else (the kernel is built with
+ * -fno-omit-frame-pointer): 'stp x29, x30' to the stack and an 'add' that
+ * makes x29 the address of that pair.  Here they are looked for where the
+ * compiler puts them when it saves the registers before it does anything
+ * else: behind a landing pad and room made on the stack, with nothing but
+ * other registers saved between the two.
  */
 bool
-livepatch_md_framed(const uint8_t *p __unused, size_t n __unused)
+livepatch_md_framed(const uint8_t *p, size_t n)
 {
+	uint32_t i;
+	size_t at, off;
+
+	n &= ~(size_t)(A64_LEN - 1);
+	at = 0;
+#define	A64_NEXT()	(at < n ? (memcpy(&i, p + at, sizeof(i)),	\
+			    at += A64_LEN, true) : false)
+	if (!A64_NEXT())
+		return (false);
+	if (livepatch_md_landing(i) && !A64_NEXT())
+		return (false);
+	if ((i & 0xffc003ffU) == 0xd10003ffU && !A64_NEXT())
+		return (false);			/* sub sp, sp, #n */
+	if ((i & 0xffc07fffU) == 0xa9807bfdU)	/* stp x29, x30, [sp, #n]! */
+		off = 0;
+	else if ((i & 0xffc07fffU) == 0xa9007bfdU)	/* [sp, #n] */
+		off = ((i >> 15) & 0x7f) * sizeof(uint64_t);
+	else
+		return (false);
+	while (A64_NEXT()) {
+		if ((i & 0xffc003ffU) == 0x910003fdU)	/* add x29, sp, #n */
+			return (((i >> 10) & 0xfff) == off);
+		if ((i & 0xffc003e0U) != 0xa90003e0U &&	/* stp a, b, [sp] */
+		    (i & 0xffc003e0U) != 0xf90003e0U)	/* str a, [sp] */
+			return (false);
+	}
+#undef	A64_NEXT
 	return (false);
-}
-
-bool
-livepatch_md_text(uintptr_t addr, size_t len)
-{
-	extern char etext[];
-
-	return (addr >= VM_MIN_KERNEL_ADDRESS && addr < (uintptr_t)etext &&
-	    len <= (uintptr_t)etext - addr);
 }
 
 /*
@@ -494,33 +610,35 @@ livepatch_md_trappc(const uintptr_t *w, uintptr_t top)
 /*
  * Can the function be redirected?  Its first bytes are read, and all of it
  * when it is asked about for the first time (len 0): a branch of its own
- * to the instruction that is replaced would lead a thread to the
- * replacement with whatever it has in the registers by then.
+ * to the first instruction that is replaced could have a thread stopped
+ * there, where it is taken for one that has just entered, and lead it to
+ * the replacement with whatever it has in the registers by then.
  */
 int
 livepatch_md_check(uintptr_t addr, size_t size, size_t len, const char **why)
 {
 	uintptr_t at, p, to;
 	uint32_t i;
-	size_t head;
+	size_t need;
 
 	if ((addr & (A64_LEN - 1)) != 0 || size < A64_LEN) {
 		*why = "no instruction at its entry";
 		return (EINVAL);
 	}
-	head = livepatch_md_head(addr);
-	if (size < head + A64_LEN) {
-		*why = "function of one instruction";
+	need = livepatch_md_need(addr);
+	if (size < need) {
+		*why = "function too short to be redirected";
 		return (EINVAL);
 	}
-	at = addr + head;
-	if (A64_IS_BRK(livepatch_md_insn(addr)) ||
-	    A64_IS_BRK(livepatch_md_insn(at))) {
-		*why = "breakpoint at the entry (DTrace probe?)";
-		return (EBUSY);
+	at = addr + livepatch_md_head(addr);
+	for (p = addr; p < addr + need; p += A64_LEN) {
+		if (A64_IS_BRK(livepatch_md_insn(p))) {
+			*why = "breakpoint at the entry (DTrace probe?)";
+			return (EBUSY);
+		}
 	}
 	if (len != 0) {
-		if (len == head + A64_LEN)
+		if (len == need)
 			return (0);
 		*why = "more bytes to replace than can be";
 		return (EINVAL);

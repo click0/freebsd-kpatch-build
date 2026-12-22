@@ -363,7 +363,17 @@ extern u_int	livepatch_marking;
  * Machine-dependent part (sys/amd64/amd64/livepatch_machdep.c,
  * sys/arm64/arm64/livepatch_machdep.c).
  */
+#ifdef __aarch64__
+#define	LIVEPATCH_TEXT_MAX	24
+#else
 #define	LIVEPATCH_TEXT_MAX	16
+#endif
+/* How much of a function livepatch_md_framed() is given to look at. */
+#ifdef __aarch64__
+#define	LIVEPATCH_FRAME_MAX	40
+#else
+#define	LIVEPATCH_FRAME_MAX	16
+#endif
 
 /*
  * Whether a module has code outside its functions: a shared object calls
@@ -394,6 +404,8 @@ size_t	livepatch_md_tracepoint_nop(uint8_t *insn);
  * jump, 0 the nops, -1 neither (a breakpoint of fbt or kinst).
  */
 int	livepatch_md_tracepoint_write(const uint8_t *bytes, size_t len);
+/* The jump that sdt writes at the tracepoint from; its length or 0. */
+size_t	livepatch_md_site_jump(uint8_t *insn, uintptr_t from, uintptr_t to);
 /*
  * What makes the code at from lead to to; returns its length or 0.  An
  * instruction that an indirect branch may land on stays in front of the
@@ -407,15 +419,20 @@ size_t	livepatch_md_redirect(uint8_t *insn, uintptr_t from, uintptr_t to);
  */
 size_t	livepatch_md_head(uintptr_t addr);
 /*
+ * Is the redirection of len bytes at the entry of the function at addr
+ * more than one instruction?
+ */
+bool	livepatch_md_long(uintptr_t addr, size_t len);
+/*
  * On arm64 a branch reaches 128 MB, and a module is loaded further from
- * the kernel than that: what is redirected goes through a veneer, a few
- * instructions in the kernel's own text (sys/arm64/arm64/
- * livepatch_machdep.c).  livepatch_md_veneer() makes one from the function
- * from to to: 0 and its address, or an errno and a reason.  *via is 0
- * where none is needed (amd64).  livepatch_md_veneer_free(): nothing leads
- * there and no thread is in it any more.  livepatch_md_veneers(): where
- * they all are, [*lo, *hi); empty without any.  Under the lock of the
- * subsystem.
+ * the kernel than that: a function of the kernel leads to its replacement
+ * through a veneer, a few instructions in the kernel's own text
+ * (sys/arm64/arm64/livepatch_machdep.c).  livepatch_md_veneer() makes one
+ * from the function from to to: 0 and its address, or an errno and a
+ * reason.  *via is 0 where none is used (a module's function, amd64).
+ * livepatch_md_veneer_free(): nothing leads there and no thread is in it
+ * any more.  livepatch_md_veneers(): where they all are, [*lo, *hi);
+ * empty without any.  Under the lock of the subsystem.
  */
 int	livepatch_md_veneer(uintptr_t from, uintptr_t to, uintptr_t *via,
 	    const char **why);
@@ -545,13 +562,14 @@ bool	livepatch_md_trappc(const uintptr_t *w, uintptr_t top);
  * livepatch_md_framed(): whether a function with these first bytes makes
  * its frame before it does anything else.  livepatch_md_text(): whether
  * len bytes at addr are text of the kernel itself.
- * livepatch_md_switch_ret(): where, on the stack [lo, hi) of a thread
- * that is switched out, the address lies that its call of the switch
- * returns to; 0 when that word is not there.
+ * livepatch_md_switch_ret(): the address that the call of the switch
+ * returns to in a thread that is switched out, whose stack is [lo, hi),
+ * and in *own where the words of the function it returns to begin; 0
+ * when it is not known.
  */
 uintptr_t livepatch_md_frame(struct thread *td);
 uintptr_t livepatch_md_switch_ret(struct thread *td, uintptr_t lo,
-	    uintptr_t hi);
+	    uintptr_t hi, uintptr_t *own);
 uintptr_t livepatch_md_frame_up(uintptr_t fp, uintptr_t top);
 uintptr_t livepatch_md_call_target(uintptr_t v, uintptr_t lo);
 bool	livepatch_md_framed(const uint8_t *p, size_t n);
