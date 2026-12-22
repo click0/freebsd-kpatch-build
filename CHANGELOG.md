@@ -1,7 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (2026-12-22)
 
+The newest change comes first, so an entry can extend one further down.
+`docs/releases/0.3.0.md` has the short version.
+
+- Version 0.3.0 (`kpb/__init__.py`, file headers, READMEs).
 - The DTrace SDT probes that a module defines itself fire in the new
   code of its functions too (`kernel/` only). sdt would not let the
   module go while a patch has a site of its probes, so the tool puts
@@ -452,8 +456,8 @@
   carries the records of the probe sites of the functions it defines
   (`set_sdt_tracepoint_set`), bound to the new code, when the probe is
   a global symbol of the kernel; `build` says how many go in, and
-  warns about a site it leaves out (a module's own probe, a static
-  one). sdt takes the records at the load of the patch like those of
+  warns about a site it leaves out (a static probe, one of another
+  module). sdt takes the records at the load of the patch like those of
   any module. On `kernel/` a probe that was enabled before the patch
   came fires there too: its sites in the new code are written at the
   end of the next stop of the CPUs (`kern.patch.probe_sites`).
@@ -544,11 +548,10 @@
   call can be patched like any other. `trap()`, `trap_fred_k()`,
   `trap_fred_u()` and `nmi_handle_intr()` run before the question is
   asked: `build` refuses a patch for one of them on this kernel side,
-  and the kernel refuses to load one. Machine checks are not held
-  back. `tests/realkernel/nmi.vm` (in `--suite`): 400 NMIs a second
-  from QEMU while sets are switched, one of them a patch for the
-  function that the test module's NMI handler counts in.
-  docs/DESIGN.md 4.11.
+  and the kernel refuses to load one. `tests/realkernel/nmi.vm` (in
+  `--suite`): 400 NMIs a second from QEMU while sets are switched, one
+  of them a patch for the function that the test module's NMI handler
+  counts in. docs/DESIGN.md 4.11.
 - `tools/vmtest/vm.py`: `@nmi PER_SECOND` sends the guest NMIs through
   QEMU's QMP socket while the next command runs; a guest that does not
   answer has the registers of every CPU printed from the monitor
