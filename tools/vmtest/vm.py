@@ -84,6 +84,8 @@ PROMPT = "KPB> "
 SET_PROMPT = "PS1='KPB''> '; export PS1; stty -echoctl cols 300 2>/dev/null"
 # Not savecore's "reboot after panic: ..." at the boot after one.
 PANIC = re.compile(r"((?<!reboot after )panic: .*|Fatal trap \d+.*|\bdb> )")
+# Typed behind every command.
+ASK_RC = "; echo __KPB_RC=$?"
 # The status with the end of its line: the console may hand over
 # "__KPB_RC=12" before the "4" of 124.  The guest's console ends a line
 # with "\r\r\n".
@@ -259,6 +261,13 @@ MACHINES = {
 }
 
 
+def without_echo(out):
+    """What a command wrote: out without the echo of its line, which a
+    message of the kernel can break in two."""
+    out = out.replace("\r", "")
+    return out[max(out.find(ASK_RC), 0):].partition("\n")[2]
+
+
 class VM:
     def __init__(self, args, logfh):
         self.args = args
@@ -368,14 +377,12 @@ class VM:
         self.note("logged in")
 
     def run(self, cmd, timeout):
-        self.sendline("%s; echo __KPB_RC=$?" % cmd)
+        self.sendline(cmd + ASK_RC)
         self.expect([RC], timeout)
         rc = int(self.child.match.group(1))
         out = self.child.before
         self.expect([re.escape(PROMPT)], 120)
-        # Drop the echoed command line.
-        lines = out.replace("\r", "").split("\n")
-        return rc, "\n".join(lines[1:])
+        return rc, without_echo(out)
 
     def settle(self):
         """Before machine checks are sent: QEMU's buffer of translated
@@ -434,7 +441,7 @@ class VM:
                 self.child.expect([re.escape(PROMPT)], timeout=30)
             self.note("the guest answers; its state:")
             for c in HANG_COMMANDS:
-                self.sendline("%s; echo __KPB_RC=$?" % c)
+                self.sendline(c + ASK_RC)
                 self.child.expect([RC], timeout=60)
                 self.child.expect([re.escape(PROMPT)], timeout=30)
             return

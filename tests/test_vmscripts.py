@@ -459,6 +459,22 @@ class VmConsoleTest(unittest.TestCase):
         m = vm.RC.search("__KPB_RC=0\r\r\nKPB> ")
         self.assertEqual(m.group(1), "0")
 
+    def test_output_without_the_echo(self):
+        ask = "sysctl -n a b; echo __KPB_RC=$?"
+        self.assertTrue(ask.endswith(vm.ASK_RC))
+        self.assertEqual(vm.without_echo(ask + "\r\r\n0\r\r\n1\r\r\n"),
+                         "0\n1\n")
+        self.assertEqual(vm.without_echo(ask + "\r\r\n"), "")
+        # A message of the kernel in the middle of the line (seen on
+        # arm64: perthread-arm64.vm, "pt_all: disabled").
+        self.assertEqual(vm.without_echo(
+            ask[:9] + "livepatch: x: disabled\r\r\n" + ask[9:] +
+            "\r\r\n0\r\r\n"), "0\n")
+        # And in what the line ends with: the first line goes, as ever.
+        self.assertEqual(vm.without_echo(
+            ask[:-1] + "livepatch: x: disabled\r\r\n?\r\r\n0\r\r\n"),
+            "?\n0\n")
+
     @unittest.skipIf(vm.pexpect is None, "needs python3-pexpect")
     def test_reboot_in_a_new_qemu(self):
         m = self.machine([vm.pexpect.EOF])
