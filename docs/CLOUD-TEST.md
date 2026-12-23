@@ -76,8 +76,8 @@ in a patch module. Symbols and sizes stay, so a patch built against
 the module in the build directory fits the copy.
 
 `fuzz.vm` gives 300 damaged copies of each test module to `kldload`
-(three modules, one of them a patch for `cc_dctcp.ko`, whose copies
-are tried twice: with the module loaded before them and after them).
+(seven modules; the copies of the three that patch a module are tried
+twice: with that module loaded before them and after them).
 `KPB_FUZZ_N` and `KPB_FUZZ_SEED` in the
 environment change the count and the seed (default 1); the copies and
 an `index` that says what was changed in each stay in `$WORK/xfer/fuzz/`.
@@ -115,6 +115,32 @@ for the SDT probes of new code on these sides:
 SRC=$WORK/src SMP=4 tools/vmtest/run-cycle.sh -k KPATCH-DEBUG \
     -s tests/realkernel/sdt-upstream.vm
 ```
+
+arm64 (`--arch arm64`, `LIVEPATCH-ARM64`) needs a `WORK` of its own,
+with an arm64 image in it, and a tree or worktree of its own is best
+(`--overlay` changes the tree):
+
+```sh
+mkdir -p $WORK/arm64 && cd $WORK/arm64
+U=https://download.freebsd.org/snapshots/VM-IMAGES/15.2-STABLE/aarch64/Latest
+F=FreeBSD-15.2-STABLE-arm64-aarch64-BASIC-CLOUDINIT-ufs.raw
+curl -fLO $U/$F.xz && curl -fLO $U/CHECKSUM.SHA256 && sha256sum $F.xz
+grep $F.xz CHECKSUM.SHA256                               # compare
+unxz -k $F.xz && cp --sparse=always $F vm.raw
+cd $KPB
+WORK=$WORK/arm64 SRC=$WORK/src-arm64 MAKEOBJDIRPREFIX=$WORK/obj SMP=4 \
+    tools/vmtest/run-cycle.sh --arch arm64 --overlay --suite
+```
+
+There is no BASIC-CI image for arm64; the BASIC-CLOUDINIT one has a
+serial console and `root` without a password, too. QEMU runs its `virt`
+machine from UEFI (`qemu-efi-aarch64`) with a processor that has BTI and
+PAC (`-cpu max`). The suite is `suite-arm64.vm`: that of amd64 without
+the functions written with instructions of amd64, NMIs, machine checks
+and the port's driver. `-k LIVEPATCH-ARM64-DEBUG` runs it with
+`INVARIANTS` and `WITNESS`. The first run builds a toolchain for arm64
+(some minutes); a run of `hostname.vm` takes about five after that, of
+which the kernel is less than two.
 
 The VM image is not reset between runs; scripts that leave files behind
 should remove them first (`stress.vm` does).

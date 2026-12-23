@@ -1,0 +1,35 @@
+# suite-arm64.vm — the VM tests of kernel/ that an arm64 kernel runs (kpatch-build)
+#
+# Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh --suite
+# with --arch arm64 on a tree with kernel/ (LIVEPATCH-ARM64), in one boot,
+# and two more for preload.vm.
+# Left out of suite.vm: the part of perthread.vm with instructions of
+# amd64, for which perthread-arm64.vm has the ways out of a module's
+# functions; NMIs and machine checks, which have no counterpart there; the
+# driver of a port, which is for PCI devices of a PC.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.3.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+
+@include hostname.vm
+@include nanosleep.vm
+@include callout.vm
+@include shadow.vm
+@include follow.vm
+@include veto.vm
+@include replace.vm
+@include replace-set.vm
+@include module.vm
+@include twomodules.vm
+@include extmod.vm
+@include busy.vm
+@include stale.vm
+@include objhooks.vm
+@include perthread-module.vm
+@include perthread-arm64.vm
+@include perthread-kernel.vm
+@include dtrace.vm
+@include stress.vm
+@include preload.vm

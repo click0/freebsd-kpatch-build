@@ -16,7 +16,7 @@ import struct
 # --- constants -------------------------------------------------------------
 
 ET_REL, ET_EXEC, ET_DYN = 1, 2, 3
-EM_X86_64 = 62
+EM_X86_64, EM_AARCH64 = 62, 183
 
 SHT_NULL, SHT_PROGBITS, SHT_SYMTAB, SHT_STRTAB = 0, 1, 2, 3
 SHT_RELA, SHT_HASH, SHT_DYNAMIC, SHT_NOTE = 4, 5, 6, 7
@@ -201,22 +201,25 @@ class ElfFile:
         for sec in self.sections:
             self._by_name.setdefault(sec.name, sec)
         self.symtab = None
+        self.dynsym = None      # of a linked file: .dynsym
         for sec in self.sections:
-            if sec.type == SHT_SYMTAB:
+            if sec.type == SHT_SYMTAB and self.symtab is None:
                 self.symtab = sec
-                break
+            elif sec.type == SHT_DYNSYM and self.dynsym is None:
+                self.dynsym = sec
         if any(s.type == SHT_SYMTAB_SHNDX for s in self.sections):
             raise ElfError("%s: SHT_SYMTAB_SHNDX is not supported" % path)
-        self.symbols = self._read_symbols()
+        self.symbols = self._read_symbols(self.symtab)
+        self._dynsymbols = None
         self._relas = None
 
     # -- symbols -------------------------------------------------------------
 
-    def _read_symbols(self):
-        if self.symtab is None:
+    def _read_symbols(self, table):
+        if table is None:
             return []
-        data = self.symtab.data
-        strtab = self.sec(self.symtab.link).data
+        data = table.data
+        strtab = self.sec(table.link).data
         nsec = len(self.sections)
         syms = []
         curfile = ""
@@ -233,6 +236,14 @@ class ElfFile:
             syms.append(Symbol(i, name, info, other, shndx, value, size,
                                curfile if info >> 4 == STB_LOCAL else ""))
         return syms
+
+    @property
+    def dynsymbols(self):
+        """The symbols of .dynsym: what the relocations of a linked file
+        (dyn_relas()) name."""
+        if self._dynsymbols is None:
+            self._dynsymbols = self._read_symbols(self.dynsym)
+        return self._dynsymbols
 
     def section(self, name):
         return self._by_name.get(name)
@@ -254,7 +265,7 @@ class ElfFile:
             for sec in self.sections:
                 if sec.type == SHT_REL:
                     raise ElfError("%s: SHT_REL sections are not supported "
-                                   "(x86-64 objects use RELA)" % self.path)
+                                   "(amd64 and arm64 objects use RELA)" % self.path)
                 if sec.type != SHT_RELA or self.symtab is None or \
                         sec.link != self.symtab.index:
                     continue
@@ -273,6 +284,38 @@ class ElfFile:
 
     def relas_for(self, sec_index):
         return self.relas.get(sec_index, [])
+
+    def dyn_relas(self):
+        """The relocations of a linked file, which are applied when it is
+        loaded: their offsets are addresses, their symbols those of
+        dynsymbols."""
+        res = []
+        nsyms = len(self.dynsymbols)
+        for sec in self.sections:
+            if sec.type != SHT_RELA or self.dynsym is None or \
+                    sec.link != self.dynsym.index:
+                continue
+            for i in range(sec.size // _RELA.size):
+                r = Rela(*_RELA.unpack_from(sec.data, i * _RELA.size))
+                if r.sym >= max(nsyms, 1):
+                    raise ElfError(
+                        "%s: relocation in %s names symbol %d, the file "
+                        "has %d" % (self.path, sec.name, r.sym, nsyms))
+                res.append(r)
+        return res
+
+    def section_at(self, addr):
+        """The section of a linked file that is loaded at an address; one
+        that ends there when none is."""
+        end = None
+        for sec in self.sections:
+            if not sec.is_alloc:
+                continue
+            if sec.addr <= addr < sec.addr + sec.size:
+                return sec
+            if addr == sec.addr + sec.size:
+                end = sec
+        return end
 
     # -- helpers for executables -------------------------------------------
 
@@ -343,7 +386,7 @@ class _WSec:
 
 
 class ElfWriter:
-    """Builds a new ET_REL object for x86-64."""
+    """Builds a new ET_REL object (for x86-64 unless machine says)."""
 
     def __init__(self, machine=EM_X86_64):
         self.machine = machine

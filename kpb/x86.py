@@ -302,6 +302,20 @@ def mov_imm32(code, ins):
     return None
 
 
+BRANCH_FIELD = 1    # the distance of a call or a jump follows its opcode
+
+
+def line_value(old, new, ins):
+    """(value in old, value in new, register or None) when the instruction
+    at ins is a mov_imm32() that differs in its value alone, else None."""
+    mi = mov_imm32(new, ins)
+    if mi is None or old[ins.start:mi[0]] != new[ins.start:mi[0]]:
+        return None
+    off, reg = mi
+    return (int.from_bytes(old[off:off + 4], "little"),
+            int.from_bytes(new[off:off + 4], "little"), reg)
+
+
 def mov_reg(code, ins):
     """(source, destination) of a register-to-register mov (89 or 8B with
     a register operand) at ins, else None."""

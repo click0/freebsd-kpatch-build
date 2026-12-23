@@ -364,15 +364,19 @@ class ModuleWriterTest(TmpCase):
                                              replaces=True))
 
     def test_render_per_thread(self):
-        # The set flag, and room for one stub for each function.
+        # The set flag, and room for one stub for each function; on arm64
+        # with that for two veneers of 24 bytes.
         ex = fake_extraction(funcs=(("f", 0), ("g", 1), ("h", 0)))
         text = module.render_meta_c("p", [ex], bytes(20), per_thread=True)
         self.assertIn('{ "p", kpb_funcs, 3, 2, 0, 0, 0, 0 },', text)
         self.assertIn('.pushsection .text.livepatch_stubs,\\"ax\\",'
                       '@progbits\\n"', text)
         self.assertIn('"\t.globl\tlivepatch_stubs\\n"', text)
-        self.assertIn('"\t.fill\t144, 1, 0xcc\\n"', text)
-        self.assertIn('"\t.size\tlivepatch_stubs, 144\\n"', text)
+        self.assertIn('#ifdef __aarch64__\n'
+                      '"\t.fill\t72, 4, 0xd4200000\\n"\n#else\n'
+                      '"\t.fill\t144, 1, 0xcc\\n"\n#endif\n', text)
+        self.assertIn('"\t.size\tlivepatch_stubs, . - livepatch_stubs\\n"',
+                      text)
         both = module.render_meta_c("p", [ex], bytes(20), replace=True,
                                     per_thread=True)
         self.assertIn('{ "p", kpb_funcs, 3, 3, 0, 0, 0, 0 },', both)
@@ -391,7 +395,7 @@ class ModuleWriterTest(TmpCase):
         undef = ("__kpb_0_a", 0, 0, elf.STT_NOTYPE, GLOBAL, "undef")
         cases = (
             (self.ko("exec", [info, undef], elf.ET_EXEC), ["__kpb_0_a"],
-             "not a relocatable kernel module"),
+             "not a kernel module"),
             (self.ko("noinfo", [undef]), ["__kpb_0_a"],
              "no global 'kpatch_info'"),
             (self.ko("localinfo", [("kpatch_info", 0, 80, OBJECT, LOCAL),
@@ -516,8 +520,8 @@ class ReaderCornersTest(TmpCase):
         with self.assertRaisesRegex(diff.DiffError, "not a relocatable"):
             diff.ObjInfo(image(self.path("exec"), []))
         with self.assertRaisesRegex(diff.DiffError, "only x86-64"):
-            diff.ObjInfo(image(self.path("arm"), [], etype=elf.ET_REL,
-                               machine=183))
+            diff.ObjInfo(image(self.path("riscv"), [], etype=elf.ET_REL,
+                               machine=243))
         with self.assertRaisesRegex(diff.DiffError,
                                     "function (a|b) shares section .text "
                                     "with (a|b); compile with "
@@ -2865,7 +2869,7 @@ class CommandLineTest(unittest.TestCase):
                 mock.patch.object(os, "uname", return_value=types.
                                   SimpleNamespace(machine="arm64")):
             self.assertEqual(cli.default_objdir("/usr/src", "GENERIC"),
-                             "/usr/obj/usr/src/arm64.arm64/sys/GENERIC")
+                             "/usr/obj/usr/src/arm64.aarch64/sys/GENERIC")
 
     def test_finalize_and_inspect(self):
         # Not finalized yet: the reloc records have no users.

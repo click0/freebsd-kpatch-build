@@ -23,7 +23,8 @@ ordinary source diffs: the FreeBSD counterpart of Linux `kpatch-build` /
   Keep it labelled so in README.md, README.uk.md, kernel/README.md and
   docs/DESIGN.md. Never present it as a replacement for, or a competitor
   to, the author's subsystem; that subsystem stays the primary target.
-- Status: experimental, amd64 only. Tested on a synthetic kernel, against
+- Status: experimental, amd64; `kernel/` also arm64, with less of it
+  (since 2026-12-22, QEMU only). Tested on a synthetic kernel, against
   the real upstream `buildpatch(8)`, and in QEMU on real kernels since
   2026-12-05: the upstream branch (with the B10 workaround), the code of
   D59491 and `kernel/` (docs/UPSTREAM.md). Not yet on real hardware or
@@ -42,6 +43,8 @@ kpatch-build          launcher script (python3)
 kpb/elf.py            ELF64 reader/writer, stdlib only
 kpb/x86.py            x86-64 instruction length decoder (PC-relative bias;
                       the entry rule of a switch thread by thread)
+kpb/a64.py            the same for arm64: what a relocation's instruction
+                      addresses, landing pads, the entry rule
 kpb/kernel.py         kernel.full: build-id, compiler, sympos (kernel rules);
                       ModuleImage: a foo.ko as the target of a patch
 kpb/diff.py           per-function object comparison, normalized relocations
@@ -65,7 +68,8 @@ kpb/build.py          FreeBSD pipeline: patch, meta files or make -n
                       compile x2, revert
 kpb/cli.py            subcommands: build, diff, extract, finalize, inspect,
                       kernel-info, hooks-template, snapshot, index
-kernel/               kernel side: sys/ overlay, link_elf_obj.c.diff, apply.sh
+kernel/               kernel side: sys/ overlay, link_elf_obj.c.diff
+                      (link_elf.c.diff: the same hooks for arm64), apply.sh
                       (sys/kern/subr_textown.c, sys/sys/textown.h: the
                       patched entries, which other writers of kernel
                       text ask about; patches/sdt_machdep.c.diff puts
@@ -107,7 +111,8 @@ tests/fuzz/           fuzz tests (README.md there): test_fuzz_*.py, one
 tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       LIVEPATCH-DEBUG, LIVEPATCH-GENERIC, LIVEPATCH-NOP
                       (a nop at every function's entry,
-                      -fpatchable-function-entry=5) configs; patches
+                      -fpatchable-function-entry=5), LIVEPATCH-ARM64,
+                      LIVEPATCH-ARM64-DEBUG configs; patches
                       (hostname, nanosleep, shadow, cumulative, module,
                       module-kernel, module-two, module-statics,
                       module-hold, module-hold-all, module-hold-two,
@@ -165,7 +170,11 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       objhooks.vm: the hooks of a set for a module
                       that comes and goes;
                       perthread.vm: sets switched thread by thread,
-                      over sleeping threads and turned round;
+                      over sleeping threads and turned round, and
+                      perthread-module.vm (a module's functions) and
+                      perthread-kernel.vm, its parts that arm64 runs
+                      too; perthread-arm64.vm: the two ways out of a
+                      module's function there, one after the other;
                       nop.vm: the same on LIVEPATCH-NOP, with the
                       stacks read while the CPUs were stopped
                       (-k LIVEPATCH-NOP -s tests/realkernel/nop.vm;
@@ -189,7 +198,8 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       sdt-upstream.vm: sdt probes in the new code of
                       a patch on the upstream sides (-k KPATCH-DEBUG,
                       which builds DTrace and sdt; not in a suite);
-                      boot.vm, included by all; suite*.vm: all in one boot)
+                      boot.vm, included by all; suite*.vm: all in one
+                      boot; suite-arm64.vm: those an arm64 kernel runs)
 tools/vmtest/vm.py    drives a FreeBSD VM in QEMU over the serial console
                       (`@nmi N`: NMIs from QEMU while a command runs;
                       `@mce N`: machine checks; `@reboot` boots in a
@@ -207,7 +217,11 @@ tools/vmtest/relaxko.py  copies a module for the transfer disk without
 tools/vmtest/port-check.sh  the port: the release file against
                       distinfo, then make stage and check-plist in the
                       VM (tests/port/stage.vm) with the framework of a
-                      ports tree
+                      ports tree, and portlint, make package, the
+                      package and make install (tests/port/package.vm)
+tools/vmtest/fetch-packages.py  packages of pkg.FreeBSD.org and what
+                      they depend on, for a VM without a network,
+                      checked against the sums of the catalogue
 port/sysutils/kpatch-build  FreeBSD port of the last release (not in
                       the ports tree, see the rules below): Makefile,
                       distinfo, pkg-descr, files/kpatch-build.in (the
@@ -339,7 +353,8 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   (0x55). clang shrink-wrapping breaks the latter; such kernels should use
   `makeoptions CONF_CFLAGS="-mllvm -enable-shrink-wrap=false"`.
   `kernel-info --functions` counts what each rule accepts.
-- `kernel/` (docs/DESIGN.md): hooks only in `link_elf_obj.c`; transitions
+- `kernel/` (docs/DESIGN.md): hooks only in `link_elf_obj.c` and, for
+  arm64, `link_elf.c`; transitions
   stop every CPU with `smp_rendezvous()` and scan every kernel stack for
   return addresses (call-preceded) and trap-frame PCs in the affected
   code; disable checks the module's functions. Test changes there with
@@ -350,10 +365,10 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   boot, then preload with two more. After a
   change to what it reads from a module (`livepatch_read()`, the link
   hooks), also run
-  `-s tests/fuzz/fuzz.vm`: 1800 damaged modules (those of the two
-  module patches twice, the module loaded before and after them; those of a
-  patch built with `--per-thread`, enabled through stubs), none may panic,
-  stay loaded or leak, and one whose replacement or hook is not the
+  `-s tests/fuzz/fuzz.vm`: 2100 damaged modules (those of the three
+  module patches twice, the module loaded before and after them; those of
+  the two patches built with `--per-thread`, enabled through stubs), none
+  may panic, stay loaded or leak, and one whose replacement or hook is not the
   start of a function must be refused (kind `r` of `fuzzmod.py`; kind
   `k`, a hook that takes its address from the module the patch
   changes, is refused when that module is loaded and keeps it out
@@ -363,6 +378,43 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   malformed records, not against a hostile module (a module is kernel
   code anyway). Keep its sysctl names compatible with the upstream
   branch (`kern.patch.<set>.enable`, `kern.patch.trampolines`).
+- arm64 (docs/DESIGN.md 4.13): `kern_livepatch.c` is shared, what
+  differs is in the two `livepatch_machdep.c` behind the MD interface of
+  `sys/livepatch.h` (`livepatch_md_head()`, `livepatch_md_veneer()`,
+  `livepatch_md_relocate()`, `livepatch_md_switch_pc()`): a change to
+  that interface is a change to both files, and
+  `tests/test_kernel_side.py` runs both on the host
+  (`Arm64MachineTest`). An entry gets one `b` behind its landing pad
+  (`bti c`, `paciasp`), to a veneer in the kernel's text, because
+  modules are loaded gigabytes away; the veneer undoes a `paciasp` that
+  has run. A function of a module gets the `b` to a veneer that a patch
+  built with `--per-thread` has room for, behind the room for its stub
+  (`LIVEPATCH_STUB_ROOM`, 96 bytes there, `module.stub_room()`), when
+  that is in reach (`livepatch_md_reach()`), or to one of the kernel's
+  where those are (a module of the boot loader); else the veneer's
+  instructions and the address in place (`livepatch_md_need()`,
+  `a64.entry_len(code, far=True)`, which every function of a module has
+  to have room for: the tool cannot know the distance); a thread behind
+  the first of them is a thread in the code that is left
+  (`livepatch_md_long()`, `livepatch_range_jumps()`). Which entries can
+  be patched is decided twice, by `livepatch_md_check()` there and
+  `a64.entry_problem()`: change the two together. A return address left
+  over is told by the frame records (`livepatch_md_framed()`; the chain
+  ends at a context that an interrupt saved), and
+  `tests/fuzz/test_fuzz_stale.py` runs `livepatch_stale()` with the
+  machine code of both architectures. In a switch thread by thread a
+  second veneer leads to the stub, which does the `paciasp` again and
+  runs the one instruction that the branch replaces
+  (`livepatch_md_movable()` and `a64.movable()`, changed together: a
+  test compares them on random words); nothing is written while other
+  CPUs may run it (`LIVEPATCH_MD_POKE` 0). `link_elf.c` finds a linker
+  set by the symbols of its ends, so a set the tool carries brings weak
+  references to them (`module.SET_ENDS`, `module.set_problems()`).
+  `livepatch_md_untouchable()` returns the reason a function cannot be
+  patched, or NULL; its arm64 list is `kernel.SWITCH_PATH_ARM64` in the
+  tool (a test compares them). Run it with `run-cycle.sh --arch arm64
+  --overlay -k LIVEPATCH-ARM64-DEBUG --suite` (docs/CLOUD-TEST.md; a
+  `WORK` of its own).
 - Extensions of `kernel/` that the upstream branch does not have: a
   cumulative set (`build --replace`, `LIVEPATCH_SET_REPLACE` =
   `module.SET_REPLACE`, bit 0 of the set flags, which upstream ignores;
@@ -631,11 +683,12 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   `text_write_seen` first, claimed or not, and `livepatch_write_seen()`
   makes the same write in the patch, from sdt's rendezvous, so
   `livepatch_files` and the arrays of these sites are changed only
-  between `spinlock_enter()` and `spinlock_exit()`
-  (`kern.patch.probe_follows`; `test_sites_of_a_module_s_probes` runs
-  those functions on the host). `fuzz.vm` damages
-  these records without sdt in the kernel, and never the probe a
-  record of sdt's set names.
+  between `spinlock_enter()` and `spinlock_exit()`. A write outside a
+  rendezvous is not followed: on arm64 kinst puts back a branch or a
+  nop that is as long as sdt's (`kern.patch.probe_follows`;
+  `test_sites_of_a_module_s_probes` runs those functions on the host).
+  `fuzz.vm` damages these records without sdt in the kernel, and never
+  the probe a record of sdt's set names.
 - The address of a changed function is the original's in the patch's
   code and data, its new code is only branched to
   (`extract.takes_address()`, `func_at()`): the kernel keeps such

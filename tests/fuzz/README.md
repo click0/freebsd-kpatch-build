@@ -22,6 +22,7 @@ input in a directory it prints.
 | File | Target | Must hold |
 |---|---|---|
 | `test_fuzz_elf.py` | objects, kernel image and patch module, damaged: `ElfFile`, `KernelImage`, `ModuleImage` (with `foo.ko.full`, and by the objects next to a module that has none), `PatchModule`, `finalize`, `diff`, `extract`, the command line | ends in one of the tool's own errors, printed as one line |
+| `test_fuzz_a64.py` | the same for arm64, where a module is a linked file: object, kernel image and patch module, damaged; the instructions that are rewritten, on any word | the tool's own errors; nothing but the immediate of an instruction changes |
 | `test_fuzz_elfwriter.py` | `ElfWriter` on random objects | what is written reads back the same |
 | `test_fuzz_x86.py` | the instruction length decoder on random bytes and random encodings | contiguous instructions of 1 to 15 bytes or `DecodeError`; the lengths of llvm-objdump |
 | `test_fuzz_patchmap.py` | line maps of random edits; damaged diffs and sources | the map of `difflib`; nothing but `ValueError` |
@@ -41,7 +42,7 @@ new reader of the tool gets a target here.
 
 ## In a VM: the kernel side
 
-`fuzz.vm` gives damaged copies of six test modules to `kldload` on a
+`fuzz.vm` gives damaged copies of seven test modules to `kldload` on a
 kernel with `kernel/` of this repository (best a debug kernel); one of
 them is a cumulative patch that names the sets it replaces, so
 that list is damaged too; another patches a kernel module
@@ -61,7 +62,10 @@ makes that stop (without sdt in the kernel: it reads the same records
 and trusts them, as the stock linker trusts a module). The sixth, a
 patch for the test module `kpbmod.ko`, carries the sites of probes that
 the module defines, which are in a set of their own and get a partner
-in the module when the two meet; it is tried twice like the third:
+in the module when the two meet; it is tried twice like the third. So is
+the seventh, a patch for that module that is switched thread by thread:
+on arm64 the kernel writes the ways out of the module's function into
+the room for stubs when patch and module meet:
 
 ```sh
 SRC=$WORK/src-lp SMP=4 tools/vmtest/run-cycle.sh --overlay \
@@ -72,15 +76,18 @@ SRC=$WORK/src-lp SMP=4 tools/vmtest/run-cycle.sh --overlay \
 (300 of each; `KPB_FUZZ_N`, `KPB_FUZZ_SEED`) and puts them on the
 transfer disk with `fuzz-guest.sh`, which loads them in the guest.
 
-`fuzzmod.py` keeps a copy a well-formed relocatable object and changes
-only what the kernel side itself reads (record fields, counters,
-build-id, the list of target objects, the list of replaced sets, the
-list of hooks for modules, the relocations and symbols of the record
-sections, strings, the records of probe sites but for the probe that
-one in sdt's set names):
-the stock module linker trusts section headers and relocation offsets of
-any module. Each copy is of one of four kinds, the first letter of its
-file name:
+On arm64: `WORK`, `SRC` and `MAKEOBJDIRPREFIX` as in docs/CLOUD-TEST.md
+and `--arch arm64` in the place of `-k LIVEPATCH-DEBUG`; the modules are
+shared objects there.
+
+`fuzzmod.py` keeps a copy a well-formed object and changes only what the
+kernel side itself reads (record fields, counters, build-id, the list of
+target objects, the list of replaced sets, the list of hooks for
+modules, the relocations and symbols of the record sections, strings,
+the records of probe sites but for the probe that one in sdt's set
+names): the stock module linker trusts section headers and relocation
+offsets of any module. Each copy is of one of four kinds, the first
+letter of its file name:
 
 - `e`: differs only in the records of probe sites or in fields the
   kernel side ignores (among them the

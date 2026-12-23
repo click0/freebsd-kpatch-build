@@ -1,4 +1,4 @@
-# kernel/ — live-patching kernel side for FreeBSD (amd64)
+# kernel/ — live-patching kernel side for FreeBSD (amd64, arm64)
 
 An overlay for a stock FreeBSD source tree that lets the kernel load and
 apply the live patches `kpatch-build` writes. It implements the module
@@ -22,9 +22,10 @@ leave any idea from it.
 | `sys/sys/livepatch.h` | `sys/sys/` | record layout, hooks for the module linker, MD interface, shadow variables |
 | `sys/kern/kern_livepatch.c` | `sys/kern/` | records, sysctls, transitions (rendezvous + stack scan), cumulative sets, modules as targets, shadow variables |
 | `sys/amd64/amd64/livepatch_machdep.c` | `sys/amd64/amd64/` | `jmp rel32`, text write, stack bounds and frame pointers, NMIs and machine checks held back during a switch |
-| `patches/link_elf_obj.c.diff` | `sys/kern/link_elf_obj.c` | four hooks in the module linker, one function for the live-patching code |
+| `sys/arm64/arm64/livepatch_machdep.c` | `sys/arm64/arm64/` | the same for arm64: a branch to a veneer in the kernel's text or, for a function of a module, in the patch (else what the veneer holds, in place), text write, stack bounds |
+| `patches/link_elf_obj.c.diff`, `patches/link_elf.c.diff` | `sys/kern/link_elf_obj.c`, `sys/kern/link_elf.c` | four hooks in the module linker of amd64 and in that of arm64, one function for the live-patching code |
 | `sys/sys/textown.h`, `sys/kern/subr_textown.c` | `sys/sys/`, `sys/kern/` | who writes the kernel's text where: the entries that hold a jump of a patch, and the question other writers ask before they write (in every kernel) |
-| `patches/sdt_machdep.c.diff` | `sys/x86/x86/sdt_machdep.c` | DTrace's sdt asks that question |
+| `patches/sdt_machdep.c.diff`, `patches/sdt_machdep-arm64.c.diff` | `sys/x86/x86/sdt_machdep.c`, `sys/arm64/arm64/sdt_machdep.c` | DTrace's sdt asks that question |
 | `patches/cpu_machdep.c.diff` | `sys/x86/x86/cpu_machdep.c` | the handler of an NMI asks first whether a switch is being made |
 | `patches/mca.c.diff` | `sys/x86/x86/mca.c` | the handler of a machine check asks the same |
 | `patches/kern_malloc.c.diff`, `patches/uma_core.c.diff`, `patches/vm_kern.c.diff`, `patches/vm_page.c.diff` | `sys/kern/kern_malloc.c`, `sys/vm/uma_core.c`, `sys/vm/vm_kern.c`, `sys/vm/vm_page.c` | `free(9)`, `uma_zfree(9)` and `kmem_free(9)` report what they are given, and a page that is freed its `struct vm_page`, while a patch has asked for its shadow variables to go with their objects |
@@ -33,12 +34,13 @@ leave any idea from it.
 | `apply.sh` | | puts all of the above in place |
 
 `apply.sh` also declares `options LIVEPATCH` (`sys/conf/options`,
-`sys/conf/files.amd64`), adds `subr_textown.c` to `sys/conf/files`,
+`sys/conf/files.amd64`, `sys/conf/files.arm64`), adds `subr_textown.c` to `sys/conf/files`,
 defines `SHN_FREEBSD_KPATCH` in `sys/sys/elf_common.h` when the tree
 lacks it, and makes DTrace's fbt and kinst ask the same question
-(`sys/cddl/dev/fbt/x86/fbt_isa.c`, `sys/cddl/dev/kinst/amd64/kinst_isa.c`).
-Those two files are under the CDDL, so there is no diff of them here:
-it inserts four lines of its own into each, next to lines it looks for,
+(`fbt_isa.c` and `kinst_isa.c` below `sys/cddl/dev/`, those of x86 and
+of aarch64).
+Those files are under the CDDL, so there is no diff of them here:
+it inserts a few lines of its own into each, next to lines it looks for,
 and stops without changing anything if a file is not as it expects. A
 tree without kinst or without sdt tracepoints is left as it is there,
 and one that has the question of an earlier version of this directory
@@ -61,6 +63,19 @@ options 	LIVEPATCH
 
 Build and install the kernel as usual, and keep its build directory: patches
 are built against it (`kpatch-build build -d ...`).
+
+### arm64
+
+The same options and commands, with less behind them: the switch of a set
+built with `--per-thread` stops the CPUs once when it starts
+(`kern.patch.transition_poke` is 0), and there are no NMIs or machine
+checks to hold back. `kern.patch.veneers` counts the ways from the kernel
+to the loaded patches: one for each function of the kernel, two in a set
+built with `--per-thread` (1024 at most). For a function of a module such
+a set brings the room for them itself (`kern.patch.veneers_patch`); any
+other set redirects it in place. Either way the function has to have 16
+bytes, 24 when it signs its return address. How it is done:
+`../docs/DESIGN.md`, 4.13.
 
 ## Use
 
@@ -342,7 +357,8 @@ contributions; the rest of the kpatch-build repository is BSD 3-Clause.
 Each file starts with the FreeBSD template for new files (copyright line
 and `SPDX-License-Identifier: BSD-2-Clause`), followed by the repository's
 own header, which can be dropped for a submission. The changes in
-`patches/link_elf_obj.c.diff`, `patches/sdt_machdep.c.diff`,
+`patches/link_elf_obj.c.diff`, `patches/link_elf.c.diff`, the two for
+`sdt_machdep.c`,
 `patches/mca.c.diff`, `patches/uma_core.c.diff` and
 `patches/kern_thread.c.diff` are contributed under those files'
 BSD-2-Clause terms, the ones in `patches/cpu_machdep.c.diff`,
@@ -353,7 +369,7 @@ the first two, its 3-clause license for the other three), and the ones
 in `patches/vm_kern.c.diff` and `patches/vm_page.c.diff` under
 BSD-3-Clause, the University's part of those files' terms
 (BSD-3-Clause AND MIT-CMU). The lines that
-`apply.sh` inserts into the two DTrace providers under the CDDL are
+`apply.sh` inserts into the DTrace providers under the CDDL are
 this project's own; the files they go into stay under their license.
 
 ## Tested on
@@ -363,7 +379,9 @@ branch's own kernel changes reverted, `LIVEPATCH-MINI` and the debug
 kernel `LIVEPATCH-DEBUG` (`WITNESS`, `INVARIANTS`; stress run with 4
 CPUs, shadow variables, cumulative sets, a patch for a module,
 switches thread by thread and DTrace's fbt, kinst and sdt at patched
-functions included, and 1500 damaged modules given to
+functions included, and 2100 damaged modules given to
 `kldload`: `tests/fuzz/fuzz.vm`), `LIVEPATCH-GENERIC` and
 `LIVEPATCH-NOP` (a `nop` at every function's entry), all in
-`tests/realkernel/`, QEMU; see `../docs/UPSTREAM.md` for the log.
+`tests/realkernel/`, QEMU; on arm64 `LIVEPATCH-ARM64` and
+`LIVEPATCH-ARM64-DEBUG` (`suite-arm64.vm`, `fuzz.vm`, QEMU's `virt`
+machine with BTI and PAC); see `../docs/UPSTREAM.md` for the log.

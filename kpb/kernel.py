@@ -25,7 +25,7 @@ import re
 import struct
 import zlib
 
-from . import elf, x86
+from . import a64, elf, x86
 from .diff import SDT_TRACEPOINT_SET, SDT_TRACEPOINT_SIZE
 
 AMD64_JMP_LEN = 5
@@ -43,10 +43,47 @@ SIDES = ("kpatch", "kpatch-jmp", "livepatch")
 # has the same list).
 NMI_PATH = ("trap", "trap_fred_k", "trap_fred_u", "nmi_handle_intr",
             "mca_intr")
+# And on arm64 those that write the kernel's text: the switch itself calls
+# them (the same function in kernel/sys/arm64/arm64/livepatch_machdep.c).
+SWITCH_PATH_ARM64 = ("arm64_get_writable_addr", "pmap_klookup")
+
+# What ld defines itself, as a local symbol, when it links a module as a
+# shared object (arm64).
+LINKER_SYMBOLS = ("_DYNAMIC", "_GLOBAL_OFFSET_TABLE_")
 
 
 class KernelError(Exception):
     pass
+
+
+def insns_of(ef):
+    """What reads the instructions of an ELF file: x86 or a64."""
+    return a64 if ef.e_machine == elf.EM_AARCH64 else x86
+
+
+def problems_arm64(sym, code, far=False):
+    """KernelImage.problems() for an arm64 kernel, or for a module (far):
+    kernel/ is the only kernel side there.  No NMI or machine check runs
+    code while the CPUs are stopped."""
+    problems = []
+    need = a64.entry_len(code if code and len(code) >= a64.INSN else b"",
+                         far)
+    if sym.size < need:
+        problems.append(("small", "too small (%d bytes, need %d)" %
+                         (sym.size, need)))
+    elif code is None:
+        problems.append(("no-code", "code bytes not found in image"))
+    else:
+        why = a64.entry_problem(code)
+        if why:
+            problems.append(("entry", why))
+    if sym.name.startswith("livepatch_"):
+        problems.append(("protected", "livepatch_* functions are "
+                         "protected by the kernel"))
+    if sym.name in SWITCH_PATH_ARM64 and not far:
+        problems.append(("protected", "the switch of a live patch itself "
+                         "calls it"))
+    return problems
 
 
 def comment_strings(ef):
@@ -72,6 +109,7 @@ class KernelImage:
         if self.elf.symtab is None:
             raise KernelError("%s: no .symtab; static symbols cannot be "
                               "resolved (was the kernel stripped?)" % path)
+        self.insns = insns_of(self.elf)
         self._by_name = {}
         for sym in self.elf.symbols:
             if sym.name and sym.value != 0:
@@ -157,6 +195,11 @@ class KernelImage:
         return sym.file if sym.local else None
 
     @property
+    def sides(self):
+        """The kernel sides (SIDES) there are for the kernel's machine."""
+        return SIDES if self.insns is x86 else ("livepatch",)
+
+    @property
     def live_patch_side(self):
         """Which kernel side the image contains.
 
@@ -189,16 +232,19 @@ class KernelImage:
     def problems(self, sym, side=None):
         """check_patchable() as (code, message) pairs.
 
-        Codes: 'type', 'small', 'push-rbp', 'no-code', 'protected'.
+        Codes: 'type', 'small', 'push-rbp', 'no-code', 'protected',
+        'entry' (arm64: a64.entry_problem()).
         """
         if side is None:
-            side = self.live_patch_side or "kpatch"
+            side = self.live_patch_side or self.sides[0]
         if side not in SIDES:
             raise ValueError("unknown kernel side %r" % side)
         problems = []
         if sym.type != elf.STT_FUNC:
             problems.append(("type", "not a function (type %d)" % sym.type))
             return problems
+        if self.insns is a64:
+            return problems_arm64(sym, self.code(sym))
         if side == "livepatch":
             if sym.size < AMD64_JMP_LEN:
                 problems.append(("small", "too small (%d bytes, need %d)" %
@@ -237,13 +283,13 @@ class KernelImage:
         code = self.code(sym)
         if code is None:
             return "code bytes not found in image"
-        return x86.per_thread_problem(code)
+        return self.insns.per_thread_problem(code)
 
     def entry_single(self, sym):
         """Whether one instruction makes room for the jump at the start
         of the function (x86.entry_single())."""
         code = self.code(sym)
-        return code is not None and x86.entry_single(code)
+        return code is not None and self.insns.entry_single(code)
 
     def functions(self):
         """STT_FUNC symbols with an address, in symbol table order."""
@@ -287,9 +333,9 @@ class KernelImage:
 
 
 class ModuleImage:
-    """A kernel module (foo.ko, a relocatable object) as the target of a
-    patch: kernel/ of this repository patches the functions of a loaded
-    module too.
+    """A kernel module (foo.ko: a relocatable object, on arm64 a shared
+    one) as the target of a patch: kernel/ of this repository patches the
+    functions of a loaded module too.
 
     The kernel side sees the module's symbol table as the file has it:
     sympos counts the symbols with a name that the module defines, and
@@ -303,9 +349,11 @@ class ModuleImage:
         self.path = path
         self.name = os.path.basename(path)
         self.elf = elf.ElfFile(path)
-        if self.elf.e_type != elf.ET_REL:
-            raise KernelError("%s: not a kernel module (a relocatable "
-                              "object)" % path)
+        self.insns = insns_of(self.elf)
+        self.linked = self.insns is a64
+        if self.elf.e_type != (elf.ET_DYN if self.linked else elf.ET_REL):
+            raise KernelError("%s: not a kernel module (a %s object)" % (
+                path, "shared" if self.linked else "relocatable"))
         if self.elf.symtab is None:
             raise KernelError("%s: no .symtab" % path)
         self._by_name = {}
@@ -317,9 +365,12 @@ class ModuleImage:
 
     @staticmethod
     def _defined(ef):
-        """The named symbols a module defines, in symbol table order."""
+        """The named symbols a module defines, in symbol table order;
+        not the marks of an arm64 assembler between code and data ($x,
+        $d)."""
         return [s for s in ef.symbols if s.name and
-                s.shndx != elf.SHN_UNDEF and s.shndx < elf.SHN_LORESERVE]
+                s.shndx != elf.SHN_UNDEF and s.shndx < elf.SHN_LORESERVE and
+                (s.name[0] != "$" or s.type != elf.STT_NOTYPE)]
 
     def _file_names(self):
         """{symbol index: source file} of the local symbols, from the
@@ -345,7 +396,8 @@ class ModuleImage:
         linker lays the local symbols of each object down together and
         in the object's order, so the objects next to the module are
         fitted to its local symbols, one run after the other; what is
-        left at the end are the global symbols the build made local.  A
+        left at the end are the global symbols the build made local, and
+        in a linked module what the linker itself defines.  A
         symbol whose file comes out the same in every way of fitting
         them has that file; None when they do not fit at all."""
         def sig(s):
@@ -373,7 +425,8 @@ class ModuleImage:
             if budget[0] < 0 or len(fits) > 16:
                 return
             try:
-                rest_ok = all(s.name in self._object_globals()
+                rest_ok = all(s.name in self._object_globals() or
+                              self.linked and s.name in LINKER_SYMBOLS
                               for s in mine[i:])
             except KernelError:
                 rest_ok = False
@@ -506,19 +559,46 @@ class ModuleImage:
         if self._probes is None:
             self._probes = set()
             for sec in self.elf.sections:
-                if sec.name != SDT_TRACEPOINT_SET:
-                    continue
-                for r in self.elf.relas_for(sec.index):
-                    if r.offset % SDT_TRACEPOINT_SIZE == 0:
-                        sym = self.elf.symbols[r.sym]
-                        self._probes.add((sym.shndx, sym.value + r.addend))
+                if sec.name == SDT_TRACEPOINT_SET:
+                    self._probes |= self._site_probes(sec)
         _pos, sym = self.find(name, want_local=False)
         return (sym.shndx, sym.value) in self._probes
+
+    def _site_probes(self, sec):
+        """(section, value) of the probe that each record of the set
+        points to with its first field."""
+        res = set()
+        if not self.linked:
+            for r in self.elf.relas_for(sec.index):
+                if r.offset % SDT_TRACEPOINT_SIZE == 0:
+                    sym = self.elf.symbols[r.sym]
+                    res.add((sym.shndx, sym.value + r.addend))
+            return res
+        # A linked file: the relocation of a pointer to something of its
+        # own holds its address, or names a symbol other files see.
+        for r in self.elf.dyn_relas():
+            at = r.offset - sec.addr
+            if not 0 <= at < sec.size or at % SDT_TRACEPOINT_SIZE:
+                continue
+            addr = r.addend
+            if r.type == a64.R_ABS64 and r.sym:
+                sym = self.elf.dynsymbols[r.sym]
+                if sym.shndx == elf.SHN_UNDEF:
+                    continue
+                addr += sym.value
+            elif r.type != a64.R_RELATIVE:
+                continue
+            there = self.elf.section_at(addr)
+            if there is not None:
+                res.add((there.index, addr))
+        return res
 
     def problems(self, sym, side=None):
         """Like KernelImage.problems(); only kernel/ patches modules."""
         if sym.type != elf.STT_FUNC:
             return [("type", "not a function (type %d)" % sym.type)]
+        if self.linked:
+            return problems_arm64(sym, self.code(sym), far=True)
         problems = []
         if sym.size < AMD64_JMP_LEN:
             problems.append(("small", "too small (%d bytes, need %d)" %
@@ -533,6 +613,8 @@ class ModuleImage:
 
     def code(self, sym):
         """Like KernelImage.code()."""
+        if self.linked:
+            return self.elf.read_vaddr(sym.value, sym.size)
         if not 0 < sym.shndx < len(self.elf.sections):
             return None
         sec = self.elf.sec(sym.shndx)
@@ -546,4 +628,4 @@ class ModuleImage:
         code = self.code(sym)
         if code is None:
             return "code bytes not found in image"
-        return x86.per_thread_problem(code)
+        return self.insns.per_thread_problem(code)

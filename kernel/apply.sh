@@ -13,6 +13,14 @@
 # sys/conf/options and sys/conf/files.amd64, defines SHN_FREEBSD_KPATCH in
 # sys/sys/elf_common.h when missing, and applies patches/link_elf_obj.c.diff.
 #
+# For arm64 it does the same with sys/arm64/arm64/livepatch_machdep.c,
+# sys/conf/files.arm64 and patches/link_elf.c.diff (a module is a shared
+# object there); of what follows, sdt has a diff of its own
+# (patches/sdt_machdep-arm64.c.diff), and fbt and kinst have files of their
+# own (sys/cddl/dev/fbt/aarch64/fbt_isa.c, sys/cddl/dev/kinst/aarch64/
+# kinst_isa.c), which are asked to disable interrupts for their write as
+# well.  NMIs, machine checks and writes with the CPUs running are amd64's.
+#
 # Then the other writers of kernel text learn to leave patched entries
 # alone: sys/kern/subr_textown.c and sys/sys/textown.h are copied (in every
 # kernel: sys/conf/files), patches/sdt_machdep.c.diff is applied, and
@@ -81,6 +89,18 @@ else
 	(cd "$1" && patch -p1 -N -s --dry-run < "$DIFF") > /dev/null ||
 	    die "patches/link_elf_obj.c.diff does not apply to $1"
 fi
+# The linker of modules that are shared objects, for arm64.
+LINK=$SYS/kern/link_elf.c
+LINKDIFF=$HERE/patches/link_elf.c.diff
+[ -f "$LINK" ] || die "no sys/kern/link_elf.c in $1"
+[ -f "$SYS/conf/files.arm64" ] || die "no sys/conf/files.arm64 in $1"
+if grep -q link_elf_livepatch_relocate "$LINK"; then
+	LINKS=done
+else
+	LINKS=todo
+	(cd "$1" && patch -p1 -N -s --dry-run < "$LINKDIFF") > /dev/null ||
+	    die "patches/link_elf.c.diff does not apply to $1"
+fi
 
 # The other writers of kernel text (sys/sys/textown.h).
 SDT=$SYS/x86/x86/sdt_machdep.c
@@ -96,6 +116,18 @@ else
 	(cd "$1" && patch -p1 -N -s --dry-run < "$SDTDIFF") > /dev/null ||
 	    die "patches/sdt_machdep.c.diff does not apply to $1"
 fi
+# The same for arm64.
+SDT64=$SYS/arm64/arm64/sdt_machdep.c
+SDT64DIFF=$HERE/patches/sdt_machdep-arm64.c.diff
+if [ ! -f "$SDT64" ]; then
+	SDT64S=none
+elif grep -q text_claimed_write "$SDT64"; then
+	SDT64S=done
+else
+	SDT64S=todo
+	(cd "$1" && patch -p1 -N -s --dry-run < "$SDT64DIFF") > /dev/null ||
+	    die "patches/sdt_machdep-arm64.c.diff does not apply to $1"
+fi
 # FILE, then the lines that must be there once each: the store, and the
 # end of the function's range where probes are made.
 FBT=$SYS/cddl/dev/fbt/x86/fbt_isa.c
@@ -104,6 +136,13 @@ FBT_RANGE='^	limit = (uint8_t \*) symval->value + symval->size;$'
 KINST=$SYS/cddl/dev/kinst/amd64/kinst_isa.c
 KINST_STORE='^	\*kp->kp_patchpoint = val;$'
 KINST_RANGE='^	limit = (uint8_t \*)symval->value + symval->size;$'
+FBT64=$SYS/cddl/dev/fbt/aarch64/fbt_isa.c
+FBT64_STORE='^	\*(fbt_patchval_t \*)addr = val;$'
+FBT64_RANGE='^	limit = (uint32_t \*)(symval->value + symval->size);$'
+KINST64=$SYS/cddl/dev/kinst/aarch64/kinst_isa.c
+KINST64_STORE='^	\*(kinst_patchval_t \*)addr = val;$'
+KINST64_RANGE='^	limit = (kinst_patchval_t \*)(symval->value + symval->size);$'
+ALIAS='^	void \*addr;$'
 provider() {	# FILE STORE RANGE: none, done or todo
 	[ -f "$1" ] || { echo none; return; }
 	if grep -q text_claimed_write "$1"; then
@@ -122,6 +161,15 @@ provider() {	# FILE STORE RANGE: none, done or todo
 }
 FBTS=$(provider "$FBT" "$FBT_STORE" "$FBT_RANGE")
 KINSTS=$(provider "$KINST" "$KINST_STORE" "$KINST_RANGE")
+FBT64S=$(provider "$FBT64" "$FBT64_STORE" "$FBT64_RANGE")
+KINST64S=$(provider "$KINST64" "$KINST64_STORE" "$KINST64_RANGE")
+for f in "$FBT64S $FBT64" "$KINST64S $KINST64"; do
+	case $f in
+	todo*)	[ "$(grep -c "$ALIAS" "${f#todo }")" = 1 ] ||
+		    die "${f#"todo $SYS"/} is not as expected: cannot keep" \
+		    "DTrace out of patched entries" ;;
+	esac
+done
 # fbt makes its probes when a file is loaded.  The functions it leaves out
 # are noted (text_claimed_func()), and it makes their probes when DTrace
 # asks it for probes after their entries are given up
@@ -136,9 +184,15 @@ FBTC_PROVIDE='^	\.dtps_provide =		NULL,$'
 FBTC_WALK='^	(void) linker_file_function_listall(lf, fbt_provide_module_function, modname);$'
 FBTC_FREE='^	/\* Free the probe table\. \*/$'
 FBTN=none
-if [ "$FBTS" != none ]; then
+if [ "$FBTS" != none ] || [ "$FBT64S" != none ]; then
 	FBTN=done
-	if ! grep -q text_claimed_func "$FBT"; then
+	if [ "$FBT64S" = todo ]; then
+		FBTN=todo
+		[ "$(grep -c "$FBT_ARGS" "$FBT64")" = 1 ] ||
+		    die "cddl/dev/fbt/aarch64/fbt_isa.c is not as expected:" \
+		    "cannot note the functions fbt leaves out"
+	fi
+	if [ "$FBTS" != none ] && ! grep -q text_claimed_func "$FBT"; then
 		FBTN=todo
 		if [ "$FBTS" = todo ]; then
 			[ "$(grep -c "$FBT_ARGS" "$FBT")" = 1 ]
@@ -213,6 +267,8 @@ if [ "$CHECK" = 1 ]; then
 	say "$1 can take the changes (linker hooks: $HOOKS; DTrace sdt:" \
 	    "$SDTS, fbt: $FBTR, kinst: $KINSTS; NMI handler: $NMIS;" \
 	    "machine check handler: $MCS;" \
+	    "arm64: linker hooks: $LINKS, sdt: $SDT64S, fbt: $FBT64S," \
+	    "kinst: $KINST64S;" \
 	    "allocators: $([ -n "$FREES" ] && echo todo || echo done);" \
 	    "breakpoints and new threads:" \
 	    "$([ -n "$POKES" ] && echo todo || echo done))"
@@ -220,10 +276,10 @@ if [ "$CHECK" = 1 ]; then
 fi
 
 for f in sys/kern/kern_livepatch.c sys/amd64/amd64/livepatch_machdep.c \
-    sys/sys/livepatch.h sys/kern/subr_textown.c sys/sys/textown.h; do
+    sys/arm64/arm64/livepatch_machdep.c sys/sys/livepatch.h sys/kern/subr_textown.c sys/sys/textown.h; do
 	cp "$HERE/$f" "$1/$f"
 done
-say "copied kern_livepatch.c, livepatch_machdep.c, livepatch.h," \
+say "copied kern_livepatch.c, livepatch_machdep.c (two), livepatch.h," \
     "subr_textown.c, textown.h"
 
 if ! grep -q '^LIVEPATCH[[:space:]]' "$SYS/conf/options"; then
@@ -238,6 +294,13 @@ if ! grep -q 'kern/kern_livepatch\.c' "$SYS/conf/files.amd64"; then
 	    >> "$SYS/conf/files.amd64"
 	say "added the files to sys/conf/files.amd64"
 fi
+if ! grep -q 'kern/kern_livepatch\.c' "$SYS/conf/files.arm64"; then
+	printf '%s\n' \
+	    'arm64/arm64/livepatch_machdep.c	optional	livepatch' \
+	    'kern/kern_livepatch.c		optional	livepatch' \
+	    >> "$SYS/conf/files.arm64"
+	say "added the files to sys/conf/files.arm64"
+fi
 if ! grep -q 'SHN_FREEBSD_KPATCH' "$SYS/sys/elf_common.h"; then
 	sed -i.orig '/^#define[[:space:]]*SHN_FREEBSD_CACHED[[:space:]]/a\
 #define	SHN_FREEBSD_KPATCH	(SHN_LOOS + 1)	/* Live patch reference. */
@@ -251,6 +314,11 @@ if [ "$HOOKS" = todo ]; then
 	(cd "$1" && patch -p1 -N -s < "$DIFF")
 	rm -f "$SYS/kern/link_elf_obj.c.orig"
 	say "patched sys/kern/link_elf_obj.c"
+fi
+if [ "$LINKS" = todo ]; then
+	(cd "$1" && patch -p1 -N -s < "$LINKDIFF")
+	rm -f "$LINK.orig"
+	say "patched sys/kern/link_elf.c"
 fi
 
 if [ "$NMIS" = todo ]; then
@@ -278,6 +346,11 @@ if [ "$SDTS" = todo ]; then
 	(cd "$1" && patch -p1 -N -s < "$SDTDIFF")
 	rm -f "$SDT.orig"
 	say "patched sys/x86/x86/sdt_machdep.c"
+fi
+if [ "$SDT64S" = todo ]; then
+	(cd "$1" && patch -p1 -N -s < "$SDT64DIFF")
+	rm -f "$SDT64.orig"
+	say "patched sys/arm64/arm64/sdt_machdep.c"
 fi
 # The question of an earlier version did not say what would be written
 # (text_claimed_write()): its lines are ours, and are changed in place.
@@ -310,17 +383,39 @@ ask() {	# FILE STORE RANGE PTR
     ask "$FBT" "$FBT_STORE" "$FBT_RANGE" 'fbt->fbtp_patchpoint'
 [ "$KINSTS" != todo ] ||
     ask "$KINST" "$KINST_STORE" "$KINST_RANGE" 'kp->kp_patchpoint'
+# On arm64 the two write with interrupts enabled, and through another
+# address: they are disabled from the question to the write.
+ask64() {	# FILE STORE RANGE PTR
+	sed -i.orig -e "/$ALIAS/a\\
+	register_t intr;
+" -e "/$2/i\\
+	intr = intr_disable();
+" -e "/$2/a\\
+	intr_restore(intr);
+" "$1"
+	rm -f "$1.orig"
+	[ "$(grep -c -e '^	register_t intr;$' \
+	    -e '^	intr = intr_disable();$' \
+	    -e '^	intr_restore(intr);$' "$1")" = 3 ] ||
+	    die "cannot change ${1#"$SYS"/}"
+	ask "$1" "$2" "$3" "$4"
+}
+[ "$FBT64S" != todo ] ||
+    ask64 "$FBT64" "$FBT64_STORE" "$FBT64_RANGE" 'fbt->fbtp_patchpoint'
+[ "$KINST64S" != todo ] ||
+    ask64 "$KINST64" "$KINST64_STORE" "$KINST64_RANGE" 'kp->kp_patchpoint'
 [ "$FBTS" != older ] || older "$FBT" '\&val' val
 [ "$KINSTS" != older ] || older "$KINST" '\&val' val
 # fbt: the functions it leaves out are noted, and their probes made when
 # their entries are given up.
 if [ "$FBTN" = todo ]; then
-	if ! grep -q text_claimed_func "$FBT"; then
-		sed -i.orig -e "/$FBT_ASK/s/text_claimed(.*)/text_claimed_func(lf, symindx, symval))/" "$FBT"
-		rm -f "$FBT.orig"
-		grep -q '^	if (text_claimed_func(lf, symindx, symval))$' "$FBT" ||
-		    die "cannot change ${FBT#"$SYS"/}"
-	fi
+	for f in "$FBT" "$FBT64"; do
+		[ -f "$f" ] && ! grep -q text_claimed_func "$f" || continue
+		sed -i.orig -e "/$FBT_ASK/s/text_claimed(.*)/text_claimed_func(lf, symindx, symval))/" "$f"
+		rm -f "$f.orig"
+		grep -q '^	if (text_claimed_func(lf, symindx, symval))$' "$f" ||
+		    die "cannot change ${f#"$SYS"/}"
+	done
 	if ! grep -q text_provide_left "$FBTC"; then
 		sed -i.orig -e '/^#include <sys\/param\.h>$/a\
 #include <sys/textown.h>

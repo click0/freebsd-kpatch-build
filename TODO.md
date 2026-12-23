@@ -133,7 +133,7 @@ here; the work on this repository's own kernel side has a section below.
       A module of which only the binary is at hand (no objects, no
       sources) cannot be a target: the tool needs both (docs/DESIGN.md
       6). The modules `link_elf.c` loads (shared objects) are those of
-      the other architectures, and go with arm64 below.
+      the other architectures: arm64 below.
 - [x] Module targets in a real kernel: one patch that changes two
       modules; a module of several source files with statics of one
       name (2026-12-08; `tests/realkernel/twomodules.vm` with the test
@@ -143,7 +143,10 @@ here; the work on this repository's own kernel side has a section below.
       `tests/realkernel/replace.vm`; docs/DESIGN.md 4.6). *(The upstream
       kernel side has no such flag and treats the module as a plain
       set.)*
-- [ ] arm64 *(upstream; for `kernel/` see below)*.
+- [x] arm64 in the tool and in `kernel/`, for functions of the kernel
+      and of its modules (2026-12-22; `kpb/a64.py`, `kernel/sys/arm64`,
+      `tests/realkernel/suite-arm64.vm`; docs/DESIGN.md 4.13; what is
+      left is below). *(The upstream kernel side is amd64 only.)*
 - [x] Integration with release builds: `kpatch-build snapshot` keeps of
       the kernel build directory of a published kernel what later
       patches need (one archive, with the sources the build read by
@@ -189,10 +192,12 @@ here; the work on this repository's own kernel side has a section below.
       makes again); the compiler itself is not in the snapshot.
 - [x] FreeBSD port (`sysutils/kpatch-build`): in the repository,
       `port/sysutils/kpatch-build`, for the last release (2026-12-09;
-      `tools/vmtest/port-check.sh` stages it in the VM,
-      `tests/test_port.py`). Not submitted to the ports tree, by the
-      owner's decision (2026-12-09). Before it could be: `portlint`
-      and a build in poudriere, which this session cannot run.
+      `tools/vmtest/port-check.sh`, `tests/test_port.py`). In the VM:
+      `make stage`, `check-plist`, `portlint -A` ("looks fine"), `make
+      package` with the checks of `DEVELOPER`, the package added and
+      run, `make install` and `deinstall` (2026-12-22). Not submitted to
+      the ports tree, by the owner's decision (2026-12-09). Before it
+      could be: a build in poudriere, on a FreeBSD host.
 
 ## Kernel side (`kernel/`)
 
@@ -293,8 +298,16 @@ not a plan to replace the author's subsystem.
       the module's code (`text_write_seen`,
       `kern.patch.probe_follows`; `dtrace.vm`, `kpbmod_sdt.c`;
       docs/DESIGN.md 4.10).
-- [ ] What is left of it: arm64 and the other providers'
-      machine-dependent files.
+- [x] The arm64 files of fbt, kinst and sdt (2026-12-22; `apply.sh`,
+      `patches/sdt_machdep-arm64.c.diff`).
+- [x] A probe of kinst on a call hid the return address of a thread
+      asleep below it from the scan (2026-12-22;
+      `livepatch_md_retaddr()`, `dtrace.vm`; docs/DESIGN.md 4.10).
+- [x] `dtrace.vm` on arm64 (2026-12-22): the probes in the new code
+      were silent there, because `link_elf.c` finds a set by the
+      symbols of its ends (`module.set_problems()`).
+- [ ] What is left of it: an instruction that kinst runs in its own
+      memory is not seen as one of the function (docs/DESIGN.md 6).
 - [x] Scan NMI/IST stacks, or refuse functions reachable from them:
       neither; the NMIs that come while the CPUs are stopped for a
       switch are put off and sent again after it, so their stacks have
@@ -309,7 +322,7 @@ not a plan to replace the author's subsystem.
       `tests/realkernel/mce.vm`; docs/DESIGN.md 4.11).
 - [ ] What is left of it: a machine check that cannot be returned
       from runs its handler during the switch (it panics either way);
-      arm64 has no counterpart; the test's NMIs and machine checks come from QEMU:
+      arm64 has neither; the test's NMIs and machine checks come from QEMU:
       hwpmc(4) sampling under a switch has not been run (TCG has no
       PMU), nor a processor that reports an error of its own, nor a
       machine check that leaves an error for the handler to record
@@ -331,8 +344,12 @@ not a plan to replace the author's subsystem.
       out, in the variables of the function that called the switch
       (2026-12-16: `mce.vm` on `LIVEPATCH-NOP`;
       `livepatch_md_switch_ret()`; docs/DESIGN.md 4.12).
+- [x] The same on arm64, by the frame records (2026-12-22;
+      `livepatch_md_framed()`; `stale.vm` in `suite-arm64.vm`;
+      docs/DESIGN.md 4.13).
 - [ ] What is left of it: a word in the frame of code that is not
-      known for a function with a frame (assembly); arm64.
+      known for a function with a frame (assembly; on arm64 also a
+      function that tests something before it makes its frame).
 - [x] Atomic replace, shadow variables (see above).
 - [x] Replace a chosen set instead of every enabled one: `build
       --replace-set NAME`, `livepatch_replaces` in the module
@@ -390,9 +407,12 @@ not a plan to replace the author's subsystem.
       `livepatch_objhooks` in the module (2026-12-09;
       `tests/realkernel/objhooks.vm`; docs/DESIGN.md 4.8). They
       cannot refuse a module's load (docs/DESIGN.md 6).
-- [ ] arm64. Its modules are shared objects, which `link_elf.c`
-      loads: the hooks of `kernel/` are in `link_elf_obj.c` only, so
-      module targets there need them in that linker too.
+- [x] arm64, functions of the kernel and of modules (see above).
+- [x] arm64: the patch loaded by the boot loader (`preload.vm`),
+      `dtrace.vm`, `fuzz.vm`, switches thread by thread of functions of
+      the kernel and of modules (2026-12-22; `perthread-kernel.vm`,
+      `perthread-module.vm`, `perthread-arm64.vm`; docs/DESIGN.md 4.13).
+- [ ] arm64, what is left: an arm64 machine that is not QEMU.
 
 ## Upstream items worth tracking
 

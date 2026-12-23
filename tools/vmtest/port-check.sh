@@ -5,9 +5,10 @@
 # can be done without a ports host: the distfile against distinfo here,
 # then 'make stage' and 'make check-plist' in the FreeBSD VM of
 # docs/CLOUD-TEST.md with the framework of a ports tree
-# (tests/port/stage.vm).  The VM has no network and no Python, so the
-# port's dependencies are not installed and the staged tool is not run
-# there; tests/test_port.py runs it on the host.
+# (tests/port/stage.vm), and portlint, 'make package', the package and
+# 'make install' there (tests/port/package.vm).  The VM has no network:
+# pkg, the port's Python and portlint are fetched here as packages of
+# pkg.FreeBSD.org (fetch-packages.py) and go with the transfer disk.
 #
 #   tools/vmtest/port-check.sh [--no-vm]
 #
@@ -15,7 +16,9 @@
 # ports tree with at least Mk, Templates, Keywords and the port of the
 # default Python, whose version the framework reads; default
 # $WORK/ports, fetched as a sparse clone when it is not there), DISTDIR
-# (where the release file is, or is fetched to; default $WORK/distfiles).
+# (where the release file is, or is fetched to; default $WORK/distfiles),
+# PKGS (where the packages are, or are fetched to; default $WORK/pkgs),
+# ABI (whose packages; default FreeBSD:15:amd64, the VM's).
 # Log: $WORK/port-vm.log.  Exit status: that of vm.py, or 4 when a step
 # here fails.
 #
@@ -31,6 +34,8 @@ WORK=${WORK:-$HOME/kpb-work}
 IMAGE=${IMAGE:-$WORK/vm.raw}
 PORTS=${PORTS:-$WORK/ports}
 DISTDIR=${DISTDIR:-$WORK/distfiles}
+PKGS=${PKGS:-$WORK/pkgs}
+ABI=${ABI:-FreeBSD:15:amd64}
 PORT=$KPB/port/sysutils/kpatch-build
 DO_VM=1
 [ "${1:-}" != --no-vm ] || DO_VM=0
@@ -68,23 +73,32 @@ PY=lang/python$(sed -n 's/^PYTHON_DEFAULT?=[[:space:]]*//p' \
 [ -f "$PORTS/$PY/Makefile.version" ] ||
     git -C "$PORTS" sparse-checkout add "$PY" 2> /dev/null ||
     fail "no $PY in $PORTS"
+log "packages of pkg.FreeBSD.org, in $PKGS"
+FILES=$(python3 "$KPB/tools/vmtest/fetch-packages.py" --abi "$ABI" "$PKGS" \
+    pkg "${PY#lang/}" portlint) || fail "cannot fetch the packages"
 
 log "preparing transfer disk"
 rm -rf "$WORK/port-xfer" "$WORK/port-xfer.img"
-mkdir "$WORK/port-xfer"
-tar -cf "$WORK/port-xfer/ports.tar" -C "$PORTS" Mk Templates Keywords "$PY"
+mkdir -p "$WORK/port-xfer/pkgs"
+# portlint reads MOVED, UIDs and GIDs.
+tar -cf "$WORK/port-xfer/ports.tar" -C "$PORTS" Mk Templates Keywords "$PY" \
+    MOVED UIDs GIDs
 tar -cf "$WORK/port-xfer/port.tar" -C "$KPB/port" sysutils
 cp "$DISTDIR/$DIST" "$WORK/port-xfer/"
-truncate -s 64M "$WORK/port-xfer.img"
+for p in $FILES; do
+	cp "$PKGS/$p" "$WORK/port-xfer/pkgs/"
+done
+truncate -s 256M "$WORK/port-xfer.img"
 mkfs.vfat -n KPBXFER "$WORK/port-xfer.img" > /dev/null
 mcopy -s -i "$WORK/port-xfer.img" "$WORK"/port-xfer/* ::/
 
 [ "$DO_VM" = 1 ] || { log "done (--no-vm)"; exit 0; }
 [ -f "$IMAGE" ] || fail "no VM image $IMAGE (docs/CLOUD-TEST.md, step 6)"
-log "running stage.vm in the VM (log: $WORK/port-vm.log)"
+log "running package.vm in the VM (log: $WORK/port-vm.log)"
 rc=0
-KPB_PORT_VERSION=$VERSION python3 "$KPB/tools/vmtest/vm.py" --image "$IMAGE" \
+KPB_PORT_VERSION=$VERSION KPB_PYTHON=${PY#lang/} \
+    python3 "$KPB/tools/vmtest/vm.py" --image "$IMAGE" --snapshot \
     --xfer "$WORK/port-xfer.img" --log "$WORK/port-vm.log" \
-    "$KPB/tests/port/stage.vm" || rc=$?
+    "$KPB/tests/port/package.vm" || rc=$?
 log "vm.py exit status $rc"
 exit $rc

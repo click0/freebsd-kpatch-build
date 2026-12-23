@@ -26,7 +26,8 @@ the FreeBSD counterpart of Linux
 
 **Experimental.** Live patching is not in FreeBSD yet; read
 [docs/ANALYSIS.md](docs/ANALYSIS.md) and [docs/DESIGN.md](docs/DESIGN.md)
-before loading any patch on a machine you care about. amd64 only.
+before loading any patch on a machine you care about. amd64; on
+`kernel/` also arm64, with less of it (docs/DESIGN.md, 4.13).
 
 Three kernel sides can load the modules this tool writes:
 
@@ -531,10 +532,10 @@ and those that must be refused are.
 
 `tools/vmtest/port-check.sh` checks the port: the release file against
 `distinfo`, then `make stage` and `make check-plist` in the same VM with
-the framework of the ports tree (`tests/port/stage.vm`). The VM has no
-network and no Python, so the port's dependency is not installed there
-and the staged tool is not run; `tests/test_port.py` runs the tool from
-the directories of the port on the host.
+the framework of the ports tree (`tests/port/stage.vm`), and `portlint`,
+`make package`, the package and `make install` there
+(`tests/port/package.vm`), with the Python that the port asks for. The
+VM has no network: the packages for it are fetched on the host.
 
 ## Author and license
 

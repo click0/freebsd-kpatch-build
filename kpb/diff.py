@@ -27,7 +27,7 @@ Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 import hashlib
 import re
 
-from . import elf, x86
+from . import a64, elf, x86
 
 # Sections that never matter for code comparison.
 IGNORED_PREFIXES = (".debug", ".comment", ".note", ".llvm_addrsig",
@@ -62,6 +62,10 @@ LINE_ARG_WINDOW = 12
 NUMBERED = re.compile(r"^(.+)\.([0-9]+)$")
 
 
+# What reads the instructions of an object, by its machine.
+MACHINES = {elf.EM_X86_64: x86, elf.EM_AARCH64: a64}
+
+
 class DiffError(Exception):
     pass
 
@@ -79,8 +83,10 @@ class ObjInfo:
         self.elf = elf.ElfFile(path)
         if self.elf.e_type != elf.ET_REL:
             raise DiffError("%s: not a relocatable object" % path)
-        if self.elf.e_machine != elf.EM_X86_64:
-            raise DiffError("%s: only x86-64 (amd64) is supported" % path)
+        if self.elf.e_machine not in MACHINES:
+            raise DiffError("%s: only x86-64 (amd64) and AArch64 (arm64) are "
+                            "supported" % path)
+        self.insns = MACHINES[self.elf.e_machine]
         files = [s.name for s in self.elf.symbols if s.type == elf.STT_FILE]
         self.srcfile = srcfile or (files[0] if files else None)
         self.funcs = {}      # name -> Symbol
@@ -118,8 +124,9 @@ class ObjInfo:
             relas = self.elf.relas_for(sec.index)
             if not relas:
                 continue
-            if not sec.flags & elf.SHF_EXECINSTR:
-                # Data: a PC-relative value is relative to the field itself.
+            if not sec.flags & elf.SHF_EXECINSTR or self.insns is a64:
+                # Data: a PC-relative value is relative to the field itself,
+                # and so is one of an AArch64 instruction.
                 for r in relas:
                     r.bias = 0
                 continue
@@ -218,6 +225,13 @@ class ObjInfo:
                 if start <= r.offset < end]
 
 
+def supported_relocs(obj):
+    """The relocations of code that a patch can hold."""
+    if obj.insns is a64:
+        return a64.SUPPORTED_RELOCS
+    return elf.SUPPORTED_RELOCS | elf.RELAXABLE_GOT_RELOCS
+
+
 def describe_target(obj, rela, seen=None):
     """Normalized, comparable description of a relocation target."""
     sym = obj.elf.symbols[rela.sym]
@@ -287,10 +301,11 @@ def line_only_change(orig, osym, patched, psym, ctx):
     pbytes, prelas = code_signature(patched, psym)
     if orelas != prelas or obytes == pbytes:
         return False
+    isa = patched.insns
     try:
-        oins = x86.decode(obytes)
-        pins = x86.decode(pbytes)
-    except x86.DecodeError:
+        oins = isa.decode(obytes)
+        pins = isa.decode(pbytes)
+    except isa.DecodeError:
         return False
     if [(i.start, i.length) for i in oins] != \
             [(i.start, i.length) for i in pins]:
@@ -299,37 +314,35 @@ def line_only_change(orig, osym, patched, psym, ctx):
         a, b = ins.start, ins.end
         if obytes[a:b] == pbytes[a:b]:
             continue
-        mi = x86.mov_imm32(pbytes, ins)
-        if mi is None or obytes[a:mi[0]] != pbytes[a:mi[0]]:
+        lv = isa.line_value(obytes, pbytes, ins)
+        if lv is None:
             return False
-        off, reg = mi
-        old = int.from_bytes(obytes[off:off + 4], "little")
-        new = int.from_bytes(pbytes[off:off + 4], "little")
+        old, new, reg = lv
         if not ctx.in_untouched_function(old) or ctx.map(old) != new:
             return False
-        if not line_arg(pbytes, pins, k, reg, {r[0] for r in prelas}):
+        if not line_arg(isa, pbytes, pins, k, reg, {r[0] for r in prelas}):
             return False
     return True
 
 
-def line_arg(code, insns, k, reg, reloc_offsets):
+def line_arg(isa, code, insns, k, reg, reloc_offsets):
     """The value loaded by insns[k] into reg (None: memory) goes to a call:
     a call follows, or reg is preserved across calls and some call takes
     it from there (the compiler hoists line numbers of a loop or of a
-    shared unlock path into rbx or r12-r15)."""
-    if call_follows(code, insns, k, reloc_offsets):
+    shared unlock path into rbx or r12-r15, x19-x28 of arm64)."""
+    if call_follows(isa, code, insns, k, reloc_offsets):
         return True
-    if reg not in x86.SAVED_REGS:
+    if reg not in isa.SAVED_REGS:
         return False
     for n, ins in enumerate(insns):
-        mv = x86.mov_reg(code, ins)
-        if mv and mv[0] == reg and mv[1] in x86.ARG_REGS and \
-                call_follows(code, insns, n, reloc_offsets):
+        mv = isa.mov_reg(code, ins)
+        if mv and mv[0] == reg and mv[1] in isa.ARG_REGS and \
+                call_follows(isa, code, insns, n, reloc_offsets):
             return True
     return False
 
 
-def call_follows(code, insns, k, reloc_offsets):
+def call_follows(isa, code, insns, k, reloc_offsets):
     """A call (or tail jump) to another function is reached from insns[k]
     within LINE_ARG_WINDOW instructions, following jumps inside the
     function (the compiler merges the calls of several lock macros)."""
@@ -339,9 +352,9 @@ def call_follows(code, insns, k, reloc_offsets):
         if n >= len(insns):
             return False
         ins = insns[n]
-        br = x86.branch(code, ins)
+        br = isa.branch(code, ins)
         if br is not None:
-            external = ins.start + 1 in reloc_offsets
+            external = ins.start + isa.BRANCH_FIELD in reloc_offsets
             if br[0] == "call" or external:
                 return True
             if br[1] not in index:
@@ -570,8 +583,7 @@ def diff_objects(orig, patched, line_ctx=None, touched=None):
     for name in res.changed + res.new_funcs:
         sec = patched.sec(patched.funcs[name].shndx)
         for r in patched.elf.relas_for(sec.index):
-            if r.type not in elf.SUPPORTED_RELOCS and \
-                    r.type not in elf.RELAXABLE_GOT_RELOCS:
+            if r.type not in supported_relocs(patched):
                 res.errors.append("'%s': unsupported relocation type %d"
                                   % (name, r.type))
                 break

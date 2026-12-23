@@ -31,10 +31,13 @@ def default_objdir(srcdir, kernconf):
     if env:
         return env
     machine = os.uname().machine
-    arch = {"x86_64": "amd64"}.get(machine, machine)
+    # MACHINE.MACHINE_ARCH of the build.
+    arch = {"x86_64": "amd64.amd64", "amd64": "amd64.amd64",
+            "arm64": "arm64.aarch64"}.get(machine, "%s.%s" % (machine,
+                                                              machine))
     prefix = os.environ.get("MAKEOBJDIRPREFIX", "/usr/obj")
     return os.path.join(prefix + os.path.abspath(srcdir),
-                        "%s.%s" % (arch, arch), "sys", kernconf)
+                        arch, "sys", kernconf)
 
 
 def default_name(patches):
@@ -442,7 +445,8 @@ def cmd_inspect(args):
            "relocs": pm.relocs, "marked": pm.marked, "objs": pm.objs,
            "replaces": pm.replaces, "objhooks": pm.objhooks,
            "stubs": pm.stubs}
-    problems, notes = module.stub_problems(pm), []
+    problems = module.set_problems(pm) + module.stub_problems(pm)
+    notes = []
     recs = [("func", f["old_sym"], f["sympos"], f["old_obj"])
             for st in pm.sets for f in st["funcs"]] + \
            [("reloc", r["sym"], r["sympos"], r["obj"]) for r in pm.relocs]
@@ -699,7 +703,7 @@ def cmd_kernel_info(args):
                 pos, "" if not probs else " (" + "; ".join(probs) + ")"))
     if args.functions:
         print("side:      %s" % (kimg.live_patch_side or "none"))
-        for side in ([args.side] if args.side else SIDES):
+        for side in ([args.side] if args.side else kimg.sides):
             print_function_stats(kimg.function_stats(side))
     return 0
 
@@ -707,11 +711,12 @@ def cmd_kernel_info(args):
 FUNCTION_RULES = {
     "kpatch": "gsoc-livepatch: more than 5 bytes, first byte 'push %rbp'",
     "kpatch-jmp": "D59491: more than 5 bytes",
-    "livepatch": "kernel/: at least 5 bytes"}
+    "livepatch": "kernel/: room for its jump"}
 PROBLEM_NAMES = [("push-rbp", "no 'push %rbp' first"),
                  ("small", "too small"),
                  ("protected", "the side's own functions"),
-                 ("no-code", "code not in the image")]
+                 ("no-code", "code not in the image"),
+                 ("entry", "branches to its entry")]
 
 
 def print_function_stats(st):

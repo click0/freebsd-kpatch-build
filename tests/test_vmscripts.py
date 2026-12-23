@@ -13,6 +13,7 @@ Version: 0.3.0
 Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 """
 
+import contextlib
 import io
 import json
 import os
@@ -110,7 +111,7 @@ class VmScriptsTest(unittest.TestCase):
         for name in scripts():
             path = os.path.join(RK, name)
             with open(path) as f:
-                head = f.read(1500)
+                head = f.read(2500)
             self.assertTrue(head.startswith("# %s — " % name), name)
             for field in ("Author: Vladyslav V. Prodan",
                           "Contact: github.com/click0", "Version: ",
@@ -121,7 +122,8 @@ class VmScriptsTest(unittest.TestCase):
             # boots exactly once; preload.vm (and the suite with it)
             # twice more, for the loader
             self.assertEqual(len(reboots),
-                             3 if name in ("preload.vm", "suite.vm") else 1,
+                             3 if name in ("preload.vm", "suite.vm",
+                                           "suite-arm64.vm") else 1,
                              name)
             if name == "boot.vm":
                 continue
@@ -199,10 +201,22 @@ class VmScriptsTest(unittest.TestCase):
                           "hold_all", "mod_stale", "priv_note",
                           "mod_objhook", "pt_hold",
                           "pt_all",
-                          "pt_two", "host_pt", "nano_pt", "pt_entry",
-                          "pt_back", "pt_forms",
+                          "pt_two", "pt_back", "pt_forms", "host_pt",
+                          "nano_pt", "pt_entry",
                           "purge_null", "own_probes",
                           "nmi_step", "mca_quiet"])
+        # On arm64 that without what is not there: the functions written
+        # with instructions of amd64, a port's driver, NMIs and machine
+        # checks.
+        amd64 = mods
+        items, mods = vm.parse_script(os.path.join(RK, "suite-arm64.vm"))
+        self.assertEqual([m[0] for m in amd64
+                          if m[0] not in {m[0] for m in mods}],
+                         ["re_probe", "pt_back", "pt_forms", "nmi_step",
+                          "mca_quiet"])
+        self.assertEqual([m[0] for m in mods if "--per-thread" in m],
+                         ["pt_hold", "pt_all", "pt_two", "host_pt",
+                          "nano_pt", "pt_entry"])
         items, mods = vm.parse_script(os.path.join(RK, "suite-upstream.vm"))
         self.assertEqual([m[0] for m in mods],
                          ["hostname_tag", "loadav_often"])
@@ -388,6 +402,9 @@ class FakeGuest:
     def close(self):
         self.closed = True
 
+    def terminate(self, force=False):
+        self.closed = True
+
 
 class VmConsoleTest(unittest.TestCase):
     """What vm.VM sends to the guest."""
@@ -466,10 +483,74 @@ class VmConsoleTest(unittest.TestCase):
             m.reboot("reboot")
 
     def test_qemu_does_not_reboot(self):
-        a = vm.argparse.Namespace(mem=2048, smp=2, kvm=False, cpu="qemu64",
-                                  image="vm.raw", xfer=None, log="vm.log")
-        m = vm.VM(a, io.StringIO())
-        self.assertIn("-no-reboot", m.qemu_argv())
+        for arch, prog in (("amd64", "qemu-system-x86_64"),
+                           ("arm64", "qemu-system-aarch64")):
+            a = vm.argparse.Namespace(mem=2048, smp=2, kvm=False, cpu=None,
+                                      arch=arch, image="vm.raw", xfer=["x"],
+                                      snapshot=False, log="vm.log")
+            argv = vm.VM(a, io.StringIO()).qemu_argv()
+            self.assertIn("file=vm.raw,format=raw,if=virtio", argv)
+            # --snapshot is for the image, not for the other disks.
+            a.snapshot = True
+            self.assertEqual([x for x in vm.VM(a, io.StringIO()).qemu_argv()
+                              if x.endswith(",snapshot=on")],
+                             ["file=vm.raw,format=raw,if=virtio,snapshot=on"])
+            self.assertIn("-no-reboot", argv)
+            self.assertEqual(argv[0], prog)
+            # A guest of arm64 has no firmware of its own in QEMU.
+            self.assertEqual("-bios" in argv, arch == "arm64")
+            self.assertEqual(argv[argv.index("-cpu") + 1],
+                             vm.MACHINES[arch][2])
+            a.cpu = "neoverse-n1"
+            self.assertIn("neoverse-n1", vm.VM(a, io.StringIO()).qemu_argv())
+
+    @unittest.skipIf(vm.pexpect is None, "needs python3-pexpect")
+    def test_how_a_run_ends(self):
+        """The guest is shut down when it answered to the last, also when
+        what it answered was wrong: its image is used again."""
+        tmp = tempfile.mkdtemp(prefix="kpb-vm.")
+        self.addCleanup(shutil.rmtree, tmp)
+        script = os.path.join(tmp, "s.vm")
+        ran = []
+
+        class Guest(vm.VM):
+            def start(self):
+                self.child = FakeGuest([vm.pexpect.EOF])
+                ran.append(self)
+
+            def login(self):
+                pass
+
+            def run(self, cmd, timeout):
+                if cmd == "silent":
+                    raise vm.VMError("timeout after 1s")
+                return 0, "out\n"
+
+            def hang(self):
+                self.child.sendline("(hang)")
+        self.addCleanup(setattr, vm, "VM", vm.VM)
+        vm.VM = Guest
+
+        def end(text, *more):
+            with open(script, "w") as fh:
+                fh.write(text)
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                try:
+                    status = vm.main(["--image", "x", "--log", script + ".log"]
+                                     + list(more) + [script])
+                except SystemExit as e:
+                    return e.code, err.getvalue()
+            return status, "".join(ran[-1].child.sent)
+        down = "shutdown -p now\n"
+        self.assertEqual(end("true\n@expect out\n"), (0, down))
+        self.assertEqual(end("true\n@expect no\n"), (1, down))
+        self.assertEqual(end("true\n@expect-rc 1\n"), (1, down))
+        self.assertEqual(end("silent\n"), (2, "(hang)\n"))
+        self.assertEqual(end("true\n", "--snapshot"), (0, down))
+        # What the guest wrote would be gone after the reboot.
+        status, err = end("true\n@reboot\n", "--snapshot")
+        self.assertEqual(status, 2)
+        self.assertIn("has @reboot", err)
 
     def test_hang_guest_answers(self):
         m = self.machine([re.escape(vm.PROMPT), vm.RC.pattern])
@@ -553,6 +634,24 @@ class TestModuleTest(unittest.TestCase):
         with open(os.path.join(self.MOD, name)) as f:
             return f.read()
 
+    def sources(self, arch):
+        """The files the module is made of on arch, in order."""
+        res, on = [], [True]
+        for line in self.read("Makefile").splitlines():
+            m = re.match(r'\.if \$\{MACHINE_CPUARCH\} == "(\w+)"$', line)
+            if m:
+                on.append(m.group(1) == arch)
+            elif line == ".endif":
+                on.pop()
+            elif line.startswith("."):
+                self.assertRegex(line, r"^\.include ")
+            elif re.match(r"SRCS\+?=", line):
+                self.assertFalse(line.endswith("\\"), line)
+                if all(on):
+                    res += line.split("=", 1)[1].split()
+        self.assertEqual(on, [True])
+        return res
+
     def test_same_static_names_in_both_files(self):
         for name in ("kpbmod_a.c", "kpbmod_b.c"):
             text = self.read(name)
@@ -563,13 +662,16 @@ class TestModuleTest(unittest.TestCase):
         # A global of the objects, used across the files.
         self.assertRegex(self.read("kpbmod_a.c"), r"(?m)^int\nkpbmod_scale\(")
         self.assertIn("kpbmod_scale(3)", self.read("kpbmod_b.c"))
-        self.assertIn("kpbmod_a.c kpbmod_b.c", self.read("Makefile"))
+        for arch in ("amd64", "aarch64"):
+            self.assertEqual(self.sources(arch)[:2],
+                             ["kpbmod_a.c", "kpbmod_b.c"])
 
     def test_it_takes_nmis(self):
         """nmi.vm: a handler of NMIs in a third file (the lines of the
         other two stay where the patches for them expect them), which
         counts in a function of its own that module-nmi.patch changes."""
-        self.assertIn("kpbmod_b.c kpbmod_nmi.c ", self.read("Makefile"))
+        self.assertIn("kpbmod_nmi.c", self.sources("amd64"))
+        self.assertNotIn("kpbmod_nmi.c", self.sources("aarch64"))
         text = self.read("kpbmod_nmi.c")
         self.assertIn("nmi_register_handler(kpbmod_nmi);", text)
         self.assertRegex(text, r"(?m)^static __noinline void\n"
@@ -612,7 +714,8 @@ class TestModuleTest(unittest.TestCase):
         """stale.vm: a sleeper with the return address of a call that is
         over on its stack, under a buffer that the compiler must keep
         whole and that nobody writes."""
-        self.assertIn("kpbmod_nmi.c kpbmod_stale.c ", self.read("Makefile"))
+        for arch in ("amd64", "aarch64"):
+            self.assertIn("kpbmod_stale.c", self.sources(arch))
         text = self.read("kpbmod_stale.c")
         for fn in ("kpbmod_stale_leaf", "kpbmod_stale_work",
                    "kpbmod_stale_wait"):
@@ -849,7 +952,8 @@ class TestModuleTest(unittest.TestCase):
 
     def test_configs_name_it(self):
         for conf in ("LIVEPATCH-MINI", "LIVEPATCH-DEBUG",
-                     "LIVEPATCH-GENERIC", "LIVEPATCH-NOP"):
+                     "LIVEPATCH-GENERIC", "LIVEPATCH-NOP",
+                     "LIVEPATCH-ARM64", "LIVEPATCH-ARM64-DEBUG"):
             with open(os.path.join(RK, conf)) as f:
                 text = f.read()
             m = re.search(r'(?m)^makeoptions\s+MODULES_OVERRIDE="([^"]*)"',
@@ -870,7 +974,8 @@ class TestModuleTest(unittest.TestCase):
         """perthread.vm: a function written by hand, whose bytes the
         module's sysctl and its comment count on, and what the tool says
         of it with the jump either way."""
-        self.assertIn("kpbmod_stale.c kpbmod_back.c ", self.read("Makefile"))
+        self.assertIn("kpbmod_back.c", self.sources("amd64"))
+        self.assertNotIn("kpbmod_back.c", self.sources("aarch64"))
         text = self.read("kpbmod_back.c")
         asm = re.search(r"(?s)\n(__asm__\(.*?\);)\n", text).group(1)
         where = {k: int(v) for k, v in re.findall(
@@ -915,8 +1020,8 @@ class TestModuleTest(unittest.TestCase):
         count of a global, with sixteen bytes before a loop, with
         rdtsc, with a push of an immediate: as the module's comment
         says they do."""
-        self.assertIn("kpbmod_back.c \\\n\tkpbmod_entry.c ",
-                      self.read("Makefile"))
+        self.assertIn("kpbmod_entry.c", self.sources("amd64"))
+        self.assertNotIn("kpbmod_entry.c", self.sources("aarch64"))
         text = self.read("kpbmod_entry.c")
         asm = re.findall(r"(?s)\n(__asm__\(.*?\);)\n", text)
         self.assertEqual(len(asm), 6)
@@ -1020,7 +1125,8 @@ class TestModuleTest(unittest.TestCase):
         """dtrace.vm: two DTrace SDT probes that the module defines, one
         with its only site at the start of a function, where the patch
         puts its jump."""
-        self.assertIn("kpbmod_entry.c kpbmod_sdt.c\n", self.read("Makefile"))
+        for arch in ("amd64", "aarch64"):
+            self.assertIn("kpbmod_sdt.c", self.sources(arch))
         text = self.read("kpbmod_sdt.c")
         self.assertIn("SDT_PROVIDER_DEFINE(kpbmod);\n", text)
         self.assertEqual(re.findall(r"(?m)^SDT_PROBE_DEFINE\d\(kpbmod, , , "

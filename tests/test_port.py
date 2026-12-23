@@ -3,7 +3,9 @@
 What can be checked without the ports framework: the port names a
 released version and its files, installs what the tree has, and the tool
 works from the directories the port puts it in, started by the port's
-command.  tools/vmtest/port-check.sh stages the port in a FreeBSD VM.
+command.  tools/vmtest/port-check.sh stages, packages and installs the
+port in a FreeBSD VM; its helper that fetches packages for the VM is
+tested here on a made-up package site.
 
 Author: Vladyslav V. Prodan
 Contact: github.com/click0
@@ -12,7 +14,9 @@ Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 """
 
 import hashlib
+import importlib.util
 import io
+import json
 import os
 import re
 import shutil
@@ -185,6 +189,9 @@ class PortTest(unittest.TestCase):
         # and the VM script asks for what port-check.sh provides.
         for path in (os.path.join(PORT, "files", "kpatch-build.in"),
                      os.path.join(ROOT, "tests", "port", "stage.vm"),
+                     os.path.join(ROOT, "tests", "port", "package.vm"),
+                     os.path.join(ROOT, "tools", "vmtest",
+                                  "fetch-packages.py"),
                      os.path.join(ROOT, "tools", "port-distinfo.sh"),
                      os.path.join(ROOT, "tools", "vmtest", "port-check.sh")):
             with open(path, encoding="utf-8") as fh:
@@ -204,13 +211,34 @@ class PortTest(unittest.TestCase):
             self.assertIn('"$WORK/port-xfer/%s"' % name, check)
         self.assertIn("${KPB_PORT_VERSION}", script)
         self.assertIn("KPB_PORT_VERSION=$VERSION", check)
-        self.assertIn("tests/port/stage.vm", check)
+        self.assertIn('"$KPB/tests/port/package.vm"', check)
         # Every make of the script runs without questions or network.
         for line in script.splitlines():
             if line.startswith("make ") and " -V " not in line and \
                     "clean >" not in line:
                 self.assertIn("make -DBATCH -DNO_DEPENDS ", line)
         self.assertEqual(script.count("check-plist"), 2)
+        with open(os.path.join(ROOT, "tests", "port", "package.vm")) as fh:
+            script = fh.read()
+        self.assertIn("\n@include stage.vm\n", script)
+        for name in re.findall(r"\$\{(KPB_\w+)\}", script):
+            self.assertIn(name + "=", check)
+        # What it installs is on the disk.
+        self.assertIn('"$WORK/port-xfer/pkgs"', check)
+        names = re.search(r'fetch-packages\.py" --abi "\$ABI" "\$PKGS" '
+                          r'\\\n +(.*)\)', check).group(1)
+        self.assertEqual(names, 'pkg "${PY#lang/}" portlint')
+        self.assertIn("/mnt/pkgs/pkg-[0-9]*.pkg", script)
+        self.assertIn("pkg add python3*.pkg portlint-*.pkg", script)
+        # vm.py puts the variables into what is expected, not into commands.
+        for line in script.splitlines():
+            if not line.startswith(("@expect ", "#")):
+                self.assertNotIn("${KPB", line)
+        # There the dependency is installed, so nothing is left out.
+        for line in script.splitlines():
+            if line.startswith("make "):
+                self.assertTrue(line.startswith("make -DBATCH "), line)
+                self.assertNotIn("NO_DEPENDS", line)
 
     def test_distinfo_helper(self):
         # tools/port-distinfo.sh on a copy: a new version and the sums
@@ -263,6 +291,93 @@ class PortTest(unittest.TestCase):
                               re.escape(name), len(data)))
         self.assertEqual(sorted(os.listdir(port)),
                          ["Makefile", "distinfo", "files", "pkg-descr"])
+
+
+class FetchPackagesTest(unittest.TestCase):
+    """tools/vmtest/fetch-packages.py, with files in the place of the
+    package site."""
+
+    @classmethod
+    def setUpClass(cls):
+        path = os.path.join(ROOT, "tools", "vmtest", "fetch-packages.py")
+        spec = importlib.util.spec_from_file_location("fetch_packages", path)
+        cls.fp = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.fp)
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="kpb-pkgs.")
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.site, self.fetched = {}, []
+        lines = []
+        for name, deps in (("tool", ["lib", "lang"]), ("lang", ["lib"]),
+                           ("lib", []), ("other", [])):
+            data = ("package " + name).encode() * 50
+            path = "All/Hashed/%s-1.0~2$abc.pkg" % name
+            self.site["All/Hashed/%s-1.0~2%%24abc.pkg" % name] = data
+            lines.append(json.dumps({
+                "name": name, "version": "1.0", "repopath": path,
+                "path": path, "pkgsize": len(data),
+                "sum": self.fp.checksum(data),
+                "deps": {d: {"version": "1.0"} for d in deps}}))
+        self.catalogue = "\n".join(lines) + "\n"
+
+        def curl(url, path):
+            name = url.split("/latest/", 1)[1].replace("%7E", "~")
+            self.fetched.append(name)
+            with open(path, "wb") as fh:
+                fh.write(self.site[name])
+
+        def unpack(argv):
+            self.assertEqual(argv[:2], ["bsdtar", "-xOf"])
+            return self.catalogue.encode()
+        self.site["packagesite.pkg"] = b"archive"
+        for obj, name, new in ((self.fp, "curl", curl),
+                               (self.fp.subprocess, "check_output", unpack)):
+            self.addCleanup(setattr, obj, name, getattr(obj, name))
+            setattr(obj, name, new)
+
+    def fetch(self, *names):
+        self.fetched[:] = []
+        return self.fp.fetch("https://site/latest", self.tmp, names)
+
+    def test_checksum(self):
+        # BLAKE2b of nothing begins with 78 6a: the low five bits of 0x78
+        # are 24, the next five 19.
+        self.assertEqual(self.fp.checksum(b"")[:4], "2$" +
+                         self.fp.BASE32[24] + self.fp.BASE32[19])
+        self.assertEqual(len(self.fp.checksum(b"")), 2 + 103)
+        self.assertEqual(sorted(self.fp.BASE32),
+                         sorted("13456789abcdefghijkmnopqrstuwxyz"))
+
+    def test_fetch(self):
+        files = ["lang-1.0.pkg", "lib-1.0.pkg", "tool-1.0.pkg"]
+        self.assertEqual(self.fetch("tool"), files)
+        self.assertEqual(sorted(os.listdir(self.tmp)), files)
+        self.assertEqual(len(self.fetched), 4)
+        # A second run fetches the catalogue, and what has changed.
+        self.fetch("tool")
+        self.assertEqual(self.fetched, ["packagesite.pkg"])
+        with open(os.path.join(self.tmp, "lib-1.0.pkg"), "ab") as fh:
+            fh.write(b"x")
+        self.fetch("tool")
+        self.assertEqual(self.fetched, ["packagesite.pkg",
+                                        "All/Hashed/lib-1.0~2%24abc.pkg"])
+
+    def test_refused(self):
+        with self.assertRaisesRegex(self.fp.PackageError, "no package nix"):
+            self.fetch("nix")
+        self.site["All/Hashed/lib-1.0~2%24abc.pkg"] = b"package lib"
+        with self.assertRaisesRegex(self.fp.PackageError, "lib: not the"):
+            self.fetch("lib")
+        self.assertEqual(os.listdir(self.tmp), [])
+        good = self.catalogue
+        for bad in ("{", "[]", "3", '{"name": "a"}',
+                    good.replace('"tool"', '"../tool"'),
+                    good.replace('"tool"', "7"),
+                    good.replace('"version": "1.0"', '"version": "1/0"'),
+                    good.replace('"deps": {}', '"deps": 5')):
+            with self.assertRaises(self.fp.PackageError, msg=bad[:40]):
+                self.fp.read_catalogue(bad.splitlines())
 
 
 if __name__ == "__main__":

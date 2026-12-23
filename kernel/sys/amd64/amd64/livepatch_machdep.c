@@ -106,14 +106,24 @@ livepatch_md_tracepoint_nop(uint8_t *insn)
 	return (sizeof(livepatch_md_made));
 }
 
-bool
-livepatch_md_jump(int byte)
+int
+livepatch_md_tracepoint_write(const uint8_t *bytes, size_t len)
 {
-	return (byte == LIVEPATCH_JMP);
+	size_t i;
+
+	/* The breakpoints of fbt and kinst are shorter. */
+	if (len != LIVEPATCH_JMP_LEN)
+		return (-1);
+	if (bytes[0] == LIVEPATCH_JMP)
+		return (1);
+	for (i = 0; i < len && bytes[i] == 0x90; i++)
+		;
+	return (i == len ? 0 : -1);
 }
 
 size_t
-livepatch_md_redirect(uint8_t *insn, uintptr_t from, uintptr_t to)
+livepatch_md_redirect(uint8_t *insn, uintptr_t from, uintptr_t to,
+    uintptr_t via __unused)
 {
 	int64_t rel;
 
@@ -123,6 +133,50 @@ livepatch_md_redirect(uint8_t *insn, uintptr_t from, uintptr_t to)
 	insn[0] = LIVEPATCH_JMP;
 	le32enc(insn + 1, (uint32_t)(int32_t)rel);
 	return (LIVEPATCH_JMP_LEN);
+}
+
+size_t
+livepatch_md_site_jump(uint8_t *insn, uintptr_t from, uintptr_t to)
+{
+	return (livepatch_md_redirect(insn, from, to, 0));
+}
+
+/* The jump is the function's first instruction, and reaches a module. */
+size_t
+livepatch_md_head(uintptr_t addr __unused)
+{
+	return (0);
+}
+
+bool
+livepatch_md_long(uintptr_t addr __unused, size_t len __unused)
+{
+	return (false);
+}
+
+int
+livepatch_md_veneer(uintptr_t from __unused, uintptr_t to __unused,
+    uintptr_t room __unused, uintptr_t *via, const char **why __unused)
+{
+	*via = 0;
+	return (0);
+}
+
+void
+livepatch_md_veneer_free(uintptr_t via __unused)
+{
+}
+
+void
+livepatch_md_veneers(uintptr_t *lo, uintptr_t *hi)
+{
+	*lo = *hi = 0;
+}
+
+int
+livepatch_md_relocate(linker_file_t lf)
+{
+	return (link_elf_obj_livepatch_relocate(lf));
 }
 
 /*
@@ -503,15 +557,6 @@ livepatch_md_poke(struct livepatch_md_poke *v, size_t n)
 	return (0);
 }
 
-uintptr_t
-livepatch_md_sp(void)
-{
-	uintptr_t sp;
-
-	__asm __volatile("movq %%rsp, %0" : "=r" (sp));
-	return (sp);
-}
-
 void
 livepatch_md_stack(struct thread *td, uintptr_t running_sp, uintptr_t *lo,
     uintptr_t *hi)
@@ -530,6 +575,13 @@ livepatch_md_stack(struct thread *td, uintptr_t running_sp, uintptr_t *lo,
 		sp = base;
 	*lo = sp;
 	*hi = top;
+}
+
+/* cpu_switch() leaves the address it returns to on the stack. */
+uintptr_t
+livepatch_md_switch_pc(struct thread *td __unused)
+{
+	return (0);
 }
 
 /*
@@ -551,16 +603,18 @@ livepatch_md_frame(struct thread *td)
  * A thread that has never run has other values there.
  */
 uintptr_t
-livepatch_md_switch_ret(struct thread *td, uintptr_t lo, uintptr_t hi)
+livepatch_md_switch_ret(struct thread *td, uintptr_t lo, uintptr_t hi,
+    uintptr_t *own)
 {
 	uintptr_t at;
 
 	at = td->td_pcb->pcb_rsp;
-	if (at < lo || at >= hi || hi - at < sizeof(uintptr_t) ||
+	if (at != lo || at >= hi || hi - at < sizeof(uintptr_t) ||
 	    (at & (sizeof(uintptr_t) - 1)) != 0 ||
 	    *(const uintptr_t *)at != td->td_pcb->pcb_rip)
 		return (0);
-	return (at);
+	*own = at + sizeof(uintptr_t);
+	return (td->td_pcb->pcb_rip);
 }
 
 uintptr_t
@@ -1355,7 +1409,8 @@ livepatch_md_stub(uint8_t *code, uintptr_t at, uintptr_t on, uintptr_t off,
 
 /*
  * Whether a 'call *r/m' (ff /2, 2 to 7 bytes, with or without a prefix)
- * ends at v and lies in [lo, v).  Only bytes of that range are read.
+ * ends at v and lies in [lo, v).  Only bytes of that range are read.  The
+ * breakpoint of a kinst probe may stand in place of the first byte.
  */
 static bool
 livepatch_md_call_indirect(uintptr_t v, uintptr_t lo)
@@ -1365,7 +1420,8 @@ livepatch_md_call_indirect(uintptr_t v, uintptr_t lo)
 
 	for (k = 2; k <= 7 && v >= lo + k; k++) {
 		p = (const uint8_t *)(v - k);
-		if (p[0] != LIVEPATCH_GRP5 || ((p[1] >> 3) & 7) != 2)
+		if ((p[0] != LIVEPATCH_GRP5 && p[0] != LIVEPATCH_INT3) ||
+		    ((p[1] >> 3) & 7) != 2)
 			continue;
 		mod = p[1] >> 6;
 		rm = p[1] & 7;
@@ -1392,13 +1448,30 @@ livepatch_md_call_indirect(uintptr_t v, uintptr_t lo)
 /*
  * Whether v is a return address: the bytes before it are a call, 'call
  * rel32' (e8) or 'call *r/m', and the call lies in [lo, v).
+ *
+ * A probe of DTrace's kinst on a call puts a breakpoint over its first
+ * byte and makes the call itself, with the return address the call would
+ * leave.  So a breakpoint there counts as a call, unless the four bytes
+ * behind it are breakpoints as well: that is what lies between functions,
+ * in front of an address that is not a return address (as the distance of
+ * a call they would be -820 MB, further than the kernel is large).
  */
 bool
 livepatch_md_retaddr(uintptr_t v, uintptr_t lo)
 {
-	return ((v >= lo + LIVEPATCH_CALL_LEN &&
-	    *(const uint8_t *)(v - LIVEPATCH_CALL_LEN) == LIVEPATCH_CALL) ||
-	    livepatch_md_call_indirect(v, lo));
+	static const uint8_t pad[LIVEPATCH_CALL_LEN] = {
+		LIVEPATCH_INT3, LIVEPATCH_INT3, LIVEPATCH_INT3,
+		LIVEPATCH_INT3, LIVEPATCH_INT3,
+	};
+	const uint8_t *p;
+
+	if (v >= lo + LIVEPATCH_CALL_LEN) {
+		p = (const uint8_t *)(v - LIVEPATCH_CALL_LEN);
+		if (*p == LIVEPATCH_CALL || (*p == LIVEPATCH_INT3 &&
+		    memcmp(p, pad, sizeof(pad)) != 0))
+			return (true);
+	}
+	return (livepatch_md_call_indirect(v, lo));
 }
 
 /*
@@ -1416,6 +1489,13 @@ livepatch_md_call_target(uintptr_t v, uintptr_t lo)
 		return (0);
 	memcpy(&rel, (const void *)(v - sizeof(rel)), sizeof(rel));
 	return (v + (intptr_t)rel);
+}
+
+/* A module is an object here, and its calls go where they lead. */
+uintptr_t
+livepatch_md_plt(uintptr_t at __unused)
+{
+	return (0);
 }
 
 /*
@@ -1440,7 +1520,7 @@ livepatch_md_framed(const uint8_t *p, size_t n)
  * (what answers is livepatch_*, which is never patched).  Names of the
  * kernel's own functions; the tool has the same list (kernel.NMI_PATH).
  */
-bool
+const char *
 livepatch_md_untouchable(const char *name)
 {
 	static const char *const names[] = {
@@ -1451,7 +1531,8 @@ livepatch_md_untouchable(const char *name)
 
 	for (i = 0; i < nitems(names); i++) {
 		if (strcmp(name, names[i]) == 0)
-			return (true);
+			return ("an NMI or a machine check runs it during a "
+			    "switch");
 	}
-	return (false);
+	return (NULL);
 }

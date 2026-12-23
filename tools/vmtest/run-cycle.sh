@@ -8,8 +8,8 @@
 # builds buildpatch(8).
 #
 #   tools/vmtest/run-cycle.sh [-k KERNCONF] [-n NAME] [-p PATCH] [-s SCRIPT]
-#                             [--suite] [--overlay] [--buildpatch]
-#                             [--no-kernel] [--no-vm]
+#                             [--arch amd64|arm64] [--suite] [--overlay]
+#                             [--buildpatch] [--no-kernel] [--no-vm]
 #
 # SRC is either a checkout of the upstream live-patching branch or a stock
 # tree with the kernel side of this repository (kernel/); --overlay applies
@@ -33,6 +33,9 @@
 # that applies to the tree in one boot (tests/realkernel/suite.vm, or
 # suite-upstream.vm).  Defaults: LIVEPATCH-MINI for a tree with kernel/,
 # else KPATCH-MINI; tests/realkernel/hostname.vm.
+# --arch arm64 cross-builds for arm64 and runs QEMU's 'virt' machine
+# (LIVEPATCH-ARM64, tests/realkernel/hostname.vm); give it a WORK of its
+# own, whose vm.raw is an arm64 image.
 # Environment: WORK (default ~/kpb-work), SRC ($WORK/src), SMP (VM CPUs,
 # default 2), MAKEOBJDIRPREFIX
 # ($WORK/obj), IMAGE ($WORK/vm.raw, a BASIC-CI image), LLVM_BIN
@@ -67,22 +70,30 @@ DO_KERNEL=1
 DO_VM=1
 USE_BP=0
 OVERLAY=0
+ARCH=amd64
 while [ $# -gt 0 ]; do
 	case "$1" in
 	-k) KERNCONF=$2; shift 2 ;;
 	-n) NAME=$2; shift 2 ;;
 	-p) PATCH=$(realpath "$2"); shift 2 ;;
 	-s) SCRIPT=$(realpath "$2"); shift 2 ;;
+	--arch) ARCH=$2; shift 2 ;;
 	--suite) SUITE=1; shift ;;
 	--overlay) OVERLAY=1; shift ;;
 	--buildpatch) USE_BP=1; shift ;;
 	--no-kernel) DO_KERNEL=0; shift ;;
 	--no-vm) DO_VM=0; shift ;;
 	*) echo "usage: $0 [-k KERNCONF] [-n NAME] [-p PATCH] [-s SCRIPT]" \
-	       "[--suite] [--overlay] [--buildpatch] [--no-kernel] [--no-vm]" >&2
+	       "[--arch amd64|arm64] [--suite] [--overlay] [--buildpatch]" \
+	       "[--no-kernel] [--no-vm]" >&2
 	   exit 2 ;;
 	esac
 done
+case $ARCH in
+amd64) CPUARCH=amd64 ;;
+arm64) CPUARCH=aarch64 ;;
+*) echo "$0: --arch amd64 or arm64" >&2; exit 2 ;;
+esac
 
 log() { echo "run-cycle: $(date -u +%H:%M:%S) $*" >&2; }
 fail() { log "FAILED: $*"; exit 4; }
@@ -92,8 +103,14 @@ if [ "$OVERLAY" = 1 ]; then
 	"$KPB/kernel/apply.sh" "$SRC" >&2 || fail "kernel/apply.sh"
 fi
 if [ -f "$SRC/sys/kern/kern_livepatch.c" ]; then
-	: "${KERNCONF:=LIVEPATCH-MINI}"
-	[ "$SUITE" = 1 ] && SCRIPT=$KPB/tests/realkernel/suite.vm
+	case $ARCH in
+	amd64) : "${KERNCONF:=LIVEPATCH-MINI}" ;;
+	arm64) : "${KERNCONF:=LIVEPATCH-ARM64}" ;;
+	esac
+	case $SUITE$ARCH in
+	1amd64) SCRIPT=$KPB/tests/realkernel/suite.vm ;;
+	1arm64) SCRIPT=$KPB/tests/realkernel/suite-arm64.vm ;;
+	esac
 elif [ -f "$SRC/sys/kern/kern_kpatch.c" ]; then
 	: "${KERNCONF:=KPATCH-MINI}"
 	[ "$SUITE" = 1 ] && SCRIPT=$KPB/tests/realkernel/suite-upstream.vm
@@ -150,10 +167,10 @@ export XAR=$LLVM_BIN/llvm-ar XNM=$LLVM_BIN/llvm-nm \
     XOBJCOPY=$LLVM_BIN/llvm-objcopy XSIZE=$LLVM_BIN/llvm-size \
     XSTRINGS=$LLVM_BIN/llvm-strings XSTRIPBIN=$LLVM_BIN/llvm-strip
 MK=("$SRC/tools/build/make.py" "--cross-bindir=$LLVM_BIN"
-    TARGET=amd64 TARGET_ARCH=amd64)
+    TARGET="$ARCH" TARGET_ARCH="$CPUARCH")
 mk() { (cd "$SRC" && "${MK[@]}" "$@"); }
 
-LEGACY=$MAKEOBJDIRPREFIX$SRC/amd64.amd64/tmp/legacy
+LEGACY=$MAKEOBJDIRPREFIX$SRC/$ARCH.$CPUARCH/tmp/legacy
 if [ ! -d "$LEGACY/bin" ]; then
 	log "bootstrapping bmake and the kernel toolchain"
 	mk -n > "$WORK/bmake.log" 2>&1 || fail "bmake bootstrap, see $WORK/bmake.log"
@@ -172,13 +189,13 @@ if [ -L "$LEGACY/bin/rm" ] && [ ! -e "$LEGACY/usr/libexec/rm" ]; then
 fi
 
 if [ -f "$KPB/tests/realkernel/$KERNCONF" ]; then
-	cp "$KPB/tests/realkernel/$KERNCONF" "$SRC/sys/amd64/conf/$KERNCONF"
+	cp "$KPB/tests/realkernel/$KERNCONF" "$SRC/sys/$ARCH/conf/$KERNCONF"
 fi
 # The test module of twomodules.vm, for a configuration that names it.
 # A file that is there already keeps its timestamp: a newer source would
 # make every later 'make -n' ask for the module's objects.
 if grep -q '^makeoptions[[:space:]]*MODULES_OVERRIDE=.*kpbmod' \
-    "$SRC/sys/amd64/conf/$KERNCONF"; then
+    "$SRC/sys/$ARCH/conf/$KERNCONF"; then
 	mkdir -p "$SRC/sys/modules/kpbmod"
 	for f in "$KPB"/tests/realkernel/kpbmod/*; do
 		cmp -s "$f" "$SRC/sys/modules/kpbmod/$(basename "$f")" ||
@@ -186,12 +203,12 @@ if grep -q '^makeoptions[[:space:]]*MODULES_OVERRIDE=.*kpbmod' \
 		    fail "copying $f"
 	done
 fi
-KOBJ=$MAKEOBJDIRPREFIX$SRC/amd64.amd64/sys/$KERNCONF
+KOBJ=$MAKEOBJDIRPREFIX$SRC/$ARCH.$CPUARCH/sys/$KERNCONF
 # No modules, but for a configuration that names the ones it wants (the
 # LIVEPATCH-* ones: a module for tests/realkernel/module.vm).
 MODARG=NO_MODULES=yes
 if grep -q '^makeoptions[[:space:]]*MODULES_OVERRIDE=' \
-    "$SRC/sys/amd64/conf/$KERNCONF"; then
+    "$SRC/sys/$ARCH/conf/$KERNCONF"; then
 	MODARG=
 fi
 if [ "$DO_KERNEL" = 1 ] || [ ! -f "$KOBJ/kernel.full" ]; then
@@ -303,8 +320,9 @@ mcopy -s -i "$WORK/xfer.img" "$WORK"/xfer/* ::/
 [ -f "$IMAGE" ] || fail "no VM image $IMAGE (docs/CLOUD-TEST.md, step 6)"
 log "running $(basename "$SCRIPT") in the VM (log: $WORK/vm.log)"
 rc=0
-KPB_BUILD_ID=$BUILD_ID python3 "$KPB/tools/vmtest/vm.py" --image "$IMAGE" \
-    --xfer "$WORK/xfer.img" --log "$WORK/vm.log" --smp "${SMP:-2}" \
+KPB_BUILD_ID=$BUILD_ID python3 "$KPB/tools/vmtest/vm.py" --arch "$ARCH" \
+    --image "$IMAGE" --xfer "$WORK/xfer.img" --log "$WORK/vm.log" \
+    --smp "${SMP:-2}" \
     "$SCRIPT" || rc=$?
 log "vm.py exit status $rc"
 exit $rc

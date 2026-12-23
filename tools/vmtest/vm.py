@@ -245,6 +245,20 @@ class Nmis(threading.Thread):
         self.join(60)
 
 
+# QEMU for each architecture: the program, its machine, the CPU model.
+# An arm64 guest starts from UEFI (qemu-efi-aarch64 of the host).  Its
+# pointer authentication uses QEMU's own hash: the architected one takes
+# most of the time of a kernel that signs every return address.
+MACHINES = {
+    "amd64": ("qemu-system-x86_64", [], "qemu64"),
+    "arm64": ("qemu-system-aarch64",
+              ["-machine", "virt,gic-version=3",
+               "-bios", os.environ.get(
+                   "KPB_EFI", "/usr/share/qemu-efi-aarch64/QEMU_EFI.fd")],
+              "max,pauth-impdef=on"),
+}
+
+
 class VM:
     def __init__(self, args, logfh):
         self.args = args
@@ -255,13 +269,15 @@ class VM:
     def qemu_argv(self):
         a = self.args
         # -no-reboot: QEMU exits when the guest resets (see reboot()).
-        argv = ["qemu-system-x86_64", "-m", str(a.mem), "-smp", str(a.smp),
-                "-nographic", "-no-reboot"]
+        prog, machine, cpu = MACHINES[a.arch]
+        argv = [prog] + machine + ["-m", str(a.mem), "-smp", str(a.smp),
+                                   "-nographic", "-no-reboot"]
         if a.kvm:
             argv += ["-enable-kvm", "-cpu", "host"]
         else:
-            argv += ["-cpu", a.cpu]
-        argv += ["-drive", "file=%s,format=raw,if=virtio" % a.image]
+            argv += ["-cpu", a.cpu or cpu]
+        argv += ["-drive", "file=%s,format=raw,if=virtio%s" %
+                 (a.image, ",snapshot=on" if a.snapshot else "")]
         for x in a.xfer or ():
             argv += ["-drive", "file=%s,format=raw,if=virtio" % x]
         argv += ["-netdev", "user,id=n0",
@@ -550,13 +566,20 @@ def parse_script(path, seen=None, modules=None, fuzz=None):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--image", help="boot disk (raw)")
+    p.add_argument("--snapshot", action="store_true",
+                   help="leave the image as it is: what the guest writes to "
+                        "it goes with QEMU (not for a script with @reboot)")
     p.add_argument("--xfer", action="append",
                    help="extra raw disk(s), e.g. a FAT transfer disk")
     p.add_argument("--log", default="vm.log", help="console log file")
     p.add_argument("--mem", type=int, default=2048)
     p.add_argument("--smp", type=int, default=2)
-    p.add_argument("--cpu", default="qemu64",
-                   help="QEMU CPU model without KVM (default qemu64: no FRED)")
+    p.add_argument("--arch", choices=sorted(MACHINES), default="amd64",
+                   help="the machine of the image (default amd64)")
+    p.add_argument("--cpu",
+                   help="QEMU CPU model without KVM (default for amd64: "
+                        "qemu64, no FRED; for arm64: max, with BTI and "
+                        "pointer authentication)")
     p.add_argument("--kvm", action="store_true", help="use /dev/kvm")
     p.add_argument("--boot-timeout", type=int, default=1200,
                    help="seconds to wait for the login prompt")
@@ -582,6 +605,9 @@ def main(argv=None):
         return 0
     if not a.image:
         p.error("--image is required")
+    if a.snapshot and any(line.strip().startswith("@reboot")
+                          for _label, line in items):
+        p.error("--snapshot: %s has @reboot" % a.script)
     if pexpect is None:
         sys.exit("vm.py: python3-pexpect is required (tools/cloud-setup.sh)")
     with open(a.log, "a") as logfh:
@@ -661,7 +687,9 @@ def main(argv=None):
                 vm.hang()
             status = 2
         finally:
-            if status == 0:
+            # A guest that answered to the last is shut down also when it
+            # answered wrongly: its file system is not left half written.
+            if status in (0, 1):
                 try:
                     vm.child.sendline("shutdown -p now")
                     vm.child.expect([pexpect.EOF], timeout=300)

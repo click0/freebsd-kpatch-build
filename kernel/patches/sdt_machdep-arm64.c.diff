@@ -1,0 +1,50 @@
+# sdt_machdep-arm64.c.diff — sdt_machdep.c.diff for arm64 (kpatch-build)
+#
+# Applied by kernel/apply.sh to sys/arm64/arm64/sdt_machdep.c of a FreeBSD
+# source tree (made against main, 2026).  The sdt provider writes a branch
+# over the nop of a tracepoint when a probe is enabled, and the nop when
+# it is disabled.  Where a live patch has replaced those bytes (a tracepoint
+# in the first bytes of a patched function), it now writes neither
+# (sys/sys/textown.h) and says what it would have written: the last such
+# write is made when the patch gives the bytes up.  Both functions run
+# with every CPU stopped and interrupts disabled, as the question needs.
+#
+# License: the changed file is BSD-2-Clause (Mark Johnston); these changes
+# are contributed under the same terms, as the FreeBSD license guide
+# expects for changes to an existing file, without a copyright line of
+# their own.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.3.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+#
+--- a/sys/arm64/arm64/sdt_machdep.c
++++ b/sys/arm64/arm64/sdt_machdep.c
+@@ -6,6 +6,7 @@
+ 
+ #include <sys/systm.h>
+ #include <sys/sdt.h>
++#include <sys/textown.h>
+ 
+ #include <vm/vm.h>
+ #include <vm/pmap.h>
+@@ -55,6 +56,9 @@ sdt_tracepoint_patch(uintptr_t patchpoint, uintptr_t target)
+ 		panic("%s: Unable to write new instruction", __func__);
+ 
+ 	instr = (((target - patchpoint) >> 2) & 0x3fffffful) | 0x14000000;
++	/* Somebody else has changed these bytes and will put them back. */
++	if (text_claimed_write(patchpoint, &instr, sizeof(instr)))
++		return;
+ 	memcpy(addr, &instr, sizeof(instr));
+ 	cpu_icache_sync_range((void *)patchpoint, INSN_SIZE);
+ }
+@@ -72,6 +76,8 @@ sdt_tracepoint_restore(uintptr_t patchpoint)
+ 		panic("%s: Unable to write new instruction", __func__);
+ 
+ 	instr = 0xd503201f;
++	if (text_claimed_write(patchpoint, &instr, sizeof(instr)))
++		return;
+ 	memcpy(addr, &instr, sizeof(instr));
+ 	cpu_icache_sync_range((void *)patchpoint, INSN_SIZE);
+ }

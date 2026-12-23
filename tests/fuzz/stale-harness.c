@@ -3,9 +3,10 @@
  * (kpatch-build)
  *
  * test_fuzz_stale.py writes livepatch_md_frame_up() and
- * livepatch_md_trappc() of kernel/sys/amd64/amd64/livepatch_machdep.c and
- * livepatch_stale() of kernel/sys/kern/kern_livepatch.c to stale-body.c
- * and compiles this file around them.  A run takes a seed and asks, for
+ * livepatch_md_trappc() of kernel/sys/amd64/amd64/livepatch_machdep.c, or
+ * with KPB_ARM64 those of the arm64 file, and livepatch_stale() of
+ * kernel/sys/kern/kern_livepatch.c to stale-body.c and compiles this file
+ * around them.  A run takes a seed and asks, for
  * many random stacks, whether a word on them is a return address that a
  * call long over left there.  Each stack is a block of its own (with
  * AddressSanitizer a read outside it stops the run), its words a mix of
@@ -26,6 +27,7 @@
  */
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,7 +40,12 @@ typedef unsigned long u_long;
 /* -- the made-up code --------------------------------------------------- */
 
 /* NF functions of FSIZE bytes; as in the kernel, above every stack. */
+#ifdef KPB_ARM64
+#define	KERNBASE	0xffff000000000000UL
+#define	VM_MIN_KERNEL_ADDRESS	KERNBASE
+#else
 #define	KERNBASE	0xffffffff80000000UL
+#endif
 #define	NF		12
 #define	FSIZE		0x100UL
 #define	CODE_END	(KERNBASE + NF * FSIZE)
@@ -47,12 +54,50 @@ typedef unsigned long u_long;
 #define	CALL0		0x15UL
 #define	CALL_LEN	5
 
+#ifdef KPB_ARM64
+/* What livepatch_md_trappc() compares with (arm64/include/armreg.h). */
+#define	PSR_M_EL1t	0x00000004UL
+#define	PSR_M_EL1h	0x00000005UL
+#define	PSR_M_EL2t	0x00000008UL
+#define	PSR_M_EL2h	0x00000009UL
+#define	PSR_M_32	0x00000010UL
+#define	PSR_M_MASK	0x0000000fUL
+#define	PSR_T		0x00000020UL
+#define	STACKALIGNBYTES	(16 - 1)
+#define	PAGE_SIZE	4096
+#define	PAGE_MASK	(PAGE_SIZE - 1)
+
+/* arm64/include/frame.h */
+struct trapframe {
+	uint64_t	tf_sp;
+	uint64_t	tf_lr;
+	uint64_t	tf_elr;
+	uint64_t	tf_spsr;
+	uint64_t	tf_esr;
+	uint64_t	tf_far;
+	uint64_t	tf_x[30];
+};
+#define	TF_WORDS	((long)(sizeof(struct trapframe) / 8))
+#define	TF_ELR		2
+/* Of a hundred frames, those with room for a trap frame below them. */
+#define	FAR_APART	25
+
+/* The bits of a signature, as ADDR_MAKE_CANONICAL() puts them back. */
+#define	SIGNATURE	0xff7f000000000000UL
+#define	LIVEPATCH_ADDR(v)	(((v) & (1UL << 55)) != 0 ?		\
+    ((uintptr_t)(v) | SIGNATURE) : ((uintptr_t)(v) & ~SIGNATURE))
+#else
 /* What livepatch_md_trappc() compares with (x86/include). */
 #define	GSEL(s, r)	(((s) << 3) | (r))
 #define	GCODE_SEL	4
 #define	SEL_KPL		0
 #define	PSL_RESERVED_DEFAULT	0x00000002
 #define	PSL_ID		0x00200000
+
+/* No signed addresses there (sys/livepatch.h). */
+#define	LIVEPATCH_ADDR(v)	((uintptr_t)(v))
+#define	FAR_APART	0
+#endif
 
 struct livepatch_range {
 	uintptr_t	lo, hi;
@@ -84,7 +129,7 @@ livepatch_md_retaddr(uintptr_t v, uintptr_t lo)
 }
 
 static uintptr_t
-livepatch_md_call_target(uintptr_t v, uintptr_t lo)
+livepatch_call_target(uintptr_t v, uintptr_t lo)
 {
 	int f, k;
 
@@ -121,7 +166,13 @@ static u_long ncase;
 static uintptr_t *st;		/* the stack: words lo to hi */
 static long nw;
 static long wi;			/* the word asked about */
-static uintptr_t fp, inner;
+static uintptr_t fp;
+/*
+ * What the switch returns to, and where the words of the function there
+ * start: behind the return address on amd64, which lies at inner, and at
+ * inner on arm64, where it is not on the stack.
+ */
+static uintptr_t inner, swret, own;
 static struct livepatch_range range;
 
 #define	ADDR(i)	((uintptr_t)&st[i])
@@ -131,10 +182,10 @@ dump(void)
 {
 	long i;
 
-	fprintf(stderr, "stack %#lx-%#lx, fp %#lx, inner %#lx, code %#lx-%#lx "
-	    "(patched %#lx-%#lx)\n", (u_long)ADDR(0), (u_long)ADDR(nw),
-	    (u_long)fp, (u_long)inner, KERNBASE, CODE_END, (u_long)range.lo,
-	    (u_long)range.hi);
+	fprintf(stderr, "stack %#lx-%#lx, fp %#lx, inner %#lx, switch to "
+	    "%#lx, code %#lx-%#lx (patched %#lx-%#lx)\n", (u_long)ADDR(0),
+	    (u_long)ADDR(nw), (u_long)fp, (u_long)inner, (u_long)swret,
+	    KERNBASE, CODE_END, (u_long)range.lo, (u_long)range.hi);
 	for (i = 0; i < nw; i++)
 		fprintf(stderr, "  %3ld %#lx: %#018lx%s%s%s\n", i,
 		    (u_long)ADDR(i), (u_long)st[i], ADDR(i) == fp ? " <- fp" :
@@ -197,23 +248,47 @@ index_of(uintptr_t a)
  * higher on the stack, with its own return address there too, which is
  * code.  -1 when there is none.
  */
+static bool saved_context(long i);
 static long
 frame_above(long c)
 {
 	long up;
 
 	up = index_of(st[c]);
-	if (up <= c || up + 1 >= nw || st[up + 1] < KERNBASE)
+	if (up <= c || up + 1 >= nw || LIVEPATCH_ADDR(st[up + 1]) < KERNBASE)
 		return (-1);
+#ifdef KPB_ARM64
+	/* Not a frame but the end of the context an interrupt saved. */
+	if (up - TF_WORDS > c && saved_context(up - TF_WORDS + TF_ELR))
+		return (-1);
+#endif
 	return (up);
 }
 
-/* What an interrupt saves: %rip, %cs of the kernel, %rflags. */
+/*
+ * What an interrupt saves: %rip, %cs of the kernel, %rflags; on arm64 the
+ * stack pointer, two words behind it the program counter, at a multiple of
+ * 16, and the program status, of the kernel's mode.  The stack pointer is
+ * one of this stack, or below the context, where a probe has moved it to;
+ * it is not known where the context would lie in the page before.
+ */
 static bool
 saved_context(long i)
 {
+#ifdef KPB_ARM64
+	if (ADDR(i) % 16 != 0)
+		return (false);
+	if (ADDR(i) % 4096 != 0 && (st[i - 2] % 16 != 0 ||
+	    st[i - 2] > ADDR(nw) || st[i - 2] < ADDR(i) - 4096))
+		return (false);
+	return (i + 1 < nw && ((st[i + 1] & 0xf) == 4 ||
+	    (st[i + 1] & 0xf) == 5 || (st[i + 1] & 0xf) == 8 ||
+	    (st[i + 1] & 0xf) == 9) && (st[i + 1] >> 37) == 0 &&
+	    (st[i + 1] & 0x0c0fc030) == 0);
+#else
 	return (i + 2 < nw && (st[i + 1] & 0xffff) == 0x20 &&
 	    (st[i + 2] & 0x2) != 0 && st[i + 2] < 0x400000);
+#endif
 }
 
 /* The function that called v, and whether it makes its frame first. */
@@ -239,17 +314,17 @@ reason(int unwind)
 	f = index_of(fp);
 	if (unwind == 0 || f < 0)
 		return (NONE);
-	v = st[wi];
+	v = LIVEPATCH_ADDR(st[wi]);
 	if (wi < f) {
 		/*
 		 * Below the innermost frame of a thread that is switched out:
-		 * the switch returns at inner into a function that makes its
-		 * frame first, and the word lies between inner and fp.
+		 * the switch returns into a function that makes its frame
+		 * first, and the word lies above inner and below fp.
 		 */
 		k = (int)index_of(inner);
-		if (unwind < 2 || inner == 0 || k < 0 || k >= wi)
+		if (unwind < 2 || inner == 0 || k < 0 || ADDR(wi) < own)
 			return (NONE);
-		ret = st[k];
+		ret = swret;
 		if (call_at(ret) < 0 || !framed_at(ret - 1) ||
 		    livepatch_func_of(ret - 1) > ret - CALL_LEN)
 			return (NONE);
@@ -288,7 +363,7 @@ reason(int unwind)
 	/* The lower frame was called from inside such a function. */
 	if (unwind < 2)
 		return (NONE);
-	ret = st[lower + 1];
+	ret = LIVEPATCH_ADDR(st[lower + 1]);
 	return (ret - 1 >= KERNBASE && ret - 1 < CODE_END &&
 	    framed_at(ret - 1) ? SECOND : NONE);
 }
@@ -344,12 +419,21 @@ noise(void)
 static void
 make_stack(void)
 {
+#ifdef KPB_ARM64
+	static const uintptr_t flags[] = { 0x5, 0x4, 0x9, 0x60400005,
+	    0x1f00c03c5UL, 0x600003c5, 0x0, 0x10, 0x25, 0x4000005,
+	    0x2000000005UL };
+#else
 	static const uintptr_t flags[] = { 0x2, 0x202, 0x246, 0x200246,
 	    0x400002, 0x200, 0x3fffff };
+#endif
 	long frames[16], nf, i, j;
+	bool odd_too;
 
 	nw = 2 + (long)below(chance(80) ? 24 : 120);
-	st = malloc(nw * sizeof(*st));
+	/* A stack begins with a page. */
+	if (posix_memalign((void **)&st, 4096, nw * sizeof(*st)) != 0)
+		st = NULL;
 	MUST(st != NULL);
 	for (i = 0; i < nw; i++)
 		st[i] = noise();
@@ -357,18 +441,32 @@ make_stack(void)
 	for (j = below(3); j > 0; j--) {
 		i = (long)below(nw);
 		st[i] = code_word();
+#ifdef KPB_ARM64
+		if (i + 1 < nw)
+			st[i + 1] = flags[below(sizeof(flags) /
+			    sizeof(flags[0]))];
+		if (i >= 2 && chance(85))
+			st[i - 2] = stack_word() & ~(uintptr_t)(chance(90) ?
+			    15 : 0);
+#else
 		if (i + 1 < nw)
 			st[i + 1] = chance(80) ? 0x20 | (chance(30) ?
 			    rnd() << 16 : 0) : 0x8;
 		if (i + 2 < nw)
 			st[i + 2] = flags[below(sizeof(flags) /
 			    sizeof(flags[0]))];
+#endif
 	}
 	/* A chain of frames upward, each a frame pointer and code above it. */
 	nf = 0;
-	for (i = (long)below(nw); i + 1 < nw && nf < 16; i += 2 +
-	    (long)below(chance(50) ? 4 : 16))
+	odd_too = chance(30);
+	for (i = (long)below(chance(50) ? nw : 4); i + 1 < nw && nf < 16;
+	    i += 2 + (long)below(chance(50) ? 4 : 16) +
+	    (chance(FAR_APART) ? 36 : 0)) {
+		if (!odd_too)
+			i &= ~1L;
 		frames[nf++] = i;
+	}
 	for (j = 0; j < nf; j++) {
 		if (j + 1 < nf)
 			st[frames[j]] = ADDR(frames[j + 1]);
@@ -377,11 +475,42 @@ make_stack(void)
 			    odd[below(sizeof(odd) / sizeof(odd[0]))];
 		st[frames[j] + 1] = chance(95) ? code_word() : noise();
 	}
+#ifdef KPB_ARM64
+	/*
+	 * An interrupt: its handler's frame leads behind the context that is
+	 * saved below the interrupted function's words, to what was there.
+	 */
+	for (j = 1; j < nf; j++) {
+		i = frames[j] - TF_WORDS;
+		if (i <= frames[j - 1] + 1 || !chance(30))
+			continue;
+		st[i + TF_ELR - 2] = chance(90) ? ADDR(frames[j] + 16 < nw ?
+		    frames[j] + 16 : nw & ~1L) : noise();
+		st[i + TF_ELR - 1] = code_word();
+		st[i + TF_ELR] = code_word();
+		st[i + TF_ELR + 1] = chance(90) ? 0x60400005 : 0;
+	}
+	/* Return addresses as the processor signs them. */
+	for (i = 0; i < nw; i++) {
+		if (st[i] >= KERNBASE && st[i] < CODE_END && chance(30))
+			st[i] ^= rnd() & SIGNATURE;
+	}
+#endif
 	if (chance(60))
 		st[0] = code_word();
 	fp = nf > 0 && chance(75) ? ADDR(frames[below(chance(70) ? 1 : nf)]) :
 	    chance(50) ? stack_word() : noise();
 	inner = chance(70) ? ADDR(0) : chance(50) ? 0 : ADDR(below(nw));
+	swret = own = 0;
+	if (inner != 0) {
+#ifdef KPB_ARM64
+		swret = chance(90) ? code_word() : LIVEPATCH_ADDR(noise());
+		own = inner;
+#else
+		swret = st[index_of(inner)];
+		own = inner + sizeof(*st);
+#endif
+	}
 	/* The word: one near a frame, or any. */
 	if (nf > 0 && chance(50))
 		wi = frames[below(nf)] + (long)below(4);
@@ -419,8 +548,9 @@ main(int argc, char **argv)
 		make_stack();
 		for (unwind = 0; unwind <= 2; unwind++) {
 			livepatch_unwind = unwind;
-			got[unwind] = livepatch_stale(&range, ADDR(wi), st[wi],
-			    fp, inner, ADDR(0), ADDR(nw));
+			got[unwind] = livepatch_stale(&range, ADDR(wi),
+			    LIVEPATCH_ADDR(st[wi]), fp, swret, own, ADDR(0),
+			    ADDR(nw));
 			why[unwind] = reason(unwind);
 			if (got[unwind] && why[unwind] == NONE)
 				fail("left over, but by none of the three ways",

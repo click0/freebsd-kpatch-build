@@ -79,10 +79,10 @@ const struct text_claim *text_claims_set(struct text_claim *v, size_t n);
  */
 void	text_deferred_run(void (*write)(uintptr_t, const uint8_t *, size_t));
 /*
- * With every CPU stopped: the first byte of the write noted for addr, or
- * -1 when there is none.
+ * With every CPU stopped: the write noted for addr; its length, or 0 when
+ * there is none.
  */
-int	text_deferred_byte(uintptr_t addr);
+size_t	text_deferred_bytes(uintptr_t addr, uint8_t bytes[TEXT_DEFERRED_LEN]);
 /* Forget the writes noted for [lo, hi): text that is going away. */
 void	text_deferred_forget(uintptr_t lo, uintptr_t hi);
 

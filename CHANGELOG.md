@@ -2,8 +2,43 @@
 
 ## Unreleased
 
+- arm64, for functions of the kernel and of its modules. The tool
+  compares, extracts and links arm64 objects (`kpb/a64.py`: the kernel's
+  data is reached through a table of addresses, because a module is
+  loaded further from the kernel than an instruction reaches), and
+  `kernel/` has an arm64 part (`livepatch_machdep.c`, hooks in
+  `link_elf.c`): the entry of a function gets a branch to a veneer in
+  the kernel's text, which leads to the new code and takes back the
+  signature of the return address (PAC) where the function had made one.
+  A function of a module, too far from that text, gets what the veneer
+  holds, or the branch to a veneer in the patch when the patch is built
+  with `--per-thread`: such a set is switched thread by thread there,
+  too. A return address that a call long over has left on a stack is
+  told from a live one by the frame records. Run in QEMU:
+  `tests/realkernel/suite-arm64.vm`, configurations `LIVEPATCH-ARM64`
+  and `LIVEPATCH-ARM64-DEBUG`, `run-cycle.sh --arch arm64`;
+  docs/DESIGN.md 4.13.
+- `kernel/` sees a thread that is asleep below a call which has a probe
+  of DTrace's kinst on it. The breakpoint of the probe took the place
+  of the byte that tells a return address, so the function could be
+  switched under the thread. `tests/realkernel/dtrace.vm`.
+- A switch that finds a thread in the code tries again, and the thread
+  that asked for it no longer finds the address of the first try on its
+  own stack, where `kernel/` kept it for the message. Where the frame
+  pointers could not tell that word for a left-over one, every further
+  try failed because of it and the message named the wrong thread. Seen
+  on an arm64 debug kernel; the amd64 code had it too.
+- On arm64 a probe of DTrace's kinst that is disabled no longer passes
+  for a write of sdt when the instruction it puts back is a branch or a
+  `nop`: `kernel/` went through its list of patches then while other
+  CPUs could change it, and a debug kernel stopped there.
 - The port (`port/sysutils/kpatch-build`) follows release 0.3.0 and
   installs `docs/PUBLISHING.md` with the other documents.
+  `tools/vmtest/port-check.sh` goes on to `portlint -A`, `make package`,
+  the package itself and `make install` in the VM
+  (`tests/port/package.vm`), with packages that
+  `tools/vmtest/fetch-packages.py` fetches on the host and checks
+  against the sums of the catalogue.
 
 ## 0.3.0 (2026-12-22)
 

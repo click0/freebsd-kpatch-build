@@ -32,10 +32,11 @@ Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 import re
 import struct
 
-from . import elf
+from . import a64, elf
 from .diff import (DiffError, POSSIBLE_BIASES, SDT_TRACEPOINT_PLACE,
                    SDT_TRACEPOINT_SET, SDT_TRACEPOINT_SIZE)
 from .kernel import KernelError
+from .module import SET_ENDS
 
 
 class ExtractError(Exception):
@@ -217,7 +218,14 @@ class _Extractor:
         self.tu = tu_id
         self.res = Extraction(tu_id, obj.srcfile, out_path)
         self.res.target = target
-        self.w = elf.ElfWriter()
+        self.w = elf.ElfWriter(obj.elf.e_machine)
+        self.arm64 = obj.insns is a64
+        self.pointer = a64.R_ABS64 if self.arm64 else elf.R_X86_64_64
+        # arm64: writer symbol of the kernel -> its address in the image;
+        # the literals with the pages of such symbols.
+        self.address = {}
+        self.literals = {}
+        self.litsec = None
         self.included_funcs = set(tudiff.changed) | set(tudiff.new_funcs)
         self.originals = set()  # changed functions found in the target
         self.new_objects = set(tudiff.new_objects)
@@ -299,6 +307,10 @@ class _Extractor:
         if key not in self.symmap:
             self.symmap[key] = self.w.add_symbol(name, 0, 0, bind,
                                                  elf.STT_NOTYPE)
+            if self.arm64:
+                there = [s for s in self.k.matches(name) if not s.local]
+                if len(there) == 1:
+                    self.address[self.symmap[key]] = there[0].value
         return self.symmap[key]
 
     def resolve(self, sym):
@@ -413,13 +425,15 @@ class _Extractor:
         name = self.d.renamed.get(sym.name, sym.name) \
             if sym.type == elf.STT_OBJECT else sym.name
         try:
-            pos, _ksym = self.t.find(name, self.obj.srcfile,
-                                     want_local=True)
+            pos, ksym = self.t.find(name, self.obj.srcfile,
+                                    want_local=True)
         except KernelError as e:
             return self.copy_missing_local(sym, str(e))
         lname = self.made_name(self.prefix, sym.name)
         wsym = self.undef(lname)
         self.symmap[key] = wsym
+        if self.arm64:
+            self.address[wsym] = ksym.value
         self.res.relocs.append(LocalReloc(lname, name, pos,
                                           self.obj.srcfile, self.objname))
         return wsym
@@ -481,7 +495,69 @@ class _Extractor:
                                "objects of that section" % (tsec.name, off))
         return self.section_symbol(tsec.index), rela.addend
 
+    def literal(self, wsym, addend):
+        """(section symbol, offset) of a pointer to wsym + addend."""
+        if self.litsec is None:
+            self.litsec = self.w.add_section(
+                ".rodata.kpb_literals", elf.SHT_PROGBITS, elf.SHF_ALLOC,
+                b"", 8)
+            self.litsym = self.w.add_symbol("", 0, 0, elf.STB_LOCAL,
+                                            elf.STT_SECTION, self.litsec)
+        key = (wsym, addend)
+        if key not in self.literals:
+            at = self.literals[key] = len(self.litsec.data)
+            self.litsec.data += bytes(8)
+            self.litsec.size = len(self.litsec.data)
+            self.w.add_rela(self.litsec, at, wsym, a64.R_ABS64, addend)
+        return self.litsym, self.literals[key]
+
+    def process_arm64(self, idx):
+        """process() for AArch64.  What the patch has itself, and every
+        branch, is for the linker as it is (it makes a branch to a
+        symbol of the kernel go through its table of pointers).  A
+        reference to the kernel's data is rewritten: a64.py says how."""
+        wsec = self.secmap[idx]
+        name = self.obj.sec(idx).name
+        code = bool(wsec.flags & elf.SHF_EXECINSTR)
+        data = bytearray(wsec.data)
+        for r in self.obj.elf.relas_for(idx):
+            rtype, offset = r.type, r.offset
+            if offset + (8 if rtype in a64.WIDE_RELOCS else 4) > len(data):
+                raise ExtractError("%s: relocation at %#x outside the "
+                                   "section" % (name, offset))
+            if rtype not in a64.SUPPORTED_RELOCS or not code and \
+                    rtype not in a64.WIDE_RELOCS | a64.DISTANCE_RELOCS:
+                raise ExtractError("%s: unsupported relocation type %d" %
+                                   (name, rtype))
+            wsym, addend = self.target_of(
+                r, rtype not in a64.BRANCH_RELOCS | a64.DISTANCE_RELOCS)
+            page = rtype in a64.PAGE_RELOCS
+            if not (page or rtype in a64.LO12_RELOCS) or \
+                    wsym.shndx != elf.SHN_UNDEF:
+                self.w.add_rela(wsec, offset, wsym, rtype, addend)
+                continue
+            if wsym not in self.address:
+                raise ExtractError(
+                    "%s: reference at %#x to '%s', which is not one symbol "
+                    "of the kernel: a patch for arm64 cannot reach the "
+                    "data of another module" % (name, offset, wsym.name))
+            addr = self.address[wsym] + addend
+            try:
+                insn = a64.word(data, offset)
+                insn = a64.page_to_literal(insn) if page else \
+                    a64.put_lo12(insn, rtype, addr)
+            except a64.DecodeError as e:
+                raise ExtractError("%s: %s" % (name, e))
+            data[offset:offset + 4] = insn.to_bytes(4, "little")
+            if page:
+                lsym, at = self.literal(wsym, addend - addr % a64.PAGE)
+                self.w.add_rela(wsec, offset, lsym, a64.R_LD_PREL_LO19, at)
+        wsec.data = bytes(data)
+
     def process(self, idx):
+        if self.arm64:
+            self.process_arm64(idx)
+            return
         wsec = self.secmap[idx]
         name = self.obj.sec(idx).name
         code = bool(wsec.flags & elf.SHF_EXECINSTR)
@@ -571,6 +647,13 @@ class _Extractor:
             self.check_align(sec)
             self.tpsecs[name] = self.w.add_section(
                 name, sec.type, sec.flags, b"", sec.addralign, sec.entsize)
+            if self.arm64:
+                # The kernel finds a set of a linked module by two symbols,
+                # which the linker makes only when an object asks for them
+                # (__WEAK() of sys/linker_set.h).
+                for end in SET_ENDS:
+                    self.w.add_symbol(end + name, 0, 0, elf.STB_WEAK,
+                                      elf.STT_NOTYPE)
         return self.tpsecs[name]
 
     def carry_sites(self):
@@ -604,7 +687,7 @@ class _Extractor:
                 if sorted(recs) != [0, SDT_TRACEPOINT_PLACE,
                                     2 * SDT_TRACEPOINT_PLACE] or \
                         len(relas[k]) != 3 or \
-                        any(r.type != elf.R_X86_64_64 for r in relas[k]):
+                        any(r.type != self.pointer for r in relas[k]):
                     why = "its record is not as sys/sdt.h writes it"
                 else:
                     other = self.site_owner(target)
@@ -624,7 +707,7 @@ class _Extractor:
                 at = len(out.data)
                 out.data += data[k * size:(k + 1) * size]
                 out.size = len(out.data)
-                self.w.add_rela(out, at, psym, elf.R_X86_64_64,
+                self.w.add_rela(out, at, psym, self.pointer,
                                 recs[0].addend)
                 for r in (place, target):
                     wsym, addend = self.target_of(r)
@@ -657,6 +740,14 @@ class _Extractor:
             self.res.errors.append("cannot build the patch object: %s" % e)
             return self.res
         self.w.add_section(".note.GNU-stack", elf.SHT_PROGBITS, 0)
+        if self.arm64:
+            # What says that the code has landing pads: the linker of a
+            # module takes no object without it (-z bti-report=error).
+            note = self.obj.elf.section(".note.gnu.property")
+            if note is not None:
+                self.w.add_section(note.name, note.type, note.flags,
+                                   bytes(note.data), note.addralign,
+                                   note.entsize)
         self.w.write(self.res.out_path)
         return self.res
 

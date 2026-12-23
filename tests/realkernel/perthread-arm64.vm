@@ -1,0 +1,93 @@
+# perthread-arm64.vm — the ways out of a module's functions on arm64
+#
+# Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh on a tree
+# with kernel/ (part of suite-arm64.vm).  A function of a module leads to a
+# patch with room for veneers (--per-thread) by one branch, and to any
+# other patch by up to six words written into it (docs/DESIGN.md 4.13).
+# Here a set of the one kind replaces one of the other, both ways: all
+# threads change sides at once then, and the function gets its own code
+# back whole.
+#
+#	debug.kpbmod.hold	0	+1000 mod_hold, pt_hold,
+#					+2000 pt_all, hold_all
+#	debug.kpbmod.a		101	3101 pt_all, hold_all
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.3.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+
+@module mod_hold module-hold.patch
+@module hold_all module-hold-all.patch --replace
+@module pt_hold module-hold.patch --per-thread
+@module pt_all module-hold-all.patch --replace --per-thread
+@include boot.vm
+sysctl -n kern.patch.veneers kern.patch.veneers_patch
+@expect (?s)^0\s+0\s*$
+kldload kpbmod && kldload /mnt/mod_hold.ko && kldload /mnt/pt_all.ko
+@expect-rc 0
+# One to the replacement and one to the stub for the two functions of
+# pt_all; mod_hold has no room for any.
+sysctl -n kern.patch.veneers kern.patch.veneers_patch
+@expect (?s)^0\s+4\s*$
+
+# The longer way gives place to the branch.
+sysctl kern.patch.mod_hold.enable=1
+@expect-rc 0
+sysctl -n debug.kpbmod.hold debug.kpbmod.a
+@expect (?s)^1000\s+101\s*$
+sysctl kern.patch.pt_all.enable=1
+@expect-rc 0
+sysctl -n kern.patch.mod_hold.enable kern.patch.pt_all.enable kern.patch.pt_all.transition debug.kpbmod.hold debug.kpbmod.a
+@expect (?s)^0\s+1\s+0\s+2000\s+3101\s*$
+dmesg | grep 'pt_all: ' | tail -2
+@expect livepatch: pt_all: not switched thread by thread \(kpbmod_hold: more than one instruction leads to a replacement\); all threads at once instead
+@expect livepatch: pt_all: enabled
+sysctl kern.patch.pt_all.enable=0
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n kern.patch.pt_all.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n kern.patch.pt_all.enable kern.patch.pt_all.transition debug.kpbmod.hold debug.kpbmod.a'
+@expect (?s)^0\s+0\s+0\s+101\s*$
+kldunload pt_all && kldunload mod_hold
+@expect-rc 0
+
+# The branch gives place to the longer way.
+kldload /mnt/pt_hold.ko && kldload /mnt/hold_all.ko
+@expect-rc 0
+sysctl kern.patch.pt_hold.enable=1
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n kern.patch.pt_hold.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n kern.patch.pt_hold.enable kern.patch.pt_hold.transition debug.kpbmod.hold debug.kpbmod.a'
+@expect (?s)^1\s+0\s+1000\s+101\s*$
+sysctl kern.patch.hold_all.enable=1
+@expect-rc 0
+sysctl -n kern.patch.pt_hold.enable kern.patch.hold_all.enable debug.kpbmod.hold debug.kpbmod.a
+@expect (?s)^0\s+1\s+2000\s+3101\s*$
+sysctl kern.patch.hold_all.enable=0
+@expect-rc 0
+sysctl -n kern.patch.hold_all.enable debug.kpbmod.hold debug.kpbmod.a
+@expect (?s)^0\s+0\s+101\s*$
+kldunload hold_all
+@expect-rc 0
+
+# The module goes and comes: so do the ways that led out of it.
+sysctl -n kern.patch.veneers_patch
+@expect (?m)^2\s*$
+kldunload kpbmod
+@expect-rc 0
+sysctl -n kern.patch.veneers_patch
+@expect (?m)^0\s*$
+sysctl kern.patch.pt_hold.enable=1
+@expect-rc 0
+kldload kpbmod
+@expect-rc 0
+sysctl -n kern.patch.veneers_patch debug.kpbmod.hold
+@expect (?s)^2\s+1000\s*$
+sysctl kern.patch.pt_hold.enable=0
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n kern.patch.pt_hold.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n kern.patch.pt_hold.enable kern.patch.pt_hold.transition debug.kpbmod.hold'
+@expect (?s)^0\s+0\s+0\s*$
+dmesg | grep -c 'pt_hold: not switched'
+@expect (?m)^0\s*$
+kldunload pt_hold && kldunload kpbmod
+@expect-rc 0
+sysctl -n kern.patch.veneers kern.patch.veneers_patch
+@expect (?s)^0\s+0\s*$

@@ -40,8 +40,14 @@
 #include <sys/sysctl.h>
 
 #include <machine/atomic.h>
+#ifdef __aarch64__
+#include <machine/armreg.h>
+#include <machine/cpufunc.h>
+#include <machine/vmparam.h>
+#else
 #include <machine/psl.h>
 #include <machine/segments.h>
+#endif
 
 #include "kpbmod.h"
 
@@ -56,6 +62,12 @@
 #define	KPBMOD_STALE_TRIES	100
 /* The compiler keeps a buffer as large as it is declared, and unwritten. */
 #define	KPBMOD_KEEP(buf)	__asm __volatile("" : : "r" (buf) : "memory")
+/* A return address on a stack may be signed on arm64. */
+#ifdef __aarch64__
+#define	KPBMOD_ADDR(v)	ADDR_MAKE_CANONICAL((uintptr_t)(v))
+#else
+#define	KPBMOD_ADDR(v)	((uintptr_t)(v))
+#endif
 
 static int kpbmod_stale_n;	/* threads asleep in kpbmod_stale_wait() */
 static int kpbmod_stale_gen;	/* a write of 0 moves it on */
@@ -80,7 +92,7 @@ static __noinline int
 kpbmod_stale_leaf(int v)
 {
 
-	kpbmod_stale_ret = (uintptr_t)__builtin_return_address(0);
+	kpbmod_stale_ret = KPBMOD_ADDR(__builtin_return_address(0));
 	kpbmod_stale_low = (uintptr_t)__builtin_frame_address(0);
 	return (2 * v);
 }
@@ -109,6 +121,13 @@ kpbmod_stale_clear(void)
 	KPBMOD_KEEP(deep);
 }
 
+/* The words at the low end of its buffer that _wait() may write. */
+#ifdef __aarch64__
+#define	KPBMOD_STALE_WORDS	6
+#else
+#define	KPBMOD_STALE_WORDS	3
+#endif
+
 /*
  * Whether the buffer of kpbmod_stale_wait() holds what the calls left
  * there and nothing else: the leaf's return address, and nothing below
@@ -128,10 +147,10 @@ kpbmod_stale_intact(const char *buf)
 	if ((const char *)slot < buf ||
 	    (const char *)(slot + 1) > buf + KPBMOD_STALE_BUF)
 		return (true);	/* not under the buffer: stale.vm says so */
-	if (*slot != kpbmod_stale_ret)
+	if (KPBMOD_ADDR(*slot) != kpbmod_stale_ret)
 		return (false);
-	for (w = (const uintptr_t *)roundup2((uintptr_t)buf, sizeof(*w)) + 3;
-	    w < slot - 1; w++)
+	for (w = (const uintptr_t *)roundup2((uintptr_t)buf, sizeof(*w)) +
+	    KPBMOD_STALE_WORDS; w < slot - 1; w++)
 		if (*w != 0)
 			return (false);
 	return (true);
@@ -149,13 +168,22 @@ kpbmod_stale_wait(void)
 		/*
 		 * But for these, at its low end, far from the address:
 		 * the words an interrupt of kernel code pushes first
-		 * (%rip, %cs, %rflags).
+		 * (%rip, %cs, %rflags; on arm64 the stack pointer, x30,
+		 * the program counter and the program status).
 		 */
+#ifdef __aarch64__
+		saved = (uintptr_t *)roundup2((uintptr_t)buf + 1,
+		    2 * sizeof(uintptr_t));
+		saved[0] = (uintptr_t)saved;
+		saved[1] = saved[2] = 0;
+		saved[3] = PSR_M_EL1h;
+#else
 		saved = (uintptr_t *)roundup2((uintptr_t)buf,
 		    sizeof(uintptr_t));
 		saved[0] = 0;
 		saved[1] = GSEL(GCODE_SEL, SEL_KPL);
 		saved[2] = PSL_KERNEL | PSL_I;
+#endif
 	}
 	KPBMOD_KEEP(buf);
 	if (!kpbmod_stale_intact(buf))
@@ -180,6 +208,25 @@ kpbmod_stale_wait(void)
  * reach no further.
  */
 int	kpbmod_stale_badfp(int (*fn)(void), uintptr_t w);
+#ifdef __aarch64__
+__asm__(
+"	.text\n"
+"	.globl	kpbmod_stale_badfp\n"
+"	.type	kpbmod_stale_badfp,%function\n"
+"	.p2align 2\n"
+"kpbmod_stale_badfp:\n"
+"	sub	sp, sp, #32\n"
+"	stp	x19, x30, [sp, #16]\n"
+"	str	x1, [sp]\n"
+"	mov	x19, x29\n"
+"	mov	x29, #-8\n"
+"	blr	x0\n"
+"	mov	x29, x19\n"
+"	ldp	x19, x30, [sp, #16]\n"
+"	add	sp, sp, #32\n"
+"	ret\n"
+"	.size	kpbmod_stale_badfp,.-kpbmod_stale_badfp\n");
+#else
 __asm__(
 "	.text\n"
 "	.globl	kpbmod_stale_badfp\n"
@@ -199,6 +246,7 @@ __asm__(
 "	popq	%rbp\n"
 "	retq\n"
 "	.size	kpbmod_stale_badfp,.-kpbmod_stale_badfp\n");
+#endif
 
 /*
  * In the place of kpbmod_stale_work(), with the same answer: a function

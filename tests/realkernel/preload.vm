@@ -63,11 +63,17 @@ sysctl kern.patch.dctcp_shift.enable=1
 @expect-rc 0
 sysctl -n net.inet.tcp.cc.dctcp.shift_g
 @expect (?m)^4004\s*$
+# An arm64 kernel has its own veneers near a module that the loader has
+# put behind it, and not near one that comes later (docs/DESIGN.md 4.13).
+sh -c '[ "$(uname -p)" != aarch64 ] || [ "$(sysctl -n kern.patch.veneers)" -gt 0 ]'
+@expect-rc 0
 # Preloaded files come and go like any other.
 kldunload cc_dctcp && kldload cc_dctcp
 @expect-rc 0
 sysctl -n net.inet.tcp.cc.dctcp.shift_g
 @expect (?m)^4004\s*$
+sh -c '[ "$(uname -p)" != aarch64 ] || [ "$(sysctl -n kern.patch.veneers)" = 0 ]'
+@expect-rc 0
 sysctl kern.patch.dctcp_shift.enable=0 && kldunload dctcp_shift && kldunload cc_dctcp
 @expect-rc 0
 rm -f /boot/kernel.kpatch/dctcp_shift.ko
