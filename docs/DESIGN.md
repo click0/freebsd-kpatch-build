@@ -1857,10 +1857,6 @@ open; the branch's form has neither.
   livepatch runs four callbacks for each object, and its pre-patch one
   can keep a module from loading; here the four hooks belong to the
   set, and a module has the pair of 4.8, which run after the fact.
-- **Modules as relocatable objects only.** Coming and going is hooked
-  in `link_elf_obj.c`, the linker of amd64 modules. `link_elf.c`, which
-  loads the shared objects of arm64, has the hooks for the patch module
-  only, and a patch for such a module is refused by the tool.
 - **The build of a module is told by the names and sizes of its
   functions**, not by its code: a rebuild that changes neither passes
   the check.
