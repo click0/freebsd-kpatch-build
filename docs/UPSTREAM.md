@@ -2837,3 +2837,36 @@ The port, on the same day: `tools/vmtest/port-check.sh` goes on to
 `make install` and `make deinstall`: 50 checks, passed, `portlint` finds
 nothing. Of what was not tested for the port of 0.3.0 only a build in
 poudriere is left.
+
+### 2026-12-23: a thread in kinst's copy of an instruction
+
+DTrace's kinst runs the instruction under its breakpoint in memory of its
+own, and a thread there has nothing on its stack that names the function
+(docs/DESIGN.md 4.10). The test module has a function for it whose one
+read of memory sleeps in the page fault until the script lets the page
+come (`kpbmod_fault.c`), and `dtrace.vm` switches a patch for it with
+the thread asleep there, first without a probe, then with one of kinst
+on the instruction that reads.
+
+Without the change in the scan the kernel enabled the set over the thread
+as soon as the probe was there (amd64, `LIVEPATCH-DEBUG`, a tree with
+that one line turned off). With it the switch is refused, and so are the
+disable and the unload with the thread in the new code. On amd64 the
+message names the address behind the instruction, where the thread goes
+on (two bytes further than without the probe); on arm64 an address in
+kinst's memory. A debug kernel for arm64 panics by itself when such a
+copy faults (an assertion in `data_abort()`, read in its source), so the
+script leaves the probe out there and checks the rest.
+
+| Run | Result |
+|---|---|
+| `dtrace.vm` on `LIVEPATCH-ARM64` | 128 checks, passed |
+| `--suite` on `LIVEPATCH-ARM64-DEBUG` | 578 checks, passed; of `WITNESS` only the reports about `vtnet(4)` |
+| `--suite` on `LIVEPATCH-DEBUG` | 612 checks, passed; of `WITNESS` only the reports about `vtnet(4)` |
+| `--suite` on `LIVEPATCH-GENERIC` | 612 checks, passed |
+| `dtrace.vm` on `LIVEPATCH-NOP` | 128 checks, passed |
+
+The first run of the arm64 suite stopped at its check 389, in
+`perthread-arm64.vm`, on values that were right: a message of the kernel
+had broken the echo of the command in two, and `vm.py` read the second
+half as output. It drops the whole echo now.

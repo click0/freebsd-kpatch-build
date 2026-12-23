@@ -2189,10 +2189,10 @@ open; the branch's form has neither.
     comes with the patch enabled when it is off, and its new probes
     fire in the new code too. A thread asleep in a page fault of a
     function (`debug.kpbmod.fault`) keeps the set from being enabled,
-    and one in the new code from being disabled and unloaded, without a
-    probe and with one of kinst on the instruction that faults, when
-    the thread is in kinst's copy; `kern.text_copies` is 0 again once
-    kinst is gone. On
+    and one in the new code from being disabled, without a probe and
+    with one of kinst on the instruction that faults, when the thread
+    is in kinst's copy (then the unload is tried too);
+    `kern.text_copies` is 0 again once kinst is gone. On
     `LIVEPATCH-NOP` the jump takes the nop only, and the script
     expects the probes behind it to work;
   - `tests/realkernel/nmi.vm` (4.11): QEMU sends every CPU of the
