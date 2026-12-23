@@ -11,7 +11,7 @@
 # Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 
 KMOD=	kpbmod
-SRCS=	kpbmod_a.c kpbmod_b.c kpbmod_stale.c kpbmod_sdt.c
+SRCS=	kpbmod_a.c kpbmod_b.c kpbmod_stale.c kpbmod_sdt.c kpbmod_fault.c
 .if ${MACHINE_CPUARCH} == "amd64"
 # NMIs, and functions written by hand.
 SRCS+=	kpbmod_nmi.c kpbmod_back.c kpbmod_entry.c

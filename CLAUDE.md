@@ -137,8 +137,11 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       and a sixth with six such functions
                       (kpbmod_entry.c, module-entry) and a seventh
                       with DTrace SDT probes the module defines
-                      (kpbmod_sdt.c, module-sdt), which run-cycle.sh
-                      copies to sys/modules/kpbmod of the tree
+                      (kpbmod_sdt.c, module-sdt) and an eighth with a
+                      function that sleeps in a page fault
+                      (kpbmod_fault.c, module-fault), which
+                      run-cycle.sh copies to sys/modules/kpbmod of the
+                      tree
                       + .vm scripts (callout.vm: a function that gives
                       the kernel its own address; shadow.vm: shadow
                       variables and a callback, shadow-hooks.c;
@@ -182,7 +185,8 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       dtrace.vm: probes of fbt, kinst and sdt on a
                       function before and after its patch, and sdt
                       probes in the new code of one, those of the
-                      test module too, with the
+                      test module too, and a thread asleep in kinst's
+                      copy of an instruction, with the
                       DTrace modules the LIVEPATCH-* configs build;
                       nmi.vm: sets switched under NMIs that QEMU
                       sends, one a patch for the function the test
@@ -513,7 +517,14 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   anchors are not there (`ApplyTest` in `tests/test_kernel_side.py`
   runs it on a made-up tree). On LIVEPATCH-NOP the jump replaces the
   nop only and the probes behind it stay usable: `dtrace.vm` expects
-  that by `kern.ident`.
+  that by `kern.ident`. kinst runs a copy of the instruction in memory
+  of its own, and a thread there has nothing on its stack that names the
+  function: `apply.sh` has `trampoline.c` say where that memory is
+  (`text_copies_add()`, `text_copies_gone()`, which waits for a round of
+  interrupts, so read it with interrupts disabled only), and
+  `livepatch_hit_copy()` asks `livepatch_md_copy()` about the program
+  counter of a saved context there: amd64 reads the way back behind the
+  copy, arm64 cannot and takes the thread for one inside.
 - The start of a switch thread by thread that reads no stack
   (`tr->ngate == tr->nstubs`: every disable, every enable on
   LIVEPATCH-NOP) stops nothing (`livepatch_tr_poke()`, docs/DESIGN.md

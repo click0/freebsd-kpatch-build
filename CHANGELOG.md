@@ -22,6 +22,14 @@
   of DTrace's kinst on it. The breakpoint of the probe took the place
   of the byte that tells a return address, so the function could be
   switched under the thread. `tests/realkernel/dtrace.vm`.
+- `kernel/` sees a thread in the memory where DTrace's kinst runs the
+  instruction under its breakpoint: one that sleeps in a page fault this
+  instruction caused, or was interrupted there. Nothing on its stack
+  named the function, which could be switched, or its patch unloaded,
+  under the thread. `apply.sh` has kinst say which memory that is, also
+  in a tree that an earlier version of it has changed
+  (`kern.text_copies`; `tests/realkernel/dtrace.vm`; docs/DESIGN.md
+  4.10).
 - A switch that finds a thread in the code tries again, and the thread
   that asked for it no longer finds the address of the first try on its
   own stack, where `kernel/` kept it for the message. Where the frame

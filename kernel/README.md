@@ -38,7 +38,8 @@ leave any idea from it.
 defines `SHN_FREEBSD_KPATCH` in `sys/sys/elf_common.h` when the tree
 lacks it, and makes DTrace's fbt and kinst ask the same question
 (`fbt_isa.c` and `kinst_isa.c` below `sys/cddl/dev/`, those of x86 and
-of aarch64).
+of aarch64), and kinst say in which memory it runs its copies of
+instructions (`trampoline.c`).
 Those files are under the CDDL, so there is no diff of them here:
 it inserts a few lines of its own into each, next to lines it looks for,
 and stops without changing anything if a file is not as it expects. A
@@ -233,6 +234,11 @@ for it, but notes it (`kern.text_left`) and makes them the next time
 DTrace asks it for probes after the patch is gone (`dtrace -l` will
 do); kinst makes its probes when they are asked for, and none for a
 patched function.
+
+kinst runs the instruction that a probe of its stands on in memory of
+its own (`kern.text_copies` pages of it). A thread that is there, asleep
+in a page fault for instance, counts as one in the function: a switch
+waits for it like for any other.
 
 The sdt probes compiled into a function fire in its replacement too:
 `kpatch-build` puts the records of their sites into the patch, and sdt

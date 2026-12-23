@@ -573,6 +573,15 @@ uintptr_t livepatch_md_switch_pc(struct thread *td);
 bool	livepatch_md_retaddr(uintptr_t v, uintptr_t lo);
 bool	livepatch_md_trappc(const uintptr_t *w, uintptr_t top);
 /*
+ * An interrupted context whose program counter, pc, lies in memory where
+ * DTrace runs copies of instructions (sys/textown.h; the memory ends at
+ * end): where it goes on in the function in (lo, hi], or pc itself when
+ * the copy does not say which function it is of; 0 when it goes on
+ * elsewhere.
+ */
+uintptr_t livepatch_md_copy(uintptr_t pc, uintptr_t end, uintptr_t lo,
+	    uintptr_t hi);
+/*
  * Frame pointers, for telling a return address that a call has left on a
  * stack from an older one that nothing was written over since.
  * livepatch_md_frame(): the frame pointer of a thread that is switched

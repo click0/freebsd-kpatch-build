@@ -123,5 +123,25 @@ bool	text_claimed_func(struct linker_file *lf, int symindx,
 void	text_provide_left(text_provide_t *provide);
 void	text_provide_forget(text_provide_t *provide);
 
+/*
+ * A provider whose breakpoint takes the place of an instruction may have
+ * a copy of that instruction run in memory of its own and go back into
+ * the function behind it (DTrace's kinst).  A thread that is stopped in
+ * the copy, or asleep in a page fault that it caused, has nothing on its
+ * stack that names the function.  The provider says which memory holds
+ * its copies: text_copies_add() before it uses the memory, and
+ * text_copies_gone() before it gives it back, which returns when nobody
+ * reads there any more.  Both may sleep.
+ *
+ * text_copies_end(): where the memory for copies that addr lies in ends;
+ * 0 when it lies in none.  Asked with interrupts disabled, the memory
+ * can be read for as long as they stay so.  text_copies_any(): whether
+ * there is any, a quick question to ask first.
+ */
+void	text_copies_add(uintptr_t addr, size_t len);
+void	text_copies_gone(uintptr_t addr);
+uintptr_t text_copies_end(uintptr_t addr);
+bool	text_copies_any(void);
+
 #endif /* _KERNEL */
 #endif /* !_SYS_TEXTOWN_H_ */

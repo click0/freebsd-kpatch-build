@@ -26,6 +26,7 @@ import os
 import random
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -212,6 +213,11 @@ class KernelSideTest(unittest.TestCase):
         # FILE': an unload that was refused already), 'G' (the provider
         # goes) or 'M' (how many are noted, whether the lock is held,
         # whether a walk is under way).
+        # And for the memory where kinst runs copies: 'A AT LEN' (it is
+        # in use), 'X AT' (it is given back) or 'Q AT' (where the piece
+        # with AT ends, whether there is any piece, how many, how many
+        # rounds of interrupts have been waited for, whether the lock is
+        # held).
         code = read(TEXTOWN_C)
         body = code[code.index("/*\n * A write that was kept out"):]
         tmp = tempfile.mkdtemp(prefix="kpb-textown.")
@@ -286,6 +292,23 @@ linker_file_function_listall(struct linker_file *lf,
 		provide(lf, (int)i, &symval, arg);
 	}
 	return (0);
+}
+#define CK_SLIST_HEAD SLIST_HEAD
+#define CK_SLIST_HEAD_INITIALIZER SLIST_HEAD_INITIALIZER
+#define CK_SLIST_ENTRY SLIST_ENTRY
+#define CK_SLIST_FOREACH SLIST_FOREACH
+#define CK_SLIST_INSERT_HEAD SLIST_INSERT_HEAD
+#define CK_SLIST_REMOVE SLIST_REMOVE
+#define CK_SLIST_EMPTY SLIST_EMPTY
+static int rounds;
+#define smp_no_rendezvous_barrier NULL
+static void smp_rendezvous(void (*setup)(void *), void (*action)(void *),
+    void (*teardown)(void *), void *arg)
+{
+
+	assert(setup == NULL && teardown == NULL);
+	action(arg);
+	rounds++;
 }
 static int intr_off;
 static register_t intr_disable(void) { return (intr_off++); }
@@ -404,6 +427,17 @@ int main(void)
 		} else if (line[0] == 'M') {
 			printf("%%u %%d %%d\\n", text_nleft, text_left_sx.held,
 			    text_walker == NULL);
+		} else if (sscanf(line, "A %%lu %%lu", &lo, &hi) == 2) {
+			text_copies_add((uintptr_t)text + lo, hi);
+			printf("ok\\n");
+		} else if (sscanf(line, "X %%lu", &lo) == 1) {
+			text_copies_gone((uintptr_t)text + lo);
+			printf("ok\\n");
+		} else if (sscanf(line, "Q %%lu", &lo) == 1) {
+			hi = text_copies_end((uintptr_t)text + lo);
+			printf("%%lu %%d %%u %%d %%d\\n", hi == 0 ? 0 :
+			    hi - (uintptr_t)text, (int)text_copies_any(),
+			    text_ncopies, rounds, text_copies_sx.held);
 		}
 	}
 	return (0);
@@ -484,7 +518,18 @@ int main(void)
             ("C 16 21", "1"),
             ("P 0", "walk kernel:f100 kernel:g100 kernel:f200"),
             ("U 1", "ok"), ("M", "1 0 1"), ("G", "ok"), ("M", "0 0 1"),
-            ("C", "0"), ("L", "left")]
+            ("C", "0"), ("L", "left"),
+            # Memory for copies of instructions: none, two pieces, one
+            # that goes from the middle, one that was never named.
+            ("Q 512", "0 0 0 0 0"), ("A 512 64", "ok"),
+            ("Q 512", "576 1 1 0 0"), ("Q 575", "576 1 1 0 0"),
+            ("Q 576", "0 1 1 0 0"), ("Q 511", "0 1 1 0 0"),
+            ("A 576 64", "ok"), ("A 1024 64", "ok"),
+            ("Q 575", "576 1 3 0 0"), ("Q 576", "640 1 3 0 0"),
+            ("X 576", "ok"), ("Q 576", "0 1 2 1 0"),
+            ("Q 575", "576 1 2 1 0"), ("Q 1030", "1088 1 2 1 0"),
+            ("X 520", "ok"), ("Q 520", "576 1 2 1 0"),
+            ("X 512", "ok"), ("X 1024", "ok"), ("Q 512", "0 0 0 3 0")]
         q = subprocess.run([exe], input="".join(l + "\n" for l, _ in script),
                            stdout=subprocess.PIPE, universal_newlines=True)
         self.assertEqual(q.returncode, 0)
@@ -1413,6 +1458,8 @@ main(void)
         jumps, from its start ('-': it is no jump),
         'J LEN HEX' with what livepatch_md_entry_jumps() says of a
         function whose first LEN bytes run in a stub ('-': nothing),
+        'O FROM LO HI HEX' with where livepatch_md_copy() says that a
+        context at byte FROM of those bytes goes on in (LO, HI],
         'S AT ON OFF HEX RESUME' with the error and the code."""
         md = read(MD)
         defines = re.findall(r"(?m)^#define\tLIVEPATCH_\w+\t.*$", md)
@@ -1420,8 +1467,8 @@ main(void)
         defines += re.findall(
             r"(?m)^#define\tLIVEPATCH_(?:TEXT_MAX\t16|STUB_SIZE\t.*)$",
             header)
-        self.assertEqual(len(defines), 20, defines)
-        body = md[md.index("static size_t\nlivepatch_md_pad("):]
+        self.assertEqual(len(defines), 21, defines)
+        body = md[md.index("uintptr_t\nlivepatch_md_copy("):]
         src = os.path.join(tmp, "md.c")
         with open(src, "w") as f:
             f.write("""\
@@ -1456,7 +1503,7 @@ static size_t unhex(const char *s, uint8_t *out, size_t max)
 int main(void)
 {
 	char line[512], hex[256];
-	uint8_t in[64], code[LIVEPATCH_STUB_SIZE];
+	uint8_t in[64], code[LIVEPATCH_STUB_SIZE], *copy;
 	unsigned long at, on, off, resume;
 	const char *why;
 	size_t i, len, n, size;
@@ -1505,6 +1552,16 @@ int main(void)
 		} else if (sscanf(line, "F %%255s", hex) == 1) {
 			n = unhex(hex, in, sizeof(in));
 			printf("%%d\\n", (int)livepatch_md_framed(in, n));
+		} else if (sscanf(line, "O %%zu %%lx %%lx %%255s", &len, &on,
+		    &off, hex) == 4) {
+			/* Right before the end of what can be read. */
+			n = strlen(hex) / 2;
+			copy = malloc(n);
+			unhex(hex, copy, n);
+			printf("%%lx\\n", (unsigned long)livepatch_md_copy(
+			    (uintptr_t)copy + len, (uintptr_t)copy + n, on,
+			    off));
+			free(copy);
 		} else if (sscanf(line, "S %%lx %%lx %%lx %%255s %%lx", &at, &on,
 		    &off, hex, &resume) == 5) {
 			n = unhex(hex, in, sizeof(in));
@@ -1630,6 +1687,53 @@ int main(void)
                 self.assertEqual(int(got), c[1], c)
         finally:
             shutil.rmtree(tmp)
+
+    @unittest.skipUnless(shutil.which(CC), "needs clang")
+    def test_copies_of_kinst(self):
+        # A context in kinst's copy of an instruction: the address behind
+        # the jump that follows the copy says where it goes on.
+        lo, hi = 0xffffffff80401000, 0xffffffff80401040
+
+        def tramp(insn, to, fill=32):
+            code = insn + "ff2500000000" + struct.pack("<Q", to).hex()
+            return code + "cc" * (fill - len(code) // 2)
+
+        load, far = "8b07", "2e" * 7 + "488b842400010000"   # 2 and 15 bytes
+        self.assertEqual(len(far), 30)
+        # A constant that reads as such a jump with an address behind it.
+        false = "48b8ff2500000000" + "0000"
+        cases = [
+            # On the instruction, and on the jump behind it.
+            (0, load, lo + 6, lo + 6), (2, load, lo + 6, lo + 6),
+            (0, far, lo + 0x1f, lo + 0x1f), (15, far, lo + 0x1f, lo + 0x1f),
+            # Behind the first instruction, and at the end of the last;
+            # the start is behind the last of the function before.
+            (0, "55", lo + 1, lo + 1), (0, "c3", hi, hi), (0, "c3", lo, 0),
+            (0, load, hi + 1, 0), (0, load, 0, 0),
+            (0, false, lo + 10, lo + 10), (0, "f3" * 9 + "a4", lo + 9,
+                                           lo + 9),
+        ]
+        # Memory that holds no copy, and what is left of one there when a
+        # shorter one has been written over it.
+        tmp = tempfile.mkdtemp(prefix="kpb-ks.")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        ask = self.md_harness(tmp)
+        lines = ["O %d %x %x %s" % (at, lo, hi, tramp(insn, to))
+                 for at, insn, to, _ in cases]
+        want = ["%x" % w for _, _, _, w in cases]
+        lines += ["O %d %x %x %s" % (at, lo, hi, "cc" * n)
+                  for at, n in ((0, 32), (31, 32), (0, 1), (0, 4096 // 64))]
+        want += ["0"] * 4
+        # Behind the jump of a shorter copy: another's, or nobody's.
+        lines.append("O 7 %x %x %s" % (lo, hi, tramp(load, lo + 6)))
+        want.append("0")
+        # The jump at the very end of the memory, and one that is cut off.
+        whole = tramp(load, lo + 6, 16)
+        for cut, w in ((0, lo + 6), (1, 0), (8, 0), (9, 0), (15, 0)):
+            lines.append("O 0 %x %x %s" % (
+                lo, hi, whole[:len(whole) - 2 * cut]))
+            want.append("%x" % w)
+        self.assertEqual(ask(lines), want)
 
     STALE_HARNESS = r"""
 #include <stdbool.h>
@@ -1890,6 +1994,106 @@ main(int argc, char **argv)
 	return (0);
 }
 """
+
+    COPY_HARNESS = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef long register_t;
+struct livepatch_range {
+	uintptr_t lo, hi;
+	const char *name;
+	bool module;
+};
+struct livepatch_rv {
+	const struct livepatch_range *ranges;
+	size_t nranges;
+};
+static int intr_off;
+static register_t intr_disable(void) { return (intr_off++); }
+static void intr_restore(register_t was) { intr_off = was; }
+/* A saved context has 1 behind the program counter. */
+static bool
+livepatch_md_trappc(const uintptr_t *w, uintptr_t top)
+{
+	return ((uintptr_t)(w + 2) <= top && w[1] == 1);
+}
+/* Copies lie in [1000, 1100) and go on at the address after 1000. */
+static uintptr_t
+text_copies_end(uintptr_t addr)
+{
+	assert(intr_off == 1);
+	return (addr >= 1000 && addr < 1100 ? 1100 : 0);
+}
+static uintptr_t
+livepatch_md_copy(uintptr_t pc, uintptr_t end, uintptr_t lo, uintptr_t hi)
+{
+	assert(intr_off == 1 && end == 1100);
+	pc -= 1000;
+	return (pc > lo && pc <= hi ? pc : 0);
+}
+%s
+int
+main(void)
+{
+	static const struct livepatch_range r[] = {
+		{ 10, 20, "old", false }, { 30, 40, "module", true },
+	};
+	struct livepatch_rv rv = { r, 2 };
+	const struct livepatch_range *hit;
+	uintptr_t st[2], v;
+	unsigned long pc, ctx;
+	int own;
+
+	while (scanf("%%lu %%lu %%d %%zu", &pc, &ctx, &own, &rv.nranges) ==
+	    4) {
+		st[0] = pc;
+		st[1] = ctx;
+		v = 7;
+		hit = livepatch_hit_copy(&rv, st, (uintptr_t)&st[2], own != 0,
+		    &v);
+		assert(intr_off == 0);
+		printf("%%s %%lu\n", hit == NULL ? "-" : hit->name,
+		    (unsigned long)v);
+	}
+	return (0);
+}
+"""
+
+    @unittest.skipUnless(shutil.which(CC), "needs clang")
+    def test_contexts_in_copies_of_kinst(self):
+        # The part of the scan: which words are asked about, with
+        # interrupts disabled, and which ranges.
+        code = read(MI)
+        i = code.index("static const struct livepatch_range *\n"
+                       "livepatch_hit_copy(")
+        body = code[i:code.index("\n}\n", i) + 3]
+        tmp = tempfile.mkdtemp(prefix="kpb-copy.")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        src, exe = os.path.join(tmp, "copy.c"), os.path.join(tmp, "copy")
+        with open(src, "w") as f:
+            f.write(self.COPY_HARNESS % body)
+        p = subprocess.run([CC, "-std=gnu11", "-O1", "-Wall", "-Werror",
+                            "-o", exe, src], stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT,
+                           universal_newlines=True)
+        self.assertEqual(p.returncode, 0, p.stdout)
+        cases = (("1015 1 0 2", "old 15"), ("1035 1 0 2", "module 35"),
+                 # No saved context, no copy, another function's copy.
+                 ("1015 0 0 2", "- 7"), ("15 1 0 2", "- 7"),
+                 ("1025 1 0 2", "- 7"), ("1100 1 0 2", "- 7"),
+                 # In the frames of the switch a module's hooks may have
+                 # left it; nothing is asked about.
+                 ("1015 1 1 2", "old 15"), ("1035 1 1 2", "- 7"),
+                 ("1035 1 0 1", "- 7"), ("1015 1 0 0", "- 7"))
+        q = subprocess.run([exe], input="".join(c + "\n" for c, _ in cases),
+                           stdout=subprocess.PIPE, universal_newlines=True)
+        self.assertEqual(q.returncode, 0)
+        self.assertEqual(q.stdout.splitlines(), [w for _, w in cases])
 
     @unittest.skipUnless(shutil.which(CC), "needs clang")
     def test_tries_leave_no_address_on_the_stack(self):
@@ -2849,6 +3053,9 @@ int main(void)
 			w[1] = v;
 			printf(" %%d\n", (int)livepatch_md_trappc(w,
 			    (uintptr_t)w + 256));
+		} else if (sscanf(line, "O %%llx", &v) == 1) {
+			printf("%%llx\n", (unsigned long long)
+			    livepatch_md_copy(v, v + 8, 16, 32));
 		} else if (sscanf(line, "E %%8999s", a) == 1) {
 			n = unhex(a, text, LIVEPATCH_FRAME_MAX);
 			printf("%%d\n", (int)livepatch_md_framed(text, n));
@@ -2959,6 +3166,7 @@ int main(void)
                         "livepatch_md_veneer",
                         "livepatch_md_veneer_free",
                         "livepatch_md_untouchable", "livepatch_md_trappc",
+                        "livepatch_md_copy",
                         "livepatch_md_check", "livepatch_md_retaddr",
                         "livepatch_md_call_target", "livepatch_md_plt",
                         "livepatch_md_ip", "livepatch_md_movable",
@@ -3289,6 +3497,11 @@ int main(void)
         self.assertEqual(self.ask(["P %d 5" % off for off, _ in sps]),
                          ["%d 0 1" % is_one for _, is_one in sps])
 
+    def test_copies_of_kinst(self):
+        # kinst's copy does not say which function it is of: any one.
+        self.assertEqual(self.ask(["O ffff0000deadb000"]),
+                         ["ffff0000deadb000"])
+
     def test_check_is_the_tool_s(self):
         # By hand first: what each rule is for.
         back = "it branches back to its entry"
@@ -3385,6 +3598,7 @@ class ApplyTest(unittest.TestCase):
     FBT = "sys/cddl/dev/fbt/x86/fbt_isa.c"
     FBTC = "sys/cddl/dev/fbt/fbt.c"
     KINST = "sys/cddl/dev/kinst/amd64/kinst_isa.c"
+    TRAMP = "sys/cddl/dev/kinst/trampoline.c"
     SDT = "sys/x86/x86/sdt_machdep.c"
     FBT64 = "sys/cddl/dev/fbt/aarch64/fbt_isa.c"
     KINST64 = "sys/cddl/dev/kinst/aarch64/kinst_isa.c"
@@ -3438,6 +3652,27 @@ int
 	return (walk(instr, limit));
 }
 """
+    # Where kinst gets memory for its copies and gives it back.
+    TRAMP_C = """\
+#include <sys/param.h>
+#include <sys/other.h>
+
+static struct chunk *
+get(void)
+{
+	kinst_trampoline_fill((uint8_t *)trampaddr, KINST_TRAMPCHUNK_SIZE);
+
+	return (make(trampaddr));
+}
+
+static void
+put(struct chunk *chunk)
+{
+	remove(chunk);
+	kmem_unback(kernel_object, (vm_offset_t)chunk->addr,
+	    KINST_TRAMPCHUNK_SIZE);
+}
+"""
     # And those of fbt's file of its own (sys/cddl/dev/fbt/fbt.c).
     FBT_C = """\
 #include <sys/param.h>
@@ -3486,6 +3721,7 @@ fbt_unload(void)
                   "int symindx,\n    linker_symval_t *symval, "
                   "void *opaque)"})
         self.put(self.FBTC, self.FBT_C)
+        self.put(self.TRAMP, self.TRAMP_C)
         self.put(self.KINST, self.PROVIDER % {
             "p": "kp", "f": "kp_patchpoint", "sp": "",
             "fn": "provide(linker_symval_t *symval)"})
@@ -3535,11 +3771,12 @@ fbt_unload(void)
         self.assertIn("DTrace sdt: todo, fbt: todo, kinst: todo; "
                       "NMI handler: todo; machine check handler: todo; "
                       "arm64: linker hooks: todo, sdt: todo, fbt: todo, "
-                      "kinst: todo; "
+                      "kinst: todo; kinst's copies: todo; "
                       "allocators: todo; breakpoints and new threads: "
                       "todo)", out)
-        for rel in (self.FBT, self.FBT64, self.KINST64, self.SDT64):
-            self.assertNotIn("text_claimed", self.get(rel))
+        for rel in (self.FBT, self.FBT64, self.KINST64, self.SDT64,
+                    self.TRAMP):
+            self.assertNotIn("text_", self.get(rel))
         rc, out = self.apply()
         self.assertEqual(rc, 0, out)
         for rel, ptr in ((self.FBT, "fbt->fbtp_patchpoint"),
@@ -3587,6 +3824,18 @@ fbt_unload(void)
                     "text_claimed((uintptr_t)instr, 1)"), rel)
             self.assertFalse(os.path.exists(
                 os.path.join(self.tmp, rel + ".orig")))
+        # kinst says where it runs its copies: once the memory can be
+        # read, and until before it is taken away.
+        text = self.get(self.TRAMP)
+        self.assertIn("#include <sys/param.h>\n#include <sys/textown.h>\n",
+                      text)
+        self.assertIn("KINST_TRAMPCHUNK_SIZE);\n\ttext_copies_add(trampaddr, "
+                      "KINST_TRAMPCHUNK_SIZE);\n\n\treturn", text)
+        self.assertIn("\tremove(chunk);\n"
+                      "\ttext_copies_gone((uintptr_t)chunk->addr);\n"
+                      "\tkmem_unback(", text)
+        self.assertFalse(os.path.exists(
+            os.path.join(self.tmp, self.TRAMP + ".orig")))
         self.assertEqual(self.get(self.SDT64).count(
             "\tif (text_claimed_write(patchpoint, &instr, sizeof(instr)))\n"
             "\t\treturn;\n"), 2)
@@ -3686,7 +3935,8 @@ fbt_unload(void)
             self.assertFalse(os.path.exists(
                 os.path.join(self.tmp, rel + ".orig")))
         # Again: nothing changes.
-        files = (self.FBT, self.FBTC, self.KINST, self.SDT, self.NMI,
+        files = (self.FBT, self.FBTC, self.KINST, self.TRAMP, self.SDT,
+                 self.NMI,
                  self.MC, self.FBT64, self.KINST64, self.SDT64,
                  self.LINK64, "sys/conf/files", "sys/conf/files.amd64",
                  "sys/conf/files.arm64") + tuple(
@@ -3696,7 +3946,7 @@ fbt_unload(void)
         self.assertIn("DTrace sdt: done, fbt: done, kinst: done; "
                       "NMI handler: done; machine check handler: done; "
                       "arm64: linker hooks: done, sdt: done, fbt: done, "
-                      "kinst: done; "
+                      "kinst: done; kinst's copies: done; "
                       "allocators: done; breakpoints and new threads: "
                       "done)", out)
         rc, out = self.apply()
@@ -3718,8 +3968,16 @@ fbt_unload(void)
         self.assertEqual(rc, 0, out)
         self.assertEqual(out.count("says what it would have written"), 3)
         self.assertEqual([self.get(rel) for rel in files], first)
-        # fbt as the version before this one left it, which did not note
-        # what it left out: it does now.
+        # kinst as an earlier version left it, which did not say where
+        # its copies are.
+        self.put(self.TRAMP, self.TRAMP_C)
+        rc, out = self.apply("-n")
+        self.assertIn("kinst: done; kinst's copies: todo; ", out)
+        rc, out = self.apply()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual([self.get(rel) for rel in files], first)
+        # fbt as an earlier version left it, which did not note what it
+        # left out: it does now.
         self.put(self.FBT, self.get(self.FBT).replace(
             "text_claimed_func(lf, symindx, symval)",
             "text_claimed((uintptr_t)instr, 1)"))
@@ -3761,8 +4019,26 @@ fbt_unload(void)
             self.assertEqual(rc, 1, out)
             self.assertIn("cddl/dev/fbt/x86/fbt_isa.c is not as expected",
                           out)
+        # kinst that gets its memory in another way: the same.
+        self.put(self.FBT, self.get(self.FBT).replace(
+            "poke(fbt, val);", "*fbt->fbtp_patchpoint = val;"))
+        for text in (None, self.TRAMP_C.replace("kmem_unback", "kva_free")):
+            if text is None:
+                os.unlink(os.path.join(self.tmp, self.TRAMP))
+            else:
+                self.put(self.TRAMP, text)
+            for args in (("-n",), ()):
+                rc, out = self.apply(*args)
+                self.assertEqual(rc, 1, out)
+                self.assertIn("cddl/dev/kinst/trampoline.c is not as "
+                              "expected", out)
         self.assertFalse(os.path.exists(
             os.path.join(self.tmp, "sys/kern/kern_livepatch.c")))
+        # No kinst at all: nothing to say.
+        os.unlink(os.path.join(self.tmp, self.KINST64))
+        rc, out = self.apply("-n")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("kinst: none; kinst's copies: none; ", out)
 
 
 if __name__ == "__main__":

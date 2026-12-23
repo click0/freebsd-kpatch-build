@@ -1160,6 +1160,31 @@ Both orders are closed.
   now, unless the four bytes behind it are breakpoints as well, which
   is the filling between functions (`livepatch_md_retaddr()`;
   `dtrace.vm`).
+
+  And kinst runs most other instructions elsewhere: a copy in memory of
+  its own, a trampoline, with the way back behind it. A thread that is
+  interrupted there, or asleep in a page fault that the copy caused, has
+  a program counter in the trampoline and nothing on its stack that
+  names the function. So kinst says which memory holds its trampolines
+  (`text_copies_add()`, `text_copies_gone()`; `kern.text_copies` counts
+  the pages), and the scan asks about the program counter of a saved
+  context that is in no known code (`livepatch_hit_copy()`). On amd64
+  the way back is `jmp *0(%rip)` and the address behind the original
+  instruction: it is looked for within the length of an instruction
+  from the program counter on, and when it leads into the code that is
+  left, the thread is inside (`livepatch_md_copy()`). What a trampoline
+  holds changes with every probe that fires in its thread, but a
+  context that goes on runs what is there now, so what is there now
+  answers for it; a context left over on a stack may find the address
+  of a later copy, which is the usual doubt and counts as a thread
+  inside. On arm64 a breakpoint stands behind the copy and only kinst
+  knows the way back, so a saved context in a trampoline counts as one
+  in any function that is asked about. It is a rare one there: kinst has
+  the copy run with interrupts masked, which leaves a page fault, and
+  a kernel with `INVARIANTS` panics in that by itself
+  (`data_abort()`). kinst gives a page of trampolines back only after
+  every CPU has taken an interrupt, and the scan reads it with
+  interrupts disabled. Until 2026-12-23 such a thread was not seen.
 - **The patch first.** `sys/kern/subr_textown.c` (in every kernel, with
   or without `options LIVEPATCH`) keeps a list of claims: ranges of text that their owner has
   changed and will restore itself. `text_claimed(addr, len)` asks. The
@@ -1305,8 +1330,9 @@ function come after it: they and a patch do not meet at all.
 
 `kernel/apply.sh` puts the question into the providers. fbt and kinst
 are under the CDDL, so no diff of them is kept here: it inserts its own
-lines next to lines it finds (the store, and the place where the
-function's range is known), and stops if a file is not as expected.
+lines next to lines it finds (the store, the place where the
+function's range is known, and where kinst gets and gives back the
+memory of its trampolines), and stops if a file is not as expected.
 For sdt (`sys/x86/x86/sdt_machdep.c`, BSD-2-Clause) there is
 `kernel/patches/sdt_machdep.c.diff`. The upstream branch has no
 counterpart; a registry like this one is what finding A3 suggests.
@@ -1793,16 +1819,16 @@ open; the branch's form has neither.
   providers of the base system ask before they write; anything else
   that writes kernel text (a debugger's breakpoints, another module's
   hot patching) is not kept out.
-- **An instruction that kinst runs elsewhere.** kinst has an
-  instruction with a probe run in a piece of memory of its own (the
-  thread's trampoline) and goes back into the function behind it. A
-  thread that is stopped just there, or that sleeps in a page fault
-  this instruction has caused, has a program counter in the trampoline
-  and nothing on its stack that names the function: a switch does not
-  see it. The memory belongs to kinst, whose header is under the CDDL,
-  and what it holds is only right while the thread is in it. Do not
-  switch a patch for a function while kinst traces the instructions of
-  that function.
+- **What kinst itself loses.** The copy of an instruction with a probe
+  is in a trampoline of the thread (4.10). When the copy causes a page
+  fault and the code that handles the fault meets another probe of
+  kinst, its copy takes the place of the first: the thread goes on in
+  the wrong function then, with a patch or without, and a switch reads
+  the second address. On arm64 kinst remembers one probe for each CPU,
+  so a thread that sleeps in such a fault and goes on on another CPU
+  ends in a panic. (Both read in kinst's code, not run.) Do not trace
+  the instructions of a function that reads memory which may not be
+  there together with the code of page faults.
 - **Always-busy functions** (the scheduler, sleep queues, idle loops,
   long-lived kernel threads, the sysctl path) cannot be patched with a
   stop-the-world check (A6). A set built with `--per-thread` (4.9) is
@@ -2161,7 +2187,12 @@ open; the branch's form has neither.
     first, sdt's writes are followed (`kern.patch.probe_follows`), the
     module is refused its unload while its probe is on and goes and
     comes with the patch enabled when it is off, and its new probes
-    fire in the new code too. On
+    fire in the new code too. A thread asleep in a page fault of a
+    function (`debug.kpbmod.fault`) keeps the set from being enabled,
+    and one in the new code from being disabled and unloaded, without a
+    probe and with one of kinst on the instruction that faults, when
+    the thread is in kinst's copy; `kern.text_copies` is 0 again once
+    kinst is gone. On
     `LIVEPATCH-NOP` the jump takes the nop only, and the script
     expects the probes behind it to work;
   - `tests/realkernel/nmi.vm` (4.11): QEMU sends every CPU of the

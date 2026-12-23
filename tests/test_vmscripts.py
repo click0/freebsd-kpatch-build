@@ -203,7 +203,7 @@ class VmScriptsTest(unittest.TestCase):
                           "pt_all",
                           "pt_two", "pt_back", "pt_forms", "host_pt",
                           "nano_pt", "pt_entry",
-                          "purge_null", "own_probes",
+                          "purge_null", "own_probes", "mod_fault",
                           "nmi_step", "mca_quiet"])
         # On arm64 that without what is not there: the functions written
         # with instructions of amd64, a port's driver, NMIs and machine
@@ -1147,6 +1147,34 @@ class TestModuleTest(unittest.TestCase):
         for probe in ("kpbmod:::enter", "kpbmod:::odd"):
             self.assertIn("\ndt_on '%s'\n" % probe, script)
 
+    def test_asleep_in_a_page_fault(self):
+        """dtrace.vm: a function whose one read of memory sleeps until
+        the script lets the page come, with and without a probe of kinst
+        on that instruction."""
+        for arch in ("amd64", "aarch64"):
+            self.assertIn("kpbmod_fault.c", self.sources(arch))
+        text = self.read("kpbmod_fault.c")
+        # Something comes before the read, which so lies behind the bytes
+        # a jump at the entry replaces.
+        self.assertIn("\nkpbmod_fault_read(const volatile int *p)\n{\n"
+                      "\tint v;\n\n"
+                      "\tatomic_add_int(&kpbmod_fault_reads, 1);\n"
+                      "\tv = *p;\n\treturn (v + 1);\n}\n", text)
+        # The pager sleeps without the lock of the object.
+        self.assertRegex(text, r"\tVM_OBJECT_WUNLOCK\(object\);\n(.*\n)*"
+                               r"\t\ttsleep\(.*\n(.*\n)*"
+                               r"\tVM_OBJECT_WLOCK\(object\);\n")
+        for name in self.STATICS:
+            self.assertNotRegex(text, r"\b%s\b" % name)
+        with open(os.path.join(RK, "module-fault.patch")) as f:
+            self.assertIn("+\treturn (v + 1001);\n", f.read())
+        with open(os.path.join(RK, "dtrace.vm")) as f:
+            script = f.read()
+        self.assertIn("@module mod_fault module-fault.patch\n", script)
+        for where in ("kpbmod.ko:", "mod_fault.ko:__kpb_new_0_"):
+            self.assertIn('\nfault_on "kinst:%skpbmod_fault_read:$off"\n' %
+                          where, script)
+
     @unittest.skipUnless(shutil.which("patch"), "needs patch")
     def test_patches_apply(self):
         """The parts of the patches for the module apply to its files,
@@ -1156,7 +1184,7 @@ class TestModuleTest(unittest.TestCase):
                      "module-hold.patch", "module-hold-all.patch",
                      "module-nmi.patch", "module-stale.patch",
                      "module-back.patch", "module-entry.patch",
-                     "module-sdt.patch"):
+                     "module-sdt.patch", "module-fault.patch"):
             with open(os.path.join(RK, name)) as f:
                 parts = re.split(r"(?m)^(?=--- a/)", f.read())
             for part in parts:
@@ -1180,7 +1208,7 @@ class TestModuleTest(unittest.TestCase):
         self.assertEqual(seen, {"kpbmod_a.c", "kpbmod_b.c",
                                 "kpbmod_nmi.c", "kpbmod_stale.c",
                                 "kpbmod_back.c", "kpbmod_entry.c",
-                                "kpbmod_sdt.c"})
+                                "kpbmod_sdt.c", "kpbmod_fault.c"})
 
 
 class ExternalTestModuleTest(unittest.TestCase):

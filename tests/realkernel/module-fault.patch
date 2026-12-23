@@ -1,0 +1,12 @@
+--- a/sys/modules/kpbmod/kpbmod_fault.c
++++ b/sys/modules/kpbmod/kpbmod_fault.c
+@@ -81,7 +81,8 @@
+ 
+ 	atomic_add_int(&kpbmod_fault_reads, 1);
+ 	v = *p;
+-	return (v + 1);
++	/* kpatch-build test: the new code tells itself apart. */
++	return (v + 1001);
+ }
+ 
+ static int
