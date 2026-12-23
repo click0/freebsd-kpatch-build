@@ -324,9 +324,10 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
 - Never post to Phabricator, mailing lists or the author's repository on the
   owner's behalf. Draft text for the owner instead, when asked; the owner
   decides what is sent and when. Drafts live in `docs/drafts/`, each with
-  a Status line: keep their facts current (e.g. when check-upstream
-  reports a finding gone), never send them, and leave the status to the
-  owner.
+  a Status line: never send them, and do not change, add or propose one
+  unless the owner asks (owner's decision, 2026-12-23), the weekly check
+  included. When upstream moves and a draft's facts are out of date, say
+  so to the owner and leave the file as it is.
 - The port (`port/sysutils/kpatch-build`) stays in this repository: the
   owner decided (2026-12-09) not to file the request for a new port.
   Never file it (FreeBSD Bugzilla, Phabricator, a pull request to the
