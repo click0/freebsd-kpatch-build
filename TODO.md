@@ -52,8 +52,9 @@ here; the work on this repository's own kernel side has a section below.
       docs/UPSTREAM.md).
 - [ ] Send findings C1–C5 of `docs/ANALYSIS.md` upstream with patches;
       offer A1/B3 (`-fpatchable-function-entry=5`) as a design proposal.
-      *(The owner's to send; nothing has been sent. The one text
-      written so far is `docs/drafts/B10-note.md`.)*
+      *(The owner's to send; nothing has been sent. The texts are
+      `docs/drafts/C1-C5-note.md`, 2026-12-23, with C7 and C8, and
+      `docs/drafts/B10-note.md`; there is none for A1/B3 yet.)*
 - [x] Read compile commands from META_MODE `.meta` files when present
       (exact commands, no dependence on file timestamps): `kpb/bmeta.py`,
       `build --commands` (2026-12-06; checked on a kernel built in meta

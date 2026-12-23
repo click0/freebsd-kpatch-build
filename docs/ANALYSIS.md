@@ -250,14 +250,18 @@ case: the kernel's list is `[object in kern_aaa.c, func in kern_demo.c, func
 in kern_other.c]`, buildpatch computes 0 and the kernel needs 1. For
 `PATCH_RELOC` against static *variables*, the function finds nothing and
 returns -1 ("automatic"), so the load fails whenever the variable's name is
-not unique, as with common names like `lock`, `count` or `debug`.
-*Suggestion:* count exactly like the kernel and fail at build time when a
-symbol is missing or ambiguous.
+not unique, although the file was given. In `GENERIC-NODEBUG` this concerns
+5 of 39345 functions (`map()` of `vm_map.c` and four `scsi_*` functions)
+and 707 of 29335 static variables. A function target is stopped by the test
+of its first byte; a `PATCH_RELOC` to such a function is not checked by
+anything, and the module loads with the address of the variable (section
+5b). *Suggestion:* count exactly like the kernel and fail at build time
+when a symbol is missing or ambiguous.
 
 **C2. Medium: off-by-one in `index_map_set()`, which leads to a heap
 overflow.** The map grows only when `ndx_in > idx_size`, and by a single
 slot, then writes `idx_map[ndx_in]` (`buildpatch.c:270-279`). An input with
-more than 1024 sections writes past the buffer. *Suggestion:* grow to at
+more than 1024 section headers writes past the buffer. *Suggestion:* grow to at
 least `ndx_in + 1`, doubling.
 
 **C3. Low: sets are assumed to be contiguous.** `create_kpatch_sets()` uses
@@ -269,15 +273,28 @@ When functions of different sets are interleaved in `.buildpatch.funcs`
 module has no `.buildpatch.funcs` section (`buildpatch.c:604`).
 
 **C5. Low: dangling symbols.** Dropped metadata sections leave their symbols
-behind as `STB_LOCAL`/`SHN_UNDEF` entries with non-zero values
-(`fix_patch_relocations()` maps them to section 0). `llvm-readelf` warns about
-them, and they are invalid ELF.
+behind as `STB_LOCAL`/`SHN_UNDEF` entries with their names, values and sizes
+(`fix_patch_relocations()` maps them to section 0). It is untidy, no more:
+`readelf`, `llvm-readelf`, `ld -r` and `ld.lld -r` say nothing about them.
+(An earlier text here said that `llvm-readelf` warns; it does not.)
 
 **C6. Info: licensing.** None of the new files carry an
 `SPDX-License-Identifier` or a copyright notice, which the FreeBSD tree
 requires. The reuse terms are unclear for now, so this project does not copy
 any of that code. It talks to the interface and fetches the upstream files
 only for its compatibility test.
+
+**C7. Low: NULL as the source file crashes the tool.** `create_kpatch_funcs()`
+and `create_kpatch_relocs()` take a NULL file for "none given"
+(`buildpatch.c:724`, `901`), but the messages before that read through the
+pointer (lines 546, 587).
+
+**C8. Low: the symbol table is not in order.** `add_section_symbol()` appends
+local symbols behind the global ones and sets `sh_info` behind them
+(`buildpatch.c:694-696`). The kernel's loader does not look at it; `ld.lld`
+refuses the module as input ("non-local symbol found at index < .symtab's
+sh_info"). *Suggestion:* put the section symbols into the entries that C5
+leaves unused.
 
 ### 3.4 Linker integration
 
@@ -300,7 +317,7 @@ then fails, module code has already run.
    quiescent.
 4. A3: coordinate text ownership with FBT and kinst.
 5. C1: count symbols exactly like the kernel.
-6. B5, C2-C5, B8: straightforward fixes.
+6. B5, C2-C5, C7, C8, B8: straightforward fixes.
 
 ## 5. What `kpatch-build` (this repository) does about it
 
@@ -364,6 +381,26 @@ linking, but the module linker (`sys/amd64/amd64/elf_machdep.c`) has no
 GOT relocations at all. `kpatch-build` now rewrites them itself, as a
 static linker does. Whether ordinary modules built with that compiler
 load was not tested.
+
+## 5b. buildpatch(8) on test modules, 2026-12-23
+
+`buildpatch.c` of `4754573`, built on Linux with elfutils' libelf, plain and
+with AddressSanitizer, on small modules against a made-up kernel; C1 also on
+`KPATCH-MINI` in QEMU (with the B10 workaround):
+
+| Finding | Result |
+|---|---|
+| C1 | confirmed. `PATCH_FUNC` on `map()`: "Function map cannot be patched"; `PATCH_RELOC` on it: loads, and the reference is the address of the variable `map` of `cam_xpt.c`; `PATCH_RELOC` on `ifnet_departure_event_tag` of `frag6.c`: "is ambiguous", the module does not load |
+| C2 | confirmed: 1113 section headers, heap buffer overflow in `index_map_set()`, abort without AddressSanitizer; 1013 pass |
+| C3 | confirmed: functions of the sets a, b, a give set a the function of b, and the second of a is in no set |
+| C4 | confirmed: segmentation fault |
+| C5 | confirmed, harmless (see above) |
+| C7, C8 | **new, confirmed** |
+
+A fix for each of C1-C5 and C7 was tried on a local copy of the file: every
+case gives the right module, the three modules of C1 load and find the right
+addresses in QEMU, and the compatibility test of this repository passes. A
+note for the author is drafted in `drafts/C1-C5-note.md` (not sent).
 
 ## 6. Tracking
 

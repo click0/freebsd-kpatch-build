@@ -39,6 +39,10 @@
   (`tests/port/package.vm`), with packages that
   `tools/vmtest/fetch-packages.py` fetches on the host and checks
   against the sums of the catalogue.
+- `docs/ANALYSIS.md`: the findings C1 to C5 in `buildpatch(8)` run on
+  test modules, C1 also on a real kernel and counted in `GENERIC`; C5
+  is harmless, C7 (NULL as the source file) and C8 (`sh_info`) are new.
+  `docs/drafts/C1-C5-note.md`: a note about them for the owner to send.
 
 ## 0.3.0 (2026-12-22)
 
