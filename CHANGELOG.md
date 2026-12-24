@@ -73,6 +73,7 @@
   `nop` now and not five, it would have put a line into a function that
   has no such variable any more. `kernel/` knows both forms.
   `tools/check-trees.sh` checks every week that it still applies.
+  The test suite passes on a kernel of that day's `main`.
 - `build` takes a patch that changes a header read by assembly code.
   make rebuilds every `.S` file of the kernel after a change to a
   header that `genassym.c` reads, and the tool refused all such patches
