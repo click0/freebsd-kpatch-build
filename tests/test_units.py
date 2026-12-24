@@ -302,8 +302,8 @@ class ModuleWriterTest(TmpCase):
         build.check_limits(ours, many(module.MAX_FUNCS - 1,
                                       module.MAX_RELOCS))
         for n, m, why in (
-                (module.MAX_FUNCS, 0, "changes 257 functions; the kernel "
-                 "side takes 256 in one module"),
+                (module.MAX_FUNCS, 0, "changes 1025 functions; the kernel "
+                 "side takes 1024 in one module"),
                 (1, module.MAX_RELOCS + 1, "refers to 4097 symbols by "
                  "position; the kernel side takes 4096")):
             with self.assertRaisesRegex(build.BuildError, why):
@@ -311,6 +311,26 @@ class ModuleWriterTest(TmpCase):
             # The upstream code has no such limits.
             build.check_limits(types.SimpleNamespace(
                 live_patch_side="kpatch"), many(n, m))
+
+    def test_the_request_s_own_path(self):
+        # What the thread that enables a patch is in, no switch of all
+        # threads at once ever finds empty.
+        ours = types.SimpleNamespace(live_patch_side="livepatch")
+        theirs = types.SimpleNamespace(live_patch_side="kpatch")
+        build.check_request_path(ours, [fake_extraction([("f", 0)])])
+        bad = [fake_extraction([("f", 0), ("sysctl_root", 0)]),
+               fake_extraction([("amd64_syscall", 0)])]
+        with self.assertRaisesRegex(
+                build.BuildError, r"is in amd64_syscall\(\) and "
+                r"sysctl_root\(\) itself: only .*\(--per-thread\)$"):
+            build.check_request_path(ours, bad)
+        with self.assertRaisesRegex(
+                build.BuildError, r"itself: this kernel, .* never enable"):
+            build.check_request_path(theirs, bad)
+        # A function of a module may have such a name.
+        for f in bad[0].funcs + bad[1].funcs:
+            f.obj = "foo.ko"
+        build.check_request_path(ours, bad)
 
     def test_render_hooks_and_sources(self):
         text = module.render_meta_c(

@@ -2065,6 +2065,7 @@ typedef int lwpid_t;
 struct livepatch_rv {
 	struct livepatch_busy busy, seen;
 };
+static struct thread { lwpid_t td_tid; } self = { 7 }, *curthread = &self;
 static volatile uintptr_t half = 0x7fffa000269e1e2eULL;
 static int livepatch_tries = 3, hz = 1000, calls, found;
 static uintptr_t top;
@@ -2092,8 +2093,8 @@ livepatch_rendezvous(struct livepatch_rv *rv)
 	__builtin_unwind_init();
 	scan();
 	calls++;
-	if (*script == 'b') {
-		rv->busy.tid = 100 + calls;
+	if (*script == 'b' || *script == 's') {
+		rv->busy.tid = *script == 's' ? 7 : 100 + calls;
 		rv->busy.pid = 200 + calls;
 		strcpy(rv->busy.comm, "a sleeper");
 		rv->busy.what = "a function";
@@ -2107,6 +2108,7 @@ livepatch_rendezvous(struct livepatch_rv *rv)
 	}
 	switch (*script++) {
 	case 'b':
+	case 's':
 		return (EBUSY);
 	case 'l':
 		return (EAGAIN);
@@ -2344,6 +2346,9 @@ livepatch_md_branch(uintptr_t at)
                     ("lbl", "EBUSY 3 0 102 a sleeper a function 1"),
                     ("lll", "EAGAIN 3 0 1 locked the process lock 0"),
                     ("be", "EIO 2 0 101 a sleeper a function 1"),
+                    # The requester stays in the way however long it waits.
+                    ("s0", "EBUSY 1 0 7 a sleeper a function 1"),
+                    ("bs0", "EBUSY 2 0 7 a sleeper a function 1"),
                     ("0", "0 1 0 0  - 0")):
                 q = subprocess.run([exe, script], stdout=subprocess.PIPE,
                                    universal_newlines=True, timeout=60)

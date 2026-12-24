@@ -40,7 +40,7 @@ import time
 from . import (a64, bmeta, diff, elf, extract, meta, module, patchmap,
                snapshot)
 from .kernel import (KernelError, KernelImage, ModuleImage, OtherModules,
-                     comment_strings)
+                     REQUEST_PATH, comment_strings)
 
 COMPILERS = re.compile(r"(^|/)(cc|c\+\+|clang(\+\+)?(-\d+)?|gcc\d*|"
                        r"(x86_64|aarch64)-[\w.-]+-(cc|gcc|clang))$")
@@ -1226,6 +1226,21 @@ def check_limits(kimg, extractions):
                          (relocs, module.MAX_RELOCS))
 
 
+def check_request_path(kimg, extractions):
+    """A switch of all threads at once waits until no thread is in a
+    function of the set.  The one that asks for the switch is a thread."""
+    bad = sorted({f.name for x in extractions for f in x.funcs
+                  if f.obj == KERNEL and f.name in REQUEST_PATH})
+    if bad:
+        raise BuildError(
+            "the thread that enables a patch is in %s itself: %s" % (
+                " and ".join("%s()" % n for n in bad),
+                "only a switch thread by thread gets past that "
+                "(--per-thread)" if kimg.live_patch_side == "livepatch" else
+                "this kernel, which switches all threads at once, can never "
+                "enable it"))
+
+
 def own_hooks(extractions, hooks, obj_hooks):
     """obj_hooks with the names the linker knows: a hook that a patch adds
     to a file of several modules is one function for each of them
@@ -1256,6 +1271,8 @@ def write_module_sources(kmoddir, name, extractions, kimg, hooks, sources,
         check_replace(kimg, buildpatch)
     if per_thread:
         check_per_thread(kimg, buildpatch, extractions)
+    else:
+        check_request_path(kimg, extractions)
     if targets:
         check_targets(kimg, buildpatch)
     check_limits(kimg, extractions)

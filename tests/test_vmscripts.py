@@ -203,7 +203,7 @@ class VmScriptsTest(unittest.TestCase):
                           "mod_objhook", "pt_hold",
                           "pt_all",
                           "pt_two", "pt_back", "pt_forms", "host_pt",
-                          "nano_pt", "pt_entry",
+                          "nano_pt", "pt_entry", "req_all", "req_pt",
                           "purge_null", "priv_veto", "own_probes",
                           "nmi_step", "mca_quiet"])
         # On arm64 that without what is not there: the functions written
@@ -217,7 +217,7 @@ class VmScriptsTest(unittest.TestCase):
                           "mca_quiet"])
         self.assertEqual([m[0] for m in mods if "--per-thread" in m],
                          ["pt_hold", "pt_all", "pt_two", "host_pt",
-                          "nano_pt", "pt_entry"])
+                          "nano_pt", "pt_entry", "req_pt"])
         items, mods = vm.parse_script(os.path.join(RK, "suite-upstream.vm"))
         self.assertEqual([m[0] for m in mods],
                          ["hostname_tag", "loadav_often"])
@@ -1044,8 +1044,8 @@ class TestModuleTest(unittest.TestCase):
         with open(os.path.join(RK, "module-back.patch")) as f:
             self.assertIn('+"\tmov\t$71, %eax\\n"', f.read())
         items, mods = vm.parse_script(os.path.join(RK, "perthread.vm"))
-        self.assertIn(("pt_back", "module-back.patch", "--per-thread"),
-                      [(m[0], os.path.basename(m[1]), m[2]) for m in mods])
+        self.assertIn(("pt_back", "module-back.patch", ("--per-thread",)),
+                      [(m[0], os.path.basename(m[1]), m[2:]) for m in mods])
 
     @unittest.skipUnless(shutil.which("clang"), "needs clang")
     def test_entries_written_by_hand(self):
@@ -1119,8 +1119,8 @@ class TestModuleTest(unittest.TestCase):
         self.assertIn('+"\tpush\t$107\\n"', patch)
         self.assertIn("+\tv += 1000;\n", patch)
         items, mods = vm.parse_script(os.path.join(RK, "perthread.vm"))
-        self.assertIn(("pt_forms", "module-entry.patch", "--per-thread"),
-                      [(m[0], os.path.basename(m[1]), m[2]) for m in mods])
+        self.assertIn(("pt_forms", "module-entry.patch", ("--per-thread",)),
+                      [(m[0], os.path.basename(m[1]), m[2:]) for m in mods])
         text = "\n".join(str(i) for _l, i in items)
         self.assertEqual(text.count(
             "test 1 2 word 3 -1 1234 0 count 4 0 1 loop 15 time 6 push 8"),

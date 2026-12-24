@@ -124,6 +124,14 @@
   that the patch adds or removes. They were patched without need. A
   number that the patch changes in the source is never taken for a line.
   docs/DESIGN.md 2.
+- A patch for up to 64 modules and 1024 functions (16 and 256 before; a
+  kernel built with an earlier `kernel/` still takes no more than that).
+  One cumulative patch of the kernel fixes of FreeBSD 15.1 is for 28
+  modules.
+- A patch for a function that the request to enable it is in
+  (`amd64_syscall()`, `sysctl_root()`) needs `--per-thread`. `build`
+  says so, and so does `kernel/`, after one try and not five.
+  `tests/realkernel/perthread-kernel.vm`; docs/DESIGN.md 4.3.
 - README.md, "What cannot be live-patched": how to make a fix fit that
   gives a table or a variable another value, with an example from
   FreeBSD 15.1. The error for such a patch names the place, and a patch

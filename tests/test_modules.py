@@ -1884,7 +1884,7 @@ class ModulePiecesTest(unittest.TestCase):
             target=types.SimpleNamespace(name="m%d.ko" % i,
                                          func_id=lambda: (1, 1)))
             for i in range(module.MAX_OBJS + 1)]
-        with self.assertRaisesRegex(module.ModuleError, "17 modules"):
+        with self.assertRaisesRegex(module.ModuleError, "65 modules"):
             module.render_meta_c("p", many, bytes(20))
         # A patch for the kernel alone has no list, and exports none.
         ex.funcs[0].obj = ex.relocs[0].obj = extract.KERNEL

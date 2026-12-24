@@ -250,8 +250,9 @@ A patch for a function that some thread is always in. Enabling a
 patch waits for a moment at which no thread is in the functions it
 changes, and fails with `EBUSY` when there is none in a few seconds: a
 function that threads sleep in (`kern_clock_nanosleep()` while any
-`sleep` runs) may never have one. A patch built with `--per-thread` is
-switched thread by thread instead: `sysctl kern.patch.fix_foo.enable=1`
+`sleep` runs) may never have one, and one that the request itself goes
+through (`amd64_syscall()`, `sysctl_root()`) never has. A patch built
+with `--per-thread` is switched thread by thread instead: `sysctl kern.patch.fix_foo.enable=1`
 returns at once, every thread that is outside the functions runs the
 new code from then on, and a thread that is in one finishes it in the
 old code and moves when it has left. `kern.patch.transition` shows who
@@ -381,9 +382,10 @@ kpatch-build inspect --kernel kernel.full fix.ko             # records, checked
   modules too, whenever they are loaded);
 * functions the kernel side refuses (see above), and functions that are
   always on some thread's stack (the scheduler, sleep queues, idle
-  loops): `--per-thread` on `kernel/` gets past the ones that every
-  thread leaves now and then, not past a loop that a kernel thread
-  never leaves; the few functions an NMI or a machine check runs
+  loops, and what the request to enable the patch goes through:
+  `amd64_syscall()`, `sysctl_root()`): `--per-thread` on `kernel/` gets
+  past the ones that every thread leaves now and then, not past a loop
+  that a kernel thread never leaves; the few functions an NMI or a machine check runs
   before `kernel/` can hold it back (`trap()`, `nmi_handle_intr()`,
   `mca_intr()`; [docs/DESIGN.md](docs/DESIGN.md#6-limitations)).
 

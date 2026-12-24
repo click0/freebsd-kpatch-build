@@ -71,10 +71,10 @@ SHN_FREEBSD_KPATCH = 0xFF21           # SHN_LOOS + 1
 # build (struct livepatch_md_obj; the list ends with an entry without a
 # name).
 OBJS_SYMBOL = "livepatch_objs"
-MAX_OBJS = 16
+MAX_OBJS = 64
 # kernel/ only: the records of one patch that it takes
 # (build.check_limits()).
-MAX_FUNCS = 256
+MAX_FUNCS = 1024
 MAX_RELOCS = 4096
 KERNEL = "kernel"
 

@@ -1,0 +1,12 @@
+--- a/sys/kern/kern_sysctl.c
++++ b/sys/kern/kern_sysctl.c
+@@ -2457,6 +2457,9 @@
+ 	error = userland_sysctl(td, name, uap->namelen,
+ 		uap->old, uap->oldlenp, 0,
+ 		uap->new, uap->newlen, &j, 0);
++	/* kpatch-build test: another error, to tell the two versions apart. */
++	if (error == EPERM)
++		error = EROFS;
+ 	if (error && error != ENOMEM)
+ 		return (error);
+ 	if (uap->oldlenp) {

@@ -437,8 +437,17 @@ Details that keep the scan honest without changing lock semantics
   left: they hold pointers to the hooks the transition ran and what
   those left behind. They are matched against old functions like any
   other frames (so a set cannot patch what the transition itself
-  runs). Functions on the sysctl path (`sysctl_root()` and its callers)
-  cannot be enabled: they are always on the requester's stack.
+  runs).
+- The requesting thread is looked at first. Functions on the way of the
+  request, from `amd64_syscall()` or `do_el0_sync()` to `sysctl_root()`,
+  are always on its stack, so a switch of all threads at once can never
+  enable a set with one of them, and waiting does not help: there is one
+  try, and the message says that a patch built with `--per-thread` gets
+  past that (4.9: the thread changes sides when it goes back to user
+  mode). `kpatch-build build` refuses such a patch without the option
+  (`REQUEST_PATH` in `kpb/kernel.py`). One of the fixes of FreeBSD 15.1
+  is of this kind (ptrace(2), with the end of a system call inlined into
+  `amd64_syscall()`).
 
 ### 4.4 Writing the text (amd64)
 
@@ -514,7 +523,7 @@ read the stacks of the threads on the CPUs.
   again: the probes in the code of that patch are silent until it is
   loaded again, and the console says so.
 - A record never points outside its module; counts are bounded
-  (32 sets, 256 functions per set, 4096 relocs).
+  (32 sets, 1024 functions per set, 64 modules, 4096 relocs).
 
 ### 4.6 Cumulative sets (atomic replace)
 
@@ -1958,8 +1967,8 @@ open; the branch's form has neither.
   the instructions of a function that reads memory which may not be
   there together with the code of page faults.
 - **Always-busy functions** (the scheduler, sleep queues, idle loops,
-  long-lived kernel threads, the sysctl path) cannot be patched with a
-  stop-the-world check (A6). A set built with `--per-thread` (4.9) is
+  long-lived kernel threads, the way of a system call and of the request
+  itself) cannot be patched with a stop-the-world check (A6). A set built with `--per-thread` (4.9) is
   switched without that moment, for the functions that start with
   instructions a stub can run; but a function that a thread never
   leaves (the main loop of a kernel thread, an idle loop) keeps such a

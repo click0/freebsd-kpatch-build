@@ -49,6 +49,11 @@ SWITCH_PATH_ARM64 = ("arm64_get_writable_addr", "pmap_klookup",
                      "arm64_dic_idc_icache_sync_range",
                      "arm64_idc_aliasing_icache_sync_range",
                      "arm64_aliasing_icache_sync_range")
+# The way of a request to enable a patch, from the entry of the system call
+# (amd64, arm64) to the handler of kern.patch.NAME.enable: the thread that
+# asks is in all of them.
+REQUEST_PATH = ("amd64_syscall", "do_el0_sync", "userland_sysctl",
+                "sysctl_root", "sysctl_root_handler_locked")
 
 # What ld defines itself, as a local symbol, when it links a module as a
 # shared object (arm64).
