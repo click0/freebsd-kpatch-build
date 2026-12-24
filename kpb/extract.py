@@ -208,7 +208,7 @@ def relax_file(path):
 
 class _Extractor:
     def __init__(self, tudiff, obj, kimg, tu_id, out_path, target=None,
-                 others=None, exposed=None):
+                 others=None, exposed=None, shared=None):
         self.d = tudiff
         self.obj = obj
         self.k = kimg
@@ -220,6 +220,7 @@ class _Extractor:
         self.objname = target.name if target is not None else KERNEL
         self.others = others    # for what the target takes from another
         self.exposed = exposed or {}    # exposed_statics()
+        self.shared = shared or {}      # shared_globals()
         self.tu = tu_id
         self.res = Extraction(tu_id, obj.srcfile, out_path)
         self.res.target = target
@@ -297,6 +298,12 @@ class _Extractor:
         self.names.add(made)
         return made
 
+    def link_name(self, name):
+        """The name by which the linker of the patch knows a global symbol
+        that the patch adds to the target."""
+        return shared_name(self.objname, name) \
+            if self.objname in self.shared.get(name, ()) else name
+
     def define(self, sym, name, bind):
         key = ("def", sym.index)
         if key not in self.symmap:
@@ -304,6 +311,8 @@ class _Extractor:
             if sym.type == elf.STT_FUNC:
                 newname = ".text." + name
             wsec = self.include_section(sym.shndx, newname)
+            if bind != elf.STB_LOCAL and name == sym.name:
+                name = self.link_name(name)
             self.symmap[key] = self.w.add_symbol(name, sym.value, sym.size,
                                                  bind, sym.type, wsec)
             if bind == elf.STB_GLOBAL:
@@ -369,6 +378,18 @@ class _Extractor:
             return self.symmap[key]
         return None
 
+    def shared_global(self, name):
+        """The symbol for what the patch adds to more than one of the
+        kernel and its modules: the target's own, else the kernel's."""
+        there = self.shared[name]
+        objname = self.objname if self.objname in there else KERNEL
+        if objname not in there and ("undef", name) not in self.symmap:
+            self.res.errors.append(
+                "'%s' is new in %s; which of them %s means cannot be told" %
+                (name, " and in ".join(sorted(there)), self.objname))
+        return self.undef(shared_name(objname, name) if objname in there
+                          else name)
+
     def resolve(self, sym):
         """Writer symbol standing for a named symbol of the patched object."""
         sym = self.main_name(sym)
@@ -377,6 +398,8 @@ class _Extractor:
             wsym = self.exposed_static(name)
             if wsym is not None:
                 return wsym
+            if name in self.shared:
+                return self.shared_global(name)
             if self.t is not self.k and self.module_has_global(name):
                 return self.module_global(name)
             if self.t is not self.k and self.others is not None and \
@@ -444,11 +467,12 @@ class _Extractor:
             if main is sym and ("alias", name) not in self.symmap:
                 other = next(s for s in self.obj.elf.symbols
                              if s.name == name and s.defined)
+                made = name if other.local else self.link_name(name)
                 self.symmap[("alias", name)] = self.w.add_symbol(
-                    name, other.value, other.size, other.bind, other.type,
+                    made, other.value, other.size, other.bind, other.type,
                     self.secmap[sym.shndx])
                 if not other.local:
-                    self.res.provides.add(name)
+                    self.res.provides.add(made)
         return wsym
 
     def original_func(self, sym):
@@ -936,11 +960,37 @@ def exposed_statics(diffs):
             for name, was_static in d.rebound.items() if was_static}
 
 
+def shared_name(objname, name):
+    return "__kpb_%s_%s" % (_ident(objname), name)
+
+
+def shared_globals(units):
+    """{name: {kernel or module}} of the global functions and data that a
+    patch adds to more than one of them, through a file that is compiled
+    for each: the patch is linked into one module, where every one needs
+    a name of its own (shared_name()).  units: [(kernel.ModuleImage or
+    None, TUDiff, ObjInfo of the patched object)]."""
+    there = {}
+    for target, d, obj in units:
+        new = set(d.new_funcs)
+        syms = [obj.funcs[n] for n in new] + \
+            [obj.objects[n] for n in d.new_objects] + \
+            [s for s in obj.elf.symbols
+             if s.defined and s.name in obj.aliases and
+             obj.aliases[s.name].name in new]
+        for sym in syms:
+            if not sym.local:
+                there.setdefault(sym.name, set()).add(
+                    KERNEL if target is None else target.name)
+    return {name: objs for name, objs in there.items() if len(objs) > 1}
+
+
 def extract(tudiff, patched_obj, kimg, tu_id, out_path, target=None,
-            others=None, exposed=None):
+            others=None, exposed=None, shared=None):
     """Write the patch object for one TU; return an Extraction.  target:
     the kernel.ModuleImage of the module the object is part of; others:
-    the kernel.OtherModules that this one may depend on; exposed: the
-    exposed_statics() of the whole patch."""
+    the kernel.OtherModules that this one may depend on; exposed and
+    shared: the exposed_statics() and shared_globals() of the whole
+    patch."""
     return _Extractor(tudiff, patched_obj, kimg, tu_id, out_path,
-                      target, others, exposed).run()
+                      target, others, exposed, shared).run()

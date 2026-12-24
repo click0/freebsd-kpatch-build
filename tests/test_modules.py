@@ -964,6 +964,61 @@ class OtherModulesTest(ModuleCase):
         self.assertEqual(rc, 1)
         self.assertIn("problem: built for another base.ko", out)
 
+    def test_a_new_function_of_two_modules(self):
+        # linux.ko and linux64.ko are made of the same files.
+        w = self.work()
+        old = "int __attribute__((noinline)) twin_run(int x)\n{ return x; }\n"
+        new = ("int added_state = 1;\nint added(int);\n"
+               "int added(int x)\n{ return x + added_state++; }\n"
+               "void up(void);\nvoid up(void) { added(1); }\n" +
+               old.replace("return x;", "return added(x + 1);"))
+        user = ("int %s(int);\nint __attribute__((noinline)) %s_use(int x)\n"
+                "{ return %s(x + %d); }\n")
+        k = KernelImage(self.kernel)
+        pairs = []
+        for name in ("one", "two", "third"):
+            mdir = os.path.join(w, name)
+            src = user % ("twin_run", name, "twin_run", 1)
+            objs = [self.compile(mdir, "%s_use" % name, src)]
+            if name != "third":
+                objs.append(self.compile(mdir, "twin", old))
+            tp.sh([tp.LD, "-r", "-o", os.path.join(w, name + ".ko")] + objs)
+            image = ModuleImage(os.path.join(w, name + ".ko"))
+            if name != "third":
+                pairs.append(("twin.c", objs[1], self.compile(
+                    os.path.join(mdir, "p"), "twin", new), image))
+            pairs.append(("%s_use.c" % name, objs[0], self.compile(
+                os.path.join(mdir, "p"), "%s_use" % name,
+                user % ("added", name, "added", 2)), image))
+        kmod = os.path.join(w, "kmod")
+        diffs, exs = build.analyze(pairs[:4], k, kmod)
+        self.assertEqual([e for r in diffs + exs for e in r.errors], [])
+        self.assertEqual([m for ex in exs for m in ex.missing], [])
+        out = os.path.join(w, "patch.o")
+        tp.sh([tp.LD, "-r", "-o", out] + [ex.out_path for ex in exs])
+        syms = {s.name: s for s in elf.ElfFile(out).symbols if s.name}
+        for obj in ("one.ko", "two.ko"):
+            for name in ("added", "added_state", "up"):
+                self.assertTrue(syms[extract.shared_name(obj, name)].defined)
+                self.assertNotIn(name, syms)
+        # Each module's code has its own.
+        for ex, obj in zip(exs, ("one_ko", "one_ko", "two_ko", "two_ko")):
+            self.assertEqual({s.name.split("_ko_")[0][len("__kpb_"):] + "_ko"
+                              for s in elf.ElfFile(ex.out_path).symbols
+                              if "_ko_" in s.name}, {obj})
+        # And its own hook, but the patch has no such one.
+        ups = {o: {"coming": "up", "going": "down"} for o in ("one.ko",)}
+        self.assertEqual(build.own_hooks(exs, {}, ups), {"one.ko": {
+            "coming": "__kpb_one_ko_up", "going": "down"}})
+        with self.assertRaisesRegex(build.BuildError,
+                                    "hook up is new in one.ko and in two.ko"):
+            build.own_hooks(exs, {"pre_patch": "up"}, None)
+        # Which one a third module means nobody can tell.
+        diffs, exs = build.analyze(pairs, k, kmod)
+        self.assertEqual([e for r in diffs + exs for e in r.errors], [
+            "'added' is new in one.ko and in two.ko; which of them third.ko "
+            "means cannot be told"])
+
 
 def write_module_metas(moddir, makefile):
     """Meta files for the build directory of the module of

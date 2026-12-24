@@ -1213,6 +1213,24 @@ def check_limits(kimg, extractions):
                          (relocs, module.MAX_RELOCS))
 
 
+def own_hooks(extractions, hooks, obj_hooks):
+    """obj_hooks with the names the linker knows: a hook that a patch adds
+    to a file of several modules is one function for each of them
+    (extract.shared_globals())."""
+    made = {name for ex in extractions for name in ex.provides}
+    names = sorted({t[0] for t in module.targets_of(extractions)} | {KERNEL})
+    for fn in hooks.values():
+        there = [n for n in names if fn and
+                 extract.shared_name(n, fn) in made]
+        if there:
+            raise BuildError("the hook %s is new in %s; give it to one file "
+                             "only" % (fn, " and in ".join(there)))
+    return {obj: {h: extract.shared_name(obj, fn)
+                  if fn and extract.shared_name(obj, fn) in made else fn
+                  for h, fn in fns.items()}
+            for obj, fns in (obj_hooks or {}).items()}
+
+
 def write_module_sources(kmoddir, name, extractions, kimg, hooks, sources,
                          srcdir, objdir, kpath, extra, buildpatch=None,
                          replace=False, replaces=None, obj_hooks=None,
@@ -1231,6 +1249,7 @@ def write_module_sources(kmoddir, name, extractions, kimg, hooks, sources,
     if obj_hooks and not targets:
         raise BuildError("hooks for %s, but the patch changes no module" %
                          ", ".join(sorted(obj_hooks)))
+    obj_hooks = own_hooks(extractions, hooks, obj_hooks)
     if buildpatch:
         with open(os.path.join(kmoddir, "kpb_meta.c"), "w") as fh:
             fh.write(meta.render_meta_c(name, extractions, hooks, sources))
@@ -1353,13 +1372,14 @@ def analyze(pairs, kimg, kmoddir, line_ctx=None, keep_line_only=False,
         d.target = target.name if target is not None else KERNEL
         units.append((target, d, pi))
     exposed = extract.exposed_statics([(t, d) for t, d, _pi in units])
+    shared = extract.shared_globals(units)
     for target, d, pi in units:
         if not d.has_changes or d.errors:
             continue
         tu = len(extractions)
         out = os.path.join(kmoddir, "kpb_tu%d.o" % tu)
         extractions.append(extract.extract(d, pi, kimg, tu, out, target,
-                                           others, exposed))
+                                           others, exposed, shared))
     extract.settle_externals(extractions)
     return [d for _t, d, _pi in units], extractions
 
