@@ -364,6 +364,27 @@ su -m nobody -c 'sysctl kern.hostname=nobody' > /dev/null 2>&1; sysctl -n kern.h
 @expect (?m)^freebsd\s*$
 dt_off
 @expect fired=1\b
+# By DTrace, for a probe of fbt that is on in the code of the patch: sdt
+# was not asked then, and all goes on as before.
+sysctl kern.patch.priv_veto.enable=0
+@expect-rc 0
+@timeout 120
+dt_on 'fbt:priv_veto::'
+@expect (?m)^1\s*$
+kldunload priv_veto
+@expect-rc 1
+@expect Device busy
+dt_off
+@expect fired=\d
+sysctl kern.patch.priv_veto.enable=1
+@expect-rc 0
+@timeout 120
+dt_on "$ERR"
+@expect (?m)^1\s*$
+su -m nobody -c 'sysctl kern.hostname=nobody' > /dev/null 2>&1; sysctl -n kern.hostname
+@expect (?m)^freebsd\s*$
+dt_off
+@expect fired=1\b
 sysctl kern.patch.priv_veto.enable=0 && sysctl debug.kpbveto=0 && kldunload priv_veto
 @expect-rc 0
 
