@@ -73,6 +73,26 @@
   `nop` now and not five, it would have put a line into a function that
   has no such variable any more. `kernel/` knows both forms.
   `tools/check-trees.sh` checks every week that it still applies.
+- `build` takes a patch that changes a header read by assembly code.
+  make rebuilds every `.S` file of the kernel after a change to a
+  header that `genassym.c` reads, and the tool refused all such patches
+  ("assembly sources changed"). It compiles these files too now, and
+  refuses only a patch that changes their code, or a size or offset
+  that `genassym.c` tells them.
+- `build` takes several patches of which one changes what an earlier one
+  has made (a fix and the fix for it, a cumulative patch); each was
+  checked against the unpatched source.
+- Two runs of `build` in one source tree wait for one another. They
+  had compiled each other's patch into their objects.
+- Functions with two names (`__strong_reference()`, `#pragma weak`), as
+  in ZFS's `dbuf.c`, no longer stop the build of every patch for their
+  file. A patch that turns a second name into a function, or back, is
+  refused.
+- A string that code reads from its middle, and the line number in a
+  fail point, no longer count as static data that the patch renames or
+  changes.
+- `build` names the files when no object depends on what the patch
+  changes, and asks about the architecture and the options too.
 - `docs/ANALYSIS.md`: the findings C1 to C5 in `buildpatch(8)` run on
   test modules, C1 also on a real kernel and counted in `GENERIC`; C5
   is harmless, C7 (NULL as the source file) and C8 (`sh_info`) are new.

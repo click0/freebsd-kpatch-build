@@ -314,8 +314,26 @@ class _Extractor:
                     self.address[self.symmap[key]] = there[0].value
         return self.symmap[key]
 
+    def main_name(self, sym):
+        """The symbol of a function by which the patch knows it, for one of
+        its other names (diff.ObjInfo.aliases): the function itself, or
+        sym when it is not the same place in the target.  A weak name may
+        be that of a function of another file there."""
+        main = self.obj.aliases.get(sym.name)
+        if main is None or not sym.defined or sym.type != elf.STT_FUNC or \
+                main.name not in self.included_funcs:
+            return sym
+        there = {s.value for s in self.t.matches(sym.name)}
+        if main.name in self.d.new_funcs and not there:
+            return main
+        # Not told: the name leads to the target's function, which leads
+        # to the new code.
+        return main if len(there) == 1 and there == {
+            s.value for s in self.t.matches(main.name)} else sym
+
     def resolve(self, sym):
         """Writer symbol standing for a named symbol of the patched object."""
+        sym = self.main_name(sym)
         name = sym.name
         if not sym.defined:
             if self.t is not self.k and self.module_has_global(name):
@@ -374,7 +392,18 @@ class _Extractor:
                 return self.symmap[("def", sym.index)]
             return self.define(sym, self.made_name("__kpb_new_%d_" % self.tu,
                                                    sym.name), elf.STB_GLOBAL)
-        return self.define(sym, sym.name, sym.bind)
+        wsym = self.define(sym, sym.name, sym.bind)
+        for name, main in sorted(self.obj.aliases.items()):
+            # Other objects of the patch may use the other names.
+            if main is sym and ("alias", name) not in self.symmap:
+                other = next(s for s in self.obj.elf.symbols
+                             if s.name == name and s.defined)
+                self.symmap[("alias", name)] = self.w.add_symbol(
+                    name, other.value, other.size, other.bind, other.type,
+                    self.secmap[sym.shndx])
+                if not other.local:
+                    self.res.provides.add(name)
+        return wsym
 
     def original_func(self, sym):
         """The function that a changed one stands in for."""
@@ -463,6 +492,7 @@ class _Extractor:
         """Writer symbol for a named symbol that a reference leads to.
         start: it points to the first byte; address: it is not a branch
         (takes_address())."""
+        sym = self.main_name(sym)
         if not (address and start and sym.type == elf.STT_FUNC):
             return self.resolve(sym)
         if sym.name in self.originals and sym.defined:

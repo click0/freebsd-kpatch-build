@@ -64,6 +64,9 @@ instruction loads an imm32 that goes to a call (directly, or through a
 callee-saved register the compiler hoisted it into), and each old value
 is a line of an untouched function that the patch maps to the new value.
 Anything else counts as a change.
+Static data that names its own line is left out the same way: the
+structure of a fail point has `"(kern_foo.c:1234)"` in it, and the
+patch goes on with the kernel's (`diff.moved_place()`).
 
 Nor does a number clang gives a name to set it apart from another of
 the file: a static of a block (`f.buf.263`), the table of a switch (in
@@ -88,6 +91,27 @@ The parts clang makes of a static structure (`x.0`, `x.1`) are numbered
 by the fields the file uses; they get the warning when a line of the
 patch names the structure. Eight files of the 1080 of
 `LIVEPATCH-DEBUG` have writable statics that share a name.
+A string that code refers to somewhere past its beginning has a symbol
+with a number too (`.L.str.8`); such a reference is made relative to the
+section on reading, like clang's others (`ObjInfo._unname_literals()`),
+and is told by the text.
+
+A function can have two names (`__strong_reference()`, `#pragma weak`,
+as `dbuf_add_ref()` of ZFS has). It is patched once, under the global
+name; a call by the other goes to the new code when the kernel has both
+at one address, and to what the kernel has under that name when the
+linker took a function of another file for a weak one
+(`ObjInfo._settle_aliases()`, `Extractor.main_name()`). A patch that
+makes a function another name of one, or the reverse, is refused.
+
+Assembly code is not patched, but a change of a header reaches it: make
+rebuilds every `.S` file when `genassym.c` reads the header, and that
+is most of them. So both sources are compiled there too
+(`build.settle_assembly()`). What `genassym.c` tells the assembler, the
+sizes of its symbols, and the code of the `.S` files have to be the same
+before and after the patch; if not, the patch changes a layout that
+assembly code knows, and is refused by the name of the structure or the
+file.
 
 gcc can put a part of a function elsewhere: what it takes for seldom
 run becomes `foo.cold` in a section of its own

@@ -1369,6 +1369,9 @@ def print_report(diffs, extractions, fh=sys.stderr):
             print("    line     %s (only __LINE__ values differ; %s)" %
                   (n, "patched anyway, --keep-line-only" if kept else
                    "left out"), file=fh)
+        for n in getattr(d, "line_data", ()):
+            print("    line     %s (static data that differs only in the "
+                  "line it names; the kernel's is used)" % n, file=fh)
         for n in d.new_funcs:
             print("    new      %s" % n, file=fh)
         for n in sorted(d.parts):
@@ -1419,9 +1422,6 @@ def report_json(diffs, extractions, kimg):
 
 
 def build(args):
-    env = dict(os.environ)
-    srcdir = os.path.abspath(args.srcdir)
-    objdir = os.path.abspath(args.objdir)
     locks = TreeLocks()
     try:
         return build_locked(args, locks)
@@ -1430,6 +1430,9 @@ def build(args):
 
 
 def build_locked(args, locks):
+    env = dict(os.environ)
+    srcdir = os.path.abspath(args.srcdir)
+    objdir = os.path.abspath(args.objdir)
     workdir = os.path.abspath(args.workdir)
     os.makedirs(workdir, exist_ok=True)
     kpath = kernel_image_path(objdir)
@@ -1473,19 +1476,19 @@ def build_locked(args, locks):
                              "which directory the patches are for")
         psrc = os.path.abspath(psrc or ext[0])
         emods = external_modules(ext, env, make_argv(args), margs)
+        locks.take([psrc, srcdir] if kpatches else [psrc])
         msp = SourcePatch(psrc, args.patches, args.strip)
         if kpatches:
             ksp = SourcePatch(srcdir, kpatches,
-        locks.take([psrc, srcdir] if kpatches else [psrc])
                               args.strip if kstrip is None else kstrip)
     elif margs or psrc is not None or kpatches:
         raise BuildError("--module-make-arg, --module-src and "
                          "--kernel-patch go with --module-dir")
     else:
+        locks.take([srcdir])
         ksp = SourcePatch(srcdir, args.patches, args.strip)
     # The kernel's build answers for the kernel and the modules built
     # with it (intree); the make of a module built outside it for that
-        locks.take([srcdir])
     # module.
     sps = [sp for sp in (ksp, msp) if sp is not None]
     intree = only != {KERNEL}
@@ -1697,10 +1700,10 @@ def build_locked(args, locks):
                     sp.restore_times()
         finally:
             stop.end()
+    clist = settle_assembly(clist, orig, patched)
     if not getattr(args, "skip_build_check", False):
         # Only what the patch changes goes into its module.
         mine = [c for c in clist if c.external or
-    clist = settle_assembly(clist, orig, patched)
                 same_code(orig[c.obj], patched[c.obj])]
         if mine:
             log("comparing what is built with what the original sources "

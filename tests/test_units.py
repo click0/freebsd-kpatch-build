@@ -2412,20 +2412,20 @@ os.execv(sys.executable, [sys.executable, %(fakemake)r] + sys.argv[1:])
              for n in d.ambiguous])
 
     @contextlib.contextmanager
-    def everything_found(self):
+    def everything_found(self, matches=lambda name: [
+            elf.Symbol(1, name, 0x12, 0, 1, 64, 8, None)]):
         """The kernel has every symbol, and every function of it can be
         patched."""
         with mock.patch.object(self.kimg, "find",
                                return_value=(3, None)), \
-                mock.patch.object(self.kimg, "matches",
-                                  return_value=[1]), \
+                mock.patch.object(self.kimg, "matches", matches), \
                 mock.patch.object(self.kimg, "check_patchable",
                                   return_value=[]), \
                 mock.patch.object(self.kimg, "per_thread_problem",
                                   return_value=None):
             yield
 
-    def extract_pair(self, name, orig, patched, target=None):
+    def extract_pair(self, name, orig, patched, target=None, **kw):
         """(diff, extraction, {function: [(offset, type, symbol, addend)]}
         of the patch object) of two sources; every symbol of theirs is
         found in the kernel, or in the module target."""
@@ -2433,7 +2433,7 @@ os.execv(sys.executable, [sys.executable, %(fakemake)r] + sys.argv[1:])
         pi = diff.ObjInfo(p)
         d = diff.diff_objects(diff.ObjInfo(o), pi)
         out = os.path.join(self.tmp, name + ".o")
-        with self.everything_found():
+        with self.everything_found(**kw):
             ex = extract.extract(d, pi, self.kimg, 0, out, target)
         relas = {}
         if os.path.exists(out):
@@ -2530,6 +2530,176 @@ os.execv(sys.executable, [sys.executable, %(fakemake)r] + sys.argv[1:])
         d, ex = run("single", up, up.replace("v > 0", "v > 1"))
         self.assertEqual((d.numbered, d.ambiguous, ex.errors, ex.warnings),
                          ({}, [], [], []))
+
+    def test_a_function_with_two_names(self):
+        # __strong_reference() and #pragma weak (dbuf_add_ref() of ZFS):
+        # one function with one place in the kernel.
+        src = """
+        void seen(int);
+        void go(int v) __attribute__((noinline));
+        void use(int v);
+        #pragma weak also_go = go
+        void also_go(int v);
+        extern __typeof(go) strong_go __attribute__((alias("go")));
+        void
+        go(int v)
+        {
+                seen(v%s);
+        }
+        void
+        use(int v)
+        {
+                also_go(v);
+                strong_go(v%s);
+                go(v);
+        }
+        """
+
+        def calls(relas):
+            return sorted(r[2] for rs in relas.values() for r in rs
+                          if r[1] in (elf.R_X86_64_PLT32,
+                                      elf.R_X86_64_PC32))
+        syms = [elf.Symbol(1, n, 0x12, 0, 1, v, 8, None)
+                for n, v in (("go", 64), ("also_go", 64), ("strong_go", 64),
+                             ("use", 0), ("seen", 0))]
+        there = {s.name: [s] for s in syms}
+
+        def run(name, a, b):
+            return self.extract_pair(name, a, b,
+                                     matches=lambda n: there.get(n, []))
+        d, ex, relas = run("alias", src % ("", ""), src % (" + 1", " + 1"))
+        self.assertEqual((d.changed, d.errors, ex.errors),
+                         (["go", "use"], [], []))
+        self.assertEqual([f.name for f in ex.funcs], ["go", "use"])
+        self.assertEqual(calls(relas), ["__kpb_new_0_go"] * 3 + ["seen"])
+        # Another file has a function of the weak name, which the linker
+        # took: that call goes there.
+        there["also_go"] = [elf.Symbol(1, "also_go", 0x12, 0, 1, 128, 8,
+                                       None)]
+        d, ex, relas = run("weaker", src % ("", ""), src % (" + 1", " + 1"))
+        self.assertEqual(calls(relas), ["__kpb_new_0_go"] * 2 +
+                         ["also_go", "seen"])
+        # Only the caller changes.
+        d, ex, relas = run("caller", src % ("", ""), src % ("", " + 1"))
+        self.assertEqual(d.changed, ["use"])
+        # (clang itself writes go for strong_go.)
+        self.assertEqual(calls(relas), ["also_go", "go", "go"])
+        # A new function with two names has both in the patch.
+        plain = "void old(int v);\nvoid old(int v) { }\n"
+        there.clear()
+        d, ex, relas = run("newer", plain, plain + src % ("", ""))
+        self.assertEqual((d.new_funcs, d.errors), (["go", "use"], []))
+        self.assertLessEqual({"go", "also_go", "strong_go"}, ex.provides)
+        # One that becomes another name of a function, or stops being
+        # one: its place in the kernel would go on as it was.
+        apart = src.replace("extern __typeof(go) strong_go "
+                            "__attribute__((alias(\"go\")));",
+                            "void strong_go(int v);\n"
+                            "void strong_go(int v) { seen(v + 9); }")
+        self.assertNotEqual(apart, src)
+        for name, a, b, why in (
+                ("join", apart, src, "'strong_go' is another name of 'go' "
+                 "now, and was a function of its own; not supported"),
+                ("split", src, apart, "'strong_go' is a function of its own "
+                 "now, and was another name of 'go'; not supported"),
+                ("more", src.replace("#pragma weak also_go = go", ""), src,
+                 "'also_go' is another name of 'go' now, and was none; not "
+                 "supported")):
+            o, p = self.compile_pair(name, a % ("", ""), b % ("", ""))
+            d = diff.diff_objects(diff.ObjInfo(o), diff.ObjInfo(p))
+            self.assertEqual(d.errors, [why])
+
+    def test_strings_with_a_symbol(self):
+        # clang gives a string a symbol when code refers to the middle of
+        # it; its number is no part of a name.
+        src = """
+        void seen(const char *);
+        void go(void);
+        void other(int v);
+        void
+        other(int v)
+        {%s
+                seen(&"zvol/of a pool"[5]);
+        }
+        void
+        go(void)
+        {
+                seen(&"zfs/of nobody"[4]);
+                seen("whole");
+        }
+        """
+        o, p = self.compile_pair("strs", src % "", src %
+                                 "\n\t\tif (v)\n\t\t\tseen(&\"new one\"[4]);")
+        names = [s.name for s in elf.ElfFile(p).symbols
+                 if s.name.startswith(".L.str")]
+        self.assertTrue(names)      # else this shows nothing
+        pi = diff.ObjInfo(p)
+        self.assertEqual([n for n in pi.objects if n.startswith(".L")], [])
+        d = diff.diff_objects(diff.ObjInfo(o), pi)
+        self.assertEqual((d.changed, d.ambiguous, d.new_objects, d.errors),
+                         (["other"], [], [], []))
+        _d, ex, relas = self.extract_pair("strs", src % "", src %
+                                          "\n\t\tif (v)\n\t\t\tseen("
+                                          "&\"new one\"[4]);")
+        self.assertEqual((ex.errors, ex.warnings), ([], []))
+        new = elf.ElfFile(os.path.join(self.tmp, "strs.o"))
+        self.addCleanup(new.close)
+        got = set()
+        for sec in new.sections:
+            for r in new.relas_for(sec.index):
+                sym = new.symbols[r.sym]
+                if sym.type == elf.STT_SECTION and new.sec(
+                        sym.shndx).flags & elf.SHF_MERGE:
+                    self.assertEqual(r.type, elf.R_X86_64_32S)
+                    got.add(elf.cstring_at(new.sec(sym.shndx).data,
+                                           sym.value + r.addend))
+        self.assertEqual(got, {b"one", b"of a pool"})
+
+    def test_a_fail_point_that_moves(self):
+        # KFAIL_POINT_CODE() has a static structure with the place in the
+        # source in it: a patch above it does not change the structure in
+        # any way that matters.
+        src = """%s
+        #define S(x) #x
+        #define X(x) S(x)
+        struct fp { const char *name; int n; const char *where; };
+        void seen(struct fp *);
+        void go(int);
+        void below(void);
+        void go(int v) {
+                seen((void *)(long)(v%s));
+        }
+        void
+        below(void)
+        {
+                static struct fp point = { %s, %s,
+                    "(" __FILE__ ":" X(__LINE__) ")" };
+                seen(&point);
+        }
+        """
+        plain = src % ("", "", '"here"', "0")
+        moved = src % ("\n\n", " + 1", '"here"', "0")
+        d, ex, _relas = self.extract_pair("fp", plain, moved)
+        # (The two are compiled in directories of their own: the names of
+        # the files differ.)
+        self.assertEqual(len(d.errors), 1)
+        fixed = '# 1 "fp.c"'
+        for name, new, changed in (
+                ("fp1", moved, None),
+                ("fp2", src % ("\n\n", " + 1", '"there"', "0"), "below."),
+                ("fp3", src % ("\n\n", " + 1", '"here"', "7"), "below."),
+                ("fp4", plain.replace("fp.c", "x.c"), "none")):
+            d, ex, _relas = self.extract_pair(name, fixed + plain,
+                                              fixed + new)
+            if changed is None:
+                self.assertEqual((d.changed, d.errors, d.line_data),
+                                 (["go"], [], ["below.point"]))
+                self.assertEqual(d.as_dict()["line_only_data"],
+                                 ["below.point"])
+            elif changed != "none":
+                self.assertEqual(d.line_data, [])
+                self.assertRegex(d.errors[0], "static data 'below.point' "
+                                 "changed")
 
     def test_names_that_c_cannot_write(self):
         # 'go.count' and go_count are one name with '_' for the dot; so
