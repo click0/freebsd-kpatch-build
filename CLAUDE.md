@@ -242,6 +242,8 @@ tools/b10-workaround.sh  boot panic B10 of the upstream branch: check a
                       kern_kpatch.c, or work around it in a local checkout
 docs/CLOUD-TEST.md    real-kernel test plan: cross-build + QEMU
 tools/check-upstream.sh  compares docs/upstream.lock with upstream
+tools/check-trees.sh  does kernel/ still apply to FreeBSD's main, stable
+                      and release branches (fetches only the files it changes)
 tools/release-notes.py  checks a version and prints the text of its
                       release (for .github/workflows/release.yml)
 docs/releases/        X.Y.Z.md: the text of a release, when it has one
@@ -270,10 +272,12 @@ KPB_FUZZ_N=3000 KPB_FUZZ_SEED=7 python3 -m unittest discover -s tests/fuzz
                                            # longer fuzz run (default 300, 1)
 ./kpatch-build --help
 sh tools/check-upstream.sh                 # 0 = no change, 10 = changed
+sh tools/check-trees.sh                    # 0 = kernel/ applies, 10 = not
 ```
 
 CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
-`upstream-watch.yml` checks upstream weekly and opens an issue.
+`upstream-watch.yml` checks upstream weekly, and whether `kernel/` still
+applies to FreeBSD's branches, and opens an issue.
 
 ## Conventions
 
