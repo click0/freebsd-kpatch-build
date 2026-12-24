@@ -1247,7 +1247,10 @@ def analyze(pairs, kimg, kmoddir, line_ctx=None, keep_line_only=False,
         pi = diff.ObjInfo(p, srcfile)
         d = diff.diff_objects(oi, pi, (line_ctx or {}).get(p), touched)
         if keep_line_only and d.line_only:
-            d.changed = sorted(d.changed + d.line_only)
+            kept, d.line_only = d.line_only, []
+            d.changed = sorted(d.changed + kept)
+            diff.settle_parts(oi, pi, d)
+            d.line_only = kept
             d.kept_line_only = True
         d.target = target.name if target is not None else KERNEL
         diffs.append(d)
@@ -1278,6 +1281,8 @@ def print_report(diffs, extractions, fh=sys.stderr):
                    "left out"), file=fh)
         for n in d.new_funcs:
             print("    new      %s" % n, file=fh)
+        for n in sorted(d.parts):
+            print("    part     %s (of %s)" % (n, d.parts[n]), file=fh)
         for n in d.new_objects:
             print("    new data %s" % n, file=fh)
         for n in sorted(getattr(d, "renamed", {})):

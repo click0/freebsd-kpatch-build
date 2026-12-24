@@ -226,7 +226,8 @@ class _Extractor:
         self.address = {}
         self.literals = {}
         self.litsec = None
-        self.included_funcs = set(tudiff.changed) | set(tudiff.new_funcs)
+        self.included_funcs = set(tudiff.changed) | set(tudiff.new_funcs) | \
+            set(tudiff.parts)
         self.originals = set()  # changed functions found in the target
         self.new_objects = set(tudiff.new_objects)
         self.secmap = {}      # patched section index -> writer section
@@ -774,7 +775,7 @@ class _Extractor:
                                sym.local, self.objname)
             func.per_thread_problem = self.t.per_thread_problem(ksym)
             self.res.funcs.append(func)
-        for name in self.d.new_funcs:
+        for name in self.d.new_funcs + sorted(self.d.parts):
             self.define_included_func(fsyms[name])
         while True:
             while self.queue:
