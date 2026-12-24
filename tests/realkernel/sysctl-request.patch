@@ -1,12 +1,18 @@
 --- a/sys/kern/kern_sysctl.c
 +++ b/sys/kern/kern_sysctl.c
-@@ -2457,6 +2457,9 @@
- 	error = userland_sysctl(td, name, uap->namelen,
- 		uap->old, uap->oldlenp, 0,
- 		uap->new, uap->newlen, &j, 0);
+@@ -2444,3 +2444,15 @@
++static int	kpb_sysctl(struct thread *, struct __sysctl_args *);
++
+ int
+ sys___sysctl(struct thread *td, struct __sysctl_args *uap)
+ {
++	int error;
++
 +	/* kpatch-build test: another error, to tell the two versions apart. */
-+	if (error == EPERM)
-+		error = EROFS;
- 	if (error && error != ENOMEM)
- 		return (error);
- 	if (uap->oldlenp) {
++	error = kpb_sysctl(td, uap);
++	return (error == EPERM ? EROFS : error);
++}
++
++static int
++kpb_sysctl(struct thread *td, struct __sysctl_args *uap)
++{
