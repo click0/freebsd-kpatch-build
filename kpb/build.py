@@ -1414,6 +1414,18 @@ def analyze(pairs, kimg, kmoddir, line_ctx=None, keep_line_only=False,
     return [d for _t, d, _pi in units], extractions
 
 
+def shared_sysctls(diffs):
+    """[(name, [kernel or module])] of the new sysctls that several
+    objects bring, a file of the kernel and of a module or of two: the
+    kernel registers the one it sees first, of the object that comes
+    first here, and what a sysctl sets is that object's own copy."""
+    where = {}
+    for d in diffs:
+        for n in d.new_sysctls:
+            where.setdefault(n, []).append(getattr(d, "target", KERNEL))
+    return sorted((n, w) for n, w in where.items() if len(w) > 1)
+
+
 def print_report(diffs, extractions, fh=sys.stderr):
     for d in diffs:
         if not (d.has_changes or d.errors or d.warnings):
@@ -1464,6 +1476,12 @@ def print_report(diffs, extractions, fh=sys.stderr):
             print("    warning: %s" % w, file=fh)
         for e in ex.errors:
             print("    ERROR: %s" % e, file=fh)
+    for name, where in shared_sysctls(diffs) if extractions else ():
+        print("  note: the sysctl %s is new in %s: the kernel registers the "
+              "first alone, and says of the rest that it \"failed to "
+              "unregister\" them when the patch is unloaded" %
+              (name, " and in ".join("the kernel" if w == KERNEL else w
+                                     for w in where)), file=fh)
 
 
 def without_problems(diffs, extractions):

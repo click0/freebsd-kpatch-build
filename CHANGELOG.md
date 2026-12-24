@@ -95,7 +95,9 @@
   nodes, and a fail point with its sysctls: the kernel registers those
   of every module. They were refused as a changed linker set. A sysctl
   that leads to something in a module the patch is for is refused.
-  `tests/realkernel/sysctl.vm`.
+  `tests/realkernel/sysctl.vm`. When the file is part of the kernel and
+  of a module, or of two modules, each brings the sysctl and the kernel
+  registers one: `build` says so.
 - A patch for a module that takes functions or data from another module
   (`alias_smedia.ko` from `libalias.ko`, `linux.ko` from
   `linux_common.ko`): the new code reaches them by position, as those of
@@ -126,8 +128,8 @@
   docs/DESIGN.md 2.
 - A patch for up to 64 modules and 1024 functions (16 and 256 before; a
   kernel built with an earlier `kernel/` still takes no more than that).
-  One cumulative patch of the kernel fixes of FreeBSD 15.1 is for 28
-  modules.
+  One cumulative patch of the kernel fixes of FreeBSD 15.1 changes 25
+  modules and takes functions from three more.
 - A patch for a function that the request to enable it is in
   (`amd64_syscall()`, `sysctl_root()`) needs `--per-thread`. `build`
   says so, and so does `kernel/`, after one try and not five.

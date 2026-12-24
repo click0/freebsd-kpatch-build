@@ -122,7 +122,15 @@ What it leads to must not be in a module that the patch is for
 sysctl would read what is not there. Two loaded patches cannot have the
 same sysctl. The kernel keeps the first one, so a cumulative patch that
 brings a sysctl of an earlier patch again has to give it another name,
-or be loaded when the earlier one is gone (`sysctl.vm`).
+or be loaded when the earlier one is gone (`sysctl.vm`). The same holds
+inside one patch, for a file that is part of the kernel and of a module
+(`crypto.c`, `crypto.ko`) or of two modules: each copy of the code has a
+sysctl and a variable of its own, and only the first is registered, the
+kernel's where it has one. `build` says so. That is right for a file the
+kernel has, which never loads the module then; for two modules the
+sysctl reaches the code of the first. When such a patch is unloaded the
+kernel prints `failed(22) to unregister sysctl` of the second, which was
+never registered.
 
 Assembly code is not patched, but a change of a header reaches it: make
 rebuilds every `.S` file when `genassym.c` reads the header, and that

@@ -21,6 +21,7 @@ Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 
 import argparse
 import contextlib
+import copy
 import difflib
 import fcntl
 import io
@@ -2719,6 +2720,20 @@ os.execv(sys.executable, [sys.executable, %(fakemake)r] + sys.argv[1:])
         self.assertIn("    new data strict\n    sysctl   new_oid (new; there "
                       "while the patch is loaded)\n", out.getvalue())
         self.assertNotIn("new data node", out.getvalue())
+        self.assertNotIn("registers the first", out.getvalue())
+        # A file that is part of the kernel and of a module, too: both
+        # copies bring the sysctl, and the kernel takes one.
+        other = copy.copy(d)
+        other.target = "demo.ko"
+        self.assertEqual(build.shared_sysctls([d]), [])
+        self.assertEqual(build.shared_sysctls([d, other]),
+                         [("new_oid", ["kernel", "demo.ko"]),
+                          ("node", ["kernel", "demo.ko"])])
+        out = io.StringIO()
+        build.print_report([d, other], [ex], out)
+        self.assertIn("  note: the sysctl node is new in the kernel and in "
+                      "demo.ko: the kernel registers the first alone",
+                      out.getvalue())
         # The first ones of a file: it had no such set.
         plain = plain.replace("OID(old_oid", "#define NONE(a, b, c, d) "
                               "int a\n        NONE(old_oid")
