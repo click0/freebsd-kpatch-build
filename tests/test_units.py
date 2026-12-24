@@ -2448,6 +2448,168 @@ os.execv(sys.executable, [sys.executable, %(fakemake)r] + sys.argv[1:])
         subprocess.check_call(["clang", "-target", "x86_64-unknown-freebsd15",
                                "-c", "-o", c + ".o", c])
 
+    def test_a_function_in_two_parts(self):
+        """What gcc makes of a function with a path that seldom runs: a
+        second function, foo.cold, which goes back into the middle of the
+        first.  The new code of the one never goes on in the other's old
+        code."""
+        src = """
+        __asm__(
+        "   .section .text.unlikely.foo, \\"ax\\", @progbits\\n"
+        "   .type   foo.cold, @function\\n"
+        "foo.cold:\\n"
+        "   movl    %%ebx, %%edi\\n"
+        "%s"
+        "   call    warnit\\n"
+        "%s"
+        "   .size   foo.cold, . - foo.cold\\n"
+        "   .section .text.foo, \\"ax\\", @progbits\\n"
+        "   .globl  foo\\n"
+        "   .type   foo, @function\\n"
+        "foo:\\n"
+        "   pushq   %%rbx\\n"
+        "   movl    %%edi, %%ebx\\n"
+        "   cmpl    $100, %%ebx\\n"
+        "   jg      .text.unlikely.foo\\n"
+        ".Lback:\\n"
+        "   leal    %d(%%rbx), %%edi\\n"
+        "   call    other\\n"
+        "   popq    %%rbx\\n"
+        "   ret\\n"
+        "   .size   foo, . - foo\\n");
+        """
+        jump = '   jmp     .text.foo+0xc\\n'
+        base = src % ("", jump, 1)
+        whole = {(f, "__kpb_new_0_" + f) for f in ("foo",)}
+        warning = "a part of 'foo' is elsewhere in the kernel ('foo.cold'"
+        for name, text, parts in (
+                # Only the one, only the other, and both.
+                ("split1", src % ("", jump, 2), {"foo.cold": "foo"}),
+                ("split2", src % ("   incl %edi\\n", jump, 1),
+                 {"foo.cold": "foo"}),
+                ("split3", src % ("   incl %edi\\n", jump, 2),
+                 {"foo.cold": "foo"})):
+            d, ex, relas = self.extract_pair(name, base, text)
+            self.assertEqual((d.changed, d.new_funcs, d.parts, d.errors),
+                             (["foo"], [], parts, []), name)
+            self.assertEqual(len(d.warnings), 1)
+            self.assertTrue(d.warnings[0].startswith(warning))
+            self.assertEqual(ex.errors, [])
+            # The function alone is redirected, and each way between the
+            # two is one between the new ones.
+            self.assertEqual({(f.name, f.new_name) for f in ex.funcs}, whole)
+            self.assertEqual(ex.relocs, [])
+            out = elf.ElfFile(os.path.join(self.tmp, name + ".o"))
+            self.addCleanup(out.close)
+            for a, b, to in ((".text.__kpb_new_0_foo", "foo.cold", 0),
+                             (".text.foo.cold", "__kpb_new_0_foo", 0xc)):
+                self.assertEqual([r[3] + 4 for r in relas[a] if r[2] == b],
+                                 [to], (name, relas))
+            for sym in out.symbols:
+                if sym.name in ("foo.cold", "__kpb_new_0_foo"):
+                    self.assertTrue(sym.defined)
+            self.assertEqual(d.as_dict()["parts"], parts)
+        fh = io.StringIO()
+        build.print_report([d], [ex], fh=fh)
+        self.assertIn("    changed  foo\n    part     foo.cold (of foo)\n",
+                      fh.getvalue())
+        # The kernel's only: gone from the new code, which is still in two
+        # places in the kernel.  The patch's only: nothing to say.
+        one = base.replace("jg      .text.unlikely.foo", "nop")
+        one = one[:one.index('"   .section .text.unlikely')] + \
+            one[one.index('"   .section .text.foo'):]
+        d, ex, _relas = self.extract_pair("split4", base, one)
+        self.assertEqual((d.changed, d.parts, d.removed_funcs, d.errors),
+                         (["foo"], {}, ["foo.cold"], []))
+        self.assertEqual(len(d.warnings), 1)
+        d, ex, _relas = self.extract_pair("split5", one, base)
+        self.assertEqual((d.changed, d.new_funcs, d.parts, d.errors),
+                         (["foo"], [], {"foo.cold": "foo"}, []))
+        self.assertEqual((d.warnings, ex.errors), ([], []))
+        # Both new, and neither changed.
+        nothing = "int foo_is_not_here;\n"
+        d, ex, _relas = self.extract_pair("split6", nothing, base)
+        self.assertEqual((d.changed, d.new_funcs, d.parts, ex.errors),
+                         ([], ["foo"], {"foo.cold": "foo"}, []))
+        d, _ex, _relas = self.extract_pair(
+            "split7", base, base + "int more(int);"
+            "int more(int x) { return (x * 3); }\n")
+        self.assertEqual((d.new_funcs, d.parts, d.warnings),
+                         (["more"], {}, []))
+        # Two that are not known to be one.
+        d, _ex, _relas = self.extract_pair(
+            "split8", base.replace("foo.cold", "bar"),
+            (src % ("", jump, 2)).replace("foo.cold", "bar"))
+        self.assertEqual((d.changed, d.parts, d.errors), (
+            ["foo"], {}, ["'bar' goes on in the middle of 'foo': the two "
+                          "cannot be patched apart"]))
+        # One that takes the address of a place in the other is none of
+        # them (kpbmod_back_jump() of the test module).
+        for name, text in (
+                ("split9", "extern int foo(int); void *place(void);"
+                 "void *place(void) { return ((char *)foo + 12); }\n"),
+                ("split10", "extern int foo(int); int place(void);"
+                 "int place(void) { return (((volatile char *)foo)[12]); "
+                 "}\n")):
+            d, _ex, _relas = self.extract_pair(name, one + text,
+                                               one.replace("leal    1(",
+                                                           "leal    2(") +
+                                               text)
+            self.assertEqual((d.changed, d.errors), (["foo"], []), name)
+
+    def test_only_line_numbers_in_a_part(self):
+        d = diff.TUDiff("x.c", "o", "p")
+        funcs = {n: types.SimpleNamespace(name=n, shndx=1, value=0, size=0)
+                 for n in ("f", "f.cold", "g", "g.cold.7", "h.cold")}
+        obj = types.SimpleNamespace(funcs=funcs, relas_in=lambda *a: [])
+        d.changed, d.line_only = ["g"], ["f.cold", "g.cold.7", "h.cold"]
+        diff.settle_parts(obj, obj, d)
+        self.assertEqual((d.changed, d.line_only, d.parts),
+                         (["g"], ["f.cold", "h.cold"], {"g.cold.7": "g"}))
+        # As --keep-line-only has it: once more, with those as changes.
+        kept, d.line_only = d.line_only, []
+        d.changed = sorted(d.changed + kept)
+        diff.settle_parts(obj, obj, d)
+        self.assertEqual((d.changed, d.parts, len(d.warnings)),
+                         (["f", "g", "h.cold"],
+                          {"f.cold": "f", "g.cold.7": "g"}, 2))
+
+    @unittest.skipUnless(shutil.which("gcc"), "needs gcc")
+    def test_parts_as_gcc_makes_them(self):
+        src = """
+        void other(int);
+        void __attribute__((cold)) warnit(int);
+        int __attribute__((noinline)) foo(int x)
+        {
+                other(x);
+                if (__builtin_expect(x > 100, 0)) {
+                        warnit(x);
+                        x -= 4;
+                }
+                other(x + %d);
+                return (x);
+        }
+        """
+        objs = []
+        for n in (1, 2):
+            c = os.path.join(self.tmp, "gcc%d.c" % n)
+            with open(c, "w") as f:
+                f.write(src % n)
+            p = subprocess.run(["gcc", "-O2", "-ffunction-sections",
+                                "-mcmodel=kernel", "-mno-red-zone",
+                                "-fno-pic", "-fno-pie",
+                                "-fcf-protection=none", "-c", "-o", c + ".o",
+                                c], stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT)
+            if p.returncode != 0:
+                self.skipTest("no gcc for amd64")
+            objs.append(diff.ObjInfo(c + ".o", "x.c"))
+        if "foo.cold" not in objs[0].funcs:
+            self.skipTest("this gcc makes no part")
+        d = diff.diff_objects(*objs)
+        self.assertEqual((d.changed, d.parts, d.errors),
+                         (["foo"], {"foo.cold": "foo"}, []))
+
     def test_address_of_a_changed_function(self):
         orig = ADDRESS_SRC % (1, 2, 10)
         patched = "#define PATCHED\n" + ADDRESS_SRC % (7, 8, 11)

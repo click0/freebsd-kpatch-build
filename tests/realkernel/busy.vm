@@ -14,6 +14,11 @@
 # disabling a set over a thread in its new code.  A switch that is given
 # more attempts waits for the thread to leave.
 #
+# The last part is a thread asleep in an instruction that is not in its
+# function: ld puts some instructions of an arm64 kernel elsewhere, with a
+# branch back (kpbmod_fault.c does it by hand; on amd64 the instruction is
+# where it was written).
+#
 #	debug.kpbmod.hold	threads asleep		+1000 mod_hold,
 #							+2000 hold_all
 #	debug.kpbmod.a		101			3101 hold_all
@@ -25,6 +30,7 @@
 
 @module mod_hold module-hold.patch
 @module hold_all module-hold-all.patch --replace
+@module mod_fault module-fault.patch
 @include boot.vm
 kldstat -q -n kpbmod.ko
 @expect-rc 1
@@ -144,7 +150,40 @@ sysctl kern.patch.hold_all.enable=0
 @expect-rc 0
 sysctl -n debug.kpbmod.hold debug.kpbmod.a
 @expect (?s)^0\s+101\s*$
-kldunload hold_all && kldunload kpbmod
+kldunload hold_all
+@expect-rc 0
+
+# Asleep in a page fault of the instruction elsewhere, first the one of the
+# old function, then the one of the new code.
+moved() { if [ $1 = 0 ]; then sysctl debug.kpbmod.fault=0 > /dev/null; else daemon -f sysctl debug.kpbmod.fault=2; fi; i=0; until [ "$(sysctl -n debug.kpbmod.fault)" = $1 ] || [ $i -ge 100 ]; do sleep 0.1; i=$((i + 1)); done; sysctl -n debug.kpbmod.fault; }
+got() { sleep 1; sysctl -n debug.kpbmod.fault_got; }
+kldload /mnt/mod_fault.ko
+@expect-rc 0
+moved 1
+@expect (?m)^1\s*$
+sysctl kern.patch.mod_fault.enable=1
+@expect-rc 1
+@expect Device busy
+dmesg | grep 'try again later' | tail -1
+@expect livepatch: mod_fault: thread \d+ \(pid \d+, sysctl\) is in kpbmod_moved_read \(0x[0-9a-f]+\); try again later
+moved 0
+@expect (?m)^0\s*$
+got
+@expect (?m)^2\s*$
+sysctl kern.patch.mod_fault.enable=1
+@expect-rc 0
+moved 1
+@expect (?m)^1\s*$
+sysctl kern.patch.mod_fault.enable=0
+@expect-rc 1
+@expect Device busy
+dmesg | grep 'try again later' | tail -1
+@expect livepatch: mod_fault: thread \d+ \(pid \d+, sysctl\) is in mod_fault\.ko \(0x[0-9a-f]+\); try again later
+moved 0
+@expect (?m)^0\s*$
+got
+@expect (?m)^1002\s*$
+sysctl kern.patch.mod_fault.enable=0 && kldunload mod_fault && kldunload kpbmod
 @expect-rc 0
 vmstat -m | awk '$1 == "livepatch" { print $1 "=" $2 }'
 @expect (?m)^livepatch=0\s*$

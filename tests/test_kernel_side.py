@@ -49,6 +49,7 @@ SDT_DIFF = os.path.join(KERNEL, "patches", "sdt_machdep.c.diff")
 SDT64_DIFF = os.path.join(KERNEL, "patches", "sdt_machdep-arm64.c.diff")
 NMI_DIFF = os.path.join(KERNEL, "patches", "cpu_machdep.c.diff")
 MC_DIFF = os.path.join(KERNEL, "patches", "mca.c.diff")
+KLD_DIFF = os.path.join(KERNEL, "patches", "kern_linker.c.diff")
 FREE_DIFFS = tuple((rel, os.path.join(KERNEL, "patches", os.path.basename(
     rel) + ".diff")) for rel in ("sys/kern/kern_malloc.c",
                                  "sys/vm/uma_core.c", "sys/vm/vm_kern.c",
@@ -169,6 +170,19 @@ class KernelSideTest(unittest.TestCase):
             self.assertRegex(diff, r"(?m)^\+%s\(linker_file_t lf\)$" % again)
             self.assertRegex(header, r"\b%s\(" % again)
             self.assertIn("SHN_FREEBSD_KPATCH", diff)
+        # An unload that is refused after it has begun: told wherever
+        # linker_file_unload() returns with the file loaded.
+        self.assertEqual(re.findall(r"(?m)^\+.*\b(livepatch_\w+)\(",
+                                    read(KLD_DIFF)),
+                         ["livepatch_link_stays"] * 3)
+        self.assertRegex(header, r"\blivepatch_link_stays\(")
+        self.assertRegex(mi, r"(?m)^livepatch_link_stays\(")
+        # The live-patching code is asked before the notes of fbt go and
+        # before DTrace takes the probes of the file away.
+        self.assertIn("(kld_unload_try, livepatch_kld_unload_try, NULL,\n"
+                      "\t    EVENTHANDLER_PRI_FIRST);", mi)
+        self.assertIn("(kld_unload_try, text_left_unload, NULL,\n"
+                      "\t    EVENTHANDLER_PRI_FIRST + 1);", read(TEXTOWN_C))
         # What the trap code of amd64 calls has no other caller.
         amd64 = {"livepatch_md_nmi_enter", "livepatch_md_nmi_exit",
                  "livepatch_md_mc_enter", "livepatch_md_mc_exit",
@@ -1177,23 +1191,31 @@ main(int argc, char **argv)
 #define	smp_started	1
 #define	mtx_owned(m)	((void)(m), inside)
 
-struct sdt_probe { char name[8]; };
+struct sdt_tracepoint;
+struct sdt_probe { STAILQ_HEAD(, sdt_tracepoint) tracepoint_list; };
 struct sdt_tracepoint {
 	struct sdt_probe *probe;
 	uintptr_t patchpoint;
 	uintptr_t target;
-	void *next;
+	STAILQ_ENTRY(sdt_tracepoint) tracepoint_entry;
 };
 struct text_claim { uintptr_t lo, hi; };
-struct file { uint8_t *address; size_t size; struct sdt_tracepoint *set, *end; };
+struct file { uint8_t *address; size_t size; struct sdt_tracepoint *set, *end;
+    unsigned int modules; const char *filename; };
 typedef struct file *linker_file_t;
+typedef unsigned int u_int;
 struct livepatch_file {
 	TAILQ_ENTRY(livepatch_file) link;
 	uintptr_t code_lo, code_hi;
 	const void *sites, *sites_end, *modsites;
 	uintptr_t *modsite_own;
 	size_t nmodsites;
+	linker_file_t lf;
+	bool dying;
+	u_int nmodules;
 };
+struct livepatch_target;
+struct livepatch_rv { struct livepatch_file *file; };
 static TAILQ_HEAD(, livepatch_file) livepatch_files =
     TAILQ_HEAD_INITIALIZER(livepatch_files);
 static const struct sdt_tracepoint *livepatch_ksites, *livepatch_ksites_end;
@@ -1244,26 +1266,68 @@ linker_file_lookup_set(linker_file_t lf, const char *name,
 	return (0);
 }
 
+/* For livepatch_link_stays(). */
+static void probe_loaded(void) {}
+static void sdt_probe_stub(void) {}
+static void (*sdt_probe_func)(void) = sdt_probe_stub;
+#define	sx_xlock(l)	((void)0)
+#define	sx_xunlock(l)	((void)0)
+static struct livepatch_file *livepatch_file_find(linker_file_t lf);
+static u_int
+livepatch_modules(linker_file_t lf)
+{
+	return (lf->modules);
+}
+static void livepatch_sites(const struct text_claim *c, size_t n);
+static int
+livepatch_rv_simple(int (*work)(struct livepatch_rv *),
+    struct livepatch_file *f, struct livepatch_target *t, size_t *countp,
+    const char **whatp)
+{
+	struct livepatch_rv rv = { f };
+	int error;
+
+	assert(t == NULL && countp == NULL && whatp == NULL);
+	inside = true;
+	error = work(&rv);
+	livepatch_sites(NULL, 0);
+	inside = false;
+	return (error);
+}
+
 %(body)s
+
+static struct livepatch_file *
+livepatch_file_find(linker_file_t lf)
+{
+	struct livepatch_file *f;
+
+	TAILQ_FOREACH(f, &livepatch_files, link) {
+		if (f->lf == lf)
+			return (f);
+	}
+	return (NULL);
+}
 
 /* A module with two probes, a patch with a site of each and one more. */
 static union { uint8_t text[256]; struct sdt_probe probes[2]; } mod;
+_Static_assert(sizeof(mod.probes) <= 32, "the probes are in the code");
 static uint8_t patch[256], other[16];
 #define	A(p)	((uintptr_t)(p))
 
 static struct sdt_tracepoint modset[] = {
 	/* One that sdt cannot write is not the one to follow. */
-	{ &mod.probes[0], 0, 0, NULL },
-	{ &mod.probes[0], A(mod.text + 32), A(mod.text + 60), NULL },
-	{ &mod.probes[0], A(mod.text + 70), A(mod.text + 90), NULL },
+	{ &mod.probes[0], 0, 0, { NULL } },
+	{ &mod.probes[0], A(mod.text + 32), A(mod.text + 60), { NULL } },
+	{ &mod.probes[0], A(mod.text + 70), A(mod.text + 90), { NULL } },
 };
 static struct sdt_tracepoint ours[] = {
-	{ &mod.probes[0], A(patch + 16), A(patch + 100), NULL },
-	{ &mod.probes[1], A(patch + 32), A(patch + 110), NULL },
-	{ &mod.probes[0], A(patch + 48), A(patch + 120), NULL },
+	{ &mod.probes[0], A(patch + 16), A(patch + 100), { NULL } },
+	{ &mod.probes[1], A(patch + 32), A(patch + 110), { NULL } },
+	{ &mod.probes[0], A(patch + 48), A(patch + 120), { NULL } },
 	/* Damaged: a site and a target outside the code of the patch. */
-	{ &mod.probes[0], A(other), A(patch + 120), NULL },
-	{ &mod.probes[0], A(patch + 64), A(other), NULL },
+	{ &mod.probes[0], A(other), A(patch + 120), { NULL } },
+	{ &mod.probes[0], A(patch + 64), A(other), { NULL } },
 };
 #define	NOURS	(sizeof(ours) / sizeof(ours[0]))
 
@@ -1311,10 +1375,62 @@ show(const char *what)
 	    livepatch_sites_written);
 }
 
+/* sdt's handler of kld_unload_try: the sites leave the lists. */
+static void
+forget(void)
+{
+	STAILQ_INIT(&mod.probes[0].tracepoint_list);
+	STAILQ_INIT(&mod.probes[1].tracepoint_list);
+}
+
+/*
+ * An unload of the patch that is refused half way.  Its sites are in the
+ * lists of sdt here.  mode 0: sdt is not loaded; 1: refused before sdt was
+ * asked; 2: after that; 3: when a module of the file is gone.
+ */
+static void
+stays(const char *what, int mode)
+{
+	struct file lf = { patch, sizeof(patch), NULL, NULL, 2, "p.ko" };
+	struct livepatch_file f = { .code_lo = A(patch),
+	    .code_hi = A(patch) + sizeof(patch), .sites = ours,
+	    .sites_end = ours + NOURS, .lf = &lf, .dying = true,
+	    .nmodules = 2 };
+	uint8_t jump[16];
+	size_t i;
+
+	TAILQ_INIT(&livepatch_files);
+	TAILQ_INSERT_TAIL(&livepatch_files, &f, link);
+	sdt_probe_func = mode == 0 ? sdt_probe_stub : probe_loaded;
+	/* The probe is on, and so is its site in the kernel's code. */
+	livepatch_ksites = &modset[1];
+	livepatch_ksites_end = &modset[2];
+	memcpy(mod.text + 32, "\xe9\0\0\0\0", 5);
+	forget();
+	for (i = 0; i < NOURS; i++) {
+		(void)livepatch_md_tracepoint_nop((void *)ours[i].patchpoint);
+		STAILQ_INSERT_HEAD(&ours[i].probe->tracepoint_list, &ours[i],
+		    tracepoint_entry);
+	}
+	livepatch_md_redirect(jump, ours[0].patchpoint, ours[0].target, 0);
+	memcpy((void *)ours[0].patchpoint, jump, 5);
+	if (mode == 0 || mode >= 2)
+		forget();
+	if (mode == 3)
+		lf.modules--;
+	livepatch_sites_written = 0;
+	fflush(stdout);
+	livepatch_link_stays(&lf);
+	stop(NULL, 0);
+	printf("dying=%%d sites=%%d ", f.dying, f.sites != NULL);
+	show(what);
+}
+
 int
 main(void)
 {
-	struct file lf = { mod.text, sizeof(mod.text), modset, modset + 3 };
+	struct file lf = { mod.text, sizeof(mod.text), modset, modset + 3,
+	    1, "m.ko" };
 	struct livepatch_file f = { .code_lo = A(patch),
 	    .code_hi = A(patch) + sizeof(patch), .modsites = ours };
 	struct text_claim claim = { A(mod.text + 32), A(mod.text + 37) };
@@ -1383,6 +1499,11 @@ main(void)
 	livepatch_modsites(&f, &lf, true);
 	stop(NULL, 0);
 	show("bare");
+	livepatch_sites_followed = 0;
+	stays("no-sdt", 0);
+	stays("before", 1);
+	stays("after", 2);
+	stays("half", 3);
 	return (0);
 }
 """
@@ -1391,7 +1512,8 @@ main(void)
     def test_sites_of_a_module_s_probes(self):
         # livepatch_modsites(), livepatch_write_seen() and
         # livepatch_sites() as they are in the kernel: the sites of the
-        # patch follow the one of their probe in the module.
+        # patch follow the one of their probe in the module.  And
+        # livepatch_link_stays(): sites that sdt has forgotten are off.
         def body(path, name):
             code = read(path)
             m = re.search(r"^(static )?[a-z_ ]+\n%s\(" % name, code, re.M)
@@ -1407,7 +1529,9 @@ main(void)
         parts += [body(MI, n) for n in (
             "livepatch_in_file", "livepatch_modsites", "livepatch_site_jump",
             "livepatch_write_seen", "livepatch_site_on",
-            "livepatch_probe_on", "livepatch_sites")]
+            "livepatch_probe_on", "livepatch_sites",
+            "livepatch_sites_forgotten", "livepatch_rv_silence",
+            "livepatch_link_stays")]
         tmp = tempfile.mkdtemp(prefix="kpb-sites.")
         self.addCleanup(shutil.rmtree, tmp, True)
         src = os.path.join(tmp, "sites.c")
@@ -1437,7 +1561,14 @@ main(void)
             "kept-off nnnnn 6 2",
             "kept-on jnjnn 6 4",
             "gone nnnnn 8 4",
-            "bare nnnnn 8 4"])
+            "bare nnnnn 8 4",
+            "dying=0 sites=1 no-sdt jnjnn 0 1",
+            "dying=0 sites=1 before jnjnn 0 1",
+            "livepatch: p.ko stays loaded; the SDT probes in its code are "
+            "silent until it is loaded again",
+            "dying=0 sites=0 after nnnnn 0 0",
+            # Its sets are not used again, but the sites are still sdt's.
+            "dying=1 sites=1 half jnjnn 0 1"])
 
     # -- the machine-dependent part of a switch thread by thread -------------
 
@@ -2094,6 +2225,80 @@ main(void)
                            stdout=subprocess.PIPE, universal_newlines=True)
         self.assertEqual(q.returncode, 0)
         self.assertEqual(q.stdout.splitlines(), [w for _, w in cases])
+
+    @unittest.skipUnless(shutil.which(CC), "needs clang")
+    def test_contexts_in_moved_instructions(self):
+        # An instruction that the linker has put behind all functions: at
+        # it, and at the branch behind it that leads back.
+        code = read(MI)
+        i = code.index("static const struct livepatch_range *\n"
+                       "livepatch_hit_moved(")
+        body = code[i:code.index("\n}\n", i) + 3]
+        start = self.COPY_HARNESS.index("/* Copies lie in ")
+        end = self.COPY_HARNESS.index("%s\nint\nmain")
+        harness = self.COPY_HARNESS[:start] + r"""
+#define	LIVEPATCH_BRANCH_LEN	4
+/*
+ * Code is [1000, 1100).  Branches in it: at 1004 to 14, at 1012 to 10
+ * (the start), at 1020 to 20 (behind the end), at 1028 to 34 (a module
+ * that is left), at 1096 to 19, and at 1100, which cannot be read.
+ */
+static bool
+livepatch_code_ok(uintptr_t addr, size_t len)
+{
+	return (addr >= 1000 && addr + len <= 1100);
+}
+static uintptr_t
+livepatch_md_branch(uintptr_t at)
+{
+	assert(livepatch_code_ok(at, LIVEPATCH_BRANCH_LEN));
+	switch (at) {
+	case 1004: return (14);
+	case 1012: return (10);
+	case 1020: return (20);
+	case 1028: return (34);
+	case 1096: return (19);
+	default: return (0);
+	}
+}
+""" + self.COPY_HARNESS[end:].replace(
+            "livepatch_hit_copy(&rv, st, (uintptr_t)&st[2], own != 0,",
+            "livepatch_hit_moved(&rv, st, (uintptr_t)&st[2],").replace(
+            "	int own;", "	int own __attribute__((unused));")
+        tmp = tempfile.mkdtemp(prefix="kpb-moved.")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        src, exe = os.path.join(tmp, "moved.c"), os.path.join(tmp, "moved")
+        with open(src, "w") as f:
+            f.write(harness % body)
+        p = subprocess.run([CC, "-std=gnu11", "-O1", "-Wall", "-Werror",
+                            "-Wno-unused-function", "-o", exe, src],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           universal_newlines=True)
+        self.assertEqual(p.returncode, 0, p.stdout)
+        cases = (("1000 1 0 2", "old 14"), ("1004 1 0 2", "old 14"),
+                 # No saved context, no code, no branch, none of a function.
+                 ("1000 0 0 2", "- 7"), ("996 1 0 2", "- 7"),
+                 ("1100 1 0 2", "- 7"), ("1040 1 0 2", "- 7"),
+                 ("1000 1 0 0", "- 7"),
+                 # Its start is where a call or a jump goes that is no way
+                 # back; and what leads into a module is its redirection.
+                 ("1008 1 0 2", "- 7"), ("1012 1 0 2", "- 7"),
+                 ("1020 1 0 2", "- 7"), ("1024 1 0 2", "- 7"),
+                 ("1028 1 0 2", "- 7"),
+                 # The last branch there is, and nothing behind it.
+                 ("1096 1 0 2", "old 19"), ("1092 1 0 2", "old 19"),
+                 ("1097 1 0 2", "- 7"))
+        q = subprocess.run([exe], input="".join(c + "\n" for c, _ in cases),
+                           stdout=subprocess.PIPE, universal_newlines=True)
+        self.assertEqual(q.returncode, 0)
+        self.assertEqual(q.stdout.splitlines(), [w for _, w in cases])
+        # Both are asked about every word that is not in a range itself.
+        scan = code[code.index("\nlivepatch_scan("):]
+        scan = scan[:scan.index("\n}\n")]
+        self.assertIn("if (r == NULL && LIVEPATCH_BRANCH_LEN != 0) {", scan)
+        self.assertEqual(re.findall(r"r = (livepatch_hit\w*)\(", scan), [
+            "livepatch_hit", "livepatch_hit", "livepatch_hit_copy",
+            "livepatch_hit_moved"])
 
     @unittest.skipUnless(shutil.which(CC), "needs clang")
     def test_tries_leave_no_address_on_the_stack(self):
@@ -2936,6 +3141,7 @@ static void hex(const void *p, size_t n)
  * (none), S (one of the kernel's) or R (the room); then what is in it.
  * 'K 0|1|2': the text is a module's, the kernel's, or a module's that is
  * near the kernel.
+ * 'B OFF HEX': livepatch_md_branch() at OFF of these bytes, from there.
  * 'E HEX': livepatch_md_framed() of these bytes.
  * 'L OFF HEX': livepatch_md_plt() of these bytes, OFF from the start of a
  * page, and from there.
@@ -3056,6 +3262,14 @@ int main(void)
 		} else if (sscanf(line, "O %%llx", &v) == 1) {
 			printf("%%llx\n", (unsigned long long)
 			    livepatch_md_copy(v, v + 8, 16, 32));
+		} else if (sscanf(line, "B %%zu %%8999s", &len, a) == 2) {
+			unhex(a, text, sizeof(text));
+			t = livepatch_md_branch((uintptr_t)text + len);
+			if (t == 0)
+				printf("-\n");
+			else
+				printf("%%ld\n",
+				    (long)(t - (uintptr_t)text - len));
 		} else if (sscanf(line, "E %%8999s", a) == 1) {
 			n = unhex(a, text, LIVEPATCH_FRAME_MAX);
 			printf("%%d\n", (int)livepatch_md_framed(text, n));
@@ -3166,7 +3380,7 @@ int main(void)
                         "livepatch_md_veneer",
                         "livepatch_md_veneer_free",
                         "livepatch_md_untouchable", "livepatch_md_trappc",
-                        "livepatch_md_copy",
+                        "livepatch_md_copy", "livepatch_md_branch",
                         "livepatch_md_check", "livepatch_md_retaddr",
                         "livepatch_md_call_target", "livepatch_md_plt",
                         "livepatch_md_ip", "livepatch_md_movable",
@@ -3502,6 +3716,20 @@ int main(void)
         self.assertEqual(self.ask(["O ffff0000deadb000"]),
                          ["ffff0000deadb000"])
 
+    def test_ways_back_of_moved_instructions(self):
+        # What ld makes for the erratum of the Cortex-A53, and what does
+        # not lead back into a function or need not go there.
+        cases = ((0, "ldr x8, [x8, #16]; b .-4096", "-"),
+                 (4, "ldr x8, [x8, #16]; b .-4096", "-4096"),
+                 (0, "b .+134217724", "134217724"),
+                 (0, "b .-134217728", "-134217728"),
+                 (2, "b .+64; b .+64", "-"), (0, "bl .+64", "-"),
+                 (0, "b.eq .+64", "-"), (0, "cbz x0, .+64", "-"),
+                 (0, "br x16", "-"), (0, "ret", "-"), (0, "nop", "-"))
+        self.assertEqual(self.ask(["B %d %s" % (off, self.asm(c))
+                                   for off, c, _ in cases]),
+                         [w for _, _, w in cases])
+
     def test_check_is_the_tool_s(self):
         # By hand first: what each rule is for.
         back = "it branches back to its entry"
@@ -3605,6 +3833,7 @@ class ApplyTest(unittest.TestCase):
     SDT64 = "sys/arm64/arm64/sdt_machdep.c"
     LINK64 = "sys/kern/link_elf.c"
     NMI = "sys/x86/x86/cpu_machdep.c"
+    KLD = "sys/kern/kern_linker.c"
     MC = "sys/x86/x86/mca.c"
     # The lines apply.sh looks for, in something like their places.
     PROVIDER = """\
@@ -3740,6 +3969,7 @@ fbt_unload(void)
                           (self.SDT64, SDT64_DIFF),
                           (self.LINK64, DIFF64),
                           (self.NMI, NMI_DIFF),
+                          (self.KLD, KLD_DIFF),
                           (self.MC, MC_DIFF)) + FREE_DIFFS + POKE_DIFFS:
             before = []
             for line in read(diff).split("\n"):
@@ -3772,7 +4002,8 @@ fbt_unload(void)
                       "NMI handler: todo; machine check handler: todo; "
                       "arm64: linker hooks: todo, sdt: todo, fbt: todo, "
                       "kinst: todo; kinst's copies: todo; "
-                      "allocators: todo; breakpoints and new threads: "
+                      "allocators: todo; refused unloads: todo; "
+                      "breakpoints and new threads: "
                       "todo)", out)
         for rel in (self.FBT, self.FBT64, self.KINST64, self.SDT64,
                     self.TRAMP):
@@ -3889,6 +4120,19 @@ fbt_unload(void)
         self.assertIn('#endif\n#include "opt_livepatch.h"\n', mc)
         self.assertFalse(os.path.exists(
             os.path.join(self.tmp, self.MC + ".orig")))
+        # The three ways out of linker_file_unload() with the file
+        # loaded, after the handlers were asked.
+        kld = self.get(self.KLD)
+        told = "#ifdef LIVEPATCH\n%slivepatch_link_stays(file);\n#endif\n"
+        self.assertEqual(kld.count(told % "\t\t\t"), 3)
+        self.assertIn("&error);\n\t\tif (error != 0) {\n" +
+                      told % "\t\t\t" + "\t\t\treturn (EBUSY);\n\t\t}\n",
+                      kld)
+        self.assertEqual(kld.count(told % "\t\t\t" +
+                                   "\t\t\treturn (error);\n"), 2)
+        self.assertIn('#include "opt_livepatch.h"\n', kld)
+        self.assertFalse(os.path.exists(
+            os.path.join(self.tmp, self.KLD + ".orig")))
         # free(9) reports the address it was given, before a debugging
         # allocator can turn it into another; uma_zfree(9) its item.
         self.assertIn("\tLIVEPATCH_OBJECT_FREED(addr);\n#endif\n"
@@ -3936,7 +4180,7 @@ fbt_unload(void)
                 os.path.join(self.tmp, rel + ".orig")))
         # Again: nothing changes.
         files = (self.FBT, self.FBTC, self.KINST, self.TRAMP, self.SDT,
-                 self.NMI,
+                 self.NMI, self.KLD,
                  self.MC, self.FBT64, self.KINST64, self.SDT64,
                  self.LINK64, "sys/conf/files", "sys/conf/files.amd64",
                  "sys/conf/files.arm64") + tuple(
@@ -3947,7 +4191,8 @@ fbt_unload(void)
                       "NMI handler: done; machine check handler: done; "
                       "arm64: linker hooks: done, sdt: done, fbt: done, "
                       "kinst: done; kinst's copies: done; "
-                      "allocators: done; breakpoints and new threads: "
+                      "allocators: done; refused unloads: done; "
+                      "breakpoints and new threads: "
                       "done)", out)
         rc, out = self.apply()
         self.assertEqual(rc, 0, out)

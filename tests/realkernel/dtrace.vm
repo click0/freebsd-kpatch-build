@@ -15,7 +15,8 @@
 # (kern.text_deferred), and the probe sites of the new code come with
 # the patch (kern.patch.probe_sites; priv-check.patch).  fbt makes the
 # probes it left out then too (kern.text_left; module.patch for a module
-# that goes with such a note).
+# that goes with such a note).  An unload that is refused leaves no site
+# that nobody turns off (veto-hooks.c).
 #
 # On a kernel built with a nop at every entry (LIVEPATCH-NOP) the jump
 # replaces that nop alone: the entry probe of fbt and the tracepoint come
@@ -33,6 +34,7 @@
 @module hostname_tag hostname.patch
 @module purge_null cache-purge.patch
 @module priv_note priv-check.patch
+@module priv_veto priv-check.patch --hooks veto-hooks.c
 @module dctcp_shift module.patch
 @module own_probes module-sdt.patch
 @module mod_hold module-hold.patch
@@ -268,9 +270,13 @@ sysctl -n kern.text_claims
 # A probe that is on before the patch.  priv_check_cred() has its sites
 # in the middle, so nothing refuses the set; sdt read the records of the
 # patch with the probe already on and wrote nothing, and the stop that
-# enables the set writes the site of the new code.
+# enables the set writes the site of the new code.  Counted are the
+# writes of kern.hostname alone (PRIV_SYSCTL_WRITEJAIL): other functions
+# of that file fire the same probes for the privileges of the VFS.
+ERR='priv:kernel:priv_check:priv-err /arg0 == 242/'
+OK='priv:kernel:priv_check:priv-ok /arg0 == 242/'
 @timeout 120
-dt_on 'priv:kernel:priv_check:priv-ok'
+dt_on "$OK"
 @expect (?m)^1\s*$
 s0=$(sysctl -n kern.patch.probe_sites); echo "sites=$s0"
 @expect sites=\d+
@@ -281,31 +287,106 @@ sysctl kern.patch.priv_note.enable=1
 s1=$(sysctl -n kern.patch.probe_sites); echo "written=$((s1 - s0))"
 @expect written=[1-9]
 @timeout 120
-dt_second 'priv:kernel:priv_check:priv-ok'
-@expect second=[1-9]
+dt_second "$OK"
+@expect second=1\b
 dt_off
-@expect fired=[1-9]
+@expect fired=1\b
 # The patch first: sdt writes the site of the new code itself.
 @timeout 120
-dt_on 'priv:kernel:priv_check:priv-err'
+dt_on "$ERR"
 @expect (?m)^1\s*$
 su -m nobody -c 'sysctl kern.hostname=nobody' > /dev/null 2>&1; sysctl -n kern.hostname
 @expect (?m)^freebsd\s*$
 dt_off
-@expect fired=[1-9]
+@expect fired=1\b
 echo "more=$(($(sysctl -n kern.patch.probe_sites) - s1))"
 @expect more=0\b
 # The patch goes while the probe is on: sdt forgets the sites of the
 # module, and the probe stays in the kernel's own.
 @timeout 120
-dt_on 'priv:kernel:priv_check:priv-err'
+dt_on "$ERR"
 @expect (?m)^1\s*$
 sysctl kern.patch.priv_note.enable=0 && kldunload priv_note
 @expect-rc 0
 su -m nobody -c 'sysctl kern.hostname=nobody' > /dev/null 2>&1; sysctl -n kern.hostname
 @expect (?m)^freebsd\s*$
 dt_off
-@expect fired=[1-9]
+@expect fired=1\b
+
+# An unload that is refused.  By kernel/, the set being enabled: before
+# sdt has taken the sites of the new code out of its lists, so a probe
+# that goes on after that writes them.
+kldload /mnt/priv_veto.ko && sysctl kern.patch.priv_veto.enable=1
+@expect-rc 0
+kldunload priv_veto
+@expect-rc 1
+@expect Device busy
+@timeout 120
+dt_on "$ERR"
+@expect (?m)^1\s*$
+su -m nobody -c 'sysctl kern.hostname=nobody' > /dev/null 2>&1; sysctl -n kern.hostname
+@expect (?m)^freebsd\s*$
+dt_off
+@expect fired=1\b
+# By a module in the patch (veto-hooks.c), after sdt has: the site that is
+# on, which sdt would not turn off any more, is turned off, and none of
+# them goes on again, with the set in use.
+@timeout 120
+dt_on "$ERR"
+@expect (?m)^1\s*$
+sysctl kern.patch.priv_veto.enable=0
+@expect-rc 0
+kldunload priv_veto
+@expect-rc 1
+@expect Device busy
+dmesg | tail -3
+@expect livepatch: priv_veto\.ko stays loaded; the SDT probes in its code are silent until it is loaded again
+s2=$(sysctl -n kern.patch.probe_sites); sysctl kern.patch.priv_veto.enable=1
+@expect-rc 0
+echo "written=$(($(sysctl -n kern.patch.probe_sites) - s2))"
+@expect written=0\b
+su -m nobody -c 'sysctl kern.hostname=nobody' > /dev/null 2>&1; sysctl -n kern.hostname
+@expect (?m)^freebsd\s*$
+dt_off
+@expect fired=0\b
+# The probe has no number now: a site left on would hand 0 to DTrace.
+su -m nobody -c 'sysctl kern.hostname=nobody' > /dev/null 2>&1; sysctl -n kern.hostname
+@expect (?m)^freebsd\s*$
+sysctl kern.patch.priv_veto.enable=0 && sysctl debug.kpbveto=0 && kldunload priv_veto
+@expect-rc 0
+# Loaded again, its probes are back.
+kldload /mnt/priv_veto.ko && sysctl kern.patch.priv_veto.enable=1
+@expect-rc 0
+@timeout 120
+dt_on "$ERR"
+@expect (?m)^1\s*$
+su -m nobody -c 'sysctl kern.hostname=nobody' > /dev/null 2>&1; sysctl -n kern.hostname
+@expect (?m)^freebsd\s*$
+dt_off
+@expect fired=1\b
+# By DTrace, for a probe of fbt that is on in the code of the patch: sdt
+# was not asked then, and all goes on as before.
+sysctl kern.patch.priv_veto.enable=0
+@expect-rc 0
+@timeout 120
+dt_on 'fbt:priv_veto::'
+@expect (?m)^1\s*$
+kldunload priv_veto
+@expect-rc 1
+@expect Device busy
+dt_off
+@expect fired=\d
+sysctl kern.patch.priv_veto.enable=1
+@expect-rc 0
+@timeout 120
+dt_on "$ERR"
+@expect (?m)^1\s*$
+su -m nobody -c 'sysctl kern.hostname=nobody' > /dev/null 2>&1; sysctl -n kern.hostname
+@expect (?m)^freebsd\s*$
+dt_off
+@expect fired=1\b
+sysctl kern.patch.priv_veto.enable=0 && sysctl debug.kpbveto=0 && kldunload priv_veto
+@expect-rc 0
 
 # The probes a module defines (module-sdt.patch for kpbmod.ko), which can
 # still go and come while the patch is loaded.  A write of 3 to

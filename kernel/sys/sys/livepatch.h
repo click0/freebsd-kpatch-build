@@ -206,6 +206,11 @@ struct livepatch_md {
  *	it, before its code runs; an error keeps the module from loading.
  * livepatch_link_unload(): the module is going away (or failed to load).
  *
+ * And for sys/kern/kern_linker.c, with kld_sx held:
+ *
+ * livepatch_link_stays(): an unload of the module was begun, and has been
+ *	refused by a handler of kld_unload_try or by a module in the file.
+ *
  * And one function of each module linker for this code:
  *
  * link_elf_obj_livepatch_relocate(): applies once more the relocations of
@@ -222,6 +227,7 @@ int	livepatch_link_prepare(linker_file_t lf);
 int	livepatch_link_lookup(linker_file_t lf, Elf_Size index, Elf_Addr *res);
 int	livepatch_link_finish(linker_file_t lf);
 void	livepatch_link_unload(linker_file_t lf);
+void	livepatch_link_stays(linker_file_t lf);
 int	link_elf_obj_livepatch_relocate(linker_file_t lf);
 int	link_elf_livepatch_relocate(linker_file_t lf);
 
@@ -391,6 +397,17 @@ extern u_int	livepatch_marking;
 #define	LIVEPATCH_CODE_WHOLE	1
 #else
 #define	LIVEPATCH_CODE_WHOLE	0
+#endif
+
+/*
+ * The length of a branch by which an instruction leads back into its
+ * function (livepatch_md_branch()) from where the linker has put it; 0:
+ * the linker leaves instructions where they are.
+ */
+#ifdef __aarch64__
+#define	LIVEPATCH_BRANCH_LEN	4
+#else
+#define	LIVEPATCH_BRANCH_LEN	0
 #endif
 
 /*
@@ -581,6 +598,11 @@ bool	livepatch_md_trappc(const uintptr_t *w, uintptr_t top);
  */
 uintptr_t livepatch_md_copy(uintptr_t pc, uintptr_t end, uintptr_t lo,
 	    uintptr_t hi);
+/*
+ * Where the LIVEPATCH_BRANCH_LEN bytes at at lead when they are a branch
+ * that is always taken and is no call; 0 otherwise.
+ */
+uintptr_t livepatch_md_branch(uintptr_t at);
 /*
  * Frame pointers, for telling a return address that a call has left on a
  * stack from an older one that nothing was written over since.

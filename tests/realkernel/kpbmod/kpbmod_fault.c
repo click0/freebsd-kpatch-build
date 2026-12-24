@@ -12,6 +12,12 @@
  * asleep so, and debug.kpbmod.fault_got is what the last call returned:
  * 1, for the word is zero.
  *
+ * For tests/realkernel/busy.vm: a write of 2 calls kpbmod_moved_read()
+ * for the same.  On arm64 its instruction that reads is not in it, but
+ * behind the code of this file with a branch back, as the linker does it
+ * for an erratum of the Cortex-A53 (--fix-cortex-a53-843419) in some
+ * functions of the kernel.  What it returns is 2.
+ *
  * A file of its own, so that the lines of the others, which the patches
  * for them name, stay where they are.
  *
@@ -84,6 +90,28 @@ kpbmod_fault_read(const volatile int *p)
 	return (v + 1);
 }
 
+/* The same, with the instruction that reads elsewhere. */
+static __noinline int
+kpbmod_moved_read(const volatile int *p)
+{
+	int v;
+
+	atomic_add_int(&kpbmod_fault_reads, 1);
+#ifdef __aarch64__
+	__asm __volatile(
+	    "	b	1f		\n"
+	    "2:				\n"
+	    "	.subsection 1		\n"
+	    "1:	ldr	%w0, [%1]	\n"
+	    "	b	2b		\n"
+	    "	.previous		\n"
+	    : "=r" (v) : "r" (p) : "memory");
+#else
+	v = *p;
+#endif
+	return (v + 2);
+}
+
 static int
 kpbmod_fault(SYSCTL_HANDLER_ARGS)
 {
@@ -110,7 +138,10 @@ kpbmod_fault(SYSCTL_HANDLER_ARGS)
 		vm_object_deallocate(object);
 		return (ENOMEM);
 	}
-	kpbmod_fault_got = kpbmod_fault_read((const volatile int *)addr);
+	if (v == 2)
+		kpbmod_fault_got = kpbmod_moved_read((const int *)addr);
+	else
+		kpbmod_fault_got = kpbmod_fault_read((const int *)addr);
 	vm_map_remove(kernel_map, addr, addr + PAGE_SIZE);
 	return (0);
 }

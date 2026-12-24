@@ -1,0 +1,75 @@
+# kern_linker.c.diff — a live patch whose unload is refused (kpatch-build)
+#
+# Applied by kernel/apply.sh to sys/kern/kern_linker.c of a FreeBSD source
+# tree (made against main, 2026).  linker_file_unload() asks the handlers
+# of kld_unload_try first, where the live-patching code agrees and lets
+# nobody use the patch from then on, and then the modules in the file, any
+# of which may still refuse.  Nobody was told of that; now
+# livepatch_link_stays() (sys/sys/livepatch.h) is, wherever the function
+# returns with the file still loaded.  All of it is inside
+# #ifdef LIVEPATCH.
+#
+# License: the changed file is BSD-2-Clause (Doug Rabson); these changes
+# are contributed under the same terms, as the FreeBSD license guide
+# expects for changes to an existing file, without a copyright line of
+# their own.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.3.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+#
+--- a/sys/kern/kern_linker.c
++++ b/sys/kern/kern_linker.c
+@@ -31,6 +31,7 @@
+ #include "opt_kld.h"
+ #include "opt_hwpmc_hooks.h"
+ #include "opt_hwt_hooks.h"
++#include "opt_livepatch.h"
+ 
+ #define EXTERR_CATEGORY EXTERR_CAT_LINKER
+ #include <sys/param.h>
+@@ -43,6 +44,9 @@
+ #include <sys/kernel.h>
+ #include <sys/libkern.h>
+ #include <sys/linker.h>
++#ifdef LIVEPATCH
++#include <sys/livepatch.h>
++#endif
+ #include <sys/lock.h>
+ #include <sys/malloc.h>
+ #include <sys/module.h>
+@@ -742,8 +746,12 @@
+ 	error = 0;
+ 	if ((file->flags & LINKER_FILE_LINKED) != 0) {
+ 		EVENTHANDLER_INVOKE(kld_unload_try, file, &error);
+-		if (error != 0)
++		if (error != 0) {
++#ifdef LIVEPATCH
++			livepatch_link_stays(file);
++#endif
+ 			return (EBUSY);
++		}
+ 	}
+ 
+ 	KLD_DPF(FILE, ("linker_file_unload: file is unloading,"
+@@ -765,6 +773,9 @@
+ 			 * event?
+ 			 */
+ 			MOD_SUNLOCK;
++#ifdef LIVEPATCH
++			livepatch_link_stays(file);
++#endif
+ 			return (error);
+ 		}
+ 	}
+@@ -789,6 +800,9 @@
+ 			    " failed unload\n", module_getname(mod)));
+ 			MOD_SUNLOCK;
+ #endif
++#ifdef LIVEPATCH
++			livepatch_link_stays(file);
++#endif
+ 			return (error);
+ 		}
+ 		MOD_XLOCK;

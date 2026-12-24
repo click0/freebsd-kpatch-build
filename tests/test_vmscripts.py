@@ -198,12 +198,12 @@ class VmScriptsTest(unittest.TestCase):
                           "cc_both",
                           "mod_statics", "mod_two", "ext_fix", "ext_both",
                           "re_probe", "mod_hold",
-                          "hold_all", "mod_stale", "priv_note",
+                          "hold_all", "mod_fault", "mod_stale", "priv_note",
                           "mod_objhook", "pt_hold",
                           "pt_all",
                           "pt_two", "pt_back", "pt_forms", "host_pt",
                           "nano_pt", "pt_entry",
-                          "purge_null", "own_probes", "mod_fault",
+                          "purge_null", "priv_veto", "own_probes",
                           "nmi_step", "mca_quiet"])
         # On arm64 that without what is not there: the functions written
         # with instructions of amd64, a port's driver, NMIs and machine
@@ -707,8 +707,8 @@ class TestModuleTest(unittest.TestCase):
                           ("nmi_step", "module-nmi.patch")])
 
     def test_a_thread_can_be_kept_in_it(self):
-        """busy.vm: a thread sleeps in kpbmod_hold(), which both patches
-        of that script change, the second as a cumulative one."""
+        """busy.vm: a thread sleeps in kpbmod_hold(), which the first two
+        patches of that script change, the second as a cumulative one."""
         text = self.read("kpbmod_a.c")
         self.assertRegex(text, r"(?m)^static int\nkpbmod_hold\(")
         self.assertIn("tsleep(&kpbmod_gen, PCATCH,", text)
@@ -720,8 +720,9 @@ class TestModuleTest(unittest.TestCase):
                           for m in mods],
                          [("mod_hold", "module-hold.patch"),
                           ("hold_all", "module-hold-all.patch",
-                           "--replace")])
-        for m in mods:
+                           "--replace"),
+                          ("mod_fault", "module-fault.patch")])
+        for m in mods[:2]:
             with open(m[1]) as f:
                 self.assertRegex(f.read(), r"(?m)^ \tv = atomic_load_int"
                                            r"\(&kpbmod_held\);\n\+")
@@ -1176,6 +1177,12 @@ class TestModuleTest(unittest.TestCase):
                       "\tint v;\n\n"
                       "\tatomic_add_int(&kpbmod_fault_reads, 1);\n"
                       "\tv = *p;\n\treturn (v + 1);\n}\n", text)
+        # The other function's read is behind its end on arm64 (busy.vm).
+        moved = text[text.index("\nkpbmod_moved_read("):]
+        moved = moved[:moved.index("\n}\n")]
+        self.assertRegex(moved, r'#ifdef __aarch64__\n(.*\n)*'
+                         r'.*"\t\.subsection 1\t(.*\n)*.*"\tb\t2b\t(.*\n)*'
+                         r"#else\n\tv = \*p;\n#endif\n\treturn \(v \+ 2\);")
         # The pager sleeps without the lock of the object.
         self.assertRegex(text, r"\tVM_OBJECT_WUNLOCK\(object\);\n(.*\n)*"
                                r"\t\ttsleep\(.*\n(.*\n)*"
@@ -1183,7 +1190,13 @@ class TestModuleTest(unittest.TestCase):
         for name in self.STATICS:
             self.assertNotRegex(text, r"\b%s\b" % name)
         with open(os.path.join(RK, "module-fault.patch")) as f:
-            self.assertIn("+\treturn (v + 1001);\n", f.read())
+            patch = f.read()
+        self.assertIn("+\treturn (v + 1001);\n", patch)
+        self.assertIn("+\treturn (v + 1002);\n", patch)
+        with open(os.path.join(RK, "busy.vm")) as f:
+            script = f.read()
+        self.assertIn("\n@module mod_fault module-fault.patch\n", script)
+        self.assertIn(" is in kpbmod_moved_read ", script)
         with open(os.path.join(RK, "dtrace.vm")) as f:
             script = f.read()
         self.assertIn("@module mod_fault module-fault.patch\n", script)

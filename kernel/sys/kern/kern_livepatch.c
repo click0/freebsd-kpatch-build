@@ -70,6 +70,7 @@
 #include <sys/linker.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
+#include <sys/module.h>
 #include <sys/mutex.h>
 #include <sys/proc.h>
 #include <sys/queue.h>
@@ -196,6 +197,7 @@ struct livepatch_file {
 	bool			linked;		/* livepatch_link_finish() passed */
 	bool			registered;	/* sysctls exist */
 	bool			dying;		/* unload under way */
+	u_int			nmodules;	/* in it when that began */
 	struct sysctl_ctx_list	ctx;
 };
 
@@ -1705,6 +1707,62 @@ livepatch_sites(const struct text_claim *c, size_t n)
 		}
 	}
 }
+
+/*
+ * Whether sdt has forgotten the sites in the code of the patch: it takes
+ * all of them out of the lists of their probes, or none, when an unload
+ * of the file is tried, which may be refused after that.  (While sdt is
+ * not loaded there is nothing to forget; it reads the set when it comes.)
+ */
+static bool
+livepatch_sites_forgotten(const struct livepatch_file *f)
+{
+	const struct sdt_tracepoint *in, *tp;
+	uint8_t insn[LIVEPATCH_TEXT_MAX];
+
+	if (sdt_probe_func == sdt_probe_stub)
+		return (false);
+	for (tp = f->sites; tp < (const struct sdt_tracepoint *)f->sites_end;
+	    tp++) {
+		/* sdt takes no notice of what is not a site. */
+		if (livepatch_site_jump(f, tp, insn) == 0)
+			continue;
+		STAILQ_FOREACH(in, &tp->probe->tracepoint_list,
+		    tracepoint_entry) {
+			if (in == tp)
+				return (false);
+		}
+		return (true);
+	}
+	return (false);
+}
+
+/*
+ * With every CPU stopped: the sites that sdt has forgotten are turned off,
+ * and livepatch_sites() does not write them any more.  Nobody would turn
+ * one off when its probe is disabled, and the probe has no number then.
+ */
+static int
+livepatch_rv_silence(struct livepatch_rv *rv)
+{
+	const struct sdt_tracepoint *tp;
+	struct livepatch_file *f;
+	uint8_t insn[LIVEPATCH_TEXT_MAX];
+	size_t len;
+
+	f = rv->file;
+	for (tp = f->sites; tp < (const struct sdt_tracepoint *)f->sites_end;
+	    tp++) {
+		len = livepatch_site_jump(f, tp, insn);
+		if (len == 0 ||
+		    memcmp((const void *)tp->patchpoint, insn, len) != 0)
+			continue;
+		len = livepatch_md_tracepoint_nop(insn);
+		livepatch_md_write(tp->patchpoint, insn, len);
+	}
+	f->sites = f->sites_end = NULL;
+	return (0);
+}
 #else
 static void
 livepatch_sites_find(struct livepatch_file *f __unused)
@@ -1720,6 +1778,18 @@ livepatch_modsites(struct livepatch_file *f __unused,
 static void
 livepatch_sites(const struct text_claim *c __unused, size_t n __unused)
 {
+}
+
+static bool
+livepatch_sites_forgotten(const struct livepatch_file *f __unused)
+{
+	return (false);
+}
+
+static int
+livepatch_rv_silence(struct livepatch_rv *rv __unused)
+{
+	return (0);
 }
 #endif
 
@@ -2125,9 +2195,6 @@ livepatch_hit_copy(const struct livepatch_rv *rv, const uintptr_t *w,
 	return (hit);
 }
 
-static bool	livepatch_on_cpu(const struct livepatch_rv *rv,
-		    const struct thread *td);
-
 /*
  * Whether len bytes at addr are code that this file knows to be there: of
  * the kernel, of a patch or of a module that is loaded.
@@ -2150,6 +2217,48 @@ livepatch_code_ok(uintptr_t addr, size_t len)
 	}
 	return (false);
 }
+
+/*
+ * Is the word at w the program counter of a context that was interrupted
+ * in an instruction of one of the ranges that the linker has put behind
+ * all functions, or in the branch that leads back from there?  *v: where
+ * the context goes on.  Nothing else outside a function branches into the
+ * middle of it.  Not asked about a module that is left: what the linker
+ * has moved out of its functions is still in the module, and the branch
+ * at the entry of a patched function leads there, which a thread stopped
+ * before it finds gone.
+ */
+static const struct livepatch_range *
+livepatch_hit_moved(const struct livepatch_rv *rv, const uintptr_t *w,
+    uintptr_t top, uintptr_t *v)
+{
+	const struct livepatch_range *r;
+	uintptr_t at, to;
+	size_t i;
+
+	if (!livepatch_md_trappc(w, top))
+		return (NULL);
+	at = *w;
+	if (!livepatch_code_ok(at, LIVEPATCH_BRANCH_LEN))
+		return (NULL);
+	to = livepatch_md_branch(at);
+	if (to == 0) {
+		at += LIVEPATCH_BRANCH_LEN;
+		if (livepatch_code_ok(at, LIVEPATCH_BRANCH_LEN))
+			to = livepatch_md_branch(at);
+	}
+	for (i = 0; to != 0 && i < rv->nranges; i++) {
+		r = &rv->ranges[i];
+		if (!r->module && to > r->lo && to < r->hi) {
+			*v = to;
+			return (r);
+		}
+	}
+	return (NULL);
+}
+
+static bool	livepatch_on_cpu(const struct livepatch_rv *rv,
+		    const struct thread *td);
 
 /*
  * The function that the call before v calls, in the code from lo on, or 0.
@@ -2426,6 +2535,11 @@ livepatch_scan(struct livepatch_rv *rv, struct thread *td, uintptr_t sp,
 			ret = false;
 			r = livepatch_hit_copy(rv, (const uintptr_t *)w, hi,
 			    w < own_below, &v);
+		}
+		if (r == NULL && LIVEPATCH_BRANCH_LEN != 0) {
+			ret = false;
+			r = livepatch_hit_moved(rv, (const uintptr_t *)w, hi,
+			    &v);
 		}
 		if (r == NULL)
 			continue;
@@ -4091,8 +4205,8 @@ livepatch_set_enable(struct livepatch_set *s, bool enable, uintptr_t self_sp)
 	replace = enable && s->replace != 0;
 	if (s->file->dying || !s->file->registered) {
 		/*
-		 * Nothing tells the end of an unload that a module of the
-		 * file refused after livepatch_kld_unload_try().
+		 * Under way, or refused by a module of the file when another
+		 * one was gone already (livepatch_link_stays()).
 		 */
 		printf("livepatch: %s: %s is being unloaded; if that has "
 		    "failed, unload it and load it again to use its sets\n",
@@ -4484,14 +4598,39 @@ livepatch_kld_load(void *arg __unused, linker_file_t lf)
 	sx_xunlock(&livepatch_lock);
 }
 
+/* The modules in a file. */
+static u_int
+livepatch_modules(linker_file_t lf)
+{
+	module_t mod;
+	u_int n;
+
+	n = 0;
+	MOD_SLOCK;
+	for (mod = TAILQ_FIRST(&lf->modules); mod != NULL;
+	    mod = module_getfnext(mod))
+		n++;
+	MOD_SUNLOCK;
+	return (n);
+}
+
+/*
+ * The first handler to run: DTrace takes the probes of a file away in its
+ * own, and does not give them back when a later one refuses the unload.
+ * sdt forgets the sites in the file then, without turning them off, and a
+ * site that is on in the code of an enabled patch would call a probe that
+ * is disabled later.
+ */
 static void
 livepatch_kld_unload_try(void *arg __unused, linker_file_t lf, int *error)
 {
 	struct livepatch_file *f, *o;
 	size_t i;
+	u_int n;
 
 	if (*error != 0)
 		return;
+	n = livepatch_modules(lf);
 	sx_xlock(&livepatch_lock);
 	f = livepatch_file_find(lf);
 	for (i = 0; f != NULL && i < f->nsets; i++) {
@@ -4519,9 +4658,39 @@ livepatch_kld_unload_try(void *arg __unused, linker_file_t lf, int *error)
 			*error = EBUSY;
 		}
 	}
-	/* Last handler to run: the unload goes ahead. */
-	if (f != NULL && *error == 0)
+	/* No set of it is enabled from here on (livepatch_link_stays()). */
+	if (f != NULL && *error == 0 && !f->dying) {
 		f->dying = true;
+		f->nmodules = n;
+	}
+	sx_xunlock(&livepatch_lock);
+}
+
+/*
+ * A module that was to be unloaded stays.  The sets of a patch can be used
+ * again, unless a module in its file is gone already: what is left of the
+ * file may need that one.  sdt may have forgotten the sites in the file:
+ * those are turned off for good.
+ */
+void
+livepatch_link_stays(linker_file_t lf)
+{
+	struct livepatch_file *f;
+	u_int n;
+
+	n = livepatch_modules(lf);
+	sx_xlock(&livepatch_lock);
+	f = livepatch_file_find(lf);
+	if (f != NULL && f->dying && f->nmodules == n) {
+		f->dying = false;
+		if (livepatch_sites_forgotten(f)) {
+			(void)livepatch_rv_simple(livepatch_rv_silence, f,
+			    NULL, NULL, NULL);
+			printf("livepatch: %s stays loaded; the SDT probes "
+			    "in its code are silent until it is loaded "
+			    "again\n", lf->filename);
+		}
+	}
 	sx_xunlock(&livepatch_lock);
 }
 
@@ -4584,7 +4753,7 @@ livepatch_init(void *arg __unused)
 	EVENTHANDLER_REGISTER(kld_load, livepatch_kld_load, NULL,
 	    EVENTHANDLER_PRI_ANY);
 	EVENTHANDLER_REGISTER(kld_unload_try, livepatch_kld_unload_try, NULL,
-	    EVENTHANDLER_PRI_LAST);
+	    EVENTHANDLER_PRI_FIRST);
 #if defined(KDTRACE_HOOKS) && defined(_SDT_TRACEPOINT_SET)
 	text_write_seen = livepatch_write_seen;
 #endif

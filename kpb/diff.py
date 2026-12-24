@@ -62,6 +62,11 @@ LINE_ARG_WINDOW = 12
 NUMBERED = re.compile(r"^(.+)\.([0-9]+)$")
 
 
+# What gcc calls the part of a function that it has put elsewhere because
+# it seldom runs (paths to a panic, to a cold function).
+COLD_PART = re.compile(r"^(.+)\.cold(\.[0-9]+)?$")
+
+
 # What reads the instructions of an object, by its machine.
 MACHINES = {elf.EM_X86_64: x86, elf.EM_AARCH64: a64}
 
@@ -397,18 +402,100 @@ def tracepoints(obj, sec):
     return result
 
 
+def part_of(name, funcs):
+    """The one of funcs that the function of that name is a part of, or
+    None."""
+    m = COLD_PART.match(name)
+    return m.group(1) if m and m.group(1) in funcs else None
+
+
+def settle_parts(orig, patched, res):
+    """gcc makes two functions of one: foo jumps to foo.cold, which jumps
+    back into the middle of foo.  They go into a patch together, or the
+    new code of the one would go on in the old code of the other; and
+    only foo is redirected: nothing else leads to foo.cold, and a thread
+    that is just there has what foo has left it in the registers.  Any
+    other two functions of which one jumps into the middle of the other
+    are not known to be one.  (One that only takes an address there, of
+    the instruction it is about to change say, is no such function.)"""
+    changed, line = set(res.changed), set(res.line_only)
+    new = set(res.new_funcs)
+    for name in patched.funcs:
+        whole = part_of(name, patched.funcs)
+        if whole is None or not {name, whole} & (changed | new):
+            continue
+        res.parts[name] = whole
+        for names in (changed, line, new):
+            names.discard(name)
+        if whole not in new:
+            changed.add(whole)
+            line.discard(whole)
+    res.changed, res.line_only = sorted(changed), sorted(line)
+    res.new_funcs = sorted(new)
+    for name in sorted(orig.funcs):
+        whole = part_of(name, orig.funcs)
+        why = ("a part of '%s' is elsewhere in the kernel ('%s', what gcc "
+               "takes for seldom run): the kernel does not see a thread that "
+               "is in that part during a switch, and it goes on in the code "
+               "it was in" % (whole, name))
+        if whole in changed and why not in res.warnings:
+            res.warnings.append(why)
+    moved = changed | new | set(res.parts)
+    for name, sym in sorted(patched.funcs.items()):
+        for r in patched.relas_in(sym.shndx, sym.value, sym.value + sym.size):
+            other, off = reached(patched, sym.shndx, r)
+            if other is None or other.name == name or \
+                    not 0 < off < other.size or \
+                    not {name, other.name} & moved or \
+                    part_of(name, patched.funcs) == other.name or \
+                    part_of(other.name, patched.funcs) == name:
+                continue
+            why = ("'%s' goes on in the middle of '%s': the two cannot be "
+                   "patched apart" % (name, other.name))
+            if why not in res.errors:
+                res.errors.append(why)
+
+
+def reached(obj, shndx, rela):
+    """(function, offset in it) that a call or a jump of this section leads
+    to, or (None, 0): for any other relocation, too."""
+    if obj.insns is a64:
+        jumps = rela.type in a64.BRANCH_RELOCS
+    else:
+        # The distance follows the opcode (e8, e9, 0f 8x), and that of an
+        # operand its ModRM byte (mod 00, rm 101).
+        data = obj.sec(shndx).data
+        jumps = rela.type in (elf.R_X86_64_PC32, elf.R_X86_64_PLT32) and \
+            0 < rela.offset <= len(data) and \
+            data[rela.offset - 1] & 0xC7 != 0x05
+    if not jumps:
+        return None, 0
+    sym = obj.elf.symbols[rela.sym]
+    if sym.type == elf.STT_SECTION:
+        off, sym = obj.section_target(rela)
+        off -= sym.value if sym is not None else 0
+    elif rela.bias is None:
+        return None, 0
+    else:
+        off = rela.addend + rela.bias
+    if sym is None or sym.type != elf.STT_FUNC:
+        return None, 0
+    return sym, off
+
+
 def diff_tracepoints(orig, osec, patched, psec, res):
     """Compare the SDT tracepoint sets.  The records of a function that
     changed move with its code and are not a change of their own: they
     go into the patch with the function (extract.carry_sites()).  False
     when something else differs."""
     orecs, precs = tracepoints(orig, osec), tracepoints(patched, psec)
-    moved = set(res.changed) | set(res.new_funcs) | set(res.removed_funcs)
+    here = set(res.changed) | set(res.new_funcs) | set(res.parts)
+    moved = here | set(res.removed_funcs)
     for name in set(orecs) | set(precs):
         if name not in moved and orecs.get(name) != precs.get(name):
             return False
     for name in precs:
-        if name in res.changed or name in res.new_funcs:
+        if name in here:
             res.probe_sites[name] = len(precs[name])
     return True
 
@@ -424,6 +511,7 @@ class TUDiff:
         self.line_only = []      # differ only in __LINE__ values
         self.new_funcs = []      # only in patched
         self.removed_funcs = []  # only in orig
+        self.parts = {}          # foo.cold -> foo, a changed or a new one
         self.new_objects = []    # only in patched
         self.renamed = {}        # patched name -> original (numbers)
         self.ambiguous = []      # patched statics that cannot be paired
@@ -442,6 +530,7 @@ class TUDiff:
                 "line_only": self.line_only,
                 "new_functions": self.new_funcs,
                 "removed_functions": self.removed_funcs,
+                "parts": self.parts,
                 "new_objects": self.new_objects,
                 "renamed": self.renamed, "ambiguous": self.ambiguous,
                 "probe_sites": self.probe_sites, "errors": self.errors,
@@ -542,6 +631,7 @@ def diff_objects(orig, patched, line_ctx=None, touched=None):
             else:
                 res.changed.append(name)
     res.removed_funcs = sorted(set(orig.funcs) - set(patched.funcs))
+    settle_parts(orig, patched, res)
 
     for name in sorted(patched.objects):
         psym = patched.objects[name]
@@ -580,7 +670,7 @@ def diff_objects(orig, patched, line_ctx=None, touched=None):
         if name.startswith("kpatch_"):
             res.errors.append("'%s': kpatch_* functions cannot be patched"
                               % name)
-    for name in res.changed + res.new_funcs:
+    for name in res.changed + res.new_funcs + sorted(res.parts):
         sec = patched.sec(patched.funcs[name].shndx)
         for r in patched.elf.relas_for(sec.index):
             if r.type not in supported_relocs(patched):
