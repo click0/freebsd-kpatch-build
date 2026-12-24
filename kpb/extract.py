@@ -208,7 +208,7 @@ def relax_file(path):
 
 class _Extractor:
     def __init__(self, tudiff, obj, kimg, tu_id, out_path, target=None,
-                 others=None):
+                 others=None, exposed=None):
         self.d = tudiff
         self.obj = obj
         self.k = kimg
@@ -219,6 +219,7 @@ class _Extractor:
         self.t = target or kimg
         self.objname = target.name if target is not None else KERNEL
         self.others = others    # for what the target takes from another
+        self.exposed = exposed or {}    # exposed_statics()
         self.tu = tu_id
         self.res = Extraction(tu_id, obj.srcfile, out_path)
         self.res.target = target
@@ -337,11 +338,45 @@ class _Extractor:
         return main if len(there) == 1 and there == {
             s.value for s in self.t.matches(main.name)} else sym
 
+    def was_local(self, sym):
+        """Whether a symbol is static in the original, and so in the
+        target: the patch may have changed that."""
+        return self.d.rebound.get(sym.name, sym.local)
+
+    def exposed_static(self, name):
+        """The symbol for what another source file kept static until the
+        patch: it is that in the target, where the linker might take
+        another one of the name.  None when there is no such thing."""
+        for objname, image in ((self.objname, self.t), (KERNEL, self.k)):
+            srcfile = self.exposed.get((objname, name))
+            if srcfile is None:
+                continue
+            key = ("exposed", name)
+            if key not in self.symmap:
+                lname = self.made_name(self.prefix, name)
+                self.symmap[key] = wsym = self.undef(lname)
+                try:
+                    pos, ksym = image.find(name, srcfile, want_local=True)
+                except KernelError as e:
+                    self.res.errors.append(
+                        "reference to '%s', static in %s before the patch, "
+                        "cannot be satisfied: %s" % (name, srcfile, e))
+                    return wsym
+                if self.arm64:
+                    self.address[wsym] = ksym.value
+                self.res.relocs.append(LocalReloc(lname, name, pos, srcfile,
+                                                  objname))
+            return self.symmap[key]
+        return None
+
     def resolve(self, sym):
         """Writer symbol standing for a named symbol of the patched object."""
         sym = self.main_name(sym)
         name = sym.name
         if not sym.defined:
+            wsym = self.exposed_static(name)
+            if wsym is not None:
+                return wsym
             if self.t is not self.k and self.module_has_global(name):
                 return self.module_global(name)
             if self.t is not self.k and self.others is not None and \
@@ -373,7 +408,7 @@ class _Extractor:
             self.warn_numbered(name)
         if sym.type == elf.STT_OBJECT and name in self.new_objects:
             return self.define(sym, name, sym.bind)
-        if not sym.local:
+        if not self.was_local(sym):
             if self.t is not self.k:
                 return self.module_global(name)
             self.require_kernel_global(name)
@@ -418,7 +453,7 @@ class _Extractor:
 
     def original_func(self, sym):
         """The function that a changed one stands in for."""
-        if sym.local:
+        if self.was_local(sym):
             return self.kernel_local(sym)
         if self.t is not self.k:
             return self.module_global(sym.name)
@@ -857,7 +892,7 @@ class _Extractor:
             sym = fsyms[name]
             try:
                 pos, ksym = self.t.find(name, self.obj.srcfile,
-                                        want_local=sym.local)
+                                        want_local=self.was_local(sym))
             except KernelError as e:
                 self.res.errors.append(
                     "changed function '%s' not found in the %s: %s "
@@ -871,7 +906,7 @@ class _Extractor:
             self.originals.add(name)
             wsym = self.define_included_func(sym)
             func = PatchedFunc(name, wsym.name, pos, self.obj.srcfile,
-                               sym.local, self.objname)
+                               self.was_local(sym), self.objname)
             func.per_thread_problem = self.t.per_thread_problem(ksym)
             self.res.funcs.append(func)
         for name in self.d.new_funcs + sorted(self.d.parts):
@@ -892,10 +927,20 @@ class _Extractor:
                 "the patch must not be unloaded before it is dropped" % name)
 
 
+def exposed_statics(diffs):
+    """{(kernel or module, name): source file} of the functions and data
+    that a patch no longer keeps static, for the other files of the patch
+    that use them now.  diffs: [(kernel.ModuleImage or None, TUDiff)]."""
+    return {(KERNEL if target is None else target.name, name): d.srcfile
+            for target, d in diffs
+            for name, was_static in d.rebound.items() if was_static}
+
+
 def extract(tudiff, patched_obj, kimg, tu_id, out_path, target=None,
-            others=None):
+            others=None, exposed=None):
     """Write the patch object for one TU; return an Extraction.  target:
     the kernel.ModuleImage of the module the object is part of; others:
-    the kernel.OtherModules that this one may depend on."""
+    the kernel.OtherModules that this one may depend on; exposed: the
+    exposed_statics() of the whole patch."""
     return _Extractor(tudiff, patched_obj, kimg, tu_id, out_path,
-                      target, others).run()
+                      target, others, exposed).run()

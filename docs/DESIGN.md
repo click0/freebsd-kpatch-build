@@ -253,6 +253,14 @@ tool computes it from `kernel.full`; the kernel counts the same way
 module the symbols with that name that the module defines are counted
 (4.8).
 
+Whether a function or a variable is static is what the original object
+says, not the patched one: the running kernel has the original. A patch
+may make a global function static (then its record names the global one)
+or take `static` away, for another file to use it. That file's object
+has it as an undefined symbol then, and the tool makes a reloc of it,
+with the file it was static in: the module linker would find no symbol
+of the name, or take a static one of a third file for it.
+
 ## 4. Kernel side
 
 ### 4.1 Linker hooks

@@ -109,6 +109,11 @@
   alone: `--only kernel`.
 - `build` names the files when no object depends on what the patch
   changes, and asks about the architecture and the options too.
+- `build` takes a patch that makes a global function or variable static,
+  or takes `static` away and uses the name in another file. The first
+  was refused ("not found in the kernel"); the second was reported as a
+  symbol that is not there, or reached another file's static of the same
+  name. docs/DESIGN.md 3.
 - `docs/ANALYSIS.md`: the findings C1 to C5 in `buildpatch(8)` run on
   test modules, C1 also on a real kernel and counted in `GENERIC`; C5
   is harmless, C7 (NULL as the source file) and C8 (`sh_info`) are new.

@@ -1336,9 +1336,8 @@ def analyze(pairs, kimg, kmoddir, line_ctx=None, keep_line_only=False,
     line_ctx: {patched_obj: patchmap.LineContext}; touched: the
     patchmap.Touched of the patches; others: the kernel.OtherModules
     those modules may depend on.  Returns report."""
-    diffs, extractions = [], []
+    units, extractions = [], []
     os.makedirs(kmoddir, exist_ok=True)
-    tu = 0
     for pair in pairs:
         srcfile, o, p = pair[:3]
         target = pair[3] if len(pair) > 3 else None
@@ -1352,15 +1351,17 @@ def analyze(pairs, kimg, kmoddir, line_ctx=None, keep_line_only=False,
             d.line_only = kept
             d.kept_line_only = True
         d.target = target.name if target is not None else KERNEL
-        diffs.append(d)
+        units.append((target, d, pi))
+    exposed = extract.exposed_statics([(t, d) for t, d, _pi in units])
+    for target, d, pi in units:
         if not d.has_changes or d.errors:
             continue
+        tu = len(extractions)
         out = os.path.join(kmoddir, "kpb_tu%d.o" % tu)
-        ex = extract.extract(d, pi, kimg, tu, out, target, others)
-        extractions.append(ex)
-        tu += 1
+        extractions.append(extract.extract(d, pi, kimg, tu, out, target,
+                                           others, exposed))
     extract.settle_externals(extractions)
-    return diffs, extractions
+    return [d for _t, d, _pi in units], extractions
 
 
 def print_report(diffs, extractions, fh=sys.stderr):

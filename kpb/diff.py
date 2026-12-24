@@ -626,6 +626,7 @@ class TUDiff:
         self.renamed = {}        # patched name -> original (numbers)
         self.ambiguous = []      # patched statics that cannot be paired
         self.numbered = {}       # paired by order alone: name -> all of them
+        self.rebound = {}        # static now or no longer: name -> was it
         self.probe_sites = {}    # changed or new function -> SDT sites
         self.new_sysctls = []    # those of new_objects that are one
         self.errors = []
@@ -779,6 +780,13 @@ def diff_objects(orig, patched, line_ctx=None, touched=None):
                 "static data '%s' changed (initializer, size or the "
                 "pointers it holds); live patches cannot change existing "
                 "data" % oname)
+
+    # Not told apart in what follows: the target has the original's.
+    for here, there in ((orig.funcs, patched.funcs),
+                        (orig.objects, patched.objects)):
+        for name in sorted(set(here) & set(there)):
+            if here[name].local != there[name].local:
+                res.rebound[name] = here[name].local
 
     osets = {s.name: s for s in orig.elf.sections
              if s.name.startswith(LINKER_SET_PREFIX)}
