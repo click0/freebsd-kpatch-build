@@ -1415,6 +1415,16 @@ def print_report(diffs, extractions, fh=sys.stderr):
             print("    ERROR: %s" % e, file=fh)
 
 
+def without_problems(diffs, extractions):
+    """The kernel and the modules that the patch changes and that no
+    problem was found in, when there is one elsewhere."""
+    changed = {getattr(d, "target", KERNEL) for d in diffs if d.has_changes}
+    bad = {getattr(d, "target", KERNEL) for d in diffs if d.errors}
+    bad |= {KERNEL if x.target is None else x.target.name
+            for x in extractions if x.errors}
+    return sorted(changed - bad) if bad else []
+
+
 def report_json(diffs, extractions, kimg):
     return {
         "kernel": kimg.path, "build_id": kimg.build_id_hex,
@@ -1756,7 +1766,12 @@ def build_locked(args, locks):
     errors = [e for d in diffs for e in d.errors] + \
              [e for x in extractions for e in x.errors]
     if errors:
-        raise BuildError("%d problem(s) found; see above" % len(errors))
+        fine = without_problems(diffs, extractions)
+        raise BuildError("%d problem(s) found; see above%s" % (
+            len(errors), "" if not fine else
+            " (none in %s: %s makes a patch for that part alone, and leaves "
+            "the rest as it is)" % (", ".join(fine), " ".join(
+                "--only " + n for n in fine))))
     if not any(x.funcs for x in extractions):
         raise BuildError("no function changes found")
 

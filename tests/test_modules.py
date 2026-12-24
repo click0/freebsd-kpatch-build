@@ -615,6 +615,30 @@ class ModuleBuildTest(ModuleCase):
                           module.PatchModule(ko).sets[0]["funcs"]},
                          {"demo.ko"})
 
+    def test_problems_in_one_part(self):
+        # The error names the part that can be patched without the other.
+        both = os.path.join(self.tree, "fix-demo.patch")
+        with open(self.src) as fh:
+            before = fh.read()
+        after = before.replace("static int mod_state = 3;",
+                               "static int mod_state = 4;")
+        self.assertNotEqual(before, after)
+        w = self.work()
+        os.makedirs(w)
+        data = os.path.join(w, "data.patch")
+        with open(data, "w") as fh:
+            fh.writelines(difflib.unified_diff(
+                before.splitlines(True), after.splitlines(True),
+                "a/sys/dev/demo/mod_main.c", "b/sys/dev/demo/mod_main.c"))
+        with self.assertRaisesRegex(
+                build.BuildError, r"^1 problem\(s\) found; see above \(none "
+                r"in kernel: --only kernel makes a patch for that part"):
+            self.build(patches=[both, data])
+        ko, _log = self.build(patches=[both, data], only=["kernel"])
+        self.assertEqual(module.PatchModule(ko).objs, [])
+        with self.assertRaisesRegex(build.BuildError, r"see above$"):
+            self.build(patches=[data])
+
     def test_module_hooks(self):
         """--obj-coming and --obj-going: functions of the hooks file to
         run when the module's part of the patch comes into effect and

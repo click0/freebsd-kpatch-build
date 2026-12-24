@@ -119,6 +119,7 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       module-kernel, module-two, module-use, module-statics,
                       module-hold, module-hold-all, module-hold-two,
                       callout: loadav(), which sets its callout again;
+                      new-sysctl: a node and a tunable of the patch;
                       cache-purge: a function with SDT probes;
                       priv-check: one with four probe sites;
                       entry-forms: functions whose first
@@ -147,7 +148,8 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       run-cycle.sh copies to sys/modules/kpbmod of the
                       tree, as it does kpbuse/, a module that takes a
                       function from kpbmod.ko (module-use)
-                      + .vm scripts (callout.vm: a function that gives
+                      + .vm scripts (sysctl.vm: a sysctl that a patch
+                      adds; callout.vm: a function that gives
                       the kernel its own address; shadow.vm: shadow
                       variables and a callback, shadow-hooks.c;
                       follow.vm: variables
@@ -375,7 +377,8 @@ applies to FreeBSD's branches, and opens an issue.
   return addresses (call-preceded) and trap-frame PCs in the affected
   code; disable checks the module's functions. Test changes there with
   `run-cycle.sh --overlay -k LIVEPATCH-DEBUG --suite` (`SMP=4`): hostname,
-  nanosleep, callout, shadow, follow, veto, replace, replace-set, module,
+  sysctl, nanosleep, callout, shadow, follow, veto, replace,
+  replace-set, module,
   twomodules, extmod, port (which fetches the source of a port once),
   busy, stale, objhooks, perthread, dtrace, nmi, mce and stress in one
   boot, then preload with two more. After a

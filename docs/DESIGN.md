@@ -117,7 +117,7 @@ What it leads to must not be in a module that the patch is for
 sysctl would read what is not there. Two loaded patches cannot have the
 same sysctl. The kernel keeps the first one, so a cumulative patch that
 brings a sysctl of an earlier patch again has to give it another name,
-or be loaded when the earlier one is gone.
+or be loaded when the earlier one is gone (`sysctl.vm`).
 
 Assembly code is not patched, but a change of a header reaches it: make
 rebuilds every `.S` file when `genassym.c` reads the header, and that
@@ -2137,6 +2137,11 @@ open; the branch's form has neither.
     leaves another enabled set alone; a set it does not name keeps a
     function they both change (`EBUSY`); with the named set disabled
     or unloaded it is enabled like a plain one;
+  - `tests/realkernel/sysctl.vm`: a patch that adds a node and a tunable
+    (`new-sysctl.patch`). They are there while the patch is loaded, the
+    new code reads the value, `kenv` sets it before the load; the same
+    patch under a second name leaves the first one's sysctl alone, and
+    the sysctl goes with the first;
   - `tests/realkernel/module.vm`: a patch for `cc_dctcp.ko`, a module
     the test kernels are built with (a static sysctl handler that
     reads and writes a per-vnet variable of the module): loaded and
