@@ -36,6 +36,7 @@
 @module dctcp_shift module.patch
 @module own_probes module-sdt.patch
 @module mod_hold module-hold.patch
+@module mod_fault module-fault.patch
 @include boot.vm
 
 kldload fbt && kldload kinst && kldload sdt
@@ -432,11 +433,98 @@ sysctl kern.patch.mod_hold.enable=1 && sysctl kern.patch.mod_hold.enable=0
 kldunload mod_hold && kldunload kpbmod
 @expect-rc 0
 
+# kinst runs the instruction under its breakpoint in memory of its own.  A
+# thread asleep in a page fault of that copy has no address of the
+# function on its stack (kpbmod_fault.c: the page comes when fault 0 says
+# so).  First without a probe: the kernel says where the instruction is.
+# kinst names a module by its file.  On arm64 it keeps what it needs for
+# the way back on the CPU, so the thread stays on one; and a kernel with
+# INVARIANTS panics by itself when such a copy faults (kinst masks
+# interrupts, but not as the kernel does), so there the probe is left out
+# and the same is asked without it.
+probe=1; case $(sysctl -n kern.ident) in *ARM64-DEBUG*) probe=0 ;; esac; echo "probe=$probe"
+@expect probe=[01]
+fault() { if [ $1 = 1 ]; then daemon -f cpuset -l 0 sysctl debug.kpbmod.fault=1; else sysctl debug.kpbmod.fault=0 > /dev/null; fi; i=0; until [ "$(sysctl -n debug.kpbmod.fault)" = $1 ] || [ $i -ge 100 ]; do sleep 0.1; i=$((i + 1)); done; sysctl -n debug.kpbmod.fault; }
+seen() { dmesg | sed -n 's/.*mod_fault: thread .* is in .* (\(0x[0-9a-f]*\)).*/\1/p' | tail -1; }
+fault_on() { if [ $probe = 1 ]; then dt_on "$1"; else echo 1; fi; }
+fault_off() { if [ $probe = 1 ]; then dt_off; else echo "fired=1 (no probe)"; fi; }
+kldload kpbmod && kldload /mnt/mod_fault.ko && sysctl kern.patch.mod_fault.enable=1
+@expect-rc 0
+set -- $(sysctl -n kern.patch.trampolines | sed -n 's/^kpbmod_fault_read:0 \(0x[0-9a-f]*\) -> \(0x[0-9a-f]*\) .*/\1 \2/p'); a=$1; n=$2; echo "old $a new $n"
+@expect old 0x[0-9a-f]+ new 0x[0-9a-f]+
+sysctl kern.patch.mod_fault.enable=0
+@expect-rc 0
+fault 1
+@expect (?m)^1\s*$
+sysctl kern.patch.mod_fault.enable=1
+@expect-rc 1
+v=$(seen); off=$((v - a)); echo "reads at $v, +$off"
+@expect reads at 0x[0-9a-f]+, \+\d+\b
+fault 0
+@expect (?m)^0\s*$
+sleep 1; sysctl -n debug.kpbmod.fault_got
+@expect (?m)^1\s*$
+# Now the copy: the function is not switched under the thread.
+@timeout 120
+fault_on "kinst:kpbmod.ko:kpbmod_fault_read:$off"
+@expect (?m)^1\s*$
+echo "copies=$(($(sysctl -n kern.text_copies) > 0 || ! probe))"
+@expect copies=1\b
+fault 1
+@expect (?m)^1\s*$
+dmesg -c > /dev/null; sysctl kern.patch.mod_fault.enable=1
+@expect-rc 1
+@expect Device busy
+# On amd64 the copy says where it goes on: behind the instruction.
+w=$(seen); d=$((w - v)); echo "goes on at $w"; case "$(uname -p) $probe" in "amd64 1") [ $d -ge 2 ] && [ $d -le 15 ] ;; "aarch64 1") [ $d -lt 0 ] || [ $d -gt 4096 ] ;; *) [ $d = 0 ] ;; esac
+@expect-rc 0
+@expect goes on at 0x[0-9a-f]+
+fault 0
+@expect (?m)^0\s*$
+sleep 1; sysctl -n debug.kpbmod.fault_got
+@expect (?m)^1\s*$
+# Nobody is in it any more, and the probe is still there: enabled now.
+# The new code gets the probe: its module does not go under the thread.
+sysctl kern.patch.mod_fault.enable=1
+@expect-rc 0
+fault_off
+@expect fired=1\b
+fault 1
+@expect (?m)^1\s*$
+sysctl kern.patch.mod_fault.enable=0
+@expect-rc 1
+v=$(seen); off=$((v - n)); echo "reads at $v, +$off"
+@expect reads at 0x[0-9a-f]+, \+\d+\b
+fault 0
+@expect (?m)^0\s*$
+# (The tool's name for the new code of the function.)
+@timeout 120
+fault_on "kinst:mod_fault.ko:__kpb_new_0_kpbmod_fault_read:$off"
+@expect (?m)^1\s*$
+fault 1
+@expect (?m)^1\s*$
+dmesg -c > /dev/null; sysctl kern.patch.mod_fault.enable=0
+@expect-rc 1
+@expect Device busy
+kldunload mod_fault
+@expect-rc 1
+fault 0
+@expect (?m)^0\s*$
+sleep 1; sysctl -n debug.kpbmod.fault_got
+@expect (?m)^1001\s*$
+fault_off
+@expect fired=1\b
+sysctl kern.patch.mod_fault.enable=0 && kldunload mod_fault && kldunload kpbmod
+@expect-rc 0
+
 # dtrace.ko and opensolaris.ko came with fbt and go with the last of the
 # three.
 kldunload sdt && kldunload kinst && kldunload fbt
 @expect-rc 0
 echo "left=$(kldstat | grep -c 'dtrace\|opensolaris\|fbt\|kinst\|sdt')"
 @expect left=0\b
+# kinst has given its memory for copies back.
+sysctl -n kern.text_copies
+@expect (?m)^0\s*$
 rm -f /tmp/dt.d /tmp/dt.out /tmp/dt.err /tmp/dt-op.sh
 @expect-rc 0

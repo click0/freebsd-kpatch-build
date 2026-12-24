@@ -170,6 +170,26 @@ for f in "$FBT64S $FBT64" "$KINST64S $KINST64"; do
 		    "DTrace out of patched entries" ;;
 	esac
 done
+# kinst runs copies of the instructions with a probe on them in memory of
+# its own, and says which memory that is (text_copies_add(),
+# text_copies_gone()).  trampoline.c, for every architecture: the lines
+# that must be there once each, behind which the memory is in use and
+# before which it no longer is.
+TRAMP=$SYS/cddl/dev/kinst/trampoline.c
+TRAMP_NEW='^	kinst_trampoline_fill((uint8_t \*)trampaddr, KINST_TRAMPCHUNK_SIZE);$'
+TRAMP_GONE='^	kmem_unback(kernel_object, (vm_offset_t)chunk->addr,$'
+if [ "$KINSTS$KINST64S" = nonenone ]; then
+	TRAMPS=none
+elif grep -q text_copies_add "$TRAMP" 2> /dev/null; then
+	TRAMPS=done
+else
+	TRAMPS=todo
+	for a in '^#include <sys/param\.h>$' "$TRAMP_NEW" "$TRAMP_GONE"; do
+		[ "$(grep -c "$a" "$TRAMP" 2> /dev/null)" = 1 ] ||
+		    die "cddl/dev/kinst/trampoline.c is not as expected:" \
+		    "cannot tell where kinst runs its copies"
+	done
+fi
 # fbt makes its probes when a file is loaded.  The functions it leaves out
 # are noted (text_claimed_func()), and it makes their probes when DTrace
 # asks it for probes after their entries are given up
@@ -269,6 +289,7 @@ if [ "$CHECK" = 1 ]; then
 	    "machine check handler: $MCS;" \
 	    "arm64: linker hooks: $LINKS, sdt: $SDT64S, fbt: $FBT64S," \
 	    "kinst: $KINST64S;" \
+	    "kinst's copies: $TRAMPS;" \
 	    "allocators: $([ -n "$FREES" ] && echo todo || echo done);" \
 	    "breakpoints and new threads:" \
 	    "$([ -n "$POKES" ] && echo todo || echo done))"
@@ -406,6 +427,21 @@ ask64() {	# FILE STORE RANGE PTR
     ask64 "$KINST64" "$KINST64_STORE" "$KINST64_RANGE" 'kp->kp_patchpoint'
 [ "$FBTS" != older ] || older "$FBT" '\&val' val
 [ "$KINSTS" != older ] || older "$KINST" '\&val' val
+if [ "$TRAMPS" = todo ]; then
+	sed -i.orig -e '/^#include <sys\/param\.h>$/a\
+#include <sys/textown.h>
+' -e "/$TRAMP_NEW/a\\
+	text_copies_add(trampaddr, KINST_TRAMPCHUNK_SIZE);
+" -e "/$TRAMP_GONE/i\\
+	text_copies_gone((uintptr_t)chunk->addr);
+" "$TRAMP"
+	rm -f "$TRAMP.orig"
+	[ "$(grep -c -e '^#include <sys/textown\.h>$' \
+	    -e '^	text_copies_add(trampaddr, KINST_TRAMPCHUNK_SIZE);$' \
+	    -e '^	text_copies_gone((uintptr_t)chunk->addr);$' \
+	    "$TRAMP")" = 3 ] || die "cannot change ${TRAMP#"$SYS"/}"
+	say "cddl/dev/kinst says where it runs its copies of instructions"
+fi
 # fbt: the functions it leaves out are noted, and their probes made when
 # their entries are given up.
 if [ "$FBTN" = todo ]; then

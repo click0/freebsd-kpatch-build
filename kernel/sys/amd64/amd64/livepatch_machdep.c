@@ -667,6 +667,37 @@ livepatch_md_trappc(const uintptr_t *w, uintptr_t top)
 }
 
 /*
+ * Where a context goes on that was interrupted in a copy of an instruction
+ * with a probe of DTrace's kinst on it.  Behind the copy stands
+ * 'jmp *0(%rip)' and the address of the instruction that follows the
+ * original.  The context runs what is there now, so what is there now
+ * answers for it: a live one meets that jump within the length of an
+ * instruction, and one left over on the stack may meet the jump of a
+ * later copy, or none.  The jump is looked for at every byte, and not
+ * behind an instruction whose length is worked out: bytes of the copy
+ * that look like it add an address to compare and hide none.
+ */
+#define	LIVEPATCH_COPY_MAX	15	/* bytes of one instruction */
+
+uintptr_t
+livepatch_md_copy(uintptr_t pc, uintptr_t end, uintptr_t lo, uintptr_t hi)
+{
+	static const uint8_t jmp[] = { 0xff, 0x25, 0, 0, 0, 0 };
+	uintptr_t at, to;
+
+	for (at = pc; at <= pc + LIVEPATCH_COPY_MAX; at++) {
+		if (end - at < sizeof(jmp) + sizeof(to))
+			break;
+		if (memcmp((const void *)at, jmp, sizeof(jmp)) != 0)
+			continue;
+		memcpy(&to, (const void *)(at + sizeof(jmp)), sizeof(to));
+		if (to > lo && to <= hi)
+			return (to);
+	}
+	return (0);
+}
+
+/*
  * Length of what a compiler may put before the first instruction of a
  * function, at p (n bytes are readable), else 0: endbr64, and nop in its
  * forms of one to fifteen bytes (90 and 0f 1f /0, after any number of

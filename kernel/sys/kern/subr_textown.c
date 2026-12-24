@@ -18,6 +18,7 @@
 
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/ck.h>
 #include <sys/eventhandler.h>
 #include <sys/kernel.h>
 #include <sys/linker.h>
@@ -25,6 +26,7 @@
 #include <sys/malloc.h>
 #include <sys/mutex.h>
 #include <sys/queue.h>
+#include <sys/smp.h>
 #include <sys/sx.h>
 #include <sys/sysctl.h>
 #include <sys/textown.h>
@@ -221,7 +223,7 @@ struct text_left {
 };
 
 static MALLOC_DEFINE(M_TEXTOWN, "textown",
-    "Functions left without probes of a provider");
+    "What the providers of probes have noted");
 static LIST_HEAD(, text_left) text_lefts =
     LIST_HEAD_INITIALIZER(text_lefts);
 static u_int text_nleft;
@@ -340,6 +342,87 @@ text_provide_forget(text_provide_t *provide)
 			text_left_free(t);
 	}
 	sx_xunlock(&text_left_sx);
+}
+
+/*
+ * Memory where a provider keeps copies of instructions.  The list is
+ * read without a lock, with interrupts disabled or every CPU stopped,
+ * also while it changes: a piece taken out of it, and the memory it
+ * names, is given back only after every CPU has taken an interrupt.
+ */
+struct text_copies {
+	CK_SLIST_ENTRY(text_copies) link;
+	uintptr_t	lo;
+	uintptr_t	hi;
+};
+
+static CK_SLIST_HEAD(, text_copies) text_copies =
+    CK_SLIST_HEAD_INITIALIZER(text_copies);
+static u_int text_ncopies;
+static struct sx text_copies_sx;
+SX_SYSINIT(text_copies, &text_copies_sx, "text copies");
+
+SYSCTL_UINT(_kern, OID_AUTO, text_copies, CTLFLAG_RD, &text_ncopies, 0,
+    "Pieces of memory where instructions with a probe on them are run");
+
+void
+text_copies_add(uintptr_t addr, size_t len)
+{
+	struct text_copies *c;
+
+	c = malloc(sizeof(*c), M_TEXTOWN, M_WAITOK);
+	c->lo = addr;
+	c->hi = addr + len;
+	sx_xlock(&text_copies_sx);
+	CK_SLIST_INSERT_HEAD(&text_copies, c, link);
+	text_ncopies++;
+	sx_xunlock(&text_copies_sx);
+}
+
+static void
+text_copies_round(void *arg __unused)
+{
+}
+
+void
+text_copies_gone(uintptr_t addr)
+{
+	struct text_copies *c;
+
+	sx_xlock(&text_copies_sx);
+	CK_SLIST_FOREACH(c, &text_copies, link) {
+		if (c->lo == addr)
+			break;
+	}
+	if (c != NULL) {
+		CK_SLIST_REMOVE(&text_copies, c, text_copies, link);
+		text_ncopies--;
+	}
+	sx_xunlock(&text_copies_sx);
+	if (c == NULL)
+		return;
+	smp_rendezvous(smp_no_rendezvous_barrier, text_copies_round,
+	    smp_no_rendezvous_barrier, NULL);
+	free(c, M_TEXTOWN);
+}
+
+uintptr_t
+text_copies_end(uintptr_t addr)
+{
+	const struct text_copies *c;
+
+	CK_SLIST_FOREACH(c, &text_copies, link) {
+		if (addr >= c->lo && addr < c->hi)
+			return (c->hi);
+	}
+	return (0);
+}
+
+bool
+text_copies_any(void)
+{
+
+	return (!CK_SLIST_EMPTY(&text_copies));
 }
 
 /*

@@ -2088,6 +2088,43 @@ livepatch_hit(const struct livepatch_rv *rv, const uintptr_t *w, uintptr_t top,
 	return (NULL);
 }
 
+/*
+ * Is the word at w the program counter of a context that was interrupted
+ * in a copy of an instruction of one of the ranges?  DTrace's kinst runs
+ * the instruction under its breakpoint in memory of its own
+ * (sys/textown.h).  *v: where the context goes on.  kinst may give that
+ * memory back while a stack is read with the other CPUs running; with
+ * interrupts disabled here it waits until it has been read.
+ */
+static const struct livepatch_range *
+livepatch_hit_copy(const struct livepatch_rv *rv, const uintptr_t *w,
+    uintptr_t top, bool own, uintptr_t *v)
+{
+	const struct livepatch_range *hit, *r;
+	register_t intr;
+	uintptr_t end, pc, to;
+	size_t i;
+
+	if (!livepatch_md_trappc(w, top))
+		return (NULL);
+	hit = NULL;
+	pc = *w;
+	intr = intr_disable();
+	end = text_copies_end(pc);
+	for (i = 0; end != 0 && i < rv->nranges && hit == NULL; i++) {
+		r = &rv->ranges[i];
+		if (own && r->module)
+			continue;
+		to = livepatch_md_copy(pc, end, r->lo, r->hi);
+		if (to != 0) {
+			*v = to;
+			hit = r;
+		}
+	}
+	intr_restore(intr);
+	return (hit);
+}
+
 static bool	livepatch_on_cpu(const struct livepatch_rv *rv,
 		    const struct thread *td);
 
@@ -2354,7 +2391,7 @@ livepatch_scan(struct livepatch_rv *rv, struct thread *td, uintptr_t sp,
 {
 	const struct livepatch_range *r;
 	uintptr_t fp, lo, hi, own, swret, w, v;
-	bool ret;
+	bool copies, ret;
 
 	/* Where a thread that is switched out goes on, if not on its stack. */
 	if (sp == 0 && (v = livepatch_md_switch_pc(td)) != 0) {
@@ -2380,10 +2417,16 @@ livepatch_scan(struct livepatch_rv *rv, struct thread *td, uintptr_t sp,
 		fp = rv->cpu_fp[td->td_oncpu];
 	else
 		fp = 0;
+	copies = text_copies_any();
 	for (w = lo; w + sizeof(uintptr_t) <= hi; w += sizeof(uintptr_t)) {
 		v = LIVEPATCH_ADDR(*(const uintptr_t *)w);
 		r = livepatch_hit(rv, (const uintptr_t *)w, hi, w < own_below,
 		    &ret);
+		if (r == NULL && copies) {
+			ret = false;
+			r = livepatch_hit_copy(rv, (const uintptr_t *)w, hi,
+			    w < own_below, &v);
+		}
 		if (r == NULL)
 			continue;
 		if (ret && livepatch_stale(r, w, v, fp, swret, own, lo,

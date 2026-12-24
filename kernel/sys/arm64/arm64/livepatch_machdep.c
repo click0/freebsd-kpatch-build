@@ -641,6 +641,22 @@ livepatch_md_trappc(const uintptr_t *w, uintptr_t top)
 }
 
 /*
+ * Where a context goes on that was interrupted in a copy of an instruction
+ * with a probe of DTrace's kinst on it.  A breakpoint stands behind the
+ * copy here, and kinst knows the way back: the copy does not say which
+ * function it is of, so it may be of this one.  An interrupt does not
+ * leave such a context, because kinst has the copy run with interrupts
+ * masked; a page fault that the instruction causes does.
+ */
+uintptr_t
+livepatch_md_copy(uintptr_t pc, uintptr_t end __unused,
+    uintptr_t lo __unused, uintptr_t hi __unused)
+{
+
+	return (pc);
+}
+
+/*
  * Can the function be redirected?  Its first bytes are read, and all of it
  * when it is asked about for the first time (len 0): a branch of its own
  * to the first instruction that is replaced could have a thread stopped

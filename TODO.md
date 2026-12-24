@@ -307,8 +307,10 @@ not a plan to replace the author's subsystem.
 - [x] `dtrace.vm` on arm64 (2026-12-22): the probes in the new code
       were silent there, because `link_elf.c` finds a set by the
       symbols of its ends (`module.set_problems()`).
-- [ ] What is left of it: an instruction that kinst runs in its own
-      memory is not seen as one of the function (docs/DESIGN.md 6).
+- [x] A thread in kinst's copy of an instruction, asleep in a page fault
+      that the copy caused or interrupted there, is one inside the
+      function (2026-12-23; `text_copies_add()`, `livepatch_md_copy()`;
+      `dtrace.vm`, `kpbmod_fault.c`; docs/DESIGN.md 4.10).
 - [x] Scan NMI/IST stacks, or refuse functions reachable from them:
       neither; the NMIs that come while the CPUs are stopped for a
       switch are put off and sent again after it, so their stacks have
