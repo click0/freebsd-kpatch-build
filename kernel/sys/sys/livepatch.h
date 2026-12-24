@@ -206,6 +206,11 @@ struct livepatch_md {
  *	it, before its code runs; an error keeps the module from loading.
  * livepatch_link_unload(): the module is going away (or failed to load).
  *
+ * And for sys/kern/kern_linker.c, with kld_sx held:
+ *
+ * livepatch_link_stays(): an unload of the module was begun, and has been
+ *	refused by a handler of kld_unload_try or by a module in the file.
+ *
  * And one function of each module linker for this code:
  *
  * link_elf_obj_livepatch_relocate(): applies once more the relocations of
@@ -222,6 +227,7 @@ int	livepatch_link_prepare(linker_file_t lf);
 int	livepatch_link_lookup(linker_file_t lf, Elf_Size index, Elf_Addr *res);
 int	livepatch_link_finish(linker_file_t lf);
 void	livepatch_link_unload(linker_file_t lf);
+void	livepatch_link_stays(linker_file_t lf);
 int	link_elf_obj_livepatch_relocate(linker_file_t lf);
 int	link_elf_livepatch_relocate(linker_file_t lf);
 
@@ -394,6 +400,17 @@ extern u_int	livepatch_marking;
 #endif
 
 /*
+ * The length of a branch by which an instruction leads back into its
+ * function (livepatch_md_branch()) from where the linker has put it; 0:
+ * the linker leaves instructions where they are.
+ */
+#ifdef __aarch64__
+#define	LIVEPATCH_BRANCH_LEN	4
+#else
+#define	LIVEPATCH_BRANCH_LEN	0
+#endif
+
+/*
  * Whether livepatch_md_poke() writes jumps while the other CPUs run.  On
  * arm64 a CPU may run an instruction that another one replaces only when
  * both are of a few kinds (branches, nop, breakpoints), which the first
@@ -403,17 +420,6 @@ extern u_int	livepatch_marking;
 #define	LIVEPATCH_MD_POKE	0
 #else
 #define	LIVEPATCH_MD_POKE	1
-#endif
-
-/*
- * The length of a branch by which an instruction leads back into its
- * function (livepatch_md_branch()) from where the linker has put it; 0:
- * the linker leaves instructions where they are.
- */
-#ifdef __aarch64__
-#define	LIVEPATCH_BRANCH_LEN	4
-#else
-#define	LIVEPATCH_BRANCH_LEN	0
 #endif
 
 /*

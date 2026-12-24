@@ -203,7 +203,7 @@ class VmScriptsTest(unittest.TestCase):
                           "pt_all",
                           "pt_two", "pt_back", "pt_forms", "host_pt",
                           "nano_pt", "pt_entry",
-                          "purge_null", "own_probes",
+                          "purge_null", "priv_veto", "own_probes",
                           "nmi_step", "mca_quiet"])
         # On arm64 that without what is not there: the functions written
         # with instructions of amd64, a port's driver, NMIs and machine

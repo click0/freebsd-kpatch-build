@@ -40,15 +40,15 @@
 # patches/kern_malloc.c.diff, patches/uma_core.c.diff,
 # patches/vm_kern.c.diff and patches/vm_page.c.diff: free(9),
 # uma_zfree(9), kmem_free(9) and a page that is freed report what they
-# are given while a patch asked for its shadow variables to be freed
-# with their objects.
+# are given while a patch has its shadow variables freed with them.
 #
 # A switch thread by thread may write its jumps while the CPUs run, a
 # breakpoint first: patches/exception.S.diff and patches/trap.c.diff
 # (FRED) have the trap code ask about a breakpoint in kernel mode before
 # DTrace does (sys/amd64/amd64), and patches/kern_thread.c.diff and
 # patches/kern_fork.c.diff mark the threads that are created while such a
-# switch marks every thread (sys/kern).
+# switch marks every thread (sys/kern).  patches/kern_linker.c.diff tells
+# of an unload that is refused half way.
 #
 # Running it again on the same tree is safe.  -n only checks that the tree
 # can take the changes.  Then add 'options LIVEPATCH' to the kernel config.
@@ -283,6 +283,17 @@ for f in amd64/amd64/exception.S amd64/amd64/trap.c kern/kern_thread.c \
 	    < "$HERE/patches/$(basename "$f").diff") > /dev/null ||
 	    die "patches/$(basename "$f").diff does not apply to $1"
 done
+# An unload that is refused after it has begun (livepatch_link_stays()).
+KLD=$SYS/kern/kern_linker.c
+KLDDIFF=$HERE/patches/kern_linker.c.diff
+[ -f "$KLD" ] || die "no sys/kern/kern_linker.c in $1"
+if grep -q livepatch_link_stays "$KLD"; then
+	KLDS=done
+else
+	KLDS=todo
+	(cd "$1" && patch -p1 -N -s --dry-run < "$KLDDIFF") > /dev/null ||
+	    die "patches/kern_linker.c.diff does not apply to $1"
+fi
 if [ "$CHECK" = 1 ]; then
 	say "$1 can take the changes (linker hooks: $HOOKS; DTrace sdt:" \
 	    "$SDTS, fbt: $FBTR, kinst: $KINSTS; NMI handler: $NMIS;" \
@@ -291,6 +302,7 @@ if [ "$CHECK" = 1 ]; then
 	    "kinst: $KINST64S;" \
 	    "kinst's copies: $TRAMPS;" \
 	    "allocators: $([ -n "$FREES" ] && echo todo || echo done);" \
+	    "refused unloads: $KLDS;" \
 	    "breakpoints and new threads:" \
 	    "$([ -n "$POKES" ] && echo todo || echo done))"
 	exit 0
@@ -340,6 +352,12 @@ if [ "$LINKS" = todo ]; then
 	(cd "$1" && patch -p1 -N -s < "$LINKDIFF")
 	rm -f "$LINK.orig"
 	say "patched sys/kern/link_elf.c"
+fi
+
+if [ "$KLDS" = todo ]; then
+	(cd "$1" && patch -p1 -N -s < "$KLDDIFF")
+	rm -f "$KLD.orig"
+	say "patched sys/kern/kern_linker.c"
 fi
 
 if [ "$NMIS" = todo ]; then

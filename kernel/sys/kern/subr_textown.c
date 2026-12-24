@@ -429,7 +429,8 @@ text_copies_any(void)
  * Before DTrace takes the probes of a file that is unloaded away: from
  * then on no provider is given a function of it.  An unload that is
  * refused later leaves the file without its notes, and the functions
- * without probes until the provider is loaded again.
+ * without probes until the provider is loaded again.  The live-patching
+ * code, which may refuse, is asked before.
  */
 static void
 text_left_unload(void *arg __unused, struct linker_file *lf, int *error)
@@ -451,6 +452,6 @@ text_left_init(void *arg __unused)
 {
 
 	EVENTHANDLER_REGISTER(kld_unload_try, text_left_unload, NULL,
-	    EVENTHANDLER_PRI_FIRST);
+	    EVENTHANDLER_PRI_FIRST + 1);
 }
 SYSINIT(text_left, SI_SUB_KLD, SI_ORDER_ANY, text_left_init, NULL);
