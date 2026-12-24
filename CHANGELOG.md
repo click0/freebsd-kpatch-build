@@ -91,6 +91,10 @@
 - A string that code reads from its middle, and the line number in a
   fail point, no longer count as static data that the patch renames or
   changes.
+- A sysctl that the patch adds goes into the patch module, with its
+  nodes, and a fail point with its sysctls: the kernel registers those
+  of every module. They were refused as a changed linker set. A sysctl
+  that leads to something in a module the patch is for is refused.
 - `build` names the files when no object depends on what the patch
   changes, and asks about the architecture and the options too.
 - `docs/ANALYSIS.md`: the findings C1 to C5 in `buildpatch(8)` run on

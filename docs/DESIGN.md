@@ -104,6 +104,21 @@ linker took a function of another file for a weak one
 (`ObjInfo._settle_aliases()`, `Extractor.main_name()`). A patch that
 makes a function another name of one, or the reverse, is refused.
 
+A sysctl that the patch adds goes into it, structure and entry of the
+linker set (`diff.added_sysctls()`, `Extractor.carry_sysctls()`): a
+patch is a module, and the kernel registers the sysctls of every module
+that it loads, after `kernel/` has filled in the references, and removes
+them when it goes. So a fix can bring a switch of its own
+(`kern.ipc.tls.rx_enable` in `releng/15.1`), with a value from
+loader.conf too, or a fail point. The sysctl is there before the patch
+is enabled, and after it has been disabled, when it changes nothing.
+What it leads to must not be in a module that the patch is for
+(`check_sysctls()`): the patch can be loaded without the module, and the
+sysctl would read what is not there. Two loaded patches cannot have the
+same sysctl. The kernel keeps the first one, so a cumulative patch that
+brings a sysctl of an earlier patch again has to give it another name,
+or be loaded when the earlier one is gone.
+
 Assembly code is not patched, but a change of a header reaches it: make
 rebuilds every `.S` file when `genassym.c` reads the header, and that
 is most of them. So both sources are compiled there too

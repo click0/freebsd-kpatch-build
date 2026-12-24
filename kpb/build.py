@@ -1377,7 +1377,11 @@ def print_report(diffs, extractions, fh=sys.stderr):
         for n in sorted(d.parts):
             print("    part     %s (of %s)" % (n, d.parts[n]), file=fh)
         for n in d.new_objects:
-            print("    new data %s" % n, file=fh)
+            if n not in d.new_sysctls:
+                print("    new data %s" % n, file=fh)
+        for n in d.new_sysctls:
+            print("    sysctl   %s (new; there while the patch is loaded)" %
+                  n, file=fh)
         for n in sorted(getattr(d, "renamed", {})):
             print("    renamed  %s, %s in the original (numbered by the "
                   "compiler)" % (n, d.renamed[n]), file=fh)

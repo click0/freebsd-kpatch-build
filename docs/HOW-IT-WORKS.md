@@ -125,8 +125,10 @@ number because lines moved above it; such functions are reported and
 left out.
 
 A live patch replaces code, not data. The tool refuses a patch that
-changes static data or initializers, linker sets (`SYSINIT`, `SYSCTL`,
-`MODULE`, `DPCPU`, `VNET`) or assembly sources, and names the symbol.
+changes static data or initializers, linker sets (`SYSINIT`, `MODULE`,
+`DPCPU`, `VNET`, a `SYSCTL` that is there) or assembly sources, and
+names the symbol. A new `SYSCTL` goes into the patch: the kernel
+registers it when the patch is loaded, and takes it away with the patch.
 
 ## 4. How the new code finds the old kernel
 

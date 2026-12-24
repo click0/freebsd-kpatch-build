@@ -2655,6 +2655,128 @@ os.execv(sys.executable, [sys.executable, %(fakemake)r] + sys.argv[1:])
                                            sym.value + r.addend))
         self.assertEqual(got, {b"one", b"of a pool"})
 
+    # What sys/sysctl.h makes of SYSCTL_INT(), as far as it matters.
+    SYSCTL = """
+        struct oid { struct oid *parent; void *arg1; const char *name;
+            int (*handler)(void *); };
+        #define OID(id, up, var, how) \\
+            static struct oid id = { up, var, #id, how }; \\
+            static void const * const __set_sysctl_set_sym_##id \\
+                __attribute__((section("set_sysctl_set"), used)) = &id
+        extern struct oid parent;
+        extern int kernel_handler(void *);
+        """
+
+    def test_new_sysctls(self):
+        # The kernel registers the sysctls of a module, so also those that
+        # a patch adds.
+        src = self.SYSCTL + """
+        static volatile int limit = 5;
+        OID(old_oid, &parent, &limit, kernel_handler);
+        %s
+        int check(int);
+        int
+        check(int v)
+        {
+                return (v < limit%s);
+        }
+        """
+        plain = src % ("", "")
+        d, ex, relas = self.extract_pair("oid", plain, src % ("""
+        static int strict = 1;
+        static struct oid node;
+        static int show(void *p) { return (*(int *)p + limit); }
+        OID(new_oid, &node, &strict, show);
+        OID(node, &parent, 0, 0);
+        """, " && strict"))
+        self.assertEqual((d.changed, d.new_funcs, d.errors, ex.errors),
+                         (["check"], ["show"], [], []))
+        self.assertEqual(d.new_sysctls, ["new_oid", "node"])
+        self.assertEqual(d.as_dict()["new_sysctls"], d.new_sysctls)
+        self.assertEqual(d.new_objects, ["new_oid", "node", "strict"])
+        abs64 = elf.R_X86_64_64
+        self.assertEqual(relas["set_sysctl_set"],
+                         [(0, abs64, "new_oid", 0), (8, abs64, "node", 0)])
+        self.assertEqual([r[:3] for r in relas[".data.new_oid"]][:2] +
+                         [r[:3] for r in relas[".data.new_oid"]][3:],
+                         [(0, abs64, "node"), (8, abs64, "strict"),
+                          (24, abs64, "show")])
+        # The kernel lets go of the handler when the patch goes.
+        self.assertEqual(ex.warnings, [])
+        out = io.StringIO()
+        build.print_report([d], [ex], out)
+        self.assertIn("    new data strict\n    sysctl   new_oid (new; there "
+                      "while the patch is loaded)\n", out.getvalue())
+        self.assertNotIn("new data node", out.getvalue())
+        # The first ones of a file: it had no such set.
+        plain = plain.replace("OID(old_oid", "#define NONE(a, b, c, d) "
+                              "int a\n        NONE(old_oid")
+        d, ex, relas = self.extract_pair("firstoid", plain, plain.replace(
+            "int check(int);", "int check(int);\n        "
+            "OID(new_oid, &parent, &limit, kernel_handler);").replace(
+                "v < limit", "v < limit - 1"))
+        self.assertEqual((d.errors, ex.errors, d.new_sysctls),
+                         ([], [], ["new_oid"]))
+        self.assertEqual([r.real_name for r in ex.relocs], ["limit"])
+        # One that goes, or changes, stays as it is in the kernel.
+        for name, a, b in (
+                ("gone", src % ("", ""), plain),
+                ("other", src % ("", ""), src.replace(
+                    "OID(old_oid", "OID(new_oid") % ("", ""))):
+            o, p = self.compile_pair("oid" + name, a, b)
+            d = diff.diff_objects(diff.ObjInfo(o), diff.ObjInfo(p))
+            self.assertIn("linker set 'set_sysctl_set' changed", d.errors[-1])
+            self.assertEqual(d.new_sysctls, [])
+
+    def test_new_sysctls_of_a_module(self):
+        # The patch can be loaded without the module: a sysctl that leads
+        # to something in it would read what is not there.
+        src = self.SYSCTL + """
+        static volatile int limit = 5;
+        static int deep(int *p) { return (*p + limit); }
+        %s
+        int check(int);
+        int check(int v) { return (v < deep(&v)%s); }
+        """
+
+        class Module:
+            """A module that has these symbols."""
+            name = "demo.ko"
+            check_patchable = staticmethod(lambda sym: [])
+            per_thread_problem = staticmethod(lambda sym: None)
+            has = ("limit", "check", "deep")
+
+            def matches(self, name):
+                return [elf.Symbol(1, name, 0x12, 0, 1, 64, 8, None)] \
+                    if name in self.has else []
+
+            def find(self, name, srcfile=None, want_local=None):
+                if name not in self.has:
+                    raise KernelError("no " + name)
+                return 0, self.matches(name)[0]
+        add = """
+        static int strict = 1;
+        %s
+        OID(new_oid, &parent, &strict, %s);
+        """
+        for name, more, handler, why in (
+                ("fine", "", "kernel_handler", None),
+                ("fine2", "static int show(void *p) { return (*(int *)p); }",
+                 "show", None),
+                ("bad", "static int show(void *p) { return (limit); }",
+                 "show", "limit"),
+                ("bad2", "static __attribute__((noinline)) int two(void) "
+                 "{ return (limit++); }\n"
+                 "static int show(void *p) { return (two()); }",
+                 "show", "limit")):
+            d, ex, _relas = self.extract_pair(
+                "modoid" + name, src % ("", ""),
+                src % (add % (more, handler), " && strict"), Module())
+            self.assertEqual(d.new_sysctls, ["new_oid"])
+            self.assertEqual(ex.errors, [] if why is None else [
+                "the new sysctl 'new_oid' needs '%s' of demo.ko, which can "
+                "be absent while the patch is loaded; not supported" % why])
+
     def test_a_fail_point_that_moves(self):
         # KFAIL_POINT_CODE() has a static structure with the place in the
         # source in it: a patch above it does not change the structure in

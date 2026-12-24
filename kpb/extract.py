@@ -34,7 +34,7 @@ import struct
 
 from . import a64, elf
 from .diff import (DiffError, POSSIBLE_BIASES, SDT_TRACEPOINT_PLACE,
-                   SDT_TRACEPOINT_SET, SDT_TRACEPOINT_SIZE)
+                   SDT_TRACEPOINT_SET, SDT_TRACEPOINT_SIZE, SYSCTL_SET)
 from .kernel import KernelError
 from .module import SET_ENDS
 
@@ -225,7 +225,7 @@ class _Extractor:
         # the literals with the pages of such symbols.
         self.address = {}
         self.literals = {}
-        self.litsec = None
+        self.litsec = self.litsym = None
         self.included_funcs = set(tudiff.changed) | set(tudiff.new_funcs) | \
             set(tudiff.parts)
         self.originals = set()  # changed functions found in the target
@@ -238,6 +238,8 @@ class _Extractor:
         self.names = set()    # what made_name() has given out
         self.tpsecs = {}      # name -> writer section of tracepoint records
         self.tpdone = {}      # (section, record) -> None, or why left out
+        self.sysctls = {}     # patched section index -> new sysctl in it
+        self.here = None      # the section whose relocations are read
 
     # -- sections ------------------------------------------------------------
 
@@ -499,6 +501,7 @@ class _Extractor:
             return self.original_func(sym)
         wsym = self.resolve(sym)
         if ("def", sym.index) in self.symmap and \
+                self.here not in self.sysctls and \
                 sym.name not in self.d.changed + self.res.addressed:
             self.res.addressed.append(sym.name)
         return wsym
@@ -586,6 +589,7 @@ class _Extractor:
         wsec.data = bytes(data)
 
     def process(self, idx):
+        self.here = idx
         if self.arm64:
             self.process_arm64(idx)
             return
@@ -671,9 +675,10 @@ class _Extractor:
         """Whether the module the patch changes defines the probe."""
         return self.t is not self.k and self.module_has_global(name)
 
-    def site_section(self, sec, name):
-        """The section of the patch for the records of the sites: sdt's
-        set, or the one of kernel/ (LIVEPATCH_SITES_SET)."""
+    def set_section(self, sec, name):
+        """The section of the patch for a linker set, for entries of sec:
+        the records of the sites (sdt's set, or the one of kernel/,
+        LIVEPATCH_SITES_SET), or new sysctls."""
         if name not in self.tpsecs:
             self.check_align(sec)
             self.tpsecs[name] = self.w.add_section(
@@ -730,10 +735,10 @@ class _Extractor:
                 if why is not None:
                     continue
                 if self.own_probe(probe):
-                    out = self.site_section(sec, LIVEPATCH_SITES_SET)
+                    out = self.set_section(sec, LIVEPATCH_SITES_SET)
                     psym = self.module_global(probe)
                 else:
-                    out = self.site_section(sec, SDT_TRACEPOINT_SET)
+                    out = self.set_section(sec, SDT_TRACEPOINT_SET)
                     psym = self.undef(probe)
                 at = len(out.data)
                 out.data += data[k * size:(k + 1) * size]
@@ -758,6 +763,55 @@ class _Extractor:
                 "%d DTrace SDT probe site(s) in '%s' left out of the patch "
                 "(%s): no probe fires there in the patched code" %
                 (len(n), name, why))
+
+    # -- new sysctls ---------------------------------------------------------
+
+    def carry_sysctls(self):
+        """Put the sysctls that the source adds into a set of the patch:
+        the kernel registers them when it loads the patch, and takes them
+        away when it unloads it, so func_at() has nothing to warn of for
+        their handlers."""
+        for name in self.d.new_sysctls:
+            sec = self.obj.elf.section(SYSCTL_SET)
+            sym = self.obj.objects[name]
+            self.sysctls[sym.shndx] = name
+            out = self.set_section(sec, SYSCTL_SET)
+            at = len(out.data)
+            out.data += bytes(8)
+            out.size = len(out.data)
+            self.w.add_rela(out, at, self.resolve(sym), self.pointer, 0)
+
+    def check_sysctls(self):
+        """A sysctl of the patch can be read as long as the patch is
+        loaded, which may be before the module that the patch is for, or
+        after it: nothing that it leads to may be in that module."""
+        away = {r.local_name: r.real_name for r in self.res.relocs
+                if r.obj != KERNEL}
+        if not away:
+            return
+        for idx, name in sorted(self.sysctls.items(), key=lambda x: x[1]):
+            seen, todo = set(), [(self.secmap[idx], None)]
+            while todo:
+                sec, only = todo.pop()
+                if (sec.index, only) in seen:
+                    continue
+                seen.add((sec.index, only))
+                for offset, wsym, _type, addend in sec.relas:
+                    if only is not None and offset != only:
+                        continue
+                    if wsym.name in away:
+                        self.res.errors.append(
+                            "the new sysctl '%s' needs '%s' of %s, which "
+                            "can be absent while the patch is loaded; not "
+                            "supported" % (
+                                name, away[wsym.name], self.objname))
+                        todo = []
+                        break
+                    if 0 < wsym.shndx < elf.SHN_LORESERVE:
+                        # Of the pointers of an arm64 patch only the one.
+                        todo.append((self.w.sec(wsym.shndx),
+                                     addend if wsym is self.litsym
+                                     else None))
 
     # -- driver --------------------------------------------------------------
 
@@ -807,12 +861,14 @@ class _Extractor:
             self.res.funcs.append(func)
         for name in self.d.new_funcs + sorted(self.d.parts):
             self.define_included_func(fsyms[name])
+        self.carry_sysctls()
         while True:
             while self.queue:
                 self.process(self.queue.pop(0))
             if not self.carry_sites():
                 break
         self.report_sites()
+        self.check_sysctls()
         for name in self.res.addressed:
             self.res.warnings.append(
                 "the address of '%s' is taken, and only the patch has that "

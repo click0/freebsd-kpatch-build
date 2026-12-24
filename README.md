@@ -124,9 +124,11 @@ Checks before anything is built:
   `buildpatch` that can select the wrong symbol (finding C1 in
   [docs/ANALYSIS.md](docs/ANALYSIS.md));
 * changes that a live patch cannot express are refused: modified static data
-  or initializers, linker sets (SYSINIT, SYSCTL, MODULE, DPCPU, VNET),
-  assembly sources (a header that they include may change, as long as
-  their code stays the same). A changed SYSINIT callback gets a warning.
+  or initializers, linker sets (SYSINIT, MODULE, DPCPU, VNET, a sysctl
+  that changes; a new sysctl goes into the patch, and is there while the
+  patch is loaded), assembly sources (a header that they include may
+  change, as long as their code stays the same). A changed SYSINIT
+  callback gets a warning.
   The DTrace SDT probe sites of a changed function go into the patch
   with it, so its probes fire in the new code as well; those of a probe
   that another module than the patched one defines stay out, and the
@@ -368,8 +370,8 @@ kpatch-build inspect --kernel kernel.full fix.ko             # records, checked
 ## What cannot be live-patched
 
 * changes to existing static/global data, initializers or structure layouts;
-* new or changed `SYSINIT`, `SYSCTL`, `MODULE`, `DPCPU`, `VNET` entries
-  (linker sets);
+* new or changed `SYSINIT`, `MODULE`, `DPCPU`, `VNET` entries (linker
+  sets), and changed `SYSCTL` entries; new ones can;
 * assembly files;
 * code in kernel modules (`.ko`) on the upstream kernel side, which
   supports only the kernel itself as a target (`kernel/` patches

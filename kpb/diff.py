@@ -45,6 +45,9 @@ SDT_TRACEPOINT_SET = "set_sdt_tracepoint_set"
 SDT_TRACEPOINT_SIZE = 32
 SDT_TRACEPOINT_PLACE = 8
 
+# The set of the sysctls: a pointer to each struct sysctl_oid.
+SYSCTL_SET = "set_sysctl_set"
+
 # Possible distances from a 4-byte PC-relative field to the end of its
 # instruction: no immediate, imm8, imm16, imm32.
 POSSIBLE_BIASES = (4, 5, 6, 8)
@@ -577,6 +580,35 @@ def diff_tracepoints(orig, osec, patched, psec, res):
     return True
 
 
+def added_sysctls(orig, osec, patched, psec, res):
+    """The sysctls that only the patched object has, by the names of
+    their structures, or None when its set differs in anything else.  The
+    kernel registers those of every file it loads, so they can go into
+    the patch (extract)."""
+    def entries(obj, sec):
+        if sec is None:
+            return []
+        if any(bytes(sec.data)):
+            return None
+        relas = sorted(obj.elf.relas_for(sec.index), key=lambda r: r.offset)
+        if [r.offset for r in relas] != list(range(0, sec.size, 8)):
+            return None
+        return [(r.type, describe_target(obj, r)) for r in relas]
+    old, new = entries(orig, osec), entries(patched, psec)
+    if old is None or new is None:
+        return None
+    added = []
+    for e in new:
+        if e in old:
+            old.remove(e)
+        elif e[1][0] == "sym" and e[1][2] == 0 and \
+                e[1][1] in res.new_objects:
+            added.append(e[1][1])
+        else:
+            return None
+    return None if old else added
+
+
 class TUDiff:
     """Result of comparing one translation unit."""
 
@@ -595,6 +627,7 @@ class TUDiff:
         self.ambiguous = []      # patched statics that cannot be paired
         self.numbered = {}       # paired by order alone: name -> all of them
         self.probe_sites = {}    # changed or new function -> SDT sites
+        self.new_sysctls = []    # those of new_objects that are one
         self.errors = []
         self.warnings = []
 
@@ -611,6 +644,7 @@ class TUDiff:
                 "removed_functions": self.removed_funcs,
                 "parts": self.parts,
                 "new_objects": self.new_objects,
+                "new_sysctls": self.new_sysctls,
                 "renamed": self.renamed, "ambiguous": self.ambiguous,
                 "probe_sites": self.probe_sites, "errors": self.errors,
                 "warnings": self.warnings}
@@ -754,6 +788,16 @@ def diff_objects(orig, patched, line_ctx=None, touched=None):
         if name == SDT_TRACEPOINT_SET and diff_tracepoints(
                 orig, osets.get(name), patched, psets.get(name), res):
             continue
+        if name == SYSCTL_SET:
+            added = added_sysctls(orig, osets.get(name), patched,
+                                  psets.get(name), res)
+            if added is not None:
+                res.new_sysctls = added
+                # The pointers in the set are no data of the patch.
+                res.new_objects = [
+                    n for n in res.new_objects if name not in psets or
+                    patched.objects[n].shndx != psets[name].index]
+                continue
         if name not in osets or name not in psets or \
                 linker_set_signature(orig, osets[name]) != \
                 linker_set_signature(patched, psets[name]):
