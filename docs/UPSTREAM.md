@@ -3006,5 +3006,6 @@ of the host does not know (FreeBSD's own compiler is newer):
 | `--suite` on `LIVEPATCH-DEBUG` | 695 checks passed |
 | `fuzz.vm` on `LIVEPATCH-DEBUG` | 2100 damaged modules, those of the three module patches loaded in two orders: none bad, nothing left allocated |
 | `--suite` on `LIVEPATCH-DEBUG`, `main` of 2026-12-24 | 695 checks passed |
+| `--suite` on `LIVEPATCH-ARM64-DEBUG` | 661 checks passed |
 
 `WITNESS` reported lock orders of `vtnet(4)` only.
