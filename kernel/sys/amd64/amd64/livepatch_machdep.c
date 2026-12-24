@@ -567,9 +567,8 @@ livepatch_md_stack(struct thread *td, uintptr_t running_sp, uintptr_t *lo,
 	uintptr_t base, top, sp;
 
 	base = (uintptr_t)td->td_kstack;
-	top = (uintptr_t)td_kstack_top(td);
-	if (td->td_md.md_stack_base != NULL &&
-	    (uintptr_t)td->td_md.md_stack_base > base &&
+	top = base + ptoa(td->td_kstack_pages);
+	if ((uintptr_t)td->td_md.md_stack_base > base &&
 	    (uintptr_t)td->td_md.md_stack_base <= top)
 		top = (uintptr_t)td->td_md.md_stack_base;
 	sp = running_sp != 0 ? running_sp : td->td_pcb->pcb_rsp;
