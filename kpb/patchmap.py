@@ -6,7 +6,8 @@ code of every function below them in the file, although their source is
 the same.  kpb/diff.py uses a LineContext to recognize such functions:
 the patch touches no line of the function, and its code differs only in
 immediates where old is a line inside a function the patch does not touch
-and map(old) == new.  Function extents come from the original source
+and map(old) == new.  The map comes from the file before the patches and
+after them, the function extents from the first
 (style(9) layout: name at the start of a line, body closed by a "}" at
 the start of a line).
 
@@ -16,6 +17,7 @@ Version: 0.3.0
 Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 """
 
+import difflib
 import re
 
 HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
@@ -86,53 +88,81 @@ def stripped(name, strip):
 
 
 class LineMap:
-    """Maps a line of the old file to the new one; None if it changed."""
+    """Maps a line of the old text of a file to the new one (from 1).
+    Made from the two texts and not from the numbers in a diff: patch(1)
+    finds the place of a hunk by its lines, and several patches may
+    change one file, each with the numbers of the text before it."""
 
-    def __init__(self):
-        # (first old line, old count, {old: new} inside, delta after)
-        self.hunks = []
-        # Old lines the patch removes or changes, and the two lines around
-        # each insertion.
-        self.touched = set()
+    def __init__(self, old, new):
+        a, b = split_lines(old), split_lines(new)
+        self.new_line = to = [None] * len(a)        # both from 0
+        first = 0
+        while first < min(len(a), len(b)) and a[first] == b[first]:
+            to[first] = first
+            first += 1
+        last, delta = len(a), len(b) - len(a)
+        while last > first and last + delta > first and \
+                a[last - 1] == b[last + delta - 1]:
+            last -= 1
+            to[last] = last + delta
+        if last > first and last + delta > first:
+            for i, j, n in difflib.SequenceMatcher(
+                    None, a[first:last],
+                    b[first:last + delta]).get_matching_blocks():
+                for k in range(n):
+                    to[first + i + k] = first + j + k
+        self._slide(a, b)
+        # Old lines with new ones before them that are none of them; a
+        # line that was changed has them, too.
+        self.inserted = set()
+        prev = -1
+        for i, j in enumerate(to + [len(b)]):
+            if j is not None:
+                if j != prev + 1:
+                    self.inserted.add(i + 1)
+                prev = j
 
-    def add_hunk(self, ostart, ocount, nstart, ncount, body):
-        # A count of 0 means "after line start" (pure insert or delete).
-        ofirst = ostart if ocount else ostart + 1
-        nfirst = nstart if ncount else nstart + 1
-        inside = {}
-        o, n = ofirst, nfirst
-        removed = False         # a "+" run right after "-" lines replaces them
-        for line in body:
-            tag = line[:1]
-            if tag == " " or line == "":
-                inside[o] = n
-                o += 1
-                n += 1
-                removed = False
-            elif tag == "-":
-                self.touched.add(o)
-                o += 1
-                removed = True
-            elif tag == "+":
-                if not removed:
-                    self.touched.update((o - 1, o))
-                n += 1
-        if o != ofirst + ocount or n != nfirst + ncount:
-            raise ValueError("hunk -%d,%d +%d,%d: body does not match "
-                             "the counts" % (ostart, ocount, nstart, ncount))
-        self.hunks.append((ofirst, ocount, inside,
-                           (nfirst + ncount) - (ofirst + ocount)))
-        self.hunks.sort(key=lambda h: h[0])
+    def _slide(self, a, b):
+        """Lines that were added or taken away between two others can
+        often be named in several ways: of a function put after another,
+        the "}" before it may be the added one.  Take the last way, as
+        diff(1) does, which leaves the function before it whole."""
+        to = self.new_line
+        i, prev = 0, -1
+        while i < len(a):
+            if to[i] is None:
+                end = i
+                while end < len(a) and to[end] is None:
+                    end += 1
+                if end < len(a) and to[end] == prev + 1:
+                    while end < len(a) and to[end] is not None and \
+                            to[end] == prev + 1 and a[i] == a[end]:
+                        to[i], to[end] = to[end], None
+                        prev += 1
+                        i += 1
+                        end += 1
+                i = end
+                continue
+            while i < len(a) and to[i] is not None and to[i] > prev + 1 and \
+                    b[prev + 1] == b[to[i]]:
+                to[i] = prev = prev + 1
+                i += 1
+            if i < len(a) and to[i] is not None:
+                prev = to[i]
+                i += 1
 
     def __call__(self, line):
-        delta = 0
-        for first, count, inside, after in self.hunks:
-            if line < first:
-                break
-            if line < first + count:
-                return inside.get(line)
-            delta = after
-        return line + delta
+        """The new number of a line, None when the patch changes it."""
+        if not 1 <= line <= len(self.new_line) or \
+                self.new_line[line - 1] is None:
+            return None
+        return self.new_line[line - 1] + 1
+
+    def leaves(self, first, last):
+        """Whether the lines first to last stay as they are, with nothing
+        between them."""
+        return None not in self.new_line[first - 1:last] and \
+            not any(first < i <= last for i in self.inserted)
 
 
 # A function definition in style(9) or on one line: the name is the last
@@ -173,46 +203,38 @@ def function_extents(text):
     return out
 
 
+NUMBER = re.compile(r"\b(?:0[xX][0-9a-fA-F]{1,8}|\d{1,10})")
+
+
 class LineContext:
     """What diff.py needs to tell a __LINE__-only change: the line map of
-    the source file and the extents of its functions before the patch."""
+    the source file and the extents of its functions before the patch
+    (old and new: the texts)."""
 
-    def __init__(self, linemap, source_text):
-        self.map = linemap
-        touched = sorted(linemap.touched)
-        self.untouched = {}
-        for name, (a, b) in function_extents(source_text).items():
-            if not any(a <= t <= b for t in touched):
-                self.untouched[name] = (a, b)
+    def __init__(self, old, new):
+        self.map = LineMap(old, new)
+        self.untouched = {
+            name: extent for name, extent in function_extents(old).items()
+            if self.map.leaves(*extent)}
+        a, b = split_lines(old), split_lines(new)
+        kept = set(self.map.new_line)
+        self.numbers = [
+            {int(n, 16 if n[:2] in ("0x", "0X") else 10)
+             for line in lines for n in NUMBER.findall(line)}
+            for lines in (
+                [ln for ln, to in zip(a, self.map.new_line) if to is None],
+                [ln for j, ln in enumerate(b) if j not in kept])]
 
     def function_untouched(self, name):
         return name in self.untouched
 
-    def in_untouched_function(self, line):
-        return any(a <= line <= b for a, b in self.untouched.values())
-
-
-def parse(text, strip=1):
-    """{path: LineMap} for the files a unified diff changes."""
-    maps = {}
-    for _old, new, hunks in walk(text):
-        if new == "/dev/null":
-            continue
-        lm = maps.setdefault(stripped(new, strip), LineMap())
-        for hunk in hunks:
-            lm.add_hunk(*hunk)
-    return maps
-
-
-def parse_files(paths, strip=1):
-    """{path: map} for several patches applied in this order.  A file that
-    more than one patch changes gets None (no __LINE__ detection there)."""
-    chains = {}
-    for p in paths:
-        for path, m in parse(read_text(p), strip).items():
-            chains.setdefault(path, []).append(m)
-    return {path: (ms[0] if len(ms) == 1 else None)
-            for path, ms in chains.items()}
+    def moved(self, old, new):
+        """Whether the number old in the code is that of a line in a
+        function the patch does not touch, and new what this line has
+        now; not when the patch changes such a number in the source."""
+        return self.map(old) == new and \
+            any(a <= old <= b for a, b in self.untouched.values()) and \
+            not (old in self.numbers[0] and new in self.numbers[1])
 
 
 # What a scan of C code for declarations has to step over or stop at.
@@ -283,20 +305,3 @@ class Touched:
 def touched(paths):
     """Touched of several patches together, or None without one."""
     return Touched(read_text(p) for p in paths) if paths else None
-
-
-def context_for(pmaps, rel, source_path):
-    """LineContext of the source file rel (as the patch names it, or a
-    path that ends with it) read from source_path, or None."""
-    m = None
-    for path, lm in pmaps.items():
-        if path == rel or path.endswith("/" + rel) or \
-                rel.endswith("/" + path):
-            m = lm
-            break
-    if m is None or not source_path:
-        return None
-    try:
-        return LineContext(m, read_text(source_path))
-    except OSError:
-        return None

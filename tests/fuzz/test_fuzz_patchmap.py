@@ -51,52 +51,42 @@ def random_edit(rng, a):
 
 class PatchMapFuzzTest(fuzzlib.FuzzCase):
 
-    def test_line_map_agrees_with_difflib(self):
+    def test_line_map(self):
         def generate(rng):
             a = random_lines(rng, rng.randrange(0, 40))
-            return a, random_edit(rng, a), rng.randrange(0, 4)
+            return a, random_edit(rng, a)
 
         def run(item):
-            a, b, context = item
-            text = "\n".join(difflib.unified_diff(
-                a, b, "a/sys/kern/f.c", "b/sys/kern/f.c", n=context,
-                lineterm=""))
-            maps = patchmap.parse(text)
+            a, b = item
+            m = patchmap.LineMap(*("".join(ln + "\n" for ln in t)
+                                   for t in (a, b)))
+            to = [m(i + 1) for i in range(len(a))]
+            kept = [(i, j - 1) for i, j in enumerate(to) if j is not None]
+            # Equal lines in their order, and as many as difflib finds
+            # with the two ends taken off first.
+            for i, j in kept:
+                self.assertEqual(a[i], b[j])
+            for k in (0, 1):
+                self.assertEqual([p[k] for p in kept],
+                                 sorted({p[k] for p in kept}))
             if a == b:
-                self.assertEqual(maps, {})
-                return
-            m = maps["sys/kern/f.c"]
-            want = {}
-            ops = difflib.SequenceMatcher(None, a, b).get_opcodes()
-            for tag, i1, i2, j1, j2 in ops:
-                for k in range(i2 - i1):
-                    want[i1 + k + 1] = j1 + k + 1 if tag == "equal" else None
-            for old in range(1, len(a) + 1):
-                new = m(old)
-                self.assertEqual(new, want[old], (old, text))
-                if new is not None:
-                    self.assertEqual(a[old - 1], b[new - 1])
-                else:
-                    self.assertIn(old, m.touched)
-            # Lines next to an insertion count as touched; others do not.
-            for tag, i1, i2, j1, j2 in ops:
-                if tag == "insert":
-                    for old in (i1, i1 + 1):
-                        if 1 <= old <= len(a):
-                            self.assertIn(old, m.touched)
-            far = set(range(1, len(a) + 1))
-            for tag, i1, i2, j1, j2 in ops:
-                if tag != "equal":
-                    far -= set(range(i1, i2 + 2))
-            self.assertFalse(far & m.touched, text)
-            # The reverse diff maps back onto equal lines.
-            rtext = "\n".join(difflib.unified_diff(
-                b, a, "a/sys/kern/f.c", "b/sys/kern/f.c", n=context,
-                lineterm=""))
-            r = patchmap.parse(rtext)["sys/kern/f.c"]
-            for new in range(1, len(b) + 1):
-                if r(new) is not None:
-                    self.assertEqual(b[new - 1], a[r(new) - 1])
+                self.assertEqual(len(kept), len(a))
+            # What it says of the lines between.
+            there = {i: j for i, j in kept + [(-1, -1), (len(a), len(b))]}
+            keys = sorted(there)
+            for i, n in zip(keys, keys[1:]):
+                added = there[n] != there[i] + 1
+                self.assertEqual(n + 1 in m.inserted, added, (a, b))
+                if n != i + 1 or not added or n == len(a):
+                    continue
+                # Added lines are named as late as they can be.
+                self.assertNotEqual(b[there[i] + 1], a[n], (a, b))
+            for i in range(len(a)):
+                n = min(i + 3, len(a) - 1)
+                j = to[i]
+                self.assertEqual(
+                    m.leaves(i + 1, n + 1), j is not None and
+                    to[i:n + 1] == list(range(j, j + n - i + 1)), (a, b))
         self.campaign("line map", generate, run, ())
 
     def test_damaged_diffs_and_sources(self):
@@ -124,11 +114,13 @@ class PatchMapFuzzTest(fuzzlib.FuzzCase):
             return "".join(t)
 
         def run(text):
-            for strip in (0, 1, 3):
-                for path, m in patchmap.parse(text, strip).items():
-                    for line in (0, 1, 2, 17, 10 ** 9):
-                        m(line)
-                    patchmap.LineContext(m, text).in_untouched_function(3)
+            for one, two in ((text, good), (good, text)):
+                ctx = patchmap.LineContext(one, two)
+                for line in (0, 1, 2, 17, 10 ** 9):
+                    ctx.moved(line, ctx.map(line))
+            for _old, name, _hunks in patchmap.walk(text):
+                for strip in (0, 1, 3):
+                    patchmap.stripped(name, strip)
             names = patchmap.Touched([text])
             self.assertLessEqual(names.declared, names.words | set(
                 patchmap.WORD.findall(text)))

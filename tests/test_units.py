@@ -671,15 +671,6 @@ class ReaderCornersTest(TmpCase):
         self.assertRegex(x86.per_thread_problem(h("554889e553") + h("0f38")),
                          r"its code cannot be decoded \(truncated")
 
-    def test_patchmap_missing_source(self):
-        pmaps = patchmap.parse("--- a/sys/x.c\n+++ b/sys/x.c\n"
-                               "@@ -1,2 +1,3 @@\n a\n+b\n c\n")
-        self.assertIn("sys/x.c", pmaps)
-        self.assertIsNone(patchmap.context_for(pmaps, "sys/x.c",
-                                               self.path("missing.c")))
-        self.assertIsNone(patchmap.context_for(pmaps, "sys/other.c",
-                                               self.path("missing.c")))
-
 
 class BuildPiecesTest(TmpCase):
     """build.py without a compiler."""

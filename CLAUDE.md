@@ -48,8 +48,9 @@ kpb/a64.py            the same for arm64: what a relocation's instruction
 kpb/kernel.py         kernel.full: build-id, compiler, sympos (kernel rules);
                       ModuleImage: a foo.ko as the target of a patch
 kpb/diff.py           per-function object comparison, normalized relocations
-kpb/patchmap.py       line maps of a patch + function extents (__LINE__-only
-                      differences of debug kernels)
+kpb/patchmap.py       line map of a file before and after the patches +
+                      function extents (__LINE__-only differences of debug
+                      kernels)
 kpb/extract.py        builds the patch object, PATCH_RELOC for statics
 kpb/module.py         module records (kpatch_info), Makefile, finalize, reader
 kpb/meta.py           kpb_meta.c + Makefile for buildpatch.mk (--buildpatch)

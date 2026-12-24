@@ -409,16 +409,13 @@ class Arm64Test(unittest.TestCase):
                "}\n\nint\nconstant(void)\n{\n\treturn (__LINE__);\n}\n")
         new = old.replace("{\n\treturn (work(x));",
                           "{\n\tx = x * 3;\n\treturn (work(x));")
-        linemap, = patchmap.parse("".join(difflib.unified_diff(
-            old.splitlines(True), new.splitlines(True), "a/l.c",
-            "b/l.c"))).values()
         self.sources["l.c"] = old
         flags = KFLAGS + SPLIT + ["-ffile-prefix-map=%s=x" % os.path.join(
             self.tmp, "lines_p"), "-ffile-prefix-map=%s=x" % os.path.join(
                 self.tmp, "lines_o")]
         o = diff.ObjInfo(self.compile("lines_o", "l.c", old, flags))
         p = diff.ObjInfo(self.compile("lines_p", "l.c", new, flags))
-        d = diff.diff_objects(o, p, patchmap.LineContext(linemap, old))
+        d = diff.diff_objects(o, p, patchmap.LineContext(old, new))
         self.assertEqual(d.line_only, ["locked"])
         self.assertEqual(sorted(d.changed), ["constant", "edited"])
         d = diff.diff_objects(o, p)

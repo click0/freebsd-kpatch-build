@@ -205,6 +205,7 @@ class SourcePatch:
         self.applied = []
         self.mtimes = {}
         self.files = []         # every file the patches touch
+        self.texts = {}         # file -> before and after them (check())
         for p in patches:
             for f in patched_files(p, strip, removed=True):
                 full = os.path.join(srcdir, f)
@@ -225,7 +226,8 @@ class SourcePatch:
 
     def check(self):
         """Whether the patches apply, one after the other: a later one may
-        change what an earlier one has made.  Tried on copies."""
+        change what an earlier one has made.  Tried on copies, which also
+        tell what the patches make of each file."""
         with tempfile.TemporaryDirectory(prefix="kpb-check.") as tmp:
             for full in self.files:
                 to = os.path.join(tmp, os.path.relpath(full, self.srcdir))
@@ -250,6 +252,17 @@ class SourcePatch:
                         p, self.srcdir,
                         " with the patches before it"
                         if p != self.patches[0] else "", e))
+            for full in self.files:
+                there = os.path.join(tmp, os.path.relpath(full, self.srcdir))
+                if os.path.exists(full) and os.path.exists(there):
+                    self.texts[os.path.realpath(full)] = (
+                        patchmap.read_text(full), patchmap.read_text(there))
+
+    def line_context(self, path):
+        """The patchmap.LineContext of a source file that the patches
+        change, or None."""
+        texts = self.texts.get(os.path.realpath(path))
+        return None if texts is None else patchmap.LineContext(*texts)
 
     def apply(self):
         for p in self.patches:
@@ -1757,22 +1770,10 @@ def build_locked(args, locks):
 
     pairs = [(os.path.basename(c.src), orig[c.obj], patched[c.obj],
               images.get(c.module)) for c in clist]
-    # The tree is back to the original: read the sources as they were.
-    # A source file belongs to the patches of the directory it is in.
-    pmaps = [(os.path.realpath(sp.srcdir),
-              patchmap.parse_files(sp.patches, sp.strip)) for sp in sps]
-
-    def lines_of(c):
-        rels = [(os.path.relpath(os.path.realpath(c.src), root), pm)
-                for root, pm in pmaps]
-        inside = [r for r in rels if not r[0].startswith(os.pardir + os.sep)]
-        for rel, pm in inside or rels:
-            ctx = patchmap.context_for(pm, rel, c.src)
-            if ctx is not None:
-                return ctx
-        return None
-
-    line_ctx = {patched[c.obj]: lines_of(c) for c in clist}
+    made = {src: next((ctx for ctx in (sp.line_context(src) for sp in sps)
+                       if ctx is not None), None)
+            for src in {c.src for c in clist}}
+    line_ctx = {patched[c.obj]: made[c.src] for c in clist}
     kmoddir = os.path.join(workdir, "kmod")
     diffs, extractions = analyze(pairs, kimg, kmoddir, line_ctx,
                                  getattr(args, "keep_line_only", False),

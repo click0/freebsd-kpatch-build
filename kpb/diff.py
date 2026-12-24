@@ -403,7 +403,7 @@ def line_only_change(orig, osym, patched, psym, ctx):
         if lv is None:
             return False
         old, new, reg = lv
-        if not ctx.in_untouched_function(old) or ctx.map(old) != new:
+        if not ctx.moved(old, new):
             return False
         if not line_arg(isa, pbytes, pins, k, reg, {r[0] for r in prelas}):
             return False

@@ -95,12 +95,12 @@ def udiff(a, b, path="sys/kern/t.c"):
 
 class LineMapTest(unittest.TestCase):
 
-    def test_map_and_touched_lines(self):
+    def test_map_and_inserted_lines(self):
         old = "".join("l%d\n" % i for i in range(1, 21))
         new = old.replace("l3\n", "l3\nnew1\nnew2\n") \
                  .replace("l10\n", "") \
                  .replace("l15\n", "L15\n")
-        m = patchmap.parse(udiff(old, new))["sys/kern/t.c"]
+        m = patchmap.LineMap(old, new)
         self.assertEqual(m(1), 1)
         self.assertEqual(m(3), 3)
         self.assertEqual(m(4), 6)               # after two inserted lines
@@ -110,23 +110,92 @@ class LineMapTest(unittest.TestCase):
         self.assertIsNone(m(15))                # changed
         self.assertEqual(m(16), 17)             # +2 -1
         self.assertEqual(m(20), 21)
-        self.assertEqual(m.touched, {3, 4, 10, 15})
+        self.assertIsNone(m(0))
+        self.assertIsNone(m(21))
+        self.assertEqual(m.inserted, {4, 16})
+        self.assertTrue(m.leaves(1, 3) and m.leaves(4, 9) and
+                        m.leaves(11, 14) and m.leaves(16, 20))
+        for a, b in ((3, 4), (9, 10), (10, 11), (14, 15), (15, 16)):
+            self.assertFalse(m.leaves(a, b))
 
-    def test_zero_context(self):
-        # Two lines inserted after line 10, line 20 deleted (diff -U0).
-        text = ("--- a/f.c\n+++ b/f.c\n@@ -10,0 +11,2 @@\n+a\n+b\n"
-                "@@ -20 +21,0 @@\n-x\n")
-        m = patchmap.parse(text)["f.c"]
-        self.assertEqual(m(10), 10)
-        self.assertEqual(m(11), 13)
-        self.assertEqual(m(19), 21)
-        self.assertIsNone(m(20))
-        self.assertEqual(m(21), 22)
-        self.assertEqual(m.touched, {10, 11, 20})
+    def test_where_the_text_begins_or_ends(self):
+        m = patchmap.LineMap("a\nb\n", "0\na\nb\n1\n")
+        self.assertEqual((m(1), m(2), m.inserted), (2, 3, {1, 3}))
+        self.assertTrue(m.leaves(1, 2))
+        m = patchmap.LineMap("", "a\n")
+        self.assertEqual((m(1), m.inserted), (None, {1}))
+        self.assertIsNone(patchmap.LineMap("a\n", "")(1))
 
-    def test_bad_counts(self):
-        with self.assertRaises(ValueError):
-            patchmap.parse("--- a/f.c\n+++ b/f.c\n@@ -1,3 +1,3 @@\n x\n")
+    # A function as it stands three times in a file.
+    FN = "int\n%s(void)\n{\n\tlock(__LINE__);\n\treturn (0);\n}\n"
+
+    def test_a_function_next_to_an_added_or_removed_one(self):
+        # The "}" and the lines before it are the same in both: a diff may
+        # say that the old function's end is new.
+        f, g, h = [self.FN % n for n in "fgh"]
+        for a, b, names in (
+                ((f, h), (f, g, h), "fh"), ((f, g, h), (f, h), "fh"),
+                ((f,), (f, g), "f"), ((f, g), (f,), "f"),
+                ((h,), (g, h), "h"), ((g, h), (h,), "h")):
+            for sep in ("", "\n"):
+                ctx = patchmap.LineContext(sep.join(a), sep.join(b))
+                self.assertEqual("".join(sorted(ctx.untouched)), names,
+                                 (a, b))
+                old, new = (patchmap.function_extents(sep.join(t))
+                            for t in (a, b))
+                for n in names:
+                    self.assertTrue(ctx.moved(old[n][0] + 2, new[n][0] + 2))
+                    self.assertFalse(ctx.moved(old[n][0], new[n][0] + 1))
+        # But not one with something put into it.
+        for a, b in (("{\n", "{\n\tint i;\n"), ("}\n", "\n}\n"),
+                     ("(void)\n", "(void)\n    /* */\n")):
+            ctx = patchmap.LineContext(f + h, f + h.replace(a, b))
+            self.assertEqual(sorted(ctx.untouched), ["f"])
+
+    def test_a_number_that_the_patch_changes(self):
+        old = "#define N 0xc\n" + self.FN % "f" + "\n" + self.FN % "g"
+        new = "#define N 13\n" + self.FN % "f" + "\n\n" + self.FN % "g"
+        ctx = patchmap.LineContext(old, new)
+        self.assertEqual(sorted(ctx.untouched), ["f", "g"])
+        self.assertEqual(ctx.map(12), 13)
+        self.assertFalse(ctx.moved(12, 13))
+        self.assertTrue(ctx.moved(11, 12))
+        old = old.replace("0xc", "0xb")
+        self.assertTrue(patchmap.LineContext(old, new).moved(12, 13))
+
+    def test_what_patch_makes_of_the_file(self):
+        # The numbers of a hunk may be off, and a second patch counts the
+        # lines that the first one leaves.
+        f, g, h = [self.FN % n for n in "fgh"]
+        old = "/* */\n" * 30 + "\n".join((f, g, h))
+        one = old.replace(g, g.replace("return (0)", "return (1)"))
+        two = one.replace("/* */\n" + f, "/* */\nint x;\n\n" + f)
+        three = two.replace(g[:9], "/* g */\n" + g[:9])
+        moved = udiff("\n" * 4 + old, "\n" * 4 + one)
+        self.assertIn("@@ -%d," % (old.count("\n", 0, old.index(g)) + 6),
+                      moved)
+        tmp = tempfile.mkdtemp(prefix="kpb-lines.")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        src = os.path.join(tmp, "sys", "kern", "t.c")
+        os.makedirs(os.path.dirname(src))
+        with open(src, "w") as fh:
+            fh.write(old)
+        patches = []
+        for text in (moved, udiff(one, two), udiff(two, three)):
+            patches.append(os.path.join(tmp, "%d.patch" % len(patches)))
+            with open(patches[-1], "w") as fh:
+                fh.write(text)
+        for n, new in ((1, one), (2, two), (3, three)):
+            sp = build.SourcePatch(tmp, patches[:n], 1)
+            sp.check()
+            self.assertEqual(sp.texts, {os.path.realpath(src): (old, new)})
+            ctx = sp.line_context(src)
+            self.assertEqual(sorted(ctx.untouched), ["f", "h"])
+            a, b = [patchmap.function_extents(t)["h"][0] for t in (old, new)]
+            self.assertEqual(ctx.moved(a + 2, b + 2), True)
+        self.assertIsNone(sp.line_context(os.path.join(tmp, "other.c")))
+        with open(src) as fh:
+            self.assertEqual(fh.read(), old)
 
     def test_lines_that_look_like_headers(self):
         # "-- old" removed and "++ new" added are "--- old", "+++ new".
@@ -138,9 +207,9 @@ class LineMapTest(unittest.TestCase):
                          [("a/f.c", "b/f.c", 2),
                           ("a/gone.c", "/dev/null", 1),
                           ("a/g.c", "b/g.c", 1)])
-        maps = patchmap.parse(text)
-        self.assertEqual(sorted(maps), ["f.c", "g.c"])
-        self.assertEqual(maps["f.c"].touched, {2, 9, 10})
+        self.assertEqual([b for _o, _n, h in patchmap.walk(text)[:1]
+                          for *_c, b in h],
+                         [[" a", "--- old", "+++ new", " b"], [" x", "+y"]])
 
     def test_lines_end_with_a_newline_only(self):
         # A form feed between functions is part of a line, as patch(1)
@@ -161,8 +230,11 @@ class LineMapTest(unittest.TestCase):
             with open(p, "w", newline="") as fh:
                 fh.write("\n".join(difflib.unified_diff(
                     a, b, "a/f.c", "b/f.c", lineterm="", n=1)) + "\n")
-            ctx = patchmap.context_for(patchmap.parse_files([p]), "f.c", c)
-            self.assertEqual(ctx.map.touched, {12})
+            sp = build.SourcePatch(tmp, [p], 1)
+            sp.check()
+            ctx = sp.line_context(c)
+            self.assertEqual([n for n in range(1, 14)
+                              if ctx.map(n) is None], [12])
             self.assertEqual(ctx.untouched, {"f": (4, 7)})
             self.assertEqual(build.patched_files(p, 1), ["f.c"])
 
@@ -210,22 +282,16 @@ class LineMapTest(unittest.TestCase):
         self.assertEqual(patchmap.function_extents(one), {"f": (1, 3)})
 
     def test_context(self):
-        pm = patchmap.parse(udiff(ORIG, PATCHED))
-        tmp = tempfile.mkdtemp(prefix="kpb-line.")
-        try:
-            src = os.path.join(tmp, "t.c")
-            with open(src, "w") as f:
-                f.write(ORIG)
-            ctx = patchmap.context_for(pm, "sys/kern/t.c", src)
-        finally:
-            shutil.rmtree(tmp)
+        ctx = patchmap.LineContext(ORIG, PATCHED)
         self.assertFalse(ctx.function_untouched("edited"))
         self.assertFalse(ctx.function_untouched("constant"))
         self.assertTrue(ctx.function_untouched("locked"))
-        self.assertTrue(ctx.in_untouched_function(23))
-        self.assertFalse(ctx.in_untouched_function(14))
+        self.assertTrue(ctx.moved(24, 25))
+        self.assertFalse(ctx.moved(24, 24))
+        # A line of locked(), but the patch writes 24 for a 23.
         self.assertEqual(ctx.map(23), 24)
-        self.assertIsNone(patchmap.context_for(pm, "other.c", src))
+        self.assertFalse(ctx.moved(23, 24))
+        self.assertFalse(ctx.moved(14, ctx.map(14)))
 
 
 class X86HelpersTest(unittest.TestCase):
@@ -264,8 +330,7 @@ class LineOnlyRulesTest(unittest.TestCase):
         self.n = 0
         self.ctx = types.SimpleNamespace(
             function_untouched=lambda name: name == "f",
-            in_untouched_function=lambda line: 100 <= line < 200,
-            map=lambda line: line + 1)
+            moved=lambda old, new: 100 <= old < 200 and new == old + 1)
 
     def obj(self, code, callee="callee"):
         """An object with the function f; every e8/e9 followed by four
@@ -421,8 +486,7 @@ class LineOnlyDiffTest(unittest.TestCase):
     def run_diff(self, with_context):
         ctx = None
         if with_context:
-            ctx = patchmap.context_for(patchmap.parse_files([self.patch]),
-                                       "sys/kern/t.c", self.src)
+            ctx = patchmap.LineContext(ORIG, PATCHED)
         return diff.diff_objects(diff.ObjInfo(self.objs["orig"], "t.c"),
                                  diff.ObjInfo(self.objs["patched"], "t.c"),
                                  ctx)
@@ -469,8 +533,7 @@ class LineOnlyDiffTest(unittest.TestCase):
 
     def test_analyze_keeps_them_when_asked(self):
         from unittest import mock
-        ctx = patchmap.context_for(patchmap.parse_files([self.patch]),
-                                   "sys/kern/t.c", self.src)
+        ctx = patchmap.LineContext(ORIG, PATCHED)
         pairs = [("t.c", self.objs["orig"], self.objs["patched"])]
         line_ctx = {self.objs["patched"]: ctx}
         kmod = os.path.join(self.tmp, "kmod")

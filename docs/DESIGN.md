@@ -63,7 +63,12 @@ line of the function (extents from the original source), every differing
 instruction loads an imm32 that goes to a call (directly, or through a
 callee-saved register the compiler hoisted it into), and each old value
 is a line of an untouched function that the patch maps to the new value.
-Anything else counts as a change.
+Anything else counts as a change, also a value that the patch writes in
+the source for another (`#define N 120` that becomes 121 where line 120
+becomes 121, too). The map of the lines comes from the file before the
+patches and after them, not from the numbers in the patch: `patch(1)`
+finds the place of a hunk by its lines, wherever the patch says it is,
+and several patches may change one file.
 Static data that names its own line is left out the same way: the
 structure of a fail point has `"(kern_foo.c:1234)"` in it, and the
 patch goes on with the kernel's (`diff.moved_place()`).
@@ -260,6 +265,16 @@ or take `static` away, for another file to use it. That file's object
 has it as an undefined symbol then, and the tool makes a reloc of it,
 with the file it was static in: the module linker would find no symbol
 of the name, or take a static one of a third file for it.
+
+A file may be compiled for more than one of the kernel and its modules
+(`linux.ko` and `linux64.ko` share most of theirs). A global function
+that the patch adds there is made once for each, with the static
+references of that module in it, and all of them are linked into one
+patch module. So each gets a name of its own (`__kpb_linux64_ko_foo`,
+`extract.shared_globals()`): new code of `linux64.ko` calls that one,
+code of a module that has none calls the kernel's, and code that could
+mean either of two modules' is refused. A hook for a module
+(`--obj-coming linux64.ko=foo`) is found under the plain name.
 
 ## 4. Kernel side
 

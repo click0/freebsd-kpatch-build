@@ -365,15 +365,16 @@ def pair_line_maps(args):
     in --srcdir, for diff and extract."""
     if not args.patch or not args.srcdir:
         return {}
-    pmaps = patchmap.parse_files(args.patch, args.strip)
+    sp = build.SourcePatch(args.srcdir, args.patch, args.strip)
+    sp.check()
     out = {}
-    for src, o, p in args.pairs:
+    for src, _o, p in args.pairs:
         src = src or diff.ObjInfo(p).srcfile or ""
-        for path in pmaps:
+        for full in sp.files:
+            path = os.path.relpath(full, args.srcdir)
             if path == src or path.endswith("/" + src) or \
                     src.endswith("/" + path):
-                out[p] = patchmap.context_for(
-                    pmaps, path, os.path.join(args.srcdir, path))
+                out[p] = sp.line_context(full)
                 break
     return out
 

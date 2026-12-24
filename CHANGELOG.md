@@ -114,6 +114,16 @@
   was refused ("not found in the kernel"); the second was reported as a
   symbol that is not there, or reached another file's static of the same
   name. docs/DESIGN.md 3.
+- `build` takes a patch that adds a global function to a file which is
+  part of several modules (`linux.ko` and `linux64.ko`): the copies got
+  one name, and the link of the patch module failed with `duplicate
+  symbol`. docs/DESIGN.md 3.
+- Functions that differ only in `__LINE__` are told in three more cases:
+  when the patch applies at other lines than it says, when several
+  patches change the file, and for the function right above or below one
+  that the patch adds or removes. They were patched without need. A
+  number that the patch changes in the source is never taken for a line.
+  docs/DESIGN.md 2.
 - `docs/ANALYSIS.md`: the findings C1 to C5 in `buildpatch(8)` run on
   test modules, C1 also on a real kernel and counted in `GENERIC`; C5
   is harmless, C7 (NULL as the source file) and C8 (`sh_info`) are new.
