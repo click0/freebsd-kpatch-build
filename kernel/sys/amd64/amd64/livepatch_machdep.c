@@ -87,7 +87,8 @@ livepatch_md_tracepoint_on(uintptr_t addr)
  * A tracepoint that never was a jump is the instruction of
  * _SDT_ASM_PATCH_INSTR (nopw 0(%rax,%rax,1)): one instruction, which no
  * thread can be in the middle of.  Once sdt has had a jump there it puts
- * back five nops of a byte each, and that site is its own to write.
+ * back five nops of a byte each, and that site is its own to write; or,
+ * in a newer kernel, this instruction again.
  */
 static const uint8_t livepatch_md_made[LIVEPATCH_JMP_LEN] =
     { 0x66, 0x0f, 0x1f, 0x04, 0x00 };
@@ -116,6 +117,8 @@ livepatch_md_tracepoint_write(const uint8_t *bytes, size_t len)
 		return (-1);
 	if (bytes[0] == LIVEPATCH_JMP)
 		return (1);
+	if (memcmp(bytes, livepatch_md_made, len) == 0)
+		return (0);
 	for (i = 0; i < len && bytes[i] == 0x90; i++)
 		;
 	return (i == len ? 0 : -1);

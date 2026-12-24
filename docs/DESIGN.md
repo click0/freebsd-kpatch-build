@@ -1158,8 +1158,9 @@ long as the switch takes.
 A live patch is not the only code that changes the kernel's text while
 it runs. DTrace's fbt puts a breakpoint over the first byte of
 `push %rbp` at the entry of a function and over its `ret`; kinst puts
-one over any instruction; sdt writes a jump over the five nops of a
-tracepoint when a probe is enabled, and nops when it is disabled. Each
+one over any instruction; sdt writes a jump over the five bytes of a
+tracepoint when a probe is enabled, and nops when it is disabled (one of
+five bytes since the end of 2026, five of one byte before). Each
 remembers the bytes it replaced and puts them back later, and each
 takes for granted that nobody wrote there in between. Two writers at
 one place break that (finding A3): a breakpoint over the first byte of

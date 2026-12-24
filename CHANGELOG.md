@@ -67,6 +67,11 @@
   by the time `kernel/` said that a set was enabled. A site that was on
   stayed so when its probe was disabled, and one that was off did not
   fire any more. `tests/realkernel/dtrace.vm`.
+- `kernel/` applies to FreeBSD's `main`, `stable/15`, `releng/15.2` and
+  `releng/15.1` as of 2026-12-24, and `apply.sh` has `patch(1)` make no
+  guesses: in `main` and `stable/15`, where a disabled SDT probe is one
+  `nop` now and not five, it would have put a line into a function that
+  has no such variable any more. `kernel/` knows both forms.
 - `docs/ANALYSIS.md`: the findings C1 to C5 in `buildpatch(8)` run on
   test modules, C1 also on a real kernel and counted in `GENERIC`; C5
   is harmless, C7 (NULL as the source file) and C8 (`sh_info`) are new.

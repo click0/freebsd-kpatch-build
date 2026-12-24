@@ -1234,6 +1234,8 @@ text_deferred_bytes(uintptr_t addr, uint8_t bytes[TEXT_DEFERRED_LEN])
 	if (addr != kept)
 		return (0);
 	memset(bytes, keptbyte, 5);
+	if (keptbyte == 0x66)
+		memcpy(bytes, "\x66\x0f\x1f\x04", 5);
 	return (5);
 }
 static void
@@ -1331,6 +1333,9 @@ static struct sdt_tracepoint ours[] = {
 };
 #define	NOURS	(sizeof(ours) / sizeof(ours[0]))
 
+/* sdt puts back one nop, as since December 2026, and not five. */
+static bool single;
+
 /* sdt's write at a site of the module. */
 static void
 sdt(size_t at, bool on)
@@ -1339,6 +1344,8 @@ sdt(size_t at, bool on)
 
 	if (on)
 		livepatch_md_redirect(b, A(mod.text + at), A(mod.text + 60), 0);
+	else if (single)
+		livepatch_md_tracepoint_nop(b);
 	else
 		memset(b, 0x90, 5);
 	inside = true;
@@ -1427,7 +1434,7 @@ stays(const char *what, int mode)
 }
 
 int
-main(void)
+main(int argc, char **argv __unused)
 {
 	struct file lf = { mod.text, sizeof(mod.text), modset, modset + 3,
 	    1, "m.ko" };
@@ -1438,6 +1445,7 @@ main(void)
 	uint8_t jump[16], trap = 0xcc;
 	size_t i;
 
+	single = argc > 1;
 	for (i = 0; i < NOURS; i++)
 		(void)livepatch_md_tracepoint_nop((void *)ours[i].patchpoint);
 	(void)livepatch_md_tracepoint_nop(mod.text + 32);
@@ -1481,7 +1489,7 @@ main(void)
 	show("claimed");
 	/* ...but by the write that was kept out of it. */
 	kept = A(mod.text + 32);
-	keptbyte = 0x90;
+	keptbyte = single ? 0x66 : 0x90;
 	stop(&claim, 1);
 	show("kept-off");
 	keptbyte = 0xe9;
@@ -1565,7 +1573,7 @@ main(void)
             "dying=0 sites=0 after nnnnn 0 0",
             # Its sets are not used again, but the sites are still sdt's.
             "dying=1 sites=1 half jnjnn 0 1"]
-        for args in ([],):
+        for args in ([], ["one-nop"]):
             p = subprocess.run([exe] + args, stdout=subprocess.PIPE,
                                stderr=subprocess.STDOUT,
                                universal_newlines=True, timeout=60)
