@@ -40,11 +40,11 @@ sysctl kern.patch.sysctl_one.enable=0
 sysctl kern.kpb.tag=5 && sysctl -n kern.hostname
 @expect (?m)^freebsd\s*$
 
-# A second patch with a sysctl of that name: the first one's stays.
+# A second patch with a sysctl of that name: the first one's stays.  The
+# kernel says nothing: the second leaf is in the second patch's own node,
+# which never gets into the tree.
 kldload /mnt/sysctl_two.ko
 @expect-rc 0
-dmesg | tail -5
-@expect can't re-use a leaf \(kern\.kpb\.tag\)
 sysctl -n kern.kpb.tag
 @expect (?m)^5\s*$
 sysctl kern.patch.sysctl_two.enable=1
@@ -60,6 +60,8 @@ sysctl -n kern.kpb.tag
 @expect unknown oid
 kldunload sysctl_two
 @expect-rc 0
+dmesg | tail -3
+@expect failed\(22\) to unregister sysctl\(kpb\)
 kenv kern.kpb.tag=3 && kldload /mnt/sysctl_two.ko
 @expect-rc 0
 sysctl -n kern.kpb.tag
