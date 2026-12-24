@@ -528,14 +528,14 @@ kldunload fix_foo</pre>
 
 <h2 id="s13">13. <span lang="en">What it cannot do</span><span lang="uk">Чого воно не вміє</span></h2>
 <ul lang="en">
-  <li>Change data: static variables, initializers, structure layouts (shadow variables are the way around the last one).</li>
+  <li>Change data: static variables, initializers, structure layouts (a hook of the patch can set a value; shadow variables are the way around the last one).</li>
   <li>Patch assembly sources, or what the build generates other files from.</li>
   <li>Patch a function that some thread never leaves: the switch gives <code>EBUSY</code> and names the thread, or, thread by thread, stays open until it is turned round (a thread whose sleep a signal could end can be woken: <code>kern.patch.transition_wake</code>).</li>
   <li>Other architectures than amd64 and, with less of it, arm64: there a
     switch thread by thread stops the CPUs for a moment when it starts.</li>
 </ul>
 <ul lang="uk">
-  <li>Змінювати дані: статичні змінні, ініціалізатори, розкладку структур (для останнього є тіньові змінні).</li>
+  <li>Змінювати дані: статичні змінні, ініціалізатори, розкладку структур (значення може поставити зворотний виклик патча, для останнього є тіньові змінні).</li>
   <li>Патчити асемблерні файли або те, з чого збирання генерує інші файли.</li>
   <li>Патчити функцію, з якої якийсь потік ніколи не виходить: перемикання повертає <code>EBUSY</code> і називає потік, а потік за потоком лишається відкритим, доки його не розвернуть назад (потік, сон якого міг би перервати сигнал, можна розбудити: <code>kern.patch.transition_wake</code>).</li>
   <li>Інші архітектури, крім amd64 і, з меншими можливостями, arm64: там

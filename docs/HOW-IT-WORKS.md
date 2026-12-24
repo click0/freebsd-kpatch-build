@@ -485,8 +485,9 @@ flowchart TD
 
 ## 13. What it cannot do
 
-- Change data: static variables, initializers, structure layouts
-  (shadow variables are the way around the last one).
+- Change data: static variables, initializers, structure layouts (a
+  hook of the patch can set a value; shadow variables are the way around
+  the last one).
 - Patch assembly sources, or what the build generates other files from.
 - Patch a function that some thread never leaves: the switch gives
   `EBUSY` and names the thread, or, thread by thread, stays open until

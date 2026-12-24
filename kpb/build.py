@@ -1789,12 +1789,22 @@ def build_locked(args, locks):
              [e for x in extractions for e in x.errors]
     if errors:
         fine = without_problems(diffs, extractions)
-        raise BuildError("%d problem(s) found; see above%s" % (
+        raise BuildError("%d problem(s) found; see above%s%s" % (
             len(errors), "" if not fine else
             " (none in %s: %s makes a patch for that part alone, and leaves "
             "the rest as it is)" % (", ".join(fine), " ".join(
-                "--only " + n for n in fine))))
-    if not any(x.funcs for x in extractions):
+                "--only " + n for n in fine)),
+            ".  A hook can set a value that the patch cannot: README.md, "
+            "\"What cannot be live-patched\""
+            if any(diff.DATA_CHANGED in e for e in errors) else ""))
+    if not any(x.funcs for x in extractions) and extractions:
+        lines = sum(len(d.line_only) for d in diffs)
+        raise BuildError(
+            "the patch adds functions and changes none, and a live patch "
+            "has to change one%s" % (
+                "" if not lines else " (--keep-line-only patches the %d "
+                "that differ only in __LINE__ values)" % lines))
+    if not extractions:
         raise BuildError(
             "no function changes found: the %d object(s) that the patch "
             "reaches have the same code with it.  What it changes may be "

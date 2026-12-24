@@ -636,8 +636,41 @@ class ModuleBuildTest(ModuleCase):
             self.build(patches=[both, data])
         ko, _log = self.build(patches=[both, data], only=["kernel"])
         self.assertEqual(module.PatchModule(ko).objs, [])
-        with self.assertRaisesRegex(build.BuildError, r"see above$"):
+        with self.assertRaisesRegex(
+                build.BuildError, r"see above\.  A hook can set a value that "
+                r"the patch cannot: README\.md, \"What cannot be live-patch"):
             self.build(patches=[data])
+
+    def test_a_value_set_by_a_hook_in_the_source(self):
+        # What README.md says of a fix that changes data.
+        both = os.path.join(self.tree, "fix-demo.patch")
+        with open(self.src) as fh:
+            before = fh.read()
+        w = self.work()
+        os.makedirs(w)
+        value = os.path.join(w, "value.patch")
+        with open(value, "w") as fh:
+            fh.writelines(difflib.unified_diff(
+                before.splitlines(True), (before + (
+                    "void fix_coming(void);\nvoid fix_going(void);\n"
+                    "void fix_coming(void) { mod_state = 4; }\n"
+                    "void fix_going(void) { mod_state = 3; }\n"
+                )).splitlines(True),
+                "a/sys/dev/demo/mod_main.c", "b/sys/dev/demo/mod_main.c"))
+        hooks = {"obj_coming": ["demo.ko=fix_coming"],
+                 "obj_going": ["demo.ko=fix_going"]}
+        with self.assertRaisesRegex(
+                build.BuildError, r"^the patch adds functions and changes "
+                r"none, and a live patch has to change one$"):
+            self.build(patches=[value], **hooks)
+        ko, _log = self.build(patches=[value, both], name="with_value",
+                              **hooks)
+        pm = module.PatchModule(ko)
+        self.assertEqual(pm.objhooks, [{
+            "set": "with_value", "obj": "demo.ko",
+            "coming": "fix_coming", "going": "fix_going"}])
+        self.assertIn(("mod_state", "demo.ko"),
+                      [(r["sym"], r["obj"]) for r in pm.relocs])
 
     def test_module_hooks(self):
         """--obj-coming and --obj-going: functions of the hooks file to

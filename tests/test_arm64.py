@@ -14,7 +14,6 @@ Version: 0.3.0
 Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 """
 
-import difflib
 import os
 import shutil
 import struct

@@ -371,7 +371,8 @@ kpatch-build inspect --kernel kernel.full fix.ko             # records, checked
 
 ## What cannot be live-patched
 
-* changes to existing static/global data, initializers or structure layouts;
+* changes to existing static/global data, initializers or structure layouts
+  (a value can be set by a hook, see below);
 * new or changed `SYSINIT`, `MODULE`, `DPCPU`, `VNET` entries (linker
   sets), and changed `SYSCTL` entries; new ones can;
 * assembly files;
@@ -385,6 +386,37 @@ kpatch-build inspect --kernel kernel.full fix.ko             # records, checked
   never leaves; the few functions an NMI or a machine check runs
   before `kernel/` can hold it back (`trap()`, `nmi_handle_intr()`,
   `mca_intr()`; [docs/DESIGN.md](docs/DESIGN.md#6-limitations)).
+
+A fix that gives existing data another value (one more function in a
+table of operations, a larger limit) can be made fit: leave that line
+out of the patch and set the value in a hook. The hook may stand in the
+patched source file, where the file's static data is in reach. In
+FreeBSD 15.1 the fix that gives fdescfs a `VOP_ACCESS()` method is one of
+these; with its line of `fdesc_vnodeops` taken out, it gets
+
+```c
+void	fix_coming(void);
+void	fix_going(void);
+
+void
+fix_coming(void)
+{
+	fdesc_vnodeops.vop_access = fdesc_access;
+}
+
+void
+fix_going(void)
+{
+	fdesc_vnodeops.vop_access = VOP_NULL;	/* as it was */
+}
+```
+
+at the end of `fdesc_vnops.c`, and is built with `--obj-coming
+fdescfs.ko=fix_coming --obj-going fdescfs.ko=fix_going`; for data of the
+kernel the hooks are `--post-patch` and `--post-unpatch`. A patch has to
+change one function at least. Where a fix only adds some, as this one,
+`--keep-line-only` takes the functions whose line numbers have moved. A
+structure that grows is for a shadow variable, not for a hook.
 
 A function that gives the kernel its own address (a callout that sets
 itself again, a handler) can be patched like any other: where the new

@@ -124,6 +124,10 @@
   that the patch adds or removes. They were patched without need. A
   number that the patch changes in the source is never taken for a line.
   docs/DESIGN.md 2.
+- README.md, "What cannot be live-patched": how to make a fix fit that
+  gives a table or a variable another value, with an example from
+  FreeBSD 15.1. The error for such a patch names the place, and a patch
+  that only adds functions gets an error of its own.
 - `docs/ANALYSIS.md`: the findings C1 to C5 in `buildpatch(8)` run on
   test modules, C1 also on a real kernel and counted in `GENERIC`; C5
   is harmless, C7 (NULL as the source file) and C8 (`sh_info`) are new.

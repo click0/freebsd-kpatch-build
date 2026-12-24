@@ -609,6 +609,9 @@ def added_sysctls(orig, osec, patched, psec, res):
     return None if old else added
 
 
+DATA_CHANGED = "live patches cannot change existing data"
+
+
 class TUDiff:
     """Result of comparing one translation unit."""
 
@@ -778,8 +781,7 @@ def diff_objects(orig, patched, line_ctx=None, touched=None):
         elif old != new:
             res.errors.append(
                 "static data '%s' changed (initializer, size or the "
-                "pointers it holds); live patches cannot change existing "
-                "data" % oname)
+                "pointers it holds); %s" % (oname, DATA_CHANGED))
 
     # Not told apart in what follows: the target has the original's.
     for here, there in ((orig.funcs, patched.funcs),
