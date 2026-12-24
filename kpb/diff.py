@@ -415,8 +415,9 @@ def settle_parts(orig, patched, res):
     new code of the one would go on in the old code of the other; and
     only foo is redirected: nothing else leads to foo.cold, and a thread
     that is just there has what foo has left it in the registers.  Any
-    other two functions of which one goes on in the middle of the other
-    are not known to be one."""
+    other two functions of which one jumps into the middle of the other
+    are not known to be one.  (One that only takes an address there, of
+    the instruction it is about to change say, is no such function.)"""
     changed, line = set(res.changed), set(res.line_only)
     new = set(res.new_funcs)
     for name in patched.funcs:
@@ -442,7 +443,7 @@ def settle_parts(orig, patched, res):
     moved = changed | new | set(res.parts)
     for name, sym in sorted(patched.funcs.items()):
         for r in patched.relas_in(sym.shndx, sym.value, sym.value + sym.size):
-            other, off = reached(patched, r)
+            other, off = reached(patched, sym.shndx, r)
             if other is None or other.name == name or \
                     not 0 < off < other.size or \
                     not {name, other.name} & moved or \
@@ -455,8 +456,20 @@ def settle_parts(orig, patched, res):
                 res.errors.append(why)
 
 
-def reached(obj, rela):
-    """(function, offset in it) that a relocation leads to, or (None, 0)."""
+def reached(obj, shndx, rela):
+    """(function, offset in it) that a call or a jump of this section leads
+    to, or (None, 0): for any other relocation, too."""
+    if obj.insns is a64:
+        jumps = rela.type in a64.BRANCH_RELOCS
+    else:
+        # The distance follows the opcode (e8, e9, 0f 8x), and that of an
+        # operand its ModRM byte (mod 00, rm 101).
+        data = obj.sec(shndx).data
+        jumps = rela.type in (elf.R_X86_64_PC32, elf.R_X86_64_PLT32) and \
+            0 < rela.offset <= len(data) and \
+            data[rela.offset - 1] & 0xC7 != 0x05
+    if not jumps:
+        return None, 0
     sym = obj.elf.symbols[rela.sym]
     if sym.type == elf.STT_SECTION:
         off, sym = obj.section_target(rela)

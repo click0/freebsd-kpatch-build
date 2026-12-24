@@ -2543,6 +2543,19 @@ os.execv(sys.executable, [sys.executable, %(fakemake)r] + sys.argv[1:])
         self.assertEqual((d.changed, d.parts, d.errors), (
             ["foo"], {}, ["'bar' goes on in the middle of 'foo': the two "
                           "cannot be patched apart"]))
+        # One that takes the address of a place in the other is none of
+        # them (kpbmod_back_jump() of the test module).
+        for name, text in (
+                ("split9", "extern int foo(int); void *place(void);"
+                 "void *place(void) { return ((char *)foo + 12); }\n"),
+                ("split10", "extern int foo(int); int place(void);"
+                 "int place(void) { return (((volatile char *)foo)[12]); "
+                 "}\n")):
+            d, _ex, _relas = self.extract_pair(name, one + text,
+                                               one.replace("leal    1(",
+                                                           "leal    2(") +
+                                               text)
+            self.assertEqual((d.changed, d.errors), (["foo"], []), name)
 
     def test_only_line_numbers_in_a_part(self):
         d = diff.TUDiff("x.c", "o", "p")
