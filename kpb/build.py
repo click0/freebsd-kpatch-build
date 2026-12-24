@@ -1808,7 +1808,8 @@ def build_locked(args, locks):
         raise BuildError(
             "no function changes found: the %d object(s) that the patch "
             "reaches have the same code with it.  What it changes may be "
-            "used by a module only that was not built with this kernel "
+            "for kernels with other options (INVARIANTS, for an assertion), "
+            "or used by a module only that was not built with this kernel "
             "(MODULES_OVERRIDE, WITHOUT_MODULES)" % len(clist))
 
     hooks = {h: getattr(args, h) for h in meta.HOOK_NAMES}
