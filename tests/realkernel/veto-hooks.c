@@ -11,6 +11,9 @@
  *	2	the first module, told to go (MOD_UNLOAD)
  *	3	the second module, told to go, when the first is gone
  *
+ * The modules of a file go in the reverse order of their start, so the
+ * first to go is the one with the later SI_ORDER_*.
+ *
  * Author: Vladyslav V. Prodan
  * Contact: github.com/click0
  * Version: 0.3.0
@@ -68,6 +71,7 @@ static moduledata_t kpbveto_last_mod = {
 	NULL
 };
 
-DECLARE_MODULE(kpbveto, kpbveto_mod, SI_SUB_DRIVERS, SI_ORDER_FIRST);
+DECLARE_MODULE(kpbveto, kpbveto_mod, SI_SUB_DRIVERS, SI_ORDER_ANY);
 MODULE_VERSION(kpbveto, 1);
-DECLARE_MODULE(kpbveto_last, kpbveto_last_mod, SI_SUB_DRIVERS, SI_ORDER_ANY);
+DECLARE_MODULE(kpbveto_last, kpbveto_last_mod, SI_SUB_DRIVERS,
+    SI_ORDER_FIRST);
