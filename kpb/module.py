@@ -182,6 +182,12 @@ def reloc_order(extractions):
     return [r for ex in extractions for r in ex.relocs]
 
 
+def changed_modules(extractions):
+    """The file names of the modules that the extractions change."""
+    return {ex.target.name for ex in extractions
+            if getattr(ex, "target", None) is not None}
+
+
 def targets_of(extractions):
     """[(file name, functions, id)] of the modules the extractions
     change or refer to, as the kernel side checks them
@@ -289,9 +295,7 @@ def render_meta_c(set_name, extractions, build_id, hooks=None, sources=None,
             if rec.obj not in known:
                 raise ModuleError("no module image for %r" % rec.obj)
     hooks = hooks or {}
-    obj_hooks = check_obj_hooks(obj_hooks, {
-        ex.target.name for ex in extractions
-        if getattr(ex, "target", None) is not None})
+    obj_hooks = check_obj_hooks(obj_hooks, changed_modules(extractions))
     sec = '__attribute__((__section__("%s"), __used__))'
     out = ["/*",
            " * Live patch '%s': records for the kernel's live-patching" %

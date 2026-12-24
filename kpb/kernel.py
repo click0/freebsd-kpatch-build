@@ -656,10 +656,11 @@ class OtherModules:
         return self._paths
 
     def _image(self, path, name):
-        """The module, or None when nothing in it has the name."""
+        """The module, or None when nothing in it has the name (which
+        the table of names may hold as the end of a longer one)."""
         if path not in self._images:
             with open(path, "rb") as fh:
-                if b"\0" + name.encode() + b"\0" not in fh.read():
+                if name.encode() + b"\0" not in fh.read():
                     return None
             try:
                 self._images[path] = ModuleImage(path)

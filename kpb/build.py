@@ -1823,7 +1823,7 @@ def build_locked(args, locks):
     log("done: %s" % dest)
     log("load:   kldload %s" % os.path.abspath(dest))
     log("enable: sysctl kern.patch.%s.enable=1" % args.name)
-    for t in module.targets_of(extractions):
+    for name in sorted(module.changed_modules(extractions)):
         log("note:   %s is patched while it is loaded, and each time it "
-            "is loaded" % t[0])
+            "is loaded" % name)
     return dest

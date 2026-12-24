@@ -794,7 +794,9 @@ class OtherModulesTest(ModuleCase):
             "int __attribute__((noinline)) base_a(int x)\n"
             "{ return x + base_state; }\n"
             "int __attribute__((noinline)) base_b(int x)\n"
-            "{ return x * base_state; }\n")
+            "{ return x * base_state; }\n"
+            # The table of names has base_b as the end of this one.
+            "int longer_base_b, longer_base_state;\n")
     USER = ("int base_a(int);\nint base_b(int);\nint base_c(int);\n"
             "int printf(const char *, ...);\nextern int base_state;\n"
             "int __attribute__((noinline)) user_run(int x)\n"
@@ -851,9 +853,13 @@ class OtherModulesTest(ModuleCase):
                 fh.write(b"\0base_b\0base_state\0")
             out, text, meta_c = self.extract(w)
             self.assertNotIn("warning", text)
+            m = ModuleImage(os.path.join(w, "user.ko"))
             for name in ("base_a", "base_b", "base_state"):
                 self.assertIn("static ref %s (user.c, sympos 0, base.ko)" %
                               name, text)
+                # Also as the first name that is asked for.
+                self.assertEqual(OtherModules([w]).provider(
+                    m, name, KernelImage(self.kernel)).name, "base.ko")
             n, crc = ModuleImage(base).func_id()
             self.assertIn('\t{ "base.ko", %d, 0x%08x },\n' % (n, crc),
                           meta_c)
@@ -934,6 +940,7 @@ class OtherModulesTest(ModuleCase):
         self.assertEqual([o.name for o in ex.others], ["base.ko"])
         self.assertEqual([t[0] for t in module.targets_of([ex])],
                          ["base.ko", "user.ko"])
+        self.assertEqual(module.changed_modules([ex]), {"user.ko"})
         with self.assertRaisesRegex(module.ModuleError, "base.ko"):
             module.render_meta_c("fix_user", [ex], kimg.build_id, obj_hooks={
                 "base.ko": {"coming": "up"}})
