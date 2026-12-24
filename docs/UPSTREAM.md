@@ -2870,3 +2870,56 @@ The first run of the arm64 suite stopped at its check 389, in
 `perthread-arm64.vm`, on values that were right: a message of the kernel
 had broken the echo of the command in two, and `vm.py` read the second
 half as output. It drops the whole echo now.
+
+### 2026-12-24: a review of the arm64 code, and refused unloads
+
+The arm64 code that is new since 0.3.0 was read once more, the kernel
+side and the tool. Four faults were found, the last two not of arm64:
+
+- A thread in an instruction that `ld.lld --fix-cortex-a53-843419` has
+  laid behind the text was in no function (docs/DESIGN.md 4.13). The
+  test module has one laid out so by hand, and `busy.vm` a thread asleep
+  in its page fault. Without the change in the scan the kernel enabled
+  the set over that thread (`LIVEPATCH-ARM64`, a tree with the check
+  turned off).
+- The functions that clean the instruction cache behind a write of the
+  kernel's text could be patched, although the switch calls them.
+- The tool did not know the parts gcc makes of a function (`foo.cold`).
+  Tried with objects of the host's gcc; no kernel here is built with it.
+- A `kldunload` that `kernel/` refused because a set was enabled had
+  sdt forget the probe sites in the patch first (docs/DESIGN.md 4.5). A
+  probe enabled after it did not fire in the new code (`dtrace.vm` on
+  `LIVEPATCH-DEBUG`, a tree with the old order of the handlers).
+
+Then the limitation "a vetoed unload" went: a patch whose unload is
+refused by a module in its file can be enabled again. sdt has forgotten
+the sites of the patch in this case, and they are turned off. Stock
+FreeBSD has the same with any module that has SDT sites and refuses its
+unload after `kld_unload_try`: a site that is on stays on when its probe
+is disabled, and hands DTrace the number 0 (read in the source of
+`sdt.c`, not run).
+
+A first control run with the old order of the handlers passed, which
+showed that `dtrace.vm` proved nothing there: the probes of
+`priv_check_cred()` fire in the functions beside it as well. It counts
+one privilege now, and exactly.
+
+The first suite runs found two more. The new check for gcc's parts
+refused a good patch of the test module (`pt_back`): a function that
+takes the address of an instruction in another passed for one that jumps
+there. Only calls and jumps count now. And the modules of `veto-hooks.c`
+were unloaded in the other order than `veto.vm` was written for (the last
+one started goes first), a fault of the test.
+
+| Run | Result |
+|---|---|
+| `busy.vm` on `LIVEPATCH-ARM64`, the scan without the change | fails as it should: the set is enabled over the sleeping thread |
+| `dtrace.vm` on `LIVEPATCH-DEBUG`, the old order of the handlers | fails as it should: the probe is silent after the refused `kldunload` |
+| `--suite` on `LIVEPATCH-DEBUG` | 658 checks passed |
+| `--suite` on `LIVEPATCH-ARM64-DEBUG` | 618 checks passed (the patches built before the check for gcc's parts was narrowed, `dtrace.vm` without its last part) |
+| `dtrace.vm` on `LIVEPATCH-ARM64-DEBUG`, complete | 148 checks passed |
+| `dtrace.vm` on `LIVEPATCH-NOP` | 148 checks passed |
+| `fuzz.vm` on `LIVEPATCH-DEBUG` | 2100 damaged modules, those of the three module patches loaded in two orders (42, 44, 28, 36, 80, 73 and 40 of each 300 enabled): none bad, nothing left allocated |
+| `fuzz.vm` on `LIVEPATCH-ARM64` | the same modules (47, 43, 31, 40, 68, 66 and 44 enabled): none bad, nothing left allocated |
+
+`WITNESS` reported lock orders of `vtnet(4)` only.
