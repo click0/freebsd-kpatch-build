@@ -1012,7 +1012,8 @@ livepatch, in the form that fits here:
   of a register, `mov`, `movzx`, `lea`, arithmetic and tests between
   registers or a register and memory, the same with an immediate,
   `sub $imm,%rsp`, `testb $1,4(%rdi)` and the like, on 16 bits too,
-  `inc`, `dec`, `not`, `neg`, shifts, `imul`, `xchg`, and with a
+  `inc`, `dec`, `not`, `neg`, shifts and rotations, `imul`, `xchg`,
+  the tests of a bit, `setcc`, `cmovcc` and `cdqe`, and with a
   `lock` prefix where memory is written; a `push` of an immediate,
   `bswap`, `pause`, `rdtsc`, `rdtscp` and the three fences, which
   have no operand to get wrong; a `nop` of any length, the long ones
@@ -1029,16 +1030,18 @@ livepatch, in the form that fits here:
   sixteen, also as the stub has them (a short jump is four bytes
   longer there), with more of the function behind them, and no jump
   of the function may aim into them. On
-  the test kernel (`LIVEPATCH-MINI`, frame pointers) 17017 of the
+  the test kernel (`LIVEPATCH-MINI`, frame pointers) 17025 of the
   17159 patchable functions start so, 99.2% (13116, 76%, before
   memory operands were taken, 15755, 92%, without those relative to
   `%rip`, 16301, 95%, before the tests of a byte, the 16-bit
-  operations and the jumps, and 16972, 98.9%, before the long nops
-  and the instructions without operands; 2026-12-16);
-  `LIVEPATCH-DEBUG` 99.2% and `LIVEPATCH-GENERIC` 99.1%. Of the
-  others most start with a
-  `call` within the first five bytes (113 of the 142 in
-  `LIVEPATCH-MINI`). A stub cannot run a call: made from there it
+  operations and the jumps, 16972, 98.9%, before the long nops
+  and the instructions without operands, and 17017 before the tests
+  of a bit; 2026-12-24); `LIVEPATCH-DEBUG` 99.2% and
+  `LIVEPATCH-GENERIC` 99.1%. In the modules of a GENERIC kernel of
+  15.1 it is 92%, 10264 of 11184: some 800 of the others are routines
+  for SSE and AVX, whose registers a stub has no business with. In the
+  kernel most of the others start with a `call` within the first five
+  bytes (113 of the 134 in `LIVEPATCH-MINI`). A stub cannot run a call: made from there it
   leaves a return address into the stub on the stack of a thread that
   may sleep for as long as it likes, and made of a `push` of the
   address behind the call in the function and a `jmp`, it leaves one
@@ -1048,9 +1051,12 @@ livepatch, in the form that fits here:
   kernel's own low code does (moves of control and debug registers,
   `fxsave`, `wbinvd`, `sti`, `pushf`), which is left alone on
   purpose: where the interrupt flag or a control register changes, a
-  thread must not be found in a stub in between. The last nine are
-  single instructions the rule does not list (`sbb`, `bt`, `bsr`, a
-  rotation, `cdqe`, a locked `or` of a byte, a `jmp`). A function that
+  thread must not be found in a stub in between. The last one is a
+  `jmp`. (Eight more, with `sbb`, `bt`, `bsr`, a rotation, `cdqe` or
+  a locked `or` of a byte, were left out for as long as nobody wanted
+  to change one of them; then a security fix of 15.1 did, for
+  `rack_update_pcm_ack()` of tcp_rack.ko, which starts with a `bt`.)
+  A function that
   starts with a loop used to be refused too: the compiler puts a
   `nop` of twelve bytes behind the frame so that the head of the
   loop is aligned, sixteen bytes with the frame, which is all a stub
@@ -2292,14 +2298,14 @@ open; the branch's form has neither.
     thread through `%gs`, a field of an argument, a global variable
     by `%rip`) is switched over a sleeper both ways, and the threads
     that run those instructions in the stubs meanwhile get the
-    functions' own answers; the same for six functions of the test
+    functions' own answers; the same for seven functions of the test
     module that are written by hand and start with a test of a byte,
     jumps on a condition of both lengths, a store of 16 bits and a
     locked count of a global behind a jump, with a frame and a `nop`
-    of twelve bytes before a loop, with `rdtsc` and `lfence`, and
-    with a `push` of an immediate, `pause` and `bswap`
-    (`kpbmod_entry.c`), each called through its stub, the first three
-    both ways; nothing stays allocated
+    of twelve bytes before a loop, with `rdtsc` and `lfence`, with
+    a `push` of an immediate, `pause` and `bswap`, and with a test of
+    a bit and a `setb` of what it found (`kpbmod_entry.c`), each
+    called through its stub, the first three and the last both ways; nothing stays allocated
     and no thread is left. The parts that arm64 runs too are scripts of
     their own, `perthread-module.vm` (the switches with a sleeper) and
     `perthread-kernel.vm`;

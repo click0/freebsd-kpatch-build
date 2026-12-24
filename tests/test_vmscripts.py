@@ -1058,7 +1058,7 @@ class TestModuleTest(unittest.TestCase):
         self.assertNotIn("kpbmod_entry.c", self.sources("aarch64"))
         text = self.read("kpbmod_entry.c")
         asm = re.findall(r"(?s)\n(__asm__\(.*?\);)\n", text)
-        self.assertEqual(len(asm), 6)
+        self.assertEqual(len(asm), 7)
         tmp = tempfile.mkdtemp(prefix="kpb-vm.")
         self.addCleanup(shutil.rmtree, tmp, True)
         with open(os.path.join(tmp, "entry.c"), "w") as f:
@@ -1076,6 +1076,8 @@ class TestModuleTest(unittest.TestCase):
             "loop": ([1, 4, 16, 19, 21, 23, 25, 26, 27], 16, None),
             "time": ([2, 5, 10, 11], 5, None),
             "push": ([2, 4, 6, 7, 9, 10], 6, None),
+            # What the first finds, the second reads from the carry.
+            "bit": ([4, 7, 10, 13, 14], 7, None),
         }
         for name, (ends, entry, jump) in sorted(want.items()):
             sec = [s for s in ef.sections
@@ -1117,20 +1119,22 @@ class TestModuleTest(unittest.TestCase):
             self.assertEqual(patch.count("mov\t$%d, %%eax" % n), 1, n)
         self.assertIn('+"1:\tadd\t$105, %esi\\n"', patch)
         self.assertIn('+"\tpush\t$107\\n"', patch)
+        self.assertIn('+"\tadd\t$109, %eax\\n"', patch)
         self.assertIn("+\tv += 1000;\n", patch)
         items, mods = vm.parse_script(os.path.join(RK, "perthread.vm"))
         self.assertIn(("pt_forms", "module-entry.patch", ("--per-thread",)),
                       [(m[0], os.path.basename(m[1]), m[2:]) for m in mods])
         text = "\n".join(str(i) for _l, i in items)
         self.assertEqual(text.count(
-            "test 1 2 word 3 -1 1234 0 count 4 0 1 loop 15 time 6 push 8"),
+            "test 1 2 word 3 -1 1234 0 count 4 0 1 loop 15 time 6 push 8 "
+            "bit 9 10"),
             4)
         self.assertEqual(text.count(
             "test 101 102 word 103 -1 1234 0 count 104 0 1 loop 315 "
-            "time 106 push 108"), 2)
-        # A stub for each of the six and for the handler of the patch.
-        self.assertIn("own=20 open=1 stubs=7", text)
-        self.assertIn('"loop %d time %d push %d"', self.read(
+            "time 106 push 108 bit 109 110"), 2)
+        # A stub for each of the seven and for the handler of the patch.
+        self.assertIn("own=20 open=1 stubs=8", text)
+        self.assertIn('"loop %d time %d push %d bit %d %d"', self.read(
             "kpbmod_entry.c"))
 
     def test_machine_checks(self):

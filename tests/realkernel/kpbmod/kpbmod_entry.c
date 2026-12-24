@@ -2,7 +2,7 @@
  * kpbmod_entry.c — test module, functions that start with a test, a jump
  * and what else a stub can run (kpatch-build)
  *
- * For tests/realkernel/perthread.vm.  Six functions written by hand, so
+ * For tests/realkernel/perthread.vm.  Seven functions written by hand, so
  * that their first instructions are known: the ones a stub runs in the
  * function's place while it is switched thread by thread.
  *
@@ -55,14 +55,20 @@
  *	+4	bswap	%edi
  *	+6	pop	%rax; add %edi, %eax; ret
  *
+ *	kpbmod_entry_bit(const uint32_t *flags)
+ *	+0	btl	$3, (%rdi)		a bit of memory, into the carry
+ *	+4	setb	%al			which nothing on the way to the
+ *	+7	movzbl	%al, %eax		stub's jump may change
+ *	+10	add	$9, %eax; ret
+ *
  * The stub's copy of a short jump is four bytes longer, so the global
  * behind it in the third function is somewhere else from there twice
- * over.  debug.kpbmod.entry calls each of them, the first three both
- * ways:
+ * over.  debug.kpbmod.entry calls each of them, the first three and the
+ * last both ways:
  *
- *	test 1 2 word 3 -1 1234 0 count 4 0 1 loop 15 time 6 push 8
+ *	test 1 2 word 3 -1 1234 0 count 4 0 1 loop 15 time 6 push 8 bit 9 10
  *	test 101 102 word 103 -1 1234 0 count 104 0 1 loop 315 time 106
- *	    push 108				with module-entry.patch
+ *	    push 108 bit 109 110		with module-entry.patch
  */
 
 #include <sys/param.h>
@@ -80,6 +86,7 @@ int	kpbmod_entry_count(int);
 int	kpbmod_entry_loop(int, int);
 int	kpbmod_entry_time(void);
 int	kpbmod_entry_push(uint32_t);
+int	kpbmod_entry_bit(const uint32_t *);
 
 u_int	kpbmod_entry_calls;	/* what kpbmod_entry_count() counts */
 
@@ -172,14 +179,28 @@ __asm__(
 "	.size	kpbmod_entry_push,.-kpbmod_entry_push\n"
 "	.text\n");
 
+__asm__(
+"	.section	.text.kpbmod_entry_bit,\"ax\",@progbits\n"
+"	.globl	kpbmod_entry_bit\n"
+"	.type	kpbmod_entry_bit,@function\n"
+"kpbmod_entry_bit:\n"
+"	btl	$3, (%rdi)\n"
+"	setb	%al\n"
+"	movzbl	%al, %eax\n"
+"	add	$9, %eax\n"
+"	ret\n"
+"	.size	kpbmod_entry_bit,.-kpbmod_entry_bit\n"
+"	.text\n");
+
 static int
 kpbmod_entry_show(SYSCTL_HANDLER_ARGS)
 {
 	char buf[128];
+	uint32_t b[2];
 	uint16_t w[2];
 	uint8_t f[2];
 	u_int calls;
-	int c[2], t[2], x[2];
+	int c[2], e[2], t[2], x[2];
 
 	f[0] = 0;
 	f[1] = 1;
@@ -192,10 +213,14 @@ kpbmod_entry_show(SYSCTL_HANDLER_ARGS)
 	c[0] = kpbmod_entry_count(1);
 	c[1] = kpbmod_entry_count(0);
 	calls = atomic_load_int(&kpbmod_entry_calls) - calls;
+	b[0] = ~(1u << 3);
+	b[1] = 1u << 3;
+	e[0] = kpbmod_entry_bit(&b[0]);
+	e[1] = kpbmod_entry_bit(&b[1]);
 	snprintf(buf, sizeof(buf), "test %d %d word %d %d %x %x count %d %d %u "
-	    "loop %d time %d push %d", t[0], t[1], x[0], x[1], w[0], w[1],
-	    c[0], c[1], calls, kpbmod_entry_loop(3, 0), kpbmod_entry_time(),
-	    kpbmod_entry_push(0x01000000));
+	    "loop %d time %d push %d bit %d %d", t[0], t[1], x[0], x[1], w[0],
+	    w[1], c[0], c[1], calls, kpbmod_entry_loop(3, 0),
+	    kpbmod_entry_time(), kpbmod_entry_push(0x01000000), e[0], e[1]);
 	return (sysctl_handle_string(oidp, buf, sizeof(buf), req));
 }
 SYSCTL_PROC(_debug_kpbmod, OID_AUTO, entry,

@@ -138,7 +138,7 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       (module-stale) and a fifth with a function
                       written by hand whose jump a sysctl points
                       into its first instructions (module-back),
-                      and a sixth with six such functions
+                      and a sixth with seven such functions
                       (kpbmod_entry.c, module-entry) and a seventh
                       with DTrace SDT probes the module defines
                       (kpbmod_sdt.c, module-sdt) and an eighth with a

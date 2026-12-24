@@ -793,14 +793,16 @@ livepatch_md_modrm(const uint8_t *p, size_t n, size_t *pcrel)
  * stub may run in a function's place, else 0.  Only what compilers start
  * a function with, in forms that do not change the program counter, or
  * only by a jump on a condition, and use it at most to address memory:
- * endbr64; push and pop of a register; mov of an immediate to a register;
- * mov, movzx, movsx, movsxd, lea, xchg, add, sub, and, or, xor, cmp, test
- * and imul between registers or a register and memory, and the same
- * arithmetic, test and mov with an immediate (sub $n, %rsp; movq $0,
- * 8(%rdi); testb $1, 4(%rdi)), also in the short forms for %al and %eax;
- * not, neg, inc, dec and the shifts shl, shr and sar by one or by an
- * immediate; cmpxchg and xadd; all of these on 16 bits too (one 66), and
- * those that write memory with a lock prefix; memory addressed by
+ * endbr64; push and pop of a register, push of memory; mov of an
+ * immediate to a register; mov, movzx, movsx, movsxd, lea, xchg, add, adc,
+ * sub, sbb, and, or, xor, cmp, test and imul between registers or a
+ * register and memory, and the same arithmetic, test and mov with an
+ * immediate (sub $n, %rsp; movq $0, 8(%rdi); testb $1, 4(%rdi)), also in
+ * the short forms for %al and %eax; not, neg, inc, dec and the shifts shl,
+ * shr, sar, rol and ror by one, by an immediate or by %cl; cltq and its
+ * kin; cmpxchg and xadd; bt, bts, btr, btc, bsf and bsr; setcc and cmovcc;
+ * all of these on 16 bits too (one 66), and those that write memory with a
+ * lock prefix; memory addressed by
  * registers, at a fixed offset in %gs (mov %gs:0, %rax, the running
  * thread) or by %rip (a global variable); a jump on a condition with a
  * distance of 8 or 32 bits; and nop in its forms of one to ten bytes (90
@@ -853,6 +855,8 @@ livepatch_md_movable(const uint8_t *p, size_t n, size_t *pcrel, size_t *jcc)
 	wide = o16 ? 2 : 4;
 	if (plain && (op & 0xf0) == 0x50)		/* push, pop */
 		return ((rex & 0x0e) == 0 ? i : 0);
+	if (plain && (op == 0x98 || op == 0x99))	/* cltq, cltd, cqto */
+		return (i);
 	if (plain && rex == 0 && op >= 0x70 && op <= 0x7f) {	/* jcc rel8 */
 		*jcc = 1;
 		return (n - i >= 1 ? i + 1 : 0);
@@ -867,8 +871,7 @@ livepatch_md_movable(const uint8_t *p, size_t n, size_t *pcrel, size_t *jcc)
 	else if (!gs && !lock && op >= 0xb8 && op <= 0xbf)
 		imm = (rex & 0x08) != 0 ? 8 : wide;	/* mov $imm, %r */
 	else if (!gs && !lock && (op == 0xa8 || op == 0xa9 ||
-	    (op < 0x40 && (op & 0x06) == 0x04 && (op & 0x38) != 0x10 &&
-	    (op & 0x38) != 0x18)))			/* op $imm, %al, %eax */
+	    (op < 0x40 && (op & 0x06) == 0x04)))	/* op $imm, %al, %eax */
 		imm = (op & 1) != 0 ? wide : 1;
 	if (imm != SIZE_MAX)
 		return (n - i >= imm ? i + imm : 0);
@@ -904,30 +907,44 @@ livepatch_md_movable(const uint8_t *p, size_t n, size_t *pcrel, size_t *jcc)
 		case 0xaf:				/* imul */
 		case 0xb6: case 0xb7:			/* movzx */
 		case 0xbe: case 0xbf:			/* movsx */
+		case 0xa3:				/* bt %r, r/m */
+		case 0xbc: case 0xbd:			/* bsf, bsr */
 			break;
 		case 0xb0: case 0xb1:			/* cmpxchg */
 		case 0xc0: case 0xc1:			/* xadd */
+		case 0xab: case 0xb3: case 0xbb:	/* bts, btr, btc */
 			lockable = true;
+			break;
+		case 0xba:				/* the same, $imm8 */
+			lockable = true;
+			imm = 1;
 			break;
 		default:
-			return (0);
+			if ((op & 0xf0) != 0x40 &&	/* cmovcc */
+			    (op & 0xf0) != 0x90)	/* setcc */
+				return (0);
+			break;
 		}
+	} else if (op < 0x40) {
+		/*
+		 * add, or, adc, sbb, and, sub, xor, cmp: to r/m, then to a
+		 * register, of 8 bits and of more.
+		 */
+		if ((op & 0x07) > 3)
+			return (0);
+		lockable = (op & 0x07) < 2 && op < 0x38;
 	} else {
 		switch (op) {
-		case 0x01: case 0x09: case 0x21:	/* add, or, and, */
-		case 0x29: case 0x31:			/* sub, xor to r/m */
 		case 0x86: case 0x87:			/* xchg */
-		case 0xfe: case 0xff:			/* inc, dec */
+		case 0xfe: case 0xff:			/* inc, dec, push */
 			lockable = true;
 			break;
-		case 0x03: case 0x0b: case 0x23:	/* the same to a */
-		case 0x2b: case 0x33:			/* register */
-		case 0x38: case 0x39: case 0x3a: case 0x3b:	/* cmp */
 		case 0x63:				/* movsxd */
 		case 0x84: case 0x85:			/* test */
 		case 0x88: case 0x89: case 0x8a: case 0x8b:	/* mov */
 		case 0x8d:				/* lea */
 		case 0xd0: case 0xd1:			/* shifts by one */
+		case 0xd2: case 0xd3:			/* and by %cl */
 			break;
 		case 0x80: case 0x83:			/* op $imm8, r/m */
 			lockable = true;
@@ -970,12 +987,13 @@ livepatch_md_movable(const uint8_t *p, size_t n, size_t *pcrel, size_t *jcc)
 			if (r == 0)			/* test: not locked */
 				imm = op == 0xf6 ? 1 : wide;
 			break;
-		case 0xfe: case 0xff:			/* no call, jmp, push */
-			if (r > 1)
+		case 0xfe: case 0xff:			/* no call, no jmp */
+			if (r > 1 && (r != 6 || op == 0xfe || !plain))
 				return (0);
 			break;
 		case 0xc0: case 0xc1: case 0xd0: case 0xd1:
-			if (r != 4 && r != 5 && r != 7)	/* shl, shr, sar */
+		case 0xd2: case 0xd3:			/* none with carry */
+			if (r == 2 || r == 3 || r == 6)
 				return (0);
 			break;
 		case 0x8d:
@@ -983,12 +1001,14 @@ livepatch_md_movable(const uint8_t *p, size_t n, size_t *pcrel, size_t *jcc)
 				return (0);
 			break;
 		}
-	}
+	} else if (op == 0xba && r < 4)
+		return (0);
 	/* In %gs only at a fixed offset: no base, no index. */
 	if (gs && ((m >> 6) != 0 || (m & 7) != 4 || p[i + 1] != 0x25))
 		return (0);
 	/* A lock only where memory is written: anything else traps. */
-	if (lock && (!lockable || (m >> 6) == 3 || (!two &&
+	if (lock && (!lockable || (m >> 6) == 3 || (two && op == 0xba &&
+	    r == 4) || (!two &&
 	    (((op == 0x80 || op == 0x81 || op == 0x83) && r == 7) ||
 	    ((op == 0xf6 || op == 0xf7) && r == 0)))))
 		return (0);

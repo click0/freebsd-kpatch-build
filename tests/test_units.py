@@ -188,7 +188,7 @@ class KernelImageTest(TmpCase):
             self.assertEqual(k.live_patch_side, side)
 
     def test_rules_per_side(self):
-        code = b"\x90" * 16 + b"\x55" + bytes(47)
+        code = b"\x90" * 16 + b"\x55\xfb" + bytes(46)
         k = KernelImage(image(self.path("k"), [
             ("data", 16, 8, OBJECT, GLOBAL),
             ("good", 16, 8, FUNC, GLOBAL),
@@ -241,7 +241,7 @@ class KernelImageTest(TmpCase):
         self.assertEqual(stats["first_bytes"], {0x90: 1})
         self.assertNotIn("per_thread", stats)
         # Thread by thread: only the one made of nops starts with
-        # instructions that a stub can run ('good' is a push and zeroes).
+        # instructions that a stub can run ('good' is a push and sti).
         stats = k.function_stats("livepatch")
         self.assertEqual((stats["per_thread"], stats["entry_single"]),
                          (1, 0))

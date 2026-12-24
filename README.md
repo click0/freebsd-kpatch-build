@@ -258,9 +258,9 @@ new code from then on, and a thread that is in one finishes it in the
 old code and moves when it has left. `kern.patch.transition` shows who
 is left; writing the other value to `enable` turns the switch round.
 Until it is complete no other patch can be switched. The functions
-must start with instructions the kernel can run elsewhere (three of
-four do on a kernel with frame pointers; `build` names the ones that
-do not, `kernel-info --functions` counts the ones that do). On a
+must start with instructions the kernel can run elsewhere (99 of 100
+do; `build` names the ones that do not, `kernel-info --functions`
+counts the ones that do). On a
 kernel built with `makeoptions
 CONF_CFLAGS="-fpatchable-function-entry=5"` every C function starts
 with one `nop` that makes room for the jump: all of them can be

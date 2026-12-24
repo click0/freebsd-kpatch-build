@@ -2444,7 +2444,7 @@ livepatch_md_branch(uintptr_t at)
                  ("f6050000000001c3", 7), ("f7470400010000c3", 7),
                  ("f737909090c3", 0), ("f7d89090905d", 5),
                  ("a8019090905d", 5), ("3d00010000c3", 5),
-                 ("1500010000c3", 0),
+                 ("1500010000c3", 5),
                  # 16 bits: one 66, with an immediate of two bytes
                  ("6689c8909090c3", 5), ("66c70701009090", 5),
                  ("66b80100c3", 0), ("66b8010090c3", 5),
@@ -2459,12 +2459,29 @@ livepatch_md_branch(uintptr_t at)
                  # and dec (not what else ff is: call, jmp, push), imul,
                  # xchg
                  ("b0019090905d", 5), ("48b8000000000000000090", 10),
-                 ("c1e8029090c3", 5), ("c1c8029090c3", 0),
+                 ("c1e8029090c3", 5), ("c1c8029090c3", 5),
                  ("d1e89090905d", 5), ("ff07909090c3", 5),
                  ("ff17909090c3", 0), ("ff27909090c3", 0),
-                 ("ff37909090c3", 0), ("6bc7039090c3", 5),
+                 ("ff37909090c3", 5), ("6bc7039090c3", 5),
                  ("69c700010000c3", 6), ("0fafc79090c3", 5),
                  ("8707909090c3", 5),
+                 # a bit of memory (rack_update_pcm_ack() of tcp_rack.ko
+                 # starts so), adc and sbb, bytes, setcc and cmovcc, bsr,
+                 # cltq, a push of memory, a shift by %cl
+                 ("480fba67293d0f83c3", 6), ("480fba57293dc3", 0),
+                 ("f0480fba2f01c3", 6), ("f0480fba2701c3", 0),
+                 ("480fa337909090", 5), ("f0480fab37c3", 5),
+                 ("f0480fa337c3", 0), ("f04811379090c3", 5),
+                 ("f04813379090c3", 0), ("19f79090905d", 5),
+                 ("223790909090c3", 5), ("f0083790905d", 5),
+                 ("f0383790905d", 0), ("0f94c09090c3", 5),
+                 ("0f4fc79090c3", 5), ("480f454708c3", 5),
+                 ("0fbdc79090c3", 5), ("f30fbdc79090c3", 0),
+                 ("4898909090c3", 5), ("6698909090c3", 0),
+                 ("ff7710909090c3", 5), ("66ff77109090c3", 0),
+                 ("65ff34250000000090c3", 0), ("fe37909090c3", 0),
+                 ("48d3e09090c3", 5), ("c1d0029090c3", 0),
+                 ("0f38909090c3", 0), ("0fa49090905d", 0),
                  # a jump on a condition: not into the instructions
                  # that run in the stub, and no more of them than the
                  # stub has room for with 32 bits of distance each
@@ -2498,6 +2515,8 @@ livepatch_md_branch(uintptr_t at)
                  ("554889e5660fce5dc3", 0), ("554889e50f095dc3", 0),
                  ("554889e5fb5dc3", 0), ("554889e50f20c05dc3", 0)]
         single = {"48b80000000000000000", "f0480fb10f9090c3",
+                  "1500010000c3", "480fba67293d0f83c3", "f0480fba2f01c3",
+                  "f0480fab37c3", "480f454708c3",
                   "f6050000000001c3", "f7470400010000c3", "3d00010000c3",
                   "66c70701009090", "6681ec0001c3",
                   "6566890425000000009090", "48b8000000000000000090",
@@ -2524,7 +2543,8 @@ livepatch_md_branch(uintptr_t at)
                              "47 c7 b6 8d 63 c6 08 24 74 75 7e f0 f6 f7 "
                              "fe ff c1 d1 a8 a9 3d 69 6b af b1 87 02 fc "
                              "01 b0 84 07 2e 66 66 6a 68 31 f9 ae f8 "
-                             "ce c8 f3 90")
+                             "ce c8 f3 90 ba a3 ab bb bc bd 94 45 11 13 1b "
+                             "98 99 d3 22 67 f0 08")
         cases = [bytes.fromhex(h) for h, _n in known]
         for _ in range(3000):
             n = rng.randrange(0, 20)
@@ -2555,7 +2575,10 @@ livepatch_md_branch(uintptr_t at)
             "0f85f0ffffff", "f6470401", "f6050000000001", "f7d8",
             "66c7070100", "6689c8", "66b80100", "66833f00", "f0ff07",
             "f083070100"[:8], "f00fb10f", "c1e802", "d1e8", "ff07", "ff17",
-            "b001", "3d00010000", "a801", "6bc703", "0fafc7", "8707")]
+            "b001", "3d00010000", "a801", "6bc703", "0fafc7", "8707",
+            "480fba67293d", "f0480fba2f01", "0fa337", "f00fb337", "1137",
+            "19f7", "2237", "0f94c0", "0f4fc7", "0fbdc7", "4898", "4899",
+            "ff7710", "48d3e0", "c1c002", "66c1c608")]
         for _ in range(3000):
             cases.append(b"".join(rng.choice(parts)
                                   for _ in range(rng.randrange(1, 7))))

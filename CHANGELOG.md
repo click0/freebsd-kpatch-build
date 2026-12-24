@@ -132,6 +132,12 @@
   (`amd64_syscall()`, `sysctl_root()`) needs `--per-thread`. `build`
   says so, and so does `kernel/`, after one try and not five.
   `tests/realkernel/perthread-kernel.vm`; docs/DESIGN.md 4.3.
+- `--per-thread` takes functions that start with a test of a bit, `adc`,
+  `sbb`, `setcc`, `cmovcc`, `bsr`, `cdqe`, a rotation, a shift by `%cl`
+  or a `push` of memory: a fix of FreeBSD 15.1 changes one
+  (`rack_update_pcm_ack()` of tcp_rack.ko, a `bt`). A kernel built with
+  an earlier `kernel/` switches such a function with all threads at once.
+  `tests/realkernel/perthread.vm`; docs/DESIGN.md 4.9.
 - README.md, "What cannot be live-patched": how to make a fix fit that
   gives a table or a variable another value, with an example from
   FreeBSD 15.1. The error for such a patch names the place, and a patch

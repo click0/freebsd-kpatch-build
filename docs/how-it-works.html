@@ -391,7 +391,7 @@ The write to <code>enable</code> returns at once.</p>
   thread is in the way. A thread that sleeps in the old function finishes it there and moves afterwards, so no thread sees old and new
   functions of one patch mixed. <code>sysctl kern.patch.transition</code> shows who is left; writing the other
   value to <code>enable</code> turns the switch round. The functions must start with instructions that do the same
-  wherever they run (three of four do): the stub runs them for the old code. On a kernel built with
+  wherever they run (99 of 100 do): the stub runs them for the old code. On a kernel built with
   <code>-fpatchable-function-entry=5</code> every function starts with one <code>nop</code> that makes room for
   the jump: there every function can be switched this way, and the switch starts without reading a
   stack or stopping the CPUs: the jump goes in while they run, a breakpoint first, and a CPU that meets the
@@ -401,7 +401,7 @@ The write to <code>enable</code> returns at once.</p>
   закінчує її там і переходить опісля, тож жоден потік не бачить старих і нових функцій одного патча впереміш.
   <code>sysctl kern.patch.transition</code> показує, хто лишився; запис протилежного значення в
   <code>enable</code> розвертає перемикання назад. Функції мають починатися з інструкцій, які роблять те саме,
-  хоч би де їх виконували (так починаються три з чотирьох): для старого коду їх виконує заглушка. На ядрі,
+  хоч би де їх виконували (так починаються 99 зі 100): для старого коду їх виконує заглушка. На ядрі,
   зібраному з <code>-fpatchable-function-entry=5</code>, кожна функція починається з одного <code>nop</code>,
   який дає місце для переходу: там так можна перемикати кожну функцію, і перемикання починається, не читаючи
   жодного стека й не зупиняючи процесорів: перехід записується, поки вони працюють, спершу точка зупину, і

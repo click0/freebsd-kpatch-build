@@ -299,7 +299,7 @@ that sleeps in the old function finishes it there and moves afterwards,
 so no thread sees old and new functions of one patch mixed.
 `sysctl kern.patch.transition` shows who is left; writing the other
 value to `enable` turns the switch round. The functions must start with
-instructions that do the same wherever they run (three of four do).
+instructions that do the same wherever they run (99 of 100 do).
 
 The scans stop the CPUs only for the threads that were on one, a
 handful, and only when no other thread is in the way: while the switch
