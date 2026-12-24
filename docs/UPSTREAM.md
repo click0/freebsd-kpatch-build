@@ -2916,6 +2916,7 @@ one started goes first), a fault of the test.
 | `busy.vm` on `LIVEPATCH-ARM64`, the scan without the change | fails as it should: the set is enabled over the sleeping thread |
 | `dtrace.vm` on `LIVEPATCH-DEBUG`, the old order of the handlers | fails as it should: the probe is silent after the refused `kldunload` |
 | `--suite` on `LIVEPATCH-DEBUG` | 658 checks passed |
+| `--suite` on `LIVEPATCH-GENERIC` | 658 checks passed |
 | `--suite` on `LIVEPATCH-ARM64-DEBUG` | 618 checks passed (the patches built before the check for gcc's parts was narrowed, `dtrace.vm` without its last part) |
 | `dtrace.vm` on `LIVEPATCH-ARM64-DEBUG`, complete | 148 checks passed |
 | `dtrace.vm` on `LIVEPATCH-NOP` | 148 checks passed |
