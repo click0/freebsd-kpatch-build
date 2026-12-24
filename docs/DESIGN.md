@@ -89,6 +89,18 @@ by the fields the file uses; they get the warning when a line of the
 patch names the structure. Eight files of the 1080 of
 `LIVEPATCH-DEBUG` have writable statics that share a name.
 
+gcc can put a part of a function elsewhere: what it takes for seldom
+run becomes `foo.cold` in a section of its own
+(`.text.unlikely.foo`), which `foo()` jumps to and which jumps back into
+the middle of `foo()`. The two are one function, so the patch takes
+both when either differs (`diff.settle_parts()`, `part_of()`; the report
+lists the part). Only `foo()` is redirected: nobody calls the part, and
+a thread stopped at its first instruction has the frame of the old
+function, which the new part would take for its own. Another function
+of the object that is entered in the middle, which such a name does not
+explain, has the patch refused. What the kernel cannot see of a part is
+a limitation (section 6). Kernels built with clang have none of these.
+
 A changed function has two addresses while its patch is loaded: that
 of the original, where the jump is, and that of the new code. The
 patch's code calls the new code directly, but where it takes the
@@ -229,9 +241,13 @@ kernel without `options LIVEPATCH` refuses such symbols instead of using
 their index as an address.
 
 Nothing else in the linker or the scheduler changes: no fields in
-`struct linker_file` or `struct thread`, no change to `kern_linker.c`.
-(The other writers of kernel text get a question to ask before they
-write, 4.10: a few lines in three DTrace providers. The trap path asks
+`struct linker_file` or `struct thread`.
+(`linker_file_unload()` tells when it leaves a file loaded that the
+handlers of `kld_unload_try` had let go: one call,
+`livepatch_link_stays()`, at each of its three returns,
+`kernel/patches/kern_linker.c.diff`. The other writers of kernel text
+get a question to ask before they write, 4.10: a few lines in three
+DTrace providers. The trap path asks
 about a breakpoint only while entries are written with the other CPUs
 running, 4.4, and a new thread asks whether the threads are being
 marked, 4.9: a few lines each.) The rest
@@ -420,7 +436,19 @@ read the stacks of the threads on the CPUs.
   and no probe written there afterwards (4.10); no disable if the entry
   no longer holds our `jmp` (`EIO`).
 - `kldunload` is refused while any set of the module is enabled; once
-  the unload goes ahead the sets cannot be enabled again.
+  the unload goes ahead the sets cannot be enabled again. A module in
+  the file may still refuse it then, or a handler that runs later: the
+  sets can be used again (`livepatch_link_stays()`), unless another
+  module of the file is gone already (section 6). The question is asked
+  before that of DTrace, which takes the probes of a file away in its
+  own handler and does not give them back: sdt drops the sites in the
+  file from its lists without turning them off, and turns a probe off
+  by its list and its number, so a site left on would call DTrace with
+  the number 0. Until 2026-12-24 a refused `kldunload` of an enabled
+  patch left its sites so. Where the refusal comes after sdt's handler,
+  the sites that are on are turned off in a stop and none is written
+  again: the probes in the code of that patch are silent until it is
+  loaded again, and the console says so.
 - A record never points outside its module; counts are bounded
   (32 sets, 256 functions per set, 4096 relocs).
 
@@ -1213,7 +1241,8 @@ Both orders are closed.
   (`text_provide_file()`, in place of `linker_file_function_listall()`)
   apart from the walk of the notes, which comes from another thread: it
   is taken after DTrace's provider lock and the linker's, never before
-  them. An unload that is refused after `kld_unload_try` leaves its
+  them. The handler of `kernel/` runs before that one, so an unload
+  that it refuses costs nothing; one that is refused later leaves its
   file without notes: those functions have probes again only when fbt
   is loaded again.
 
@@ -1669,7 +1698,9 @@ written through the direct map, as DTrace and the debugger do it
 for the place, and every CPU executes an `isb` before it leaves the
 stop. The functions that do this cannot be patched
 (`livepatch_md_untouchable()`, `kernel.SWITCH_PATH_ARM64` in the tool):
-the switch calls them between its writes.
+the switch calls them between its writes. The one that cleans the
+instruction cache is chosen at boot by what the processor needs, and
+all of them are on the list.
 
 **The stacks.** A call leaves its return address in a register (`x30`),
 and only a function that calls on puts it on the stack. So the scan of
@@ -1684,6 +1715,25 @@ there and not on the stack. The `x30` of an interrupted function that
 has not saved it is a word of its trap frame. A signed return address
 has its signature in the high bits; it is taken off before a word is
 looked at (`LIVEPATCH_ADDR()`).
+
+**Instructions elsewhere.** Kernels are linked with
+`--fix-cortex-a53-843419`: where a load or a store comes near an `adrp`
+at the end of a page, `ld.lld` moves that instruction behind the text
+(`__CortexA53843419_*`) and leaves a branch in its place; a branch
+behind the instruction leads back. `LIVEPATCH-ARM64` has 39 of them, in
+`msleep_spin_sbt()` and `bpfwrite()` among others, its modules none. A
+thread can be interrupted there, or sleep there in a page fault, and
+then its program counter is in no function. So a saved program counter
+that is outside the code that is left, at an unconditional branch or at
+the instruction before one, is also looked at where that branch leads
+(`livepatch_hit_moved()`, `livepatch_md_branch()`): inside the code that
+is left, the thread is. A function that ends in a branch into its own
+middle looks the same and is a thread inside anyway; one that ends in a
+jump to an old entry is a call that has not begun, as before. The code
+of modules is left out: what branches into a patch there are its
+veneers, which hold nobody's frame. Until 2026-12-24 such a thread was
+not seen, and its function was switched under it; `busy.vm` keeps a
+thread asleep in an instruction laid out so by hand (`kpbmod_fault.c`).
 
 **Return addresses left over** (4.12). The first run of the suite
 stopped at `nanosleep.vm`: on the kernel stack of the `sysctl` that made
@@ -1899,11 +1949,20 @@ open; the branch's form has neither.
   does not take it back; that is a hook's work (`pre_unpatch`), as in
   Linux. The tool warns about functions whose address the new code
   takes, not about variables.
-- **A vetoed unload.** If an unload is refused after the `kld_unload_try`
-  event (a module in the file vetoes it), nothing tells `kernel/` so: the
-  sets of the file, which are disabled then, cannot be enabled until it
-  is unloaded and loaded again. The kernel says that when one is tried
-  (`veto.vm`).
+- **An unload that is refused half way.** A module in a patch's file
+  that refuses its unload leaves the patch as usable as before
+  (`veto.vm`), but not when another module of the file has been unloaded
+  by then: what is left of the file may need that one. The sets of the
+  file, which are disabled, cannot be enabled any more until it is
+  unloaded and loaded again, and the kernel says so when one is tried.
+- **The parts of gcc's functions.** `kernel/` knows the old function by
+  its symbol. A thread in `foo.cold` of a kernel built with gcc, which is
+  another symbol, is not seen by a switch: with nothing of `foo()` on
+  its stack it goes on in the old code, which stays where it was (the
+  patch does not write over it), and returns from there. For a disable
+  nothing is missing: the code of the patch is left as a whole. `build`
+  warns when a changed function has such a part. FreeBSD's kernels are
+  built with clang, which makes none.
 - **arm64 has less** (4.13): a switch thread by thread stops the CPUs
   when it starts; a return address above the context of an interrupt is
   never told to be left over (4.12); a function of a module needs 16 to
@@ -1987,8 +2046,10 @@ open; the branch's form has neither.
     that sets itself again, is disabled and unloaded while the callout
     is pending, and the callout still runs (section 2);
   - `tests/realkernel/veto.vm`: a module in the patch refuses the
-    unload that `kernel/` had agreed to; the set cannot be enabled any
-    more, the console says why, and loaded again it works (section 6);
+    unload that `kernel/` had agreed to, when it is asked and when it is
+    told; the set can be enabled again after both. When the second of
+    two modules refuses and the first is gone, it cannot, the console
+    says why, and loaded again it works (section 6);
   - `tests/realkernel/stress.vm` on `LIVEPATCH-DEBUG` (`WITNESS`,
     `INVARIANTS`) with `SMP=4`: 200 switches while two processes read the
     patched sysctl, then 30 load-enable-disable-unload cycles; no report
@@ -2070,7 +2131,9 @@ open; the branch's form has neither.
     module, and nothing has changed, a function that only the
     cumulative patch has included.  With more attempts
     (`kern.patch.transition_tries`) the same replace waits and goes
-    through once the thread has left;
+    through once the thread has left. On arm64 a thread asleep in an
+    instruction that is not in its function (4.13) refuses the enable
+    and the disable as well;
   - `tests/realkernel/stale.vm` (4.12): the other half. A write to a
     sysctl of `kpbmod.ko` calls a function of the module and then
     sleeps in another one whose buffer, never written, lies over the
@@ -2180,7 +2243,10 @@ open; the branch's form has neither.
     `priv_check_cred()`, whose sites are in its middle, that is enabled
     before the patch fires in the new code after the stop that enables
     the set (`kern.patch.probe_sites`), one enabled after it does too,
-    and the patch is unloaded under an enabled probe. A patch for the
+    and the patch is unloaded under an enabled probe. An unload that
+    `kernel/` refuses leaves these sites to sdt; one that a module of
+    the patch refuses later has the site that is on turned off, and the
+    set works without them (4.5). A patch for the
     test module carries the sites of two probes the module defines,
     one of them with its only site in the bytes of the patch's jump:
     they fire in the new code whether the probe or the patch comes

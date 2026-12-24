@@ -415,6 +415,14 @@ not a plan to replace the author's subsystem.
       `dtrace.vm`, `fuzz.vm`, switches thread by thread of functions of
       the kernel and of modules (2026-12-22; `perthread-kernel.vm`,
       `perthread-module.vm`, `perthread-arm64.vm`; docs/DESIGN.md 4.13).
+- [x] arm64: a review of the code that was new since 0.3.0
+      (2026-12-24): a thread in an instruction that the linker laid
+      elsewhere (`livepatch_hit_moved()`, `busy.vm`), the functions that
+      clean the instruction cache; docs/DESIGN.md 4.13.
+- [x] A patch whose unload is refused half way can be used again, and a
+      refused unload leaves no SDT probe site to nobody (2026-12-24;
+      `patches/kern_linker.c.diff`, `livepatch_link_stays()`; `veto.vm`,
+      `dtrace.vm`; docs/DESIGN.md 4.5).
 - [ ] arm64, what is left: an arm64 machine that is not QEMU.
 
 ## Upstream items worth tracking

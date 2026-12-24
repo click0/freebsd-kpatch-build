@@ -47,6 +47,26 @@
   (`tests/port/package.vm`), with packages that
   `tools/vmtest/fetch-packages.py` fetches on the host and checks
   against the sums of the catalogue.
+- `kernel/` on arm64 sees a thread in an instruction that the linker has
+  laid elsewhere (`ld.lld --fix-cortex-a53-843419`, 39 places in a
+  kernel): it was in none of the functions the scan knows, and its own
+  could be switched under it. The three functions that clean the
+  instruction cache for a write of the kernel's text cannot be patched
+  any more. `tests/realkernel/busy.vm`; docs/DESIGN.md 4.13.
+- `build` for a kernel compiled by gcc: a part that gcc puts elsewhere
+  (`foo.cold`) goes into the patch with its function. When only one of
+  the two differed, the new code of the one went on in the old code of
+  the other. The report lists the parts, and a warning says that
+  `kernel/` does not see a thread in the old one. Two other functions of
+  which one goes on in the middle of the other are refused.
+- A patch whose unload is refused by a module in its file can be enabled
+  again without a new load (`kernel/patches/kern_linker.c.diff`), unless
+  another module of the file has been unloaded by then.
+- A `kldunload` that is refused no longer leaves the SDT probe sites in
+  the code of the patch to nobody: sdt had dropped them from its lists
+  by the time `kernel/` said that a set was enabled. A site that was on
+  stayed so when its probe was disabled, and one that was off did not
+  fire any more. `tests/realkernel/dtrace.vm`.
 - `docs/ANALYSIS.md`: the findings C1 to C5 in `buildpatch(8)` run on
   test modules, C1 also on a real kernel and counted in `GENERIC`; C5
   is harmless, C7 (NULL as the source file) and C8 (`sh_info`) are new.

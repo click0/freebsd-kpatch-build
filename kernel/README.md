@@ -31,6 +31,7 @@ leave any idea from it.
 | `patches/kern_malloc.c.diff`, `patches/uma_core.c.diff`, `patches/vm_kern.c.diff`, `patches/vm_page.c.diff` | `sys/kern/kern_malloc.c`, `sys/vm/uma_core.c`, `sys/vm/vm_kern.c`, `sys/vm/vm_page.c` | `free(9)`, `uma_zfree(9)` and `kmem_free(9)` report what they are given, and a page that is freed its `struct vm_page`, while a patch has asked for its shadow variables to go with their objects |
 | `patches/exception.S.diff`, `patches/trap.c.diff` | `sys/amd64/amd64/exception.S`, `sys/amd64/amd64/trap.c` | a breakpoint in kernel mode goes to the live-patching code first while it writes jumps with the other CPUs running (`trap.c`: with FRED) |
 | `patches/kern_thread.c.diff`, `patches/kern_fork.c.diff` | `sys/kern/kern_thread.c`, `sys/kern/kern_fork.c` | a thread that is made while a switch marks the threads marks itself |
+| `patches/kern_linker.c.diff` | `sys/kern/kern_linker.c` | an unload that a module or a handler refuses after it has begun: the patch can be used again |
 | `apply.sh` | | puts all of the above in place |
 
 `apply.sh` also declares `options LIVEPATCH` (`sys/conf/options`,
@@ -365,7 +366,8 @@ and `SPDX-License-Identifier: BSD-2-Clause`), followed by the repository's
 own header, which can be dropped for a submission. The changes in
 `patches/link_elf_obj.c.diff`, `patches/link_elf.c.diff`, the two for
 `sdt_machdep.c`,
-`patches/mca.c.diff`, `patches/uma_core.c.diff` and
+`patches/mca.c.diff`, `patches/uma_core.c.diff`,
+`patches/kern_linker.c.diff` and
 `patches/kern_thread.c.diff` are contributed under those files'
 BSD-2-Clause terms, the ones in `patches/cpu_machdep.c.diff`,
 `patches/trap.c.diff`, `patches/kern_malloc.c.diff`,

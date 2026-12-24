@@ -88,7 +88,9 @@ kernel/               kernel side: sys/ overlay, link_elf_obj.c.diff
                       the live-patching code first while it writes
                       jumps with the CPUs running, and
                       kern_thread.c.diff, kern_fork.c.diff: a thread
-                      made meanwhile marks itself)
+                      made meanwhile marks itself; kern_linker.c.diff:
+                      an unload that is refused half way is told to
+                      the live-patching code)
 tests/                unittest suite, fixtures (filemon/: meta files
                       from a FreeBSD host), stubs, fetch_upstream.sh
                       (test_pipeline: the good path; test_units: error
@@ -138,8 +140,10 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       (kpbmod_entry.c, module-entry) and a seventh
                       with DTrace SDT probes the module defines
                       (kpbmod_sdt.c, module-sdt) and an eighth with a
-                      function that sleeps in a page fault
-                      (kpbmod_fault.c, module-fault), which
+                      function that sleeps in a page fault and one
+                      that does in an instruction laid elsewhere, as
+                      ld does on arm64 (kpbmod_fault.c,
+                      module-fault), which
                       run-cycle.sh copies to sys/modules/kpbmod of the
                       tree
                       + .vm scripts (callout.vm: a function that gives
@@ -147,8 +151,8 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       variables and a callback, shadow-hooks.c;
                       follow.vm: variables
                       that go with their objects, follow-hooks.c: a
-                      destructor for them; veto.vm: a patch with a
-                      module that refuses its unload, veto-hooks.c;
+                      destructor for them; veto.vm: a patch with two
+                      modules that refuse its unload, veto-hooks.c;
                       replace.vm: a cumulative
                       patch; replace-set.vm: one that names the set
                       it replaces; module.vm: patches for cc_dctcp.ko, a
@@ -420,6 +424,30 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   tool (a test compares them). Run it with `run-cycle.sh --arch arm64
   --overlay -k LIVEPATCH-ARM64-DEBUG --suite` (docs/CLOUD-TEST.md; a
   `WORK` of its own).
+- An arm64 kernel is linked with `--fix-cortex-a53-843419`: `ld.lld`
+  lays some loads and stores behind the text, with a branch in their
+  place and one back. A thread stopped or asleep there has a program
+  counter in no function: `livepatch_hit_moved()` looks where the
+  branch behind the instruction leads (`livepatch_md_branch()`,
+  `LIVEPATCH_BRANCH_LEN`, 0 on amd64), and only at ranges that are not
+  a module's (`r->module`): the branch at a patched entry leads into a
+  patch too, and is not a thread inside it.
+- gcc makes `foo.cold` of what it takes for seldom run, entered by a
+  jump from `foo()` and left by one into its middle.
+  `diff.settle_parts()` takes the two into the patch together and
+  redirects `foo()` only: never a part, whose first instruction may
+  have a thread with the frame of the old function. `build` warns that
+  a switch does not see a thread in the old part.
+- `kldunload` of a patch: `livepatch_kld_unload_try()` runs first
+  (`EVENTHANDLER_PRI_FIRST`; `text_left_unload()` next), before sdt's
+  handler takes the sites in the file out of its lists, which it does
+  not undo when the unload is refused. A later refusal comes back
+  through `livepatch_link_stays()` (`kernel/patches/kern_linker.c.diff`,
+  called where `linker_file_unload()` returns with the file loaded):
+  the sets can be enabled again unless a module of the file is gone
+  (`nmodules`), and sites sdt has forgotten are turned off for good
+  (`livepatch_rv_silence()`): sdt would leave one that is on calling
+  DTrace with probe number 0. `veto.vm`, `dtrace.vm`.
 - Extensions of `kernel/` that the upstream branch does not have: a
   cumulative set (`build --replace`, `LIVEPATCH_SET_REPLACE` =
   `module.SET_REPLACE`, bit 0 of the set flags, which upstream ignores;
