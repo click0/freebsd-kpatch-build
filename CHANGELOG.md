@@ -58,7 +58,7 @@
   the two differed, the new code of the one went on in the old code of
   the other. The report lists the parts, and a warning says that
   `kernel/` does not see a thread in the old one. Two other functions of
-  which one goes on in the middle of the other are refused.
+  which one jumps into the middle of the other are refused.
 - A patch whose unload is refused by a module in its file can be enabled
   again without a new load (`kernel/patches/kern_linker.c.diff`), unless
   another module of the file has been unloaded by then.

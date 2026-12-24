@@ -96,10 +96,12 @@ the middle of `foo()`. The two are one function, so the patch takes
 both when either differs (`diff.settle_parts()`, `part_of()`; the report
 lists the part). Only `foo()` is redirected: nobody calls the part, and
 a thread stopped at its first instruction has the frame of the old
-function, which the new part would take for its own. Another function
-of the object that is entered in the middle, which such a name does not
-explain, has the patch refused. What the kernel cannot see of a part is
-a limitation (section 6). Kernels built with clang have none of these.
+function, which the new part would take for its own. When a call or a
+jump between two other functions of the object leads into the middle of
+one, which such a name does not explain, the patch is refused; a
+function that only takes an address in the middle of another does no
+harm. What the kernel cannot see of a part is a limitation (section 6).
+Kernels built with clang have none of these.
 
 A changed function has two addresses while its patch is loaded: that
 of the original, where the jump is, and that of the new code. The
