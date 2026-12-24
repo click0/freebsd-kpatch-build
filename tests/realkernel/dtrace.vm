@@ -270,9 +270,13 @@ sysctl -n kern.text_claims
 # A probe that is on before the patch.  priv_check_cred() has its sites
 # in the middle, so nothing refuses the set; sdt read the records of the
 # patch with the probe already on and wrote nothing, and the stop that
-# enables the set writes the site of the new code.
+# enables the set writes the site of the new code.  Counted are the
+# writes of kern.hostname alone (PRIV_SYSCTL_WRITEJAIL): other functions
+# of that file fire the same probes for the privileges of the VFS.
+ERR='priv:kernel:priv_check:priv-err /arg0 == 242/'
+OK='priv:kernel:priv_check:priv-ok /arg0 == 242/'
 @timeout 120
-dt_on 'priv:kernel:priv_check:priv-ok'
+dt_on "$OK"
 @expect (?m)^1\s*$
 s0=$(sysctl -n kern.patch.probe_sites); echo "sites=$s0"
 @expect sites=\d+
@@ -283,31 +287,31 @@ sysctl kern.patch.priv_note.enable=1
 s1=$(sysctl -n kern.patch.probe_sites); echo "written=$((s1 - s0))"
 @expect written=[1-9]
 @timeout 120
-dt_second 'priv:kernel:priv_check:priv-ok'
-@expect second=[1-9]
+dt_second "$OK"
+@expect second=1\b
 dt_off
-@expect fired=[1-9]
+@expect fired=1\b
 # The patch first: sdt writes the site of the new code itself.
 @timeout 120
-dt_on 'priv:kernel:priv_check:priv-err'
+dt_on "$ERR"
 @expect (?m)^1\s*$
 su -m nobody -c 'sysctl kern.hostname=nobody' > /dev/null 2>&1; sysctl -n kern.hostname
 @expect (?m)^freebsd\s*$
 dt_off
-@expect fired=[1-9]
+@expect fired=1\b
 echo "more=$(($(sysctl -n kern.patch.probe_sites) - s1))"
 @expect more=0\b
 # The patch goes while the probe is on: sdt forgets the sites of the
 # module, and the probe stays in the kernel's own.
 @timeout 120
-dt_on 'priv:kernel:priv_check:priv-err'
+dt_on "$ERR"
 @expect (?m)^1\s*$
 sysctl kern.patch.priv_note.enable=0 && kldunload priv_note
 @expect-rc 0
 su -m nobody -c 'sysctl kern.hostname=nobody' > /dev/null 2>&1; sysctl -n kern.hostname
 @expect (?m)^freebsd\s*$
 dt_off
-@expect fired=[1-9]
+@expect fired=1\b
 
 # An unload that is refused.  By kernel/, the set being enabled: before
 # sdt has taken the sites of the new code out of its lists, so a probe
@@ -318,17 +322,17 @@ kldunload priv_veto
 @expect-rc 1
 @expect Device busy
 @timeout 120
-dt_on 'priv:kernel:priv_check:priv-err'
+dt_on "$ERR"
 @expect (?m)^1\s*$
 su -m nobody -c 'sysctl kern.hostname=nobody' > /dev/null 2>&1; sysctl -n kern.hostname
 @expect (?m)^freebsd\s*$
 dt_off
-@expect fired=[1-9]
+@expect fired=1\b
 # By a module in the patch (veto-hooks.c), after sdt has: the site that is
 # on, which sdt would not turn off any more, is turned off, and none of
 # them goes on again, with the set in use.
 @timeout 120
-dt_on 'priv:kernel:priv_check:priv-err'
+dt_on "$ERR"
 @expect (?m)^1\s*$
 sysctl kern.patch.priv_veto.enable=0
 @expect-rc 0
@@ -344,7 +348,7 @@ echo "written=$(($(sysctl -n kern.patch.probe_sites) - s2))"
 su -m nobody -c 'sysctl kern.hostname=nobody' > /dev/null 2>&1; sysctl -n kern.hostname
 @expect (?m)^freebsd\s*$
 dt_off
-@expect fired=\d
+@expect fired=0\b
 # The probe has no number now: a site left on would hand 0 to DTrace.
 su -m nobody -c 'sysctl kern.hostname=nobody' > /dev/null 2>&1; sysctl -n kern.hostname
 @expect (?m)^freebsd\s*$
@@ -354,12 +358,12 @@ sysctl kern.patch.priv_veto.enable=0 && sysctl debug.kpbveto=0 && kldunload priv
 kldload /mnt/priv_veto.ko && sysctl kern.patch.priv_veto.enable=1
 @expect-rc 0
 @timeout 120
-dt_on 'priv:kernel:priv_check:priv-err'
+dt_on "$ERR"
 @expect (?m)^1\s*$
 su -m nobody -c 'sysctl kern.hostname=nobody' > /dev/null 2>&1; sysctl -n kern.hostname
 @expect (?m)^freebsd\s*$
 dt_off
-@expect fired=[1-9]
+@expect fired=1\b
 sysctl kern.patch.priv_veto.enable=0 && sysctl debug.kpbveto=0 && kldunload priv_veto
 @expect-rc 0
 
