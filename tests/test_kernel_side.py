@@ -1542,12 +1542,8 @@ main(void)
                             "-o", exe, src], stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, universal_newlines=True)
         self.assertEqual(p.returncode, 0, p.stdout)
-        p = subprocess.run([exe], stdout=subprocess.PIPE,
-                           stderr=subprocess.STDOUT, universal_newlines=True,
-                           timeout=60)
-        self.assertEqual(p.returncode, 0, p.stdout)
         # what, the five sites, writes that followed, writes by a stop
-        self.assertEqual(p.stdout.splitlines(), [
+        expected = [
             "unbound nnnnn 0 0",
             "own 1 1 1",
             "others nnnnn 0 0",
@@ -1568,7 +1564,13 @@ main(void)
             "silent until it is loaded again",
             "dying=0 sites=0 after nnnnn 0 0",
             # Its sets are not used again, but the sites are still sdt's.
-            "dying=1 sites=1 half jnjnn 0 1"])
+            "dying=1 sites=1 half jnjnn 0 1"]
+        for args in ([],):
+            p = subprocess.run([exe] + args, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT,
+                               universal_newlines=True, timeout=60)
+            self.assertEqual(p.returncode, 0, p.stdout)
+            self.assertEqual(p.stdout.splitlines(), expected, args)
 
     # -- the machine-dependent part of a switch thread by thread -------------
 
@@ -3977,6 +3979,10 @@ fbt_unload(void)
                     before.append(line[1:])
                 elif line.startswith("@@") and before:
                     before.append("/* ... */")
+            if rel == POKE_DIFFS[1][0]:
+                # The function that is changed, by which apply.sh tells
+                # a kernel with FRED.
+                before.append("trap_fred_k(struct trapframe_fred *frame)")
             self.put(rel, "\n".join(before) + "\n")
 
     def put(self, rel, text):
@@ -4101,7 +4107,12 @@ fbt_unload(void)
         sdt = self.get(self.SDT)
         self.assertEqual(sdt.count(
             "\tif (text_claimed_write(patchpoint, instr, sizeof(instr)))\n"
-            "\t\treturn;\n"), 2)
+            "\t\treturn;\n"), 1)
+        # The other question is a function around the one that was there.
+        self.assertIn(
+            "\tif (!text_claimed_write(patchpoint, nop, sizeof(nop)))\n"
+            "\t\tsdt_tracepoint_restore1(patchpoint);\n}\n\nstatic void\n"
+            "sdt_tracepoint_restore1(uintptr_t patchpoint)\n{\n", sdt)
         self.assertIn("#include <sys/textown.h>\n", sdt)
         self.assertIn("\nkern/subr_textown.c\t\tstandard\n",
                       self.get("sys/conf/files"))
@@ -4117,7 +4128,8 @@ fbt_unload(void)
         mc = self.get(self.MC)
         self.assertIn("\tif (livepatch_md_mc_enter())\n\t\treturn;\n"
                       "\tmca_intr1();\n\tlivepatch_md_mc_exit();\n", mc)
-        self.assertIn('#endif\n#include "opt_livepatch.h"\n', mc)
+        self.assertIn('\n#include "opt_livepatch.h"\n\n#include '
+                      '<sys/param.h>\n', mc)
         self.assertFalse(os.path.exists(
             os.path.join(self.tmp, self.MC + ".orig")))
         # The three ways out of linker_file_unload() with the file
@@ -4199,6 +4211,11 @@ fbt_unload(void)
         self.assertEqual([self.get(rel) for rel in files], first)
         # A tree with the question of an earlier version, which did not
         # say what would be written: those lines are changed in place.
+        # (sdt's two looked the same then.)
+        first[files.index(self.SDT)] = (
+            "\tif (text_claimed_write(patchpoint, instr, sizeof(instr)))\n"
+            "\t\treturn;\n" * 2)
+        self.put(self.SDT, first[files.index(self.SDT)])
         for rel, what in ((self.FBT, "&val, "), (self.KINST, "&val, "),
                           (self.SDT, "instr, ")):
             text = self.get(rel)
@@ -4234,6 +4251,36 @@ fbt_unload(void)
         self.assertIn("cddl/dev/fbt makes the probes it left out", out)
         self.assertNotIn("asks before it writes", out)
         self.assertEqual([self.get(rel) for rel in files], first)
+
+    @unittest.skipUnless(shutil.which("patch"), "needs patch")
+    def test_no_guess_and_no_fred(self):
+        # FreeBSD 15.1 has no trap_fred_k() in trap.c: that file is left
+        # as it is, and the rest is changed.
+        trap = POKE_DIFFS[1][0]
+        text = self.get(trap)
+        self.assertRegex(text, r"(?m)^trap_fred_k\(")
+        old = text.replace("trap_fred_k(", "trap_other(")
+        self.put(trap, old)
+        rc, out = self.apply()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.get(trap), old)
+        self.assertIn("livepatch_md_bpt", self.get(POKE_DIFFS[0][0]))
+        rc, out = self.apply("-n")
+        self.assertIn("breakpoints and new threads: done)", out)
+        # A place where only one line of the context is another: no
+        # guess is made.
+        mc = self.get(self.MC)
+        os.unlink(os.path.join(self.tmp, self.MC))
+        self.setUp()
+        changed = self.get(self.MC).replace("\tint count;\n",
+                                            "\tint n;\n")
+        self.assertNotEqual(changed, self.get(self.MC))
+        self.assertNotIn(changed, mc)
+        self.put(self.MC, changed)
+        for args in (("-n",), ()):
+            rc, out = self.apply(*args)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("mca.c.diff does not apply", out)
 
     @unittest.skipUnless(shutil.which("patch"), "needs patch")
     def test_a_tree_that_is_different(self):

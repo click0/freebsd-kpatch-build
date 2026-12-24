@@ -24,24 +24,16 @@
 #
 --- a/sys/vm/vm_kern.c
 +++ b/sys/vm/vm_kern.c
-@@ -63,6 +63,7 @@
-  */
- 
+@@ -65,2 +65,3 @@
  #include <sys/cdefs.h>
 +#include "opt_livepatch.h"
  #include "opt_vm.h"
- 
- #include <sys/param.h>
-@@ -71,6 +72,9 @@
- #include <sys/domainset.h>
- #include <sys/eventhandler.h>
+@@ -73,2 +74,5 @@
  #include <sys/kernel.h>
 +#ifdef LIVEPATCH
 +#include <sys/livepatch.h>
 +#endif
  #include <sys/lock.h>
- #include <sys/malloc.h>
- #include <sys/msan.h>
 @@ -717,6 +721,10 @@
  {
  	struct vmem *arena;

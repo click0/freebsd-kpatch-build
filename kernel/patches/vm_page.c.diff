@@ -26,24 +26,16 @@
 #
 --- a/sys/vm/vm_page.c
 +++ b/sys/vm/vm_page.c
-@@ -65,6 +65,7 @@
-  */
- 
+@@ -67,2 +67,3 @@
  #include <sys/cdefs.h>
 +#include "opt_livepatch.h"
  #include "opt_vm.h"
- 
- #include <sys/param.h>
-@@ -74,6 +75,9 @@
- #include <sys/kernel.h>
- #include <sys/limits.h>
+@@ -76,2 +77,5 @@
  #include <sys/linker.h>
 +#ifdef LIVEPATCH
 +#include <sys/livepatch.h>
 +#endif
  #include <sys/lock.h>
- #include <sys/malloc.h>
- #include <sys/mman.h>
 @@ -4148,6 +4152,11 @@
  		return (false);
  	}

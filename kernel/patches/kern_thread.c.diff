@@ -21,21 +21,16 @@
 #
 --- a/sys/kern/kern_thread.c
 +++ b/sys/kern/kern_thread.c
-@@ -31,10 +31,14 @@
- #include "opt_witness.h"
- #include "opt_hwpmc_hooks.h"
+@@ -33,2 +33,3 @@
  #include "opt_hwt_hooks.h"
 +#include "opt_livepatch.h"
  
- #include <sys/systm.h>
- #include <sys/asan.h>
+@@ -37,2 +38,5 @@
  #include <sys/kernel.h>
 +#ifdef LIVEPATCH
 +#include <sys/livepatch.h>
 +#endif
  #include <sys/lock.h>
- #include <sys/msan.h>
- #include <sys/mutex.h>
 @@ -1084,6 +1088,10 @@
  	TD_SET_STATE(td, TDS_INACTIVE);
  	td->td_proc     = p;

@@ -19,24 +19,16 @@
 #
 --- a/sys/amd64/amd64/trap.c
 +++ b/sys/amd64/amd64/trap.c
-@@ -47,6 +47,7 @@
- #include "opt_hwpmc_hooks.h"
- #include "opt_isa.h"
+@@ -49,2 +49,3 @@
  #include "opt_kdb.h"
 +#include "opt_livepatch.h"
  
- #include <sys/param.h>
- #include <sys/asan.h>
-@@ -57,6 +58,9 @@
- #include <sys/kdb.h>
- #include <sys/kernel.h>
+@@ -59,2 +60,5 @@
  #include <sys/ktr.h>
 +#ifdef LIVEPATCH
 +#include <sys/livepatch.h>
 +#endif
  #include <sys/lock.h>
- #include <sys/msan.h>
- #include <sys/mutex.h>
 @@ -1837,6 +1841,13 @@
  
  	td = curthread;

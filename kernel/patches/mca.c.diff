@@ -22,23 +22,18 @@
 #
 --- a/sys/x86/x86/mca.c
 +++ b/sys/x86/x86/mca.c
-@@ -37,11 +37,15 @@
- #else
- #include "opt_apic.h"
- #endif
-+#include "opt_livepatch.h"
+@@ -40,2 +40,4 @@
  
++#include "opt_livepatch.h"
++
  #include <sys/param.h>
- #include <sys/bus.h>
- #include <sys/interrupt.h>
+@@ -44,2 +46,5 @@
  #include <sys/kernel.h>
 +#ifdef LIVEPATCH
 +#include <sys/livepatch.h>
 +#endif
  #include <sys/lock.h>
- #include <sys/malloc.h>
- #include <sys/mutex.h>
-@@ -1708,9 +1712,32 @@
+@@ -1708,9 +1713,32 @@
  }
  SYSINIT(mca_init_bsp, SI_SUB_CPU, SI_ORDER_ANY, mca_init_bsp, NULL);
  

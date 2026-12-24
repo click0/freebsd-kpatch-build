@@ -19,24 +19,16 @@
 #
 --- a/sys/kern/kern_fork.c
 +++ b/sys/kern/kern_fork.c
-@@ -36,6 +36,7 @@
- 
- #include "opt_ktrace.h"
+@@ -38,2 +38,3 @@
  #include "opt_kstack_pages.h"
 +#include "opt_livepatch.h"
  
- #define EXTERR_CATEGORY	EXTERR_CAT_FORK
- #include <sys/systm.h>
-@@ -52,6 +53,9 @@
- #include <sys/ktr.h>
- #include <sys/ktrace.h>
+@@ -54,2 +55,5 @@
  #include <sys/sysctl.h>
 +#ifdef LIVEPATCH
 +#include <sys/livepatch.h>
 +#endif
  #include <sys/lock.h>
- #include <sys/malloc.h>
- #include <sys/msan.h>
 @@ -792,6 +796,13 @@
  	PROC_SLOCK(p2);
  	p2->p_state = PRS_NORMAL;

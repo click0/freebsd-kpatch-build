@@ -23,13 +23,9 @@
 #
 --- a/sys/amd64/amd64/exception.S
 +++ b/sys/amd64/amd64/exception.S
-@@ -38,6 +38,7 @@
- 
- #include "opt_atpic.h"
+@@ -40,2 +40,3 @@
  #include "opt_hwpmc_hooks.h"
 +#include "opt_livepatch.h"
- 
- #include "assym.inc"
  
 @@ -252,6 +253,39 @@
  	pushfq

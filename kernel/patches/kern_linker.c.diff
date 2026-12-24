@@ -21,24 +21,16 @@
 #
 --- a/sys/kern/kern_linker.c
 +++ b/sys/kern/kern_linker.c
-@@ -31,6 +31,7 @@
- #include "opt_kld.h"
- #include "opt_hwpmc_hooks.h"
+@@ -33,2 +33,3 @@
  #include "opt_hwt_hooks.h"
 +#include "opt_livepatch.h"
  
- #define EXTERR_CATEGORY EXTERR_CAT_LINKER
- #include <sys/param.h>
-@@ -43,6 +44,9 @@
- #include <sys/kernel.h>
- #include <sys/libkern.h>
+@@ -45,2 +46,5 @@
  #include <sys/linker.h>
 +#ifdef LIVEPATCH
 +#include <sys/livepatch.h>
 +#endif
  #include <sys/lock.h>
- #include <sys/malloc.h>
- #include <sys/module.h>
 @@ -742,8 +746,12 @@
  	error = 0;
  	if ((file->flags & LINKER_FILE_LINKED) != 0) {
