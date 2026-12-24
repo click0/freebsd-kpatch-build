@@ -2991,14 +2991,15 @@ functions with all threads at once, or of 228, with the fix for
 |---|---|
 | Each fix alone | 86 good as built, with the two changed by hand 88; one with its repair; two only thread by thread |
 | Fixes that do not change the same functions, together | 64 enabled at the same time under work; each other one refused, "is already patched by" |
-| One cumulative patch, 91 patches, 218 functions, 25 modules, 810 KB | replaced five patches in one switch; Linux, `mac_do.ko` unloaded and loaded again under it; disabled and unloaded |
+| One cumulative patch, 91 patches, 218 functions, 25 modules, 810 KB | replaced five patches in one switch; `linux.ko`, `linux64.ko` and `mac_do.ko` unloaded and loaded again under it; disabled and unloaded |
 | The same thread by thread, 92 patches, 228 functions | the same, 25 threads to go at first, 17 asleep ones after five seconds, over at once when they were woken |
 
 The kernel side has changed since (limits, the request's own thread, the
 first instructions), so the usual runs again, and for the first time the
-suite on a kernel of FreeBSD's `main` of the day (5ef002b0a), with
-nothing changed for it but one test patch, whose function `main` has
-taken apart:
+suite on a kernel of FreeBSD's `main` of the day (5ef002b0a). One test
+patch was changed for it, whose function `main` has taken apart, and
+that tree got a macro for `erets` in `dtrace_asm.S`, which the LLVM 18
+of the host does not know (FreeBSD's own compiler is newer):
 
 | Run | Result |
 |---|---|
