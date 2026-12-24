@@ -1285,7 +1285,8 @@ class ExternalModuleTest(ModuleCase):
                      "+two\n")
         try:
             with self.assertRaisesRegex(
-                    build.BuildError, "make -n reports nothing to rebuild; "
+                    build.BuildError, "make -n reports nothing to rebuild "
+                    "when README changes; "
                     "is %s the build directory of these sources, and are "
                     "the arguments of its make the same" % self.ext):
                 self.ext_build(patches=[patch])
@@ -1410,7 +1411,8 @@ class ExternalModuleTest(ModuleCase):
                                  {"kernel"})
                 with self.assertRaisesRegex(
                         build.BuildError, "make -n reports nothing to "
-                        "rebuild; are %s and %s the build directories of "
+                        "rebuild when sys/kern/NOTES, README changes; "
+                        "are %s and %s the build directories of "
                         "this tree and of the module's sources, and are "
                         "the arguments of the module's make the same" %
                         (self.objdir, self.ext)):

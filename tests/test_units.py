@@ -22,6 +22,7 @@ Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 import argparse
 import contextlib
 import difflib
+import fcntl
 import io
 import json
 import os
@@ -32,6 +33,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -1765,14 +1767,19 @@ os.execv(sys.executable, [sys.executable, %(fakemake)r] + sys.argv[1:])
             self.assertIn("return 1", fh.read())
 
     def test_assembly_is_refused(self):
-        asm = build.CompileCmd("/s/sys/amd64/amd64/locore.S", "locore.o",
-                               ["cc", "-c", "locore.S"])
+        old = os.path.join(self.srcdir, "sys", "kern", "swtch.S")
+        with open(old, "w") as fh:
+            fh.write("nop\n")
+        self.addCleanup(os.unlink, old)
+        p = self.write_patch("swtch.patch", "sys/kern/swtch.S", "nop\n",
+                             "ret\n")
+        asm = build.CompileCmd(old, "swtch.o", ["cc", "-c", "swtch.S"])
         with mock.patch.object(build, "discover",
-                               return_value={"locore.o": asm}):
+                               return_value={"swtch.o": asm}):
             with self.assertRaisesRegex(build.BuildError,
                                         "assembly sources changed, not "
-                                        "supported: .*locore.S"):
-                self.build()
+                                        "supported: .*swtch.S"):
+                self.build(patches=[self.patch, p])
 
         # It is not the patch that changed it: the tree is a newer one.
         newer = os.path.join(self.srcdir, "sys", "kern", "locore.S")
@@ -1790,6 +1797,127 @@ os.execv(sys.executable, [sys.executable, %(fakemake)r] + sys.argv[1:])
                     r"their objects: \S*/locore\.S\.  The patch does not "
                     "touch them, so the tree is not the one that was built"):
                 self.build()
+
+    # The structure's size goes to assembly by genassym.sh, from the size
+    # of these symbols.
+    GENASSYM = ("#include <sys/kpbdemo.h>\n"
+                "char DEMO_SIZEsign[sizeof(struct kpbdemo) < 0];\n"
+                "char DEMO_SIZEw0[sizeof(struct kpbdemo) & 0xffff];\n")
+    HEADER = ("#define KPBDEMO 5\n#ifndef __ASSEMBLER__\n"
+              "struct kpbdemo { int a; int b; };\n#endif\n")
+    ENTRY = ("#include <sys/kpbdemo.h>\n\t.text\n\t.globl kpb_entry\n"
+             "kpb_entry:\n\tmovl\t$KPBDEMO, %eax\n\tret\n")
+
+    def with_assembly(self, header, asm=ENTRY):
+        """Build the test patch together with one that changes this
+        header, which assembly code and genassym.c read."""
+        kern = os.path.join(self.srcdir, "sys", "kern")
+        files = {
+            os.path.join(self.srcdir, "sys", "sys", "kpbdemo.h"):
+                self.HEADER,
+            os.path.join(kern, "demo_genassym.c"): self.GENASSYM,
+            os.path.join(kern, "demo_entry.S"): asm}
+        cmds = {}
+        for path, text in files.items():
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as fh:
+                fh.write(text)
+            self.addCleanup(lambda p=path: os.path.exists(p) and
+                            os.unlink(p))
+            if path.endswith(".h"):
+                continue
+            obj = os.path.splitext(os.path.basename(path))[0] + ".o"
+            cmds[obj] = build.CompileCmd(path, obj, [
+                tp.CC, "-target", "x86_64-unknown-freebsd16.0", "-c",
+                "-I", os.path.join(self.srcdir, "sys"), path])
+        p = self.write_patch("header.patch", "sys/sys/kpbdemo.h",
+                             self.HEADER, header)
+        real = build.discover
+        with mock.patch.object(build, "discover", side_effect=lambda *a:
+                               dict(real(*a), **cmds)):
+            return self.build(patches=[self.patch, p],
+                              skip_build_check=True)
+
+    def test_assembly_behind_a_header(self):
+        # make builds every assembly source again when a header changes
+        # that genassym.c reads, which is most of them.  They are the same
+        # after it as a rule.
+        _ko, log = self.with_assembly(self.HEADER + "/* a comment */\n")
+        self.assertIn("1 assembly object(s) stay as they are\n", log)
+        self.assertNotIn("demo_genassym", log)
+        with self.assertRaisesRegex(
+                build.BuildError, r"changes the layout of structures that "
+                r"assembly code or inline functions know from "
+                r"demo_genassym\.c \(DEMO_SIZE\): not supported"):
+            self.with_assembly(self.HEADER.replace("int b", "long b"))
+        with self.assertRaisesRegex(
+                build.BuildError, r"changes the code of \S*/demo_entry\.S "
+                "through a header: assembly is not supported"):
+            self.with_assembly(self.HEADER.replace("KPBDEMO 5",
+                                                   "KPBDEMO 6"))
+
+    # -- more than one patch, more than one build -----------------------------
+
+    def test_patches_that_build_on_one_another(self):
+        with open(self.src) as fh:
+            old = fh.read()
+        rel = os.path.relpath(self.src, self.srcdir)
+        with open(self.patch) as fh:
+            first = fh.read()
+        with open(os.path.join(tp.FIX, "patched", "kern_demo.c")) as fh:
+            mid = fh.read()
+        self.assertIn(rel, first)
+        new = mid.replace("demo_validate", "demo_verify")
+        self.assertNotEqual(new, mid)
+        second = self.write_patch("second.patch", rel, mid, new)
+        ko, log = self.build(patches=[self.patch, second])
+        names = [s.name for s in elf.ElfFile(ko).symbols]
+        self.assertIn("demo_verify", names)
+        self.assertNotIn("demo_validate", names)
+        self.assertEqual(len(module.PatchModule(ko).sets), 1)
+        with open(self.src) as fh:
+            self.assertEqual(fh.read(), old)
+        # In the other order the first one has nothing to change yet.
+        with self.assertRaisesRegex(
+                build.BuildError, r"second\.patch does not apply to \S+: "):
+            self.build(patches=[second, self.patch])
+        with self.assertRaisesRegex(
+                build.BuildError, r"second\.patch does not apply to \S+ with "
+                "the patches before it: "):
+            self.build(patches=[self.patch, second, second])
+
+    def test_one_build_at_a_time(self):
+        # A build in the same tree waits until the patch of another one is
+        # out of it.
+        fd = os.open(self.srcdir, os.O_RDONLY)
+        self.addCleanup(lambda: fd is None or os.close(fd))
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        said = threading.Event()
+        real = build.log
+
+        def log(msg):
+            real(msg)
+            if msg.startswith("waiting for another kpatch-build"):
+                said.set()
+        before = self.tree_state()
+
+        def other():
+            # What the other build does meanwhile must not be seen.
+            nonlocal fd
+            self.assertTrue(said.wait(60))
+            self.assertEqual(self.tree_state(), before)
+            os.close(fd)
+            fd = None
+        t = threading.Thread(target=other)
+        t.start()
+        with mock.patch.object(build, "log", log):
+            ko, text = self.build()
+        t.join()
+        self.assertTrue(os.path.exists(ko))
+        self.assertIn("waiting for another kpatch-build that works in " +
+                      os.path.realpath(self.srcdir), text)
+        self.assertLess(text.index("waiting for"),
+                        text.index("compiling patched"))
 
     # -- a tree that is not the kernel's --------------------------------------
 

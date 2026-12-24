@@ -723,7 +723,8 @@ class MetaBuildTests:
                              "int unused;\n", "int unused = 1;\n")
         with self.assertRaisesRegex(
                 build.BuildError, "no object depends on the patched files; "
-                "is %s the build directory" % self.objdir):
+                "is that part of this kernel .*, and is %s the build "
+                "directory of this tree" % self.objdir):
             self.build(patches=[p])
 
     def test_generated_file(self):

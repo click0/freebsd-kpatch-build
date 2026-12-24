@@ -23,6 +23,7 @@ Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 """
 
 import concurrent.futures
+import fcntl
 import glob
 import json
 import os
@@ -32,6 +33,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -45,6 +47,11 @@ DROP_WITH_ARG = {"-MF", "-MT", "-MQ", "-o"}
 DROP_FLAGS = {"-MD", "-MMD", "-MP", "-Werror"}
 EXTRA_FLAGS = ["-ffunction-sections", "-fdata-sections", "-Wno-error"]
 ALWAYS_REBUILT = {"vers.c"}
+# Sources that are never linked: genassym.sh and genoffset.sh make headers
+# of the sizes of their symbols (assym.inc, ia32_assym.h, offset.inc, ...),
+# which tell assembly code, and inline functions, the layout of structures.
+GENASSYM = re.compile(r"(genassym|genoffset)\.c$")
+ASSYM_PART = re.compile(r"(sign|w[0-3])$")
 KERNEL = extract.KERNEL
 # The modules of a kernel are built by a make of their own, in
 # sys/modules, with their objects under 'modules' of the kernel's build
@@ -160,6 +167,33 @@ def patched_files(patch_path, strip, removed=False):
     return files
 
 
+class TreeLocks:
+    """One build at a time in a tree: while the patch of one is in it,
+    another would compile that patch into its own objects.  The next one
+    waits.  A file system that has no locks is left as it is."""
+
+    def __init__(self):
+        self.fds = []
+
+    def take(self, dirs):
+        # In one order for all, so that two builds with two trees each do
+        # not wait for one another.
+        for d in sorted({os.path.realpath(d) for d in dirs}):
+            fd = os.open(d, os.O_RDONLY)
+            self.fds.append(fd)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                log("waiting for another kpatch-build that works in %s" % d)
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            except OSError:
+                pass
+
+    def release(self):
+        while self.fds:
+            os.close(self.fds.pop())
+
+
 class SourcePatch:
     """Applies patches to the tree and guarantees the revert."""
 
@@ -179,9 +213,9 @@ class SourcePatch:
                     st = os.stat(full)
                     self.mtimes[full] = (st.st_atime_ns, st.st_mtime_ns)
 
-    def _patch(self, p, reverse=False, dry=False):
+    def _patch(self, p, reverse=False, dry=False, where=None):
         argv = ["patch", "-p%d" % self.strip, "-s", "-f", "-N", "-d",
-                self.srcdir, "-i", os.path.abspath(p)]
+                where or self.srcdir, "-i", os.path.abspath(p)]
         if reverse:
             argv.insert(1, "-R")
         if dry:
@@ -189,21 +223,32 @@ class SourcePatch:
         run(argv, capture=True)
 
     def check(self):
-        for p in self.patches:
-            try:
-                self._patch(p, dry=True)
-            except BuildError:
+        """Whether the patches apply, one after the other: a later one may
+        change what an earlier one has made.  Tried on copies."""
+        with tempfile.TemporaryDirectory(prefix="kpb-check.") as tmp:
+            for full in self.files:
+                to = os.path.join(tmp, os.path.relpath(full, self.srcdir))
+                os.makedirs(os.path.dirname(to), exist_ok=True)
+                if os.path.exists(full):
+                    shutil.copy(full, to)
+            for p in self.patches:
                 try:
-                    self._patch(p, reverse=True, dry=True)
-                except BuildError:
-                    pass
-                else:
-                    # What a build that was killed leaves behind.
-                    raise BuildError(
-                        "%s is in the sources of %s already: take it out "
-                        "(patch -R) and build again what was built from "
-                        "them since" % (p, self.srcdir))
-                raise
+                    self._patch(p, where=tmp)
+                except BuildError as e:
+                    try:
+                        self._patch(p, reverse=True, dry=True)
+                    except BuildError:
+                        pass
+                    else:
+                        # What a build that was killed leaves behind.
+                        raise BuildError(
+                            "%s is in the sources of %s already: take it "
+                            "out (patch -R) and build again what was built "
+                            "from them since" % (p, self.srcdir))
+                    raise BuildError("%s does not apply to %s%s: %s" % (
+                        p, self.srcdir,
+                        " with the patches before it"
+                        if p != self.patches[0] else "", e))
 
     def apply(self):
         for p in self.patches:
@@ -269,8 +314,8 @@ class CompileCmd:
             if a in DROP_FLAGS or a.startswith(("-MF", "-MT", "-MQ")):
                 continue
             argv.append(a)
-        return argv + (EXTRA_FLAGS if sections else ["-Wno-error"]) + \
-            ["-o", out]
+        return argv + (EXTRA_FLAGS if sections and self.src.endswith(".c")
+                       else ["-Wno-error"]) + ["-o", out]
 
 
 SEPARATORS = (";", "&&", "||", "|", "&")
@@ -873,6 +918,51 @@ def same_code(a, b, stamped=None):
     return res
 
 
+def assembly_names(path):
+    """What an object of GENASSYM tells: {name: the sizes of the symbols
+    that spell its value}."""
+    res = {}
+    for y in elf.ElfFile(path).symbols:
+        if y.name and y.type == elf.STT_OBJECT and \
+                y.shndx != elf.SHN_UNDEF:
+            name = ASSYM_PART.sub("", y.name)
+            res.setdefault(name, []).append((y.name, y.size))
+    return {k: sorted(v) for k, v in res.items()}
+
+
+def settle_assembly(cmds, orig, patched):
+    """The commands without those of assembly sources and of GENASSYM.
+    make builds all of the former again when a header changes that one of
+    the latter reads; they are out of it when both sources of the tree
+    give the same.  An error if they do not: there is no way to patch
+    them."""
+    left = []
+    same = 0
+    for c in cmds:
+        a, b = orig[c.obj], patched[c.obj]
+        if GENASSYM.search(c.src):
+            na, nb = assembly_names(a), assembly_names(b)
+            names = sorted(n for n in set(na) | set(nb)
+                           if na.get(n) != nb.get(n))
+            if names:
+                raise BuildError(
+                    "the patch changes the layout of structures that "
+                    "assembly code or inline functions know from %s (%s): "
+                    "not supported" % (os.path.basename(c.src),
+                                       listed(names)))
+        elif not c.src.endswith(".c"):
+            if same_code(a, b):
+                raise BuildError(
+                    "the patch changes the code of %s through a header: "
+                    "assembly is not supported" % c.src)
+            same += 1
+        else:
+            left.append(c)
+    if same:
+        log("%d assembly object(s) stay as they are" % same)
+    return left
+
+
 def other_functions(path, image):
     """The functions of an object, compiled as the build of the kernel
     compiles it, whose code in the kernel (or in the module; image) is
@@ -1332,6 +1422,14 @@ def build(args):
     env = dict(os.environ)
     srcdir = os.path.abspath(args.srcdir)
     objdir = os.path.abspath(args.objdir)
+    locks = TreeLocks()
+    try:
+        return build_locked(args, locks)
+    finally:
+        locks.release()
+
+
+def build_locked(args, locks):
     workdir = os.path.abspath(args.workdir)
     os.makedirs(workdir, exist_ok=True)
     kpath = kernel_image_path(objdir)
@@ -1378,6 +1476,7 @@ def build(args):
         msp = SourcePatch(psrc, args.patches, args.strip)
         if kpatches:
             ksp = SourcePatch(srcdir, kpatches,
+        locks.take([psrc, srcdir] if kpatches else [psrc])
                               args.strip if kstrip is None else kstrip)
     elif margs or psrc is not None or kpatches:
         raise BuildError("--module-make-arg, --module-src and "
@@ -1386,6 +1485,7 @@ def build(args):
         ksp = SourcePatch(srcdir, args.patches, args.strip)
     # The kernel's build answers for the kernel and the modules built
     # with it (intree); the make of a module built outside it for that
+        locks.take([srcdir])
     # module.
     sps = [sp for sp in (ksp, msp) if sp is not None]
     intree = only != {KERNEL}
@@ -1522,7 +1622,8 @@ def build(args):
                 if not cmds:
                     raise BuildError("the patch changes nothing of %s "
                                      "(--only)" % ", ".join(sorted(only)))
-            asm = [c.src for c in cmds.values() if not c.src.endswith(".c")]
+            asm = sorted(c.src for c in cmds.values()
+                         if not c.src.endswith(".c"))
             newer = newer_sources(cmds.values(), sps, objdir)
             if newer:
                 log("note: %d source(s) that the patch does not touch are "
@@ -1533,16 +1634,21 @@ def build(args):
                     "assembly sources are newer than their objects: %s.  The "
                     "patch does not touch them, so the tree is not the one "
                     "that was built: take the sources of the build, or build "
-                    "the kernel again" % listed(sorted(asm)))
+                    "the kernel again" % listed(asm))
+            mine = {os.path.realpath(f) for sp in sps for f in sp.files}
+            asm = [f for f in asm if os.path.realpath(f) in mine]
             if asm:
                 raise BuildError("assembly sources changed, not supported: "
-                                 "%s" % ", ".join(asm))
+                                 "%s" % listed(asm))
             if not cmds:
                 said = []
                 if len(asked) < len(parts):
                     said.append("no object depends on the patched files")
                 if asked:
-                    said.append("make -n reports nothing to rebuild")
+                    said.append("make -n reports nothing to rebuild when "
+                                "%s changes" % listed([
+                                    os.path.relpath(f, sp.srcdir)
+                                    for sp in sps for f in sp.files], 2))
                 if len(parts) > 1:
                     q = ("are %s and %s the build directories of this "
                          "tree and of the module's sources, and are the "
@@ -1553,7 +1659,9 @@ def build(args):
                          "are the arguments of its make the same "
                          "(--module-make-arg)" % mpart.where)
                 else:
-                    q = "is %s the build directory of this tree" % objdir
+                    q = ("is that part of this kernel (its architecture, "
+                         "options and modules), and is %s the build "
+                         "directory of this tree" % objdir)
                 raise BuildError("%s; %s?" % (" and ".join(said), q))
             clist = sorted(cmds.values(), key=lambda c: c.obj)
             images = {}
@@ -1567,7 +1675,9 @@ def build(args):
                     log("module %s: %d function(s), id %08x" % ((
                         c.module,) + images[c.module].func_id()))
             if not args.skip_compiler_check:
-                check_compiler(kimg, clist[0], env,
+                check_compiler(kimg, next((c for c in clist
+                                           if c.src.endswith(".c")),
+                                          clist[0]), env,
                                os.path.join(workdir, "ident"))
             log("%d object(s) affected; compiling patched sources" %
                 len(clist))
@@ -1590,6 +1700,7 @@ def build(args):
     if not getattr(args, "skip_build_check", False):
         # Only what the patch changes goes into its module.
         mine = [c for c in clist if c.external or
+    clist = settle_assembly(clist, orig, patched)
                 same_code(orig[c.obj], patched[c.obj])]
         if mine:
             log("comparing what is built with what the original sources "

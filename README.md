@@ -125,11 +125,12 @@ Checks before anything is built:
   [docs/ANALYSIS.md](docs/ANALYSIS.md));
 * changes that a live patch cannot express are refused: modified static data
   or initializers, linker sets (SYSINIT, SYSCTL, MODULE, DPCPU, VNET),
-  assembly sources. A changed SYSINIT callback gets a warning. The
-  DTrace SDT probe sites of a changed function go into the patch with
-  it, so its probes fire in the new code as well; those of a probe that
-  another module than the patched one defines stay out, and the build
-  says so.
+  assembly sources (a header that they include may change, as long as
+  their code stays the same). A changed SYSINIT callback gets a warning.
+  The DTrace SDT probe sites of a changed function go into the patch
+  with it, so its probes fire in the new code as well; those of a probe
+  that another module than the patched one defines stay out, and the
+  build says so.
 
 ## Requirements
 
