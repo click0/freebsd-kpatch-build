@@ -1773,7 +1773,11 @@ def build_locked(args, locks):
             "the rest as it is)" % (", ".join(fine), " ".join(
                 "--only " + n for n in fine))))
     if not any(x.funcs for x in extractions):
-        raise BuildError("no function changes found")
+        raise BuildError(
+            "no function changes found: the %d object(s) that the patch "
+            "reaches have the same code with it.  What it changes may be "
+            "used by a module only that was not built with this kernel "
+            "(MODULES_OVERRIDE, WITHOUT_MODULES)" % len(clist))
 
     hooks = {h: getattr(args, h) for h in meta.HOOK_NAMES}
     extra = []
