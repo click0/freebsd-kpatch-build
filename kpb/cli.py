@@ -230,9 +230,9 @@ def main(argv=None):
     i.add_argument("--kernel", help="kernel.full: also check build-id and "
                    "resolve every record like the kernel does")
     i.add_argument("--target", action="append", metavar="FILE.ko",
-                   help="a module the patch changes: resolve its records "
-                        "too (default: looked for under 'modules' next to "
-                        "--kernel)")
+                   help="a module the patch changes or refers to: resolve "
+                        "its records too (default: looked for under "
+                        "'modules' next to --kernel)")
     i.add_argument("--json", action="store_true")
 
     t = sub.add_parser("hooks-template",
@@ -404,7 +404,11 @@ def cmd_extract(args):
                                [(s, o, p, target) for s, o, p in args.pairs],
                                kimg, args.out, pair_line_maps(args),
                                args.keep_line_only,
-                               patchmap.touched(args.patch))
+                               patchmap.touched(args.patch),
+                               build.other_modules(
+                                   os.path.dirname(os.path.abspath(
+                                       args.kernel)),
+                                   [args.target] if args.target else []))
     build.print_report(diffs, exs, fh=sys.stdout)
     hooks = {h: getattr(args, h) for h in meta.HOOK_NAMES}
     objdir = args.objdir or os.path.dirname(os.path.abspath(args.kernel))
@@ -542,8 +546,10 @@ def cmd_inspect(args):
         return 1 if problems else 0
     print("module:    %s (format %d)" % (args.module, pm.version))
     print("build-id:  %s" % pm.build_id.hex())
+    changed = {f["old_obj"] for st in pm.sets for f in st["funcs"]}
     for o in pm.objs:
-        print("changes:   %s (%d functions, id %08x)" % (
+        print("%-10s %s (%d functions, id %08x)" % (
+            "changes:" if o["name"] in changed else "refers to:",
             o["name"], o["funcs"], o["id"]))
     for st in pm.sets:
         olds = [r["old"] or "?" for r in pm.replaces

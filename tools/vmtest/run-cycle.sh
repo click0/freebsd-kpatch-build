@@ -27,12 +27,12 @@
 # unless its configuration names them (makeoptions MODULES_OVERRIDE);
 # those go to kmod/ of the transfer disk, with the modules that a script
 # has built outside the kernel build (@module ... --module-dir DIR: a
-# copy of DIR in $WORK/ext).  When it names kpbmod, the
-# test module of tests/realkernel/kpbmod is copied to sys/modules/kpbmod
-# of SRC first.  --suite runs every script
-# that applies to the tree in one boot (tests/realkernel/suite.vm, or
-# suite-upstream.vm).  Defaults: LIVEPATCH-MINI for a tree with kernel/,
-# else KPATCH-MINI; tests/realkernel/hostname.vm.
+# copy of DIR in $WORK/ext).  When it names kpbmod or kpbuse, the test
+# modules of tests/realkernel are copied to sys/modules of SRC first.
+# --suite runs every script that applies to the tree in one boot
+# (tests/realkernel/suite.vm, or suite-upstream.vm).  Defaults:
+# LIVEPATCH-MINI for a tree with kernel/, else KPATCH-MINI;
+# tests/realkernel/hostname.vm.
 # --arch arm64 cross-builds for arm64 and runs QEMU's 'virt' machine
 # (LIVEPATCH-ARM64, tests/realkernel/hostname.vm); give it a WORK of its
 # own, whose vm.raw is an arm64 image.
@@ -191,18 +191,18 @@ fi
 if [ -f "$KPB/tests/realkernel/$KERNCONF" ]; then
 	cp "$KPB/tests/realkernel/$KERNCONF" "$SRC/sys/$ARCH/conf/$KERNCONF"
 fi
-# The test module of twomodules.vm, for a configuration that names it.
+# The test modules of twomodules.vm, for a configuration that names them.
 # A file that is there already keeps its timestamp: a newer source would
 # make every later 'make -n' ask for the module's objects.
-if grep -q '^makeoptions[[:space:]]*MODULES_OVERRIDE=.*kpbmod' \
-    "$SRC/sys/$ARCH/conf/$KERNCONF"; then
-	mkdir -p "$SRC/sys/modules/kpbmod"
-	for f in "$KPB"/tests/realkernel/kpbmod/*; do
-		cmp -s "$f" "$SRC/sys/modules/kpbmod/$(basename "$f")" ||
-		    cp "$f" "$SRC/sys/modules/kpbmod/" ||
-		    fail "copying $f"
+for m in kpbmod kpbuse; do
+	grep -q "^makeoptions[[:space:]]*MODULES_OVERRIDE=.*$m" \
+	    "$SRC/sys/$ARCH/conf/$KERNCONF" || continue
+	mkdir -p "$SRC/sys/modules/$m"
+	for f in "$KPB/tests/realkernel/$m"/*; do
+		cmp -s "$f" "$SRC/sys/modules/$m/$(basename "$f")" ||
+		    cp "$f" "$SRC/sys/modules/$m/" || fail "copying $f"
 	done
-fi
+done
 KOBJ=$MAKEOBJDIRPREFIX$SRC/$ARCH.$CPUARCH/sys/$KERNCONF
 # No modules, but for a configuration that names the ones it wants (the
 # LIVEPATCH-* ones: a module for tests/realkernel/module.vm).

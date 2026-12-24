@@ -184,12 +184,14 @@ def reloc_order(extractions):
 
 def targets_of(extractions):
     """[(file name, functions, id)] of the modules the extractions
-    change, as the kernel side checks them (ModuleImage.func_id())."""
+    change or refer to, as the kernel side checks them
+    (ModuleImage.func_id())."""
     seen = {}
     for ex in extractions:
-        t = getattr(ex, "target", None)
-        if t is not None and t.name not in seen:
-            seen[t.name] = (t.name,) + tuple(t.func_id())
+        for t in [getattr(ex, "target", None)] + \
+                list(getattr(ex, "others", ())):
+            if t is not None and t.name not in seen:
+                seen[t.name] = (t.name,) + tuple(t.func_id())
     return [seen[k] for k in sorted(seen)]
 
 
@@ -279,7 +281,7 @@ def render_meta_c(set_name, extractions, build_id, hooks=None, sources=None,
         raise ModuleError("only a cumulative patch names sets to replace")
     targets = targets_of(extractions)
     if len(targets) > MAX_OBJS:
-        raise ModuleError("the patch changes %d modules; the kernel side "
+        raise ModuleError("the patch is for %d modules; the kernel side "
                           "takes %d" % (len(targets), MAX_OBJS))
     known = {KERNEL} | {t[0] for t in targets}
     for ex in extractions:
@@ -287,7 +289,9 @@ def render_meta_c(set_name, extractions, build_id, hooks=None, sources=None,
             if rec.obj not in known:
                 raise ModuleError("no module image for %r" % rec.obj)
     hooks = hooks or {}
-    obj_hooks = check_obj_hooks(obj_hooks, {t[0] for t in targets})
+    obj_hooks = check_obj_hooks(obj_hooks, {
+        ex.target.name for ex in extractions
+        if getattr(ex, "target", None) is not None})
     sec = '__attribute__((__section__("%s"), __used__))'
     out = ["/*",
            " * Live patch '%s': records for the kernel's live-patching" %

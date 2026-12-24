@@ -196,7 +196,8 @@ class VmScriptsTest(unittest.TestCase):
                           "shadow_follow", "shadow_dtor", "cumulative",
                           "veto_tag", "only_shadow", "dctcp_shift",
                           "cc_both",
-                          "mod_statics", "mod_two", "ext_fix", "ext_both",
+                          "mod_statics", "mod_two", "mod_use", "ext_fix",
+                          "ext_both",
                           "re_probe", "mod_hold",
                           "hold_all", "mod_fault", "mod_stale", "priv_note",
                           "mod_objhook", "pt_hold",
@@ -975,7 +976,8 @@ class TestModuleTest(unittest.TestCase):
                 text = f.read()
             m = re.search(r'(?m)^makeoptions\s+MODULES_OVERRIDE="([^"]*)"',
                           text)
-            self.assertIn("kpbmod", m.group(1).split(), conf)
+            for mod in ("kpbmod", "kpbuse"):
+                self.assertIn(mod, m.group(1).split(), conf)
             # dtrace.vm: DTrace and the providers that write kernel text.
             for mod in ("opensolaris", "dtrace/dtrace", "dtrace/fbt",
                         "dtrace/kinst", "dtrace/sdt"):
@@ -984,7 +986,22 @@ class TestModuleTest(unittest.TestCase):
             self.assertEqual("-fpatchable-function-entry=5" in text,
                              conf == "LIVEPATCH-NOP", conf)
         with open(os.path.join(ROOT, "tools", "vmtest", "run-cycle.sh")) as f:
-            self.assertIn("tests/realkernel/kpbmod", f.read())
+            text = f.read()
+        self.assertIn("for m in kpbmod kpbuse; do\n", text)
+        self.assertIn('"$KPB/tests/realkernel/$m"/*', text)
+
+    def test_a_module_that_depends_on_it(self):
+        """twomodules.vm: kpbuse.ko uses kpbmod_scale() already, and the
+        patch for it a variable that it has no reference to."""
+        with open(os.path.join(RK, "kpbuse", "kpbuse.c")) as f:
+            text = f.read()
+        self.assertIn("MODULE_DEPEND(kpbuse, kpbmod, 1, 1, 1);", text)
+        self.assertIn("kpbmod_scale(4)", text)
+        self.assertNotIn("kpbmod_base", text)
+        with open(os.path.join(RK, "module-use.patch")) as f:
+            self.assertIn("+\tv = kpbmod_base + kpbmod_scale(5);", f.read())
+        self.assertRegex(self.read("kpbmod_a.c"),
+                         r"(?m)^int kpbmod_base = 7000;$")
 
     @unittest.skipUnless(shutil.which("clang"), "needs clang")
     def test_a_jump_into_its_first_instructions(self):

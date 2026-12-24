@@ -116,7 +116,7 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       -fpatchable-function-entry=5), LIVEPATCH-ARM64,
                       LIVEPATCH-ARM64-DEBUG configs; patches
                       (hostname, nanosleep, shadow, cumulative, module,
-                      module-kernel, module-two, module-statics,
+                      module-kernel, module-two, module-use, module-statics,
                       module-hold, module-hold-all, module-hold-two,
                       callout: loadav(), which sets its callout again;
                       cache-purge: a function with SDT probes;
@@ -145,7 +145,8 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       ld does on arm64 (kpbmod_fault.c,
                       module-fault), which
                       run-cycle.sh copies to sys/modules/kpbmod of the
-                      tree
+                      tree, as it does kpbuse/, a module that takes a
+                      function from kpbmod.ko (module-use)
                       + .vm scripts (callout.vm: a function that gives
                       the kernel its own address; shadow.vm: shadow
                       variables and a callback, shadow-hooks.c;
@@ -160,7 +161,9 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       which comes and goes, one of them also for a
                       function of the kernel; twomodules.vm: one
                       patch for cc_dctcp.ko and kpbmod.ko, one for the
-                      second of two statics of a name; extmod.vm: a
+                      second of two statics of a name, one for
+                      kpbuse.ko that reads data of kpbmod.ko;
+                      extmod.vm: a
                       patch for kpbext.ko of extmod/, a module that
                       run-cycle.sh builds outside the kernel build,
                       as a port would, and one for it and the kernel

@@ -478,7 +478,7 @@ class LineOnlyDiffTest(unittest.TestCase):
 
         made = build.extract.Extraction(0, "t.c", "kpb_tu0.o")
 
-        def fake_extract(d, _obj, _kimg, _tu, _out, _target=None):
+        def fake_extract(d, _obj, _kimg, _tu, _out, *_modules):
             seen.append(list(d.changed))
             return made
         with mock.patch.object(build.extract, "extract", fake_extract):

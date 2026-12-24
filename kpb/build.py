@@ -39,7 +39,8 @@ import time
 
 from . import (a64, bmeta, diff, elf, extract, meta, module, patchmap,
                snapshot)
-from .kernel import KernelError, KernelImage, ModuleImage, comment_strings
+from .kernel import (KernelError, KernelImage, ModuleImage, OtherModules,
+                     comment_strings)
 
 COMPILERS = re.compile(r"(^|/)(cc|c\+\+|clang(\+\+)?(-\d+)?|gcc\d*|"
                        r"(x86_64|aarch64)-[\w.-]+-(cc|gcc|clang))$")
@@ -1321,12 +1322,20 @@ def kernel_image_path(objdir):
                      "first" % objdir)
 
 
+def other_modules(objdir, images):
+    """Where the modules are that one of images (their files) may depend
+    on: built with the kernel, or next to it."""
+    return OtherModules([os.path.join(objdir, MODULES_DIR)] + sorted(
+        {os.path.dirname(os.path.abspath(p)) for p in images}))
+
+
 def analyze(pairs, kimg, kmoddir, line_ctx=None, keep_line_only=False,
-            touched=None):
+            touched=None, others=None):
     """pairs: list of (srcfile, orig_obj, patched_obj), with the
     kernel.ModuleImage as a fourth item for an object of a module;
     line_ctx: {patched_obj: patchmap.LineContext}; touched: the
-    patchmap.Touched of the patches. Returns report."""
+    patchmap.Touched of the patches; others: the kernel.OtherModules
+    those modules may depend on.  Returns report."""
     diffs, extractions = [], []
     os.makedirs(kmoddir, exist_ok=True)
     tu = 0
@@ -1347,7 +1356,7 @@ def analyze(pairs, kimg, kmoddir, line_ctx=None, keep_line_only=False,
         if not d.has_changes or d.errors:
             continue
         out = os.path.join(kmoddir, "kpb_tu%d.o" % tu)
-        ex = extract.extract(d, pi, kimg, tu, out, target)
+        ex = extract.extract(d, pi, kimg, tu, out, target, others)
         extractions.append(ex)
         tu += 1
     extract.settle_externals(extractions)
@@ -1737,7 +1746,8 @@ def build_locked(args, locks):
     diffs, extractions = analyze(pairs, kimg, kmoddir, line_ctx,
                                  getattr(args, "keep_line_only", False),
                                  patchmap.touched([p for sp in sps
-                                                   for p in sp.patches]))
+                                                   for p in sp.patches]),
+                                 other_modules(objdir, images))
     log("results:")
     print_report(diffs, extractions)
     with open(os.path.join(workdir, "report.json"), "w") as fh:

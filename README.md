@@ -279,8 +279,10 @@ finds the objects of the modules that the patch changes, and the patch
 then changes those functions in the modules. This needs `kernel/`. A
 module may be loaded before or after the patch and may come and go
 while the patch is loaded: it is patched each time it is loaded, before
-its code runs. Module and patch must be the same build; of two that do
-not fit, the one loaded second is refused. For a file that is compiled into the kernel and into modules,
+its code runs. The new code can use what another module gives the
+patched one (`libalias.ko` for `alias_smedia.ko`). Module and patch must
+be the same build; of two that do not fit, the one loaded second is
+refused. For a file that is compiled into the kernel and into modules,
 `--only kernel` (or `--only foo.ko`) picks what the patch is for
 ([docs/DESIGN.md](docs/DESIGN.md#48-modules-as-targets)).
 The four callbacks of a patch run when it is enabled or disabled, not
@@ -497,8 +499,9 @@ the place of two enabled ones (and 60 times under load);
 `module.vm`
 patches functions of a module (`cc_dctcp.ko`) that comes and goes while
 the patch is loaded, alone and together with a function of the kernel;
-`twomodules.vm` has one patch for two modules and one for a module of
-two files with statics of the same name (`tests/realkernel/kpbmod`);
+`twomodules.vm` has one patch for two modules, one for a module of
+two files with statics of the same name (`tests/realkernel/kpbmod`), and
+one for a module that depends on another (`tests/realkernel/kpbuse`);
 `busy.vm` keeps a thread asleep in the code a switch would change, old
 or new, and checks that enabling, replacing and disabling fail with
 `EBUSY` and change nothing; `stale.vm` is the other half: a sleeper

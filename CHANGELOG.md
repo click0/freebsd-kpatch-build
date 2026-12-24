@@ -95,6 +95,14 @@
   nodes, and a fail point with its sysctls: the kernel registers those
   of every module. They were refused as a changed linker set. A sysctl
   that leads to something in a module the patch is for is refused.
+- A patch for a module that takes functions or data from another module
+  (`alias_smedia.ko` from `libalias.ko`, `linux.ko` from
+  `linux_common.ko`): the new code reaches them by position, as those of
+  its own module, and `inspect` lists the other module as `refers to:`.
+  The build warned that such a patch would not load, and it did not.
+  `tests/realkernel/twomodules.vm`, `kpbuse.ko`.
+- arm64: new code of a module can use a global variable that another
+  source file of the module defines. It was refused.
 - `build` names the files when no object depends on what the patch
   changes, and asks about the architecture and the options too.
 - `docs/ANALYSIS.md`: the findings C1 to C5 in `buildpatch(8)` run on

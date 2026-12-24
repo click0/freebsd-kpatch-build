@@ -77,6 +77,7 @@ class Extraction:
         self.srcfile = srcfile
         self.out_path = out_path
         self.target = None   # kernel.ModuleImage of a module's object
+        self.others = []     # those of other modules it refers to
         self.funcs = []      # PatchedFunc
         self.relocs = []     # LocalReloc
         self.copied = []     # unchanged locals copied into the patch
@@ -90,8 +91,9 @@ class Extraction:
 
 
 def missing_external(name):
-    return ("external '%s' is not in the kernel symbol table; the module "
-            "will fail to load unless another module provides it" % name)
+    return ("external '%s' is not in the kernel symbol table, nor in one "
+            "module that the patched one depends on; the module will fail "
+            "to load unless another module provides it" % name)
 
 
 def settle_externals(extractions):
@@ -205,7 +207,8 @@ def relax_file(path):
 
 
 class _Extractor:
-    def __init__(self, tudiff, obj, kimg, tu_id, out_path, target=None):
+    def __init__(self, tudiff, obj, kimg, tu_id, out_path, target=None,
+                 others=None):
         self.d = tudiff
         self.obj = obj
         self.k = kimg
@@ -215,6 +218,7 @@ class _Extractor:
         # define comes from the kernel by name.
         self.t = target or kimg
         self.objname = target.name if target is not None else KERNEL
+        self.others = others    # for what the target takes from another
         self.tu = tu_id
         self.res = Extraction(tu_id, obj.srcfile, out_path)
         self.res.target = target
@@ -340,6 +344,11 @@ class _Extractor:
         if not sym.defined:
             if self.t is not self.k and self.module_has_global(name):
                 return self.module_global(name)
+            if self.t is not self.k and self.others is not None and \
+                    not self.k.matches(name):
+                other = self.others.provider(self.t, name, self.k)
+                if other is not None:
+                    return self.module_global(name, other)
             bind = elf.STB_WEAK if sym.bind == elf.STB_WEAK else elf.STB_GLOBAL
             if (bind != elf.STB_WEAK and ("undef", name) not in self.symmap
                     and not self.k.matches(name)):
@@ -429,8 +438,10 @@ class _Extractor:
             return False
         return True
 
-    def module_global(self, name):
-        """A global symbol of the module the object is part of."""
+    def module_global(self, name, other=None):
+        """A global symbol of the module the object is part of, or of the
+        other module (kernel.OtherModules)."""
+        image = other or self.t
         key = ("modglobal", name)
         if key in self.symmap:
             return self.symmap[key]
@@ -438,14 +449,19 @@ class _Extractor:
         wsym = self.undef(lname)
         self.symmap[key] = wsym
         try:
-            pos, _msym = self.t.find(name, want_local=False)
+            pos, msym = image.find(name, want_local=False)
         except KernelError as e:
             self.res.errors.append(
                 "reference to global '%s' cannot be satisfied: %s" %
                 (name, e))
             return wsym
-        self.res.relocs.append(LocalReloc(lname, name, pos,
-                                          self.obj.srcfile, self.objname))
+        if self.arm64:
+            self.address[wsym] = msym.value
+        if other is not None and other not in self.res.others:
+            self.res.others.append(other)
+        self.res.relocs.append(LocalReloc(
+            lname, name, pos, self.obj.srcfile,
+            self.objname if other is None else other.name))
         return wsym
 
     def kernel_local(self, sym):
@@ -785,7 +801,7 @@ class _Extractor:
         """A sysctl of the patch can be read as long as the patch is
         loaded, which may be before the module that the patch is for, or
         after it: nothing that it leads to may be in that module."""
-        away = {r.local_name: r.real_name for r in self.res.relocs
+        away = {r.local_name: (r.real_name, r.obj) for r in self.res.relocs
                 if r.obj != KERNEL}
         if not away:
             return
@@ -803,8 +819,7 @@ class _Extractor:
                         self.res.errors.append(
                             "the new sysctl '%s' needs '%s' of %s, which "
                             "can be absent while the patch is loaded; not "
-                            "supported" % (
-                                name, away[wsym.name], self.objname))
+                            "supported" % ((name,) + away[wsym.name]))
                         todo = []
                         break
                     if 0 < wsym.shndx < elf.SHN_LORESERVE:
@@ -877,8 +892,10 @@ class _Extractor:
                 "the patch must not be unloaded before it is dropped" % name)
 
 
-def extract(tudiff, patched_obj, kimg, tu_id, out_path, target=None):
+def extract(tudiff, patched_obj, kimg, tu_id, out_path, target=None,
+            others=None):
     """Write the patch object for one TU; return an Extraction.  target:
-    the kernel.ModuleImage of the module the object is part of."""
+    the kernel.ModuleImage of the module the object is part of; others:
+    the kernel.OtherModules that this one may depend on."""
     return _Extractor(tudiff, patched_obj, kimg, tu_id, out_path,
-                      target).run()
+                      target, others).run()

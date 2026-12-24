@@ -759,11 +759,24 @@ only `kernel`. What is different about a module:
   stays an ordinary undefined symbol. Per-vnet and per-CPU variables of
   the module need nothing special: the linker gives their symbols the
   address in the vnet or DPCPU area, which is what the code expects.
+- **Symbols of a module that the patched one depends on.**
+  `alias_smedia.ko` takes functions and data from `libalias.ko`, and so
+  does its new code: these are relocs, too, with the other module as
+  their object. An undefined symbol would not do, because the patch
+  depends on the kernel only, and must be loadable without the modules.
+  The other module is there whenever the patched one is: the kernel
+  loads it first and lets it go last. The tool finds it among the
+  modules built with the kernel, and those next to a target that was
+  built elsewhere (`OtherModules`): it is the one module that defines
+  the name as a global symbol and that the target takes a symbol from
+  already. When the name is one of those symbols, any module that
+  defines it will do. With two answers, or none, the name stays
+  undefined and the build warns that the patch will not load.
 - **Which build.** The kernel keeps no build-id of a module. The patch
-  lists the modules it changes: `livepatch_objs`, an array of `struct
-  livepatch_md_obj` that ends with an entry without a name. Each entry
-  holds the file name, the number of function symbols the module
-  defines and a CRC-32 over their names and sizes in symbol table
+  lists the modules it changes or refers to: `livepatch_objs`, an array
+  of `struct livepatch_md_obj` that ends with an entry without a name.
+  Each entry holds the file name, the number of function symbols the
+  module defines and a CRC-32 over their names and sizes in symbol table
   order. The kernel side computes the same from the module and takes
   only the two together that fit: a patch is refused next to a loaded
   module of another build (`EFTYPE`: `built for another cc_dctcp.ko`),
@@ -2146,7 +2159,10 @@ open; the branch's form has neither.
     of `cc_dctcp.ko` is one set with records for two modules, loaded
     and enabled before either: each half works when its module comes,
     stays when the other goes, and one switch takes the set out of
-    both;
+    both. `kpbuse.ko` (`tests/realkernel/kpbuse`) takes a function from
+    `kpbmod.ko`, and a patch for it reads a variable of that module
+    that it had nothing to do with: with both loaded, after both have
+    gone and come back, and with the other one there first;
   - `tests/realkernel/extmod.vm`: `kpbext.ko`, a test module of two
     source files with the same static names
     (`tests/realkernel/extmod`), which `run-cycle.sh` builds outside
