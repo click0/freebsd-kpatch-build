@@ -470,6 +470,10 @@ livepatch_md_untouchable(const char *name)
 {
 	static const char *const names[] = {
 		"arm64_get_writable_addr", "pmap_klookup",
+		/* arm64_icache_sync_range() is one of these. */
+		"arm64_dic_idc_icache_sync_range",
+		"arm64_idc_aliasing_icache_sync_range",
+		"arm64_aliasing_icache_sync_range",
 	};
 	size_t i;
 
@@ -654,6 +658,25 @@ livepatch_md_copy(uintptr_t pc, uintptr_t end __unused,
 {
 
 	return (pc);
+}
+
+/*
+ * The linker makes such branches for an erratum of the Cortex-A53
+ * (--fix-cortex-a53-843419, which the kernel is linked with): a load or a
+ * store behind an adrp at the end of a page becomes a branch to its copy
+ * behind the text, and the copy has a branch back behind it.
+ */
+uintptr_t
+livepatch_md_branch(uintptr_t at)
+{
+	uint32_t i;
+
+	if (at % A64_LEN != 0)
+		return (0);
+	i = livepatch_md_insn(at);
+	if ((i & A64_B_MASK) != A64_B)
+		return (0);
+	return (livepatch_md_b_target(i, at));
 }
 
 /*

@@ -697,6 +697,13 @@ livepatch_md_copy(uintptr_t pc, uintptr_t end, uintptr_t lo, uintptr_t hi)
 	return (0);
 }
 
+uintptr_t
+livepatch_md_branch(uintptr_t at __unused)
+{
+
+	return (0);
+}
+
 /*
  * Length of what a compiler may put before the first instruction of a
  * function, at p (n bytes are readable), else 0: endbr64, and nop in its

@@ -2125,9 +2125,6 @@ livepatch_hit_copy(const struct livepatch_rv *rv, const uintptr_t *w,
 	return (hit);
 }
 
-static bool	livepatch_on_cpu(const struct livepatch_rv *rv,
-		    const struct thread *td);
-
 /*
  * Whether len bytes at addr are code that this file knows to be there: of
  * the kernel, of a patch or of a module that is loaded.
@@ -2210,6 +2207,48 @@ livepatch_entry_framed(uintptr_t t)
 	}
 	return (false);
 }
+
+/*
+ * Is the word at w the program counter of a context that was interrupted
+ * in an instruction of one of the ranges that the linker has put behind
+ * all functions, or in the branch that leads back from there?  *v: where
+ * the context goes on.  Nothing else outside a function branches into the
+ * middle of it.  Not asked about a module that is left: what the linker
+ * has moved out of its functions is still in the module, and the branch
+ * at the entry of a patched function leads there, which a thread stopped
+ * before it finds gone.
+ */
+static const struct livepatch_range *
+livepatch_hit_moved(const struct livepatch_rv *rv, const uintptr_t *w,
+    uintptr_t top, uintptr_t *v)
+{
+	const struct livepatch_range *r;
+	uintptr_t at, to;
+	size_t i;
+
+	if (!livepatch_md_trappc(w, top))
+		return (NULL);
+	at = *w;
+	if (!livepatch_code_ok(at, LIVEPATCH_BRANCH_LEN))
+		return (NULL);
+	to = livepatch_md_branch(at);
+	if (to == 0) {
+		at += LIVEPATCH_BRANCH_LEN;
+		if (livepatch_code_ok(at, LIVEPATCH_BRANCH_LEN))
+			to = livepatch_md_branch(at);
+	}
+	for (i = 0; to != 0 && i < rv->nranges; i++) {
+		r = &rv->ranges[i];
+		if (!r->module && to > r->lo && to < r->hi) {
+			*v = to;
+			return (r);
+		}
+	}
+	return (NULL);
+}
+
+static bool	livepatch_on_cpu(const struct livepatch_rv *rv,
+		    const struct thread *td);
 
 /*
  * The function of lf that holds the address a: where it starts.  From the
@@ -2426,6 +2465,11 @@ livepatch_scan(struct livepatch_rv *rv, struct thread *td, uintptr_t sp,
 			ret = false;
 			r = livepatch_hit_copy(rv, (const uintptr_t *)w, hi,
 			    w < own_below, &v);
+		}
+		if (r == NULL && LIVEPATCH_BRANCH_LEN != 0) {
+			ret = false;
+			r = livepatch_hit_moved(rv, (const uintptr_t *)w, hi,
+			    &v);
 		}
 		if (r == NULL)
 			continue;

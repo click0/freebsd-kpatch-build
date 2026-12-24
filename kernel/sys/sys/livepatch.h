@@ -406,6 +406,17 @@ extern u_int	livepatch_marking;
 #endif
 
 /*
+ * The length of a branch by which an instruction leads back into its
+ * function (livepatch_md_branch()) from where the linker has put it; 0:
+ * the linker leaves instructions where they are.
+ */
+#ifdef __aarch64__
+#define	LIVEPATCH_BRANCH_LEN	4
+#else
+#define	LIVEPATCH_BRANCH_LEN	0
+#endif
+
+/*
  * Can the first len bytes of the function at addr (size bytes) be
  * replaced?  0, or an errno and a reason: a function too short, or a
  * breakpoint of somebody else in those bytes.  With a len of 0, the
@@ -581,6 +592,11 @@ bool	livepatch_md_trappc(const uintptr_t *w, uintptr_t top);
  */
 uintptr_t livepatch_md_copy(uintptr_t pc, uintptr_t end, uintptr_t lo,
 	    uintptr_t hi);
+/*
+ * Where the LIVEPATCH_BRANCH_LEN bytes at at lead when they are a branch
+ * that is always taken and is no call; 0 otherwise.
+ */
+uintptr_t livepatch_md_branch(uintptr_t at);
 /*
  * Frame pointers, for telling a return address that a call has left on a
  * stack from an older one that nothing was written over since.

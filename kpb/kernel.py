@@ -45,7 +45,10 @@ NMI_PATH = ("trap", "trap_fred_k", "trap_fred_u", "nmi_handle_intr",
             "mca_intr")
 # And on arm64 those that write the kernel's text: the switch itself calls
 # them (the same function in kernel/sys/arm64/arm64/livepatch_machdep.c).
-SWITCH_PATH_ARM64 = ("arm64_get_writable_addr", "pmap_klookup")
+SWITCH_PATH_ARM64 = ("arm64_get_writable_addr", "pmap_klookup",
+                     "arm64_dic_idc_icache_sync_range",
+                     "arm64_idc_aliasing_icache_sync_range",
+                     "arm64_aliasing_icache_sync_range")
 
 # What ld defines itself, as a local symbol, when it links a module as a
 # shared object (arm64).

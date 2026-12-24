@@ -2171,6 +2171,80 @@ main(void)
         self.assertIn("mca_intr", kernel.NMI_PATH)
 
     @unittest.skipUnless(shutil.which(CC), "needs clang")
+    def test_contexts_in_moved_instructions(self):
+        # An instruction that the linker has put behind all functions: at
+        # it, and at the branch behind it that leads back.
+        code = read(MI)
+        i = code.index("static const struct livepatch_range *\n"
+                       "livepatch_hit_moved(")
+        body = code[i:code.index("\n}\n", i) + 3]
+        start = self.COPY_HARNESS.index("/* Copies lie in ")
+        end = self.COPY_HARNESS.index("%s\nint\nmain")
+        harness = self.COPY_HARNESS[:start] + r"""
+#define	LIVEPATCH_BRANCH_LEN	4
+/*
+ * Code is [1000, 1100).  Branches in it: at 1004 to 14, at 1012 to 10
+ * (the start), at 1020 to 20 (behind the end), at 1028 to 34 (a module
+ * that is left), at 1096 to 19, and at 1100, which cannot be read.
+ */
+static bool
+livepatch_code_ok(uintptr_t addr, size_t len)
+{
+	return (addr >= 1000 && addr + len <= 1100);
+}
+static uintptr_t
+livepatch_md_branch(uintptr_t at)
+{
+	assert(livepatch_code_ok(at, LIVEPATCH_BRANCH_LEN));
+	switch (at) {
+	case 1004: return (14);
+	case 1012: return (10);
+	case 1020: return (20);
+	case 1028: return (34);
+	case 1096: return (19);
+	default: return (0);
+	}
+}
+""" + self.COPY_HARNESS[end:].replace(
+            "livepatch_hit_copy(&rv, st, (uintptr_t)&st[2], own != 0,",
+            "livepatch_hit_moved(&rv, st, (uintptr_t)&st[2],").replace(
+            "	int own;", "	int own __attribute__((unused));")
+        tmp = tempfile.mkdtemp(prefix="kpb-moved.")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        src, exe = os.path.join(tmp, "moved.c"), os.path.join(tmp, "moved")
+        with open(src, "w") as f:
+            f.write(harness % body)
+        p = subprocess.run([CC, "-std=gnu11", "-O1", "-Wall", "-Werror",
+                            "-Wno-unused-function", "-o", exe, src],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           universal_newlines=True)
+        self.assertEqual(p.returncode, 0, p.stdout)
+        cases = (("1000 1 0 2", "old 14"), ("1004 1 0 2", "old 14"),
+                 # No saved context, no code, no branch, none of a function.
+                 ("1000 0 0 2", "- 7"), ("996 1 0 2", "- 7"),
+                 ("1100 1 0 2", "- 7"), ("1040 1 0 2", "- 7"),
+                 ("1000 1 0 0", "- 7"),
+                 # Its start is where a call or a jump goes that is no way
+                 # back; and what leads into a module is its redirection.
+                 ("1008 1 0 2", "- 7"), ("1012 1 0 2", "- 7"),
+                 ("1020 1 0 2", "- 7"), ("1024 1 0 2", "- 7"),
+                 ("1028 1 0 2", "- 7"),
+                 # The last branch there is, and nothing behind it.
+                 ("1096 1 0 2", "old 19"), ("1092 1 0 2", "old 19"),
+                 ("1097 1 0 2", "- 7"))
+        q = subprocess.run([exe], input="".join(c + "\n" for c, _ in cases),
+                           stdout=subprocess.PIPE, universal_newlines=True)
+        self.assertEqual(q.returncode, 0)
+        self.assertEqual(q.stdout.splitlines(), [w for _, w in cases])
+        # Both are asked about every word that is not in a range itself.
+        scan = code[code.index("\nlivepatch_scan("):]
+        scan = scan[:scan.index("\n}\n")]
+        self.assertIn("if (r == NULL && LIVEPATCH_BRANCH_LEN != 0) {", scan)
+        self.assertEqual(re.findall(r"r = (livepatch_hit\w*)\(", scan), [
+            "livepatch_hit", "livepatch_hit", "livepatch_hit_copy",
+            "livepatch_hit_moved"])
+
+    @unittest.skipUnless(shutil.which(CC), "needs clang")
     def test_entry_rule_is_the_tool_s(self):
         # What the kernel takes as the start of a function that a stub
         # can run, and what the tool promises it will take.
@@ -2936,6 +3010,7 @@ static void hex(const void *p, size_t n)
  * (none), S (one of the kernel's) or R (the room); then what is in it.
  * 'K 0|1|2': the text is a module's, the kernel's, or a module's that is
  * near the kernel.
+ * 'B OFF HEX': livepatch_md_branch() at OFF of these bytes, from there.
  * 'E HEX': livepatch_md_framed() of these bytes.
  * 'L OFF HEX': livepatch_md_plt() of these bytes, OFF from the start of a
  * page, and from there.
@@ -3056,6 +3131,14 @@ int main(void)
 		} else if (sscanf(line, "O %%llx", &v) == 1) {
 			printf("%%llx\n", (unsigned long long)
 			    livepatch_md_copy(v, v + 8, 16, 32));
+		} else if (sscanf(line, "B %%zu %%8999s", &len, a) == 2) {
+			unhex(a, text, sizeof(text));
+			t = livepatch_md_branch((uintptr_t)text + len);
+			if (t == 0)
+				printf("-\n");
+			else
+				printf("%%ld\n",
+				    (long)(t - (uintptr_t)text - len));
 		} else if (sscanf(line, "E %%8999s", a) == 1) {
 			n = unhex(a, text, LIVEPATCH_FRAME_MAX);
 			printf("%%d\n", (int)livepatch_md_framed(text, n));
@@ -3166,7 +3249,7 @@ int main(void)
                         "livepatch_md_veneer",
                         "livepatch_md_veneer_free",
                         "livepatch_md_untouchable", "livepatch_md_trappc",
-                        "livepatch_md_copy",
+                        "livepatch_md_copy", "livepatch_md_branch",
                         "livepatch_md_check", "livepatch_md_retaddr",
                         "livepatch_md_call_target", "livepatch_md_plt",
                         "livepatch_md_ip", "livepatch_md_movable",
@@ -3501,6 +3584,20 @@ int main(void)
         # kinst's copy does not say which function it is of: any one.
         self.assertEqual(self.ask(["O ffff0000deadb000"]),
                          ["ffff0000deadb000"])
+
+    def test_ways_back_of_moved_instructions(self):
+        # What ld makes for the erratum of the Cortex-A53, and what does
+        # not lead back into a function or need not go there.
+        cases = ((0, "ldr x8, [x8, #16]; b .-4096", "-"),
+                 (4, "ldr x8, [x8, #16]; b .-4096", "-4096"),
+                 (0, "b .+134217724", "134217724"),
+                 (0, "b .-134217728", "-134217728"),
+                 (2, "b .+64; b .+64", "-"), (0, "bl .+64", "-"),
+                 (0, "b.eq .+64", "-"), (0, "cbz x0, .+64", "-"),
+                 (0, "br x16", "-"), (0, "ret", "-"), (0, "nop", "-"))
+        self.assertEqual(self.ask(["B %d %s" % (off, self.asm(c))
+                                   for off, c, _ in cases]),
+                         [w for _, _, w in cases])
 
     def test_check_is_the_tool_s(self):
         # By hand first: what each rule is for.
