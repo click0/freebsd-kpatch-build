@@ -3074,3 +3074,24 @@ Three things did not work, and one of them is not about arm64:
   says both. That stays as it is (4.13); built with the option they are
   replaced like the others, and `kernel/README.md` advises it.
 
+All of it was built again with the tool and the kernel side as they are
+now, and run in the VM (4 CPUs) with the same work as on amd64:
+
+| Run (kernels of 15.1, without debug options) | Result |
+|---|---|
+| arm64, each fix alone | 88 good, two of them the ones changed by hand; one with its repair; two only thread by thread |
+| arm64, fixes that do not change the same functions, together | 66 enabled at the same time under work; each other one refused |
+| arm64, one cumulative patch, 94 patches, 175 functions, 23 modules, 689 KB | replaced five patches in one switch; `linux64.ko` and `mac_do.ko` unloaded and loaded again under it; disabled and unloaded |
+| arm64, the same thread by thread, 95 patches, 184 functions | the same; 23 threads to go at first, 17 after five seconds, over at once when they were woken |
+| amd64, the fixes with fewer functions now, alone and with the others | 13 good alone; 63 enabled at the same time |
+| amd64, the cumulative patch, 189 functions (218 the day before), and thread by thread, 199 (228) | as the day before |
+
+And the usual runs:
+
+| Run | Result |
+|---|---|
+| `--suite` on `LIVEPATCH-DEBUG` | 703 checks passed |
+| `--suite` on `LIVEPATCH-ARM64-DEBUG` | 677 checks passed |
+| `fuzz.vm` on `LIVEPATCH-DEBUG` and on `LIVEPATCH-ARM64-DEBUG` | 2100 damaged modules each: none bad, nothing left allocated |
+
+`WITNESS` reported lock orders of `vtnet(4)` only.

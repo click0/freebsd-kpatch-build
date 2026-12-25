@@ -71,7 +71,8 @@ here; the work on this repository's own kernel side has a section below.
       below.)*
 - [x] Detect `__LINE__`-only differences (kernels with `WITNESS` or
       `INVARIANTS`) and report them separately (`kpb/patchmap.py`; left
-      out of the patch unless `--keep-line-only`).
+      out of the patch unless `--keep-line-only`). Since 2026-12-25 also
+      `vn_lock()` in kernels without them, a call through a pointer.
 - [x] Two boots of `preload.vm` (the patch from the loader) hung in
       QEMU on 2026-12-16, one on `LIVEPATCH-GENERIC` and one on
       `LIVEPATCH-DEBUG`: one CPU held in the timer interrupt
