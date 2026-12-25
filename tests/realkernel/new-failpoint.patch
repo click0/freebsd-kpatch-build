@@ -1,0 +1,23 @@
+--- a/sys/kern/kern_mib.c
++++ b/sys/kern/kern_mib.c
+@@ -344,6 +344,9 @@
+     CTLFLAG_CAPRD | CTLTYPE_STRING, NULL, 0, sysctl_kern_supported_archs, "A",
+     "Supported architectures for binaries");
+ 
++/* kpatch-build test: for a fail point that only the patch has. */
++#include <sys/fail.h>
++
+ static int
+ sysctl_hostname(SYSCTL_HANDLER_ARGS)
+ {
+@@ -370,6 +373,10 @@
+ 	bcopy((char *)pr + pr_offset, tmpname, len);
+ 	mtx_unlock(&pr->pr_mtx);
+ 
++	error = 0;
++	KFAIL_POINT_ERROR(DEBUG_FP, kpb_hostname, error);
++	if (error != 0)
++		return (error);
+ 	error = sysctl_handle_string(oidp, tmpname, len, req);
+ 	if (error != 0 || req->newptr == NULL)
+ 		return (error);

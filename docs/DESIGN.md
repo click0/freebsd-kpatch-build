@@ -132,6 +132,19 @@ sysctl reaches the code of the first. When such a patch is unloaded the
 kernel prints `failed(22) to unregister sysctl` of the second, which was
 never registered.
 
+A fail point (fail(9)) that a patch adds has one more hold on the kernel.
+`kern_fail.c` keeps the settings of all fail points in one list, each with
+a pointer to its fail point, and goes through it whenever any fail point
+is read or set, as `sysctl -a` does. A setting leaves the list when its
+fail point has got another one or `off`. Nothing in FreeBSD sees to that
+when a module goes, and `fail_point_destroy()` leaves a setting in use
+where it is: a module that is unloaded with a fail point set makes the
+kernel read memory that is gone. An arm64 kernel panicked there after the
+fix of 15.1 that brings `debug.fail_point.crypto` had been unloaded.
+`kernel/` takes the settings back when it unloads a patch
+(`livepatch_fail_points_gone()`). In a kernel without that function
+`build` says that the fail point has to be set to `off` first.
+
 Assembly code is not patched, but a change of a header reaches it: make
 rebuilds every `.S` file when `genassym.c` reads the header, and that
 is most of them. So both sources are compiled there too

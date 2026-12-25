@@ -1426,6 +1426,20 @@ def shared_sysctls(diffs):
     return sorted((n, w) for n, w in where.items() if len(w) > 1)
 
 
+_FAIL_POINT = re.compile(r"(?:^|\.)_fail_point_(\w+?)(?:\.\d+)?$")
+_LETS_GO = "livepatch_fail_points_gone"     # kern_livepatch.c
+
+
+def kept_fail_points(diffs, kimg):
+    """The names of the fail points (fail(9)) that the patch adds, when
+    the kernel does not let go of one that is still set as the patch is
+    unloaded: kern_fail.c finds it in a list then, and looks it up."""
+    if kimg.matches(_LETS_GO):
+        return []
+    return sorted({m.group(1) for d in diffs
+                   for m in map(_FAIL_POINT.search, d.new_objects) if m})
+
+
 def print_report(diffs, extractions, fh=sys.stderr):
     for d in diffs:
         if not (d.has_changes or d.errors or d.warnings):
@@ -1894,4 +1908,8 @@ def build_locked(args, locks):
     for name in sorted(module.changed_modules(extractions)):
         log("note:   %s is patched while it is loaded, and each time it "
             "is loaded" % name)
+    for name in kept_fail_points(diffs, kimg):
+        log("note:   set the fail point %s to off before the patch is "
+            "unloaded: this kernel would look it up later, in memory that "
+            "is gone (docs/DESIGN.md, section 2)" % name)
     return dest

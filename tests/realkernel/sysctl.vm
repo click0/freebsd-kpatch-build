@@ -7,7 +7,10 @@
 # as that of any module: they are there while the patch is loaded, enabled
 # or not, and the loader's variables set the tunable.  The same patch
 # under a second name: of two sysctls with one name the kernel keeps the
-# first (docs/DESIGN.md, section 2).
+# first (docs/DESIGN.md, section 2).  And a patch that adds a fail point
+# (fail(9)), unloaded while it is set: kern_fail.c keeps the settings of
+# one in a list that every later request of any fail point goes through,
+# with pointers into the memory of the patch.
 #
 # Author: Vladyslav V. Prodan
 # Contact: github.com/click0
@@ -16,6 +19,7 @@
 
 @module sysctl_one new-sysctl.patch
 @module sysctl_two new-sysctl.patch
+@module fail_name new-failpoint.patch
 @include boot.vm
 sysctl -n kern.kpb.tag
 @expect unknown oid
@@ -78,4 +82,29 @@ sysctl -a | grep -c 'kern\.kpb'
 @expect (?m)^0\s*$
 sysctl -n kern.hostname
 @expect (?m)^freebsd\s*$
+
+# A fail point of the patch, set when the patch goes.  Its setting (the
+# setting and one entry) is freed with it, and other fail points work.
+vmstat -m | grep -c 'Fail Points [1-9]'
+@expect (?m)^0\s*$
+kldload /mnt/fail_name.ko && sysctl kern.patch.fail_name.enable=1
+@expect-rc 0
+sysctl debug.fail_point.kpb_hostname='return(5)'
+@expect kpb_hostname: off -> return\(5\)
+hostname
+@expect Input/output error
+vmstat -m | grep 'Fail Points'
+@expect Fail Points +2 
+sysctl kern.patch.fail_name.enable=0
+@expect-rc 0
+sysctl -n kern.hostname
+@expect (?m)^freebsd\s*$
+kldunload fail_name
+@expect-rc 0
+vmstat -m | grep 'Fail Points'
+@expect Fail Points +0 
+sysctl debug.fail_point | grep -c kpb_hostname
+@expect (?m)^0\s*$
+sysctl debug.fail_point | grep -c ': off'
+@expect (?m)^[1-9]
 dmesg | tail -20

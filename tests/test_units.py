@@ -2734,6 +2734,15 @@ os.execv(sys.executable, [sys.executable, %(fakemake)r] + sys.argv[1:])
         self.assertIn("  note: the sysctl node is new in the kernel and in "
                       "demo.ko: the kernel registers the first alone",
                       out.getvalue())
+        # A fail point: a kernel that does not let go of one that is set
+        # has to be told of.
+        other.new_objects = [
+            "node", "crypto_done._fail_point_crypto_bad",
+            "crypto_done._fail_point_crypto_bad.12", "_fail_point_x",
+            "crypto_done.sysctl___debug_fail_point_crypto_bad"]
+        for known, want in (([], ["crypto_bad", "x"]), ([1], [])):
+            kimg = types.SimpleNamespace(matches=lambda n, k=known: k)
+            self.assertEqual(build.kept_fail_points([d, other], kimg), want)
         # The first ones of a file: it had no such set.
         plain = plain.replace("OID(old_oid", "#define NONE(a, b, c, d) "
                               "int a\n        NONE(old_oid")

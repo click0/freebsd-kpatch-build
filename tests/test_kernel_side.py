@@ -36,7 +36,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 
-from kpb import a64, elf, module, x86  # noqa: E402
+from kpb import a64, build, elf, module, x86  # noqa: E402
 
 KERNEL = os.path.join(ROOT, "kernel")
 HEADER = os.path.join(KERNEL, "sys", "sys", "livepatch.h")
@@ -1515,6 +1515,125 @@ main(int argc, char **argv __unused)
 	return (0);
 }
 """
+
+    # Fail points as sys/kern/kern_fail.c has them: a setting stays in one
+    # list for all of them until its fail point has another or none.
+    FAIL_HARNESS = r"""
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#define SYSCTL_HANDLER_ARGS	struct sysctl_oid *oidp
+#define __noinline __attribute__((__noinline__))
+typedef struct { void **start, **stop; } *linker_file_t;
+struct setting;
+struct fail_point { struct setting * volatile fp_setting; int gone; };
+struct setting { struct setting *next; struct fail_point *parent; };
+struct sysctl_oid { int (*oid_handler)(SYSCTL_HANDLER_ARGS); void *oid_arg1; };
+static struct setting *garbage;
+static int fail_point_sysctl(SYSCTL_HANDLER_ARGS) { return (0); }
+static int fail_point_sysctl_status(SYSCTL_HANDLER_ARGS) { return (0); }
+static int sysctl_handle_int(SYSCTL_HANDLER_ARGS) { return (0); }
+static void
+collect(void)
+{
+	struct setting **p, *s;
+
+	for (p = &garbage; (s = *p) != NULL;) {
+		if (s->parent->gone)
+			printf("looked up in memory that is gone\n");
+		if (s->parent->fp_setting != s) {
+			*p = s->next;
+			free(s);
+		} else
+			p = &s->next;
+	}
+}
+static void
+set(struct fail_point *fp)
+{
+	struct setting *s = malloc(sizeof(*s));
+
+	s->parent = fp;
+	s->next = garbage;
+	garbage = s;
+	fp->fp_setting = s;
+	collect();
+}
+/* Its fail_point_drain() puts the setting back that it takes away. */
+static void
+fail_point_destroy(struct fail_point *fp)
+{
+	collect();
+}
+static int
+linker_file_lookup_set(linker_file_t lf, const char *name, void *first,
+    void *last, int *count)
+{
+	if (strcmp(name, "sysctl_set") != 0 || lf->start == NULL)
+		return (2);
+	memcpy(first, &lf->start, sizeof(void *));
+	memcpy(last, &lf->stop, sizeof(void *));
+	return (0);
+}
+%(body)s
+int
+main(int argc, char **argv)
+{
+	struct fail_point other = { 0 }, a = { 0 }, b = { 0 };
+	int limit = 5, n;
+	struct sysctl_oid oids[] = {
+		{ sysctl_handle_int, &limit },
+		{ fail_point_sysctl, &a },
+		{ fail_point_sysctl_status, &a },
+		{ fail_point_sysctl, &b },
+	};
+	void *entries[] = { &oids[0], &oids[1], &oids[2], &oids[3] };
+	__typeof__(*(linker_file_t)0) lf = { entries, entries + 4 }, bare = { 0 };
+	struct setting *s;
+
+	set(&other);
+	set(&a);
+	livepatch_fail_points_gone(&bare);
+	if (argc == 1)
+		livepatch_fail_points_gone(&lf);
+	a.gone = b.gone = 1;
+	collect();
+	for (n = 0, s = garbage; s != NULL; s = s->next)
+		n++;
+	printf("%%d left, %%d, %%d\n", n, other.fp_setting == garbage, limit);
+	return (0);
+}
+"""
+
+    @unittest.skipUnless(shutil.which(CC), "needs clang")
+    def test_fail_points_go_with_the_patch(self):
+        mi = read(MI)
+        i = mi.index("static __noinline void\nlivepatch_fail_points_gone(")
+        tmp = tempfile.mkdtemp(prefix="kpb-fail.")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        src = os.path.join(tmp, "fail.c")
+        with open(src, "w") as f:
+            f.write(self.FAIL_HARNESS % {
+                "body": mi[i:mi.index("\n}\n", i) + 3]})
+        exe = os.path.join(tmp, "fail")
+        p = subprocess.run([CC, "-std=gnu11", "-O1", "-Wall", "-Werror",
+                            "-o", exe, src], stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, universal_newlines=True)
+        self.assertEqual(p.returncode, 0, p.stdout)
+        out = [subprocess.run([exe] + arg, stdout=subprocess.PIPE,
+                              universal_newlines=True).stdout
+               for arg in ([], ["without"])]
+        self.assertEqual(out, ["1 left, 1, 5\n",
+                               "looked up in memory that is gone\n"
+                               "2 left, 0, 5\n"])
+        # Not for a file that failed to load: its relocations may be
+        # missing.  And after the lock is dropped.
+        self.assertRegex(mi, r"(?s)\n\tsx_xunlock\(&livepatch_lock\);\n"
+                         r"\tfree\(m, .{,300}\n\tif \(f->linked\)\n"
+                         r"\t\tlivepatch_fail_points_gone\(lf\);\n"
+                         r"\tlivepatch_file_free\(f\);\n}\n")
+        # The tool knows such a kernel by the name.
+        self.assertEqual(build._LETS_GO, "livepatch_fail_points_gone")
 
     @unittest.skipUnless(shutil.which(CC), "needs clang")
     def test_sites_of_a_module_s_probes(self):
