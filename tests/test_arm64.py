@@ -405,7 +405,14 @@ class Arm64Test(unittest.TestCase):
                "\tint i, r;\n\n\tr = 0;\n\tfor (i = 0; i < n; i++) {\n"
                "\t\tlockfn(&m, __FILE__, __LINE__); r += work(i);\n"
                "\t\tlockfn(&m, __FILE__, __LINE__);\n\t}\n\treturn (r);\n"
-               "}\n\nint\nconstant(void)\n{\n\treturn (__LINE__);\n}\n")
+               "}\n\nstruct args {\n\tvoid *vp;\n\tint flags;\n"
+               "\tconst char *file;\n\tint line;\n};\n"
+               "struct ops { int (*lock)(struct args *); };\n"
+               "int\nthrough(struct ops *o, void *vp)\n{\n"
+               "\tstruct args a;\n\n\ta.vp = vp;\n\ta.flags = 1;\n"
+               "\ta.file = __FILE__;\n\ta.line = __LINE__;\n"
+               "\treturn (o->lock(&a) + 1);\n}\n\n"
+               "int\nconstant(void)\n{\n\treturn (__LINE__);\n}\n")
         new = old.replace("{\n\treturn (work(x));",
                           "{\n\tx = x * 3;\n\treturn (work(x));")
         self.sources["l.c"] = old
@@ -415,10 +422,11 @@ class Arm64Test(unittest.TestCase):
         o = diff.ObjInfo(self.compile("lines_o", "l.c", old, flags))
         p = diff.ObjInfo(self.compile("lines_p", "l.c", new, flags))
         d = diff.diff_objects(o, p, patchmap.LineContext(old, new))
-        self.assertEqual(d.line_only, ["locked"])
+        self.assertEqual(sorted(d.line_only), ["locked", "through"])
         self.assertEqual(sorted(d.changed), ["constant", "edited"])
         d = diff.diff_objects(o, p)
-        self.assertEqual(sorted(d.changed), ["constant", "edited", "locked"])
+        self.assertEqual(sorted(d.changed),
+                         ["constant", "edited", "locked", "through"])
 
     # -- the module ---------------------------------------------------------
 

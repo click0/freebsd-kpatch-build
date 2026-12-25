@@ -12,11 +12,12 @@ paired with the original's (pair_numbered()).
 
 Given the patch's LineContext of the source file (kpb/patchmap.py), a
 function whose code differs only in line numbers passed to calls
-(__LINE__ of lock and assertion macros, kernels with WITNESS or
-INVARIANTS) is reported as line_only instead of changed, as Linux
-kpatch-build does for its line macros.  The patch must touch no line of
-the function, and each differing instruction must load an imm32 that goes
-to a call, with old a line of an untouched function and map(old) == new.
+(__LINE__ of vn_lock(), and of lock and assertion macros in kernels with
+WITNESS or INVARIANTS) is reported as line_only instead of changed, as
+Linux kpatch-build does for its line macros.  The patch must touch no
+line of the function, and each differing instruction must load an imm32
+that goes to a call, with old a line of an untouched function and
+map(old) == new.
 
 Author: Vladyslav V. Prodan
 Contact: github.com/click0
@@ -430,7 +431,10 @@ def line_arg(isa, code, insns, k, reg, reloc_offsets):
 def call_follows(isa, code, insns, k, reloc_offsets):
     """A call (or tail jump) to another function is reached from insns[k]
     within LINE_ARG_WINDOW instructions, following jumps inside the
-    function (the compiler merges the calls of several lock macros)."""
+    function (the compiler merges the calls of several lock macros).
+    One through a pointer counts: vn_lock() is VOP_LOCK1(), which hands
+    the line over in a structure on the stack, to what the vnode's table
+    of operations has."""
     index = {ins.start: n for n, ins in enumerate(insns)}
     n = k + 1
     for _ in range(LINE_ARG_WINDOW):

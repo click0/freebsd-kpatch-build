@@ -462,9 +462,10 @@ to what an interrupt left on the stack (`kern.patch.stale` counts them,
 [docs/DESIGN.md](docs/DESIGN.md#412-return-addresses-left-over-on-a-stack)).
 
 A change to an inline function shows up as changes to all its callers, and
-they are all patched, which is what you want. Kernels with `WITNESS` or
-`INVARIANTS` pass `__LINE__` to lock and assertion functions, so a patch
-that adds or removes lines changes the code of every function below it.
+they are all patched, which is what you want. `vn_lock()` passes on
+`__LINE__`, and so do the lock and assertion functions of kernels with
+`WITNESS` or `INVARIANTS`, so a patch that adds or removes lines changes
+the code of such functions below it.
 The tool recognizes these functions and leaves them out (`line` in the
 report): the patch touches none of their source lines, and their code
 differs only in line numbers that go to a call and match the line shift

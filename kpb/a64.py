@@ -269,9 +269,12 @@ def mov_reg(code, ins):
 
 
 def branch(code, ins):
-    """('call', target) for bl, ('jmp', target) for b, else None; target is
-    the offset the field encodes."""
+    """('call', target) for bl, ('call', None) for blr, a call through a
+    pointer, ('jmp', target) for b, else None; target is the offset the
+    field encodes."""
     w = word(code, ins.start)
+    if w & 0xFFFFFC1F == 0xD63F0000:
+        return "call", None
     if w & 0x7C000000 != 0x14000000:
         return None
     rel = w & 0x3FFFFFF

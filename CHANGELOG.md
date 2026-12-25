@@ -127,6 +127,12 @@
   that the patch adds or removes. They were patched without need. A
   number that the patch changes in the source is never taken for a line.
   docs/DESIGN.md 2.
+- Functions with a `vn_lock()` below a change are no longer patched
+  because of the number of their line. In a kernel without `INVARIANTS`
+  this number goes to a call through a pointer, which the tool did not
+  take for a call; nor did it know a number that is pushed, the seventh
+  argument of a function on amd64. A fix of FreeBSD 15.1 in
+  `vfs_vnops.c` replaced 17 functions for one. docs/DESIGN.md 2.
 - A patch for up to 64 modules and 1024 functions (16 and 256 before; a
   kernel built with an earlier `kernel/` still takes no more than that).
   One cumulative patch of the kernel fixes of FreeBSD 15.1 changes 25

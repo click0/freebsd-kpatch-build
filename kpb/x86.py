@@ -282,12 +282,15 @@ ARG_REGS = frozenset((7, 6, 2, 1, 8, 9))          # rdi rsi rdx rcx r8 r9
 SAVED_REGS = frozenset((3, 5, 12, 13, 14, 15))    # rbx rbp r12-r15
 
 
-def mov_imm32(code, ins):
+def load_imm32(code, ins):
     """(offset of the imm32, destination register or None) of
-    'mov $imm32, %r32' (B8+r) or 'mov $imm32, r/m' (C7 /0) at ins, else
-    None.  Line numbers that lock and assertion macros pass to functions
-    are loaded this way."""
+    'mov $imm32, %r32' (B8+r), 'mov $imm32, r/m' (C7 /0) or 'push $imm32'
+    (68) at ins, else None.  Line numbers that lock and assertion macros
+    pass to functions are loaded this way, the ones behind the sixth
+    argument pushed."""
     pos = ins.start
+    if code[pos] == 0x68:
+        return ins.end - 4, None
     rex = 0
     if 0x40 <= code[pos] <= 0x4F:
         rex = code[pos]
@@ -307,8 +310,8 @@ BRANCH_FIELD = 1    # the distance of a call or a jump follows its opcode
 
 def line_value(old, new, ins):
     """(value in old, value in new, register or None) when the instruction
-    at ins is a mov_imm32() that differs in its value alone, else None."""
-    mi = mov_imm32(new, ins)
+    at ins is a load_imm32() that differs in its value alone, else None."""
+    mi = load_imm32(new, ins)
     if mi is None or old[ins.start:mi[0]] != new[ins.start:mi[0]]:
         return None
     off, reg = mi
@@ -335,10 +338,15 @@ def mov_reg(code, ins):
 
 
 def branch(code, ins):
-    """('call', target) for call rel32, ('jmp', target) for jmp rel8 or
-    rel32, else None.  target is the offset the field encodes (meaningful
-    only when no relocation applies to it)."""
+    """('call', target) for call rel32, ('call', None) for a call through
+    a pointer (FF /2), ('jmp', target) for jmp rel8 or rel32, else None:
+    a jump through a pointer may be one to a case of a switch.  target is
+    the offset the field encodes (meaningful only when no relocation
+    applies to it)."""
     op = code[ins.start]
+    pos = ins.start + (0x40 <= op <= 0x4F)
+    if code[pos] == 0xFF and (code[pos + 1] >> 3) & 7 == 2:
+        return "call", None
     if ins.length == 5 and op in _REL32:
         rel = int.from_bytes(code[ins.start + 1:ins.end], "little",
                              signed=True)

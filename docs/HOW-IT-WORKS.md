@@ -118,10 +118,10 @@ flowchart TD
 "Normalizing" means that a reference is compared by what it points to
 (the name of a symbol, the text of a string, the bytes of a constant),
 not by where that lies in the file: adding a string or a function
-elsewhere does not make unrelated functions count as changed. On
-kernels with
-`WITNESS` or `INVARIANTS` a function may differ only in a `__LINE__`
-number because lines moved above it; such functions are reported and
+elsewhere does not make unrelated functions count as changed. A function
+may differ only in a `__LINE__` number because lines moved above it: one
+that calls `vn_lock()`, and on kernels with `WITNESS` or `INVARIANTS` one
+that takes a lock or asserts something. Such functions are reported and
 left out.
 
 A live patch replaces code, not data. The tool refuses a patch that

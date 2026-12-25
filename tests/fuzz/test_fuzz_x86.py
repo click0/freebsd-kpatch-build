@@ -51,10 +51,10 @@ class X86FuzzTest(fuzzlib.FuzzCase):
                 self.assertTrue(1 <= n <= 15, (pos, n))
                 self.assertLessEqual(pos + n, len(code))
                 ins = x86.Insn(pos, n)
-                for helper in (x86.mov_imm32, x86.mov_reg, x86.branch):
+                for helper in (x86.load_imm32, x86.mov_reg, x86.branch):
                     r = helper(code, ins)
                     self.assertTrue(r is None or len(r) == 2)
-                imm = x86.mov_imm32(code, ins)
+                imm = x86.load_imm32(code, ins)
                 if imm is not None:
                     self.assertTrue(pos < imm[0] <= pos + n - 4, (pos, imm))
                 pos += n

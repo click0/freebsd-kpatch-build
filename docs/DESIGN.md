@@ -56,12 +56,14 @@ fix.patch --kpatch-build--> fix.ko --kldload--> link_elf_obj.c hooks
 | published kernels | `kpb/snapshot.py`, `kpb/index.py` | what later patches need of a build directory, as one archive with the list of sources the build read; a list of patch modules by the kernel's build-id, signed by openssl(1) ([PUBLISHING.md](PUBLISHING.md)) |
 
 Functions whose code differs only because the patch moved lines
-(`__LINE__` in lock and assertion macros of `WITNESS`/`INVARIANTS`
-kernels) are left out, as Linux kpatch-build does for its line macros
+(`__LINE__` in `vn_lock()` of every kernel, and in lock and assertion
+macros of `WITNESS`/`INVARIANTS` kernels) are left out, as Linux
+kpatch-build does for its line macros
 (`kpb/patchmap.py`, `diff.line_only_change()`): the patch touches no
 line of the function (extents from the original source), every differing
-instruction loads an imm32 that goes to a call (directly, or through a
-callee-saved register the compiler hoisted it into), and each old value
+instruction loads an imm32 that goes to a call (directly, on the stack,
+or through a callee-saved register the compiler hoisted it into; the
+call may be one through a pointer), and each old value
 is a line of an untouched function that the patch maps to the new value.
 Anything else counts as a change, also a value that the patch writes in
 the source for another (`#define N 120` that becomes 121 where line 120
