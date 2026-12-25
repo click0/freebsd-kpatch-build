@@ -54,8 +54,9 @@ SYSCTL_SET = "set_sysctl_set"
 POSSIBLE_BIASES = (4, 5, 6, 8)
 
 # A line number is loaded at most this many instructions before the call
-# that takes it.
-LINE_ARG_WINDOW = 12
+# that takes it (up to 16 for vn_lock() on arm64, which fills a structure
+# with it and two addresses of two instructions each).
+LINE_ARG_WINDOW = 20
 
 
 # A name that clang has to set apart from another of the file gets a

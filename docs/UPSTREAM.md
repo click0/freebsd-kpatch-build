@@ -3029,9 +3029,27 @@ are for, no debug options), built on Linux like the patches.
 | 1 | has no code without `INVARIANTS` |
 | 3 | are for amd64 or powerpc only |
 
-The tool chose the same functions as on amd64, but for what the two
-compilers inline. The two fixes that change the path of a system call
-(`do_el0_sync()` here) need `--per-thread`, as there.
+The tool chooses the same functions as on amd64, fix by fix, but for
+drivers and a module that arm64 does not have (`linux.ko`, sound cards of
+a PC), what the compiler inlines in two of them, and one function of
+`tcp_bbr.ko` with a line number too far from its call. The two fixes
+that change the path of a system call (`do_el0_sync()` here) need
+`--per-thread`, as there.
+
+It did not at first, and that comparison was worth more than the port:
+
+- **Line numbers in a kernel without debug options.** `vn_lock()` hands
+  its `__LINE__` to `VOP_LOCK1()` in a structure on the stack, and
+  without `INVARIANTS` that is a call through the vnode's table of
+  operations. The tool knew direct calls only, so a fix that moved lines
+  in `vfs_vnops.c` replaced every function with a `vn_lock()` below it:
+  17 functions for one, 22 for one. Nor did it know a pushed argument
+  (amd64). The code was right, there was only more of it, and more that
+  has to be left by every thread. With the logs of the day before the 92
+  fixes that were built again for amd64 changed 371 functions, now 252
+  (some of that from the line map of the day before). `llvm-objdump` of
+  both objects says the same: the functions left out differ in line
+  numbers alone.
 
 Three things did not work, and one of them is not about arm64:
 
@@ -3040,8 +3058,8 @@ Three things did not work, and one of them is not about arm64:
   fixes later the kernel panicked in `fail_point_garbage_collect()`: it
   keeps the settings of all fail points in a list, and that one's fail
   point was gone with the patch. FreeBSD has this flaw for every module
-  with a fail point of its own. On amd64 the memory was still mapped,
-  so the run of the day before went past it. `kernel/` now takes such
+  with a fail point of its own; the run on amd64 the day before did not
+  hit it. `kernel/` now takes such
   settings back (docs/DESIGN.md, section 2). `sysctl.vm` looks at the
   number of settings in `vmstat -m`: two are left without the repair,
   none with it.
