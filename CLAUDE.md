@@ -126,7 +126,10 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       entry-forms: functions whose first
                       instructions read memory; module-back;
                       module-entry: functions written by hand that
-                      start with a test, a jump, 16 bits, a lock);
+                      start with a test, a jump, 16 bits, a lock;
+                      entry-forms-arm64: functions whose first
+                      instruction there takes the program counter;
+                      new-failpoint: a fail point, unloaded while set);
                       obj-hooks.c: hooks for a module that count
                       their calls;
                       kpbmod/: a test module of two files with the
@@ -187,7 +190,8 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       perthread-module.vm (a module's functions) and
                       perthread-kernel.vm, its parts that arm64 runs
                       too; perthread-arm64.vm: the two ways out of a
-                      module's function there, one after the other;
+                      module's function there, one after the other, and
+                      first instructions that a stub does in its own way;
                       nop.vm: the same on LIVEPATCH-NOP, with the
                       stacks read while the CPUs were stopped
                       (-k LIVEPATCH-NOP -s tests/realkernel/nop.vm;
