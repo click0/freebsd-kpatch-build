@@ -94,11 +94,9 @@ sh -c 'n=0; until [ "$(sysctl -n kern.patch.nano_pt.transition)" = 0 ] || [ $n =
 # as for a signal whose handler does nothing: sleep(1) asks again for the
 # rest of its time, which is in the new code, and the switch is complete
 # with the sleeper still there.  Without a switch there is nobody to wake.
-sysctl kern.patch.transition_wake=1
-@expect-rc 1
+sh -c 'a=$(sysctl -n kern.patch.woken); sysctl kern.patch.transition_wake=1; echo "rc=$? wake=$(sysctl -n kern.patch.transition_wake) woken=$(($(sysctl -n kern.patch.woken) - a))"'
 @expect No such process
-sysctl -n kern.patch.transition_wake kern.patch.woken
-@expect (?s)^0\s+0\s*$
+@expect rc=1 wake=0 woken=0\s
 daemon -f sleep 300
 @expect-rc 0
 sleep 1
