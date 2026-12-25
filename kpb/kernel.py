@@ -49,6 +49,11 @@ SWITCH_PATH_ARM64 = ("arm64_get_writable_addr", "pmap_klookup",
                      "arm64_dic_idc_icache_sync_range",
                      "arm64_idc_aliasing_icache_sync_range",
                      "arm64_aliasing_icache_sync_range")
+# The way of a request to enable a patch, from the entry of the system call
+# (amd64, arm64) to the handler of kern.patch.NAME.enable: the thread that
+# asks is in all of them.
+REQUEST_PATH = ("amd64_syscall", "do_el0_sync", "userland_sysctl",
+                "sysctl_root", "sysctl_root_handler_locked")
 
 # What ld defines itself, as a local symbol, when it links a module as a
 # shared object (arm64).
@@ -632,3 +637,66 @@ class ModuleImage:
         if code is None:
             return "code bytes not found in image"
         return self.insns.per_thread_problem(code)
+
+
+class OtherModules:
+    """The modules that the module of a patch takes symbols from
+    (alias_smedia.ko from libalias.ko).  They are there whenever it is:
+    the kernel loads them before it, and unloads none of them under it.
+    dirs: where modules are looked for, with all that is below."""
+
+    def __init__(self, dirs):
+        self.dirs = dirs
+        self._paths = None
+        self._images = {}
+
+    def paths(self):
+        if self._paths is None:
+            found = set()
+            for top in self.dirs:
+                for d, _subdirs, names in os.walk(top):
+                    found.update(os.path.realpath(os.path.join(d, n))
+                                 for n in names if n.endswith(".ko"))
+            self._paths = sorted(found)
+        return self._paths
+
+    def _image(self, path, name):
+        """The module, or None when nothing in it has the name (which
+        the table of names may hold as the end of a longer one)."""
+        if path not in self._images:
+            with open(path, "rb") as fh:
+                if name.encode() + b"\0" not in fh.read():
+                    return None
+            try:
+                self._images[path] = ModuleImage(path)
+            except (elf.ElfError, KernelError):
+                self._images[path] = None
+        return self._images[path]
+
+    @staticmethod
+    def _gives(image, name):
+        """Whether the kernel finds the name there for another module:
+        by default that is so for one that the build has made local too
+        (debug.link_elf_leak_locals, debug.link_elf_obj_leak_locals), as
+        tcphpts.ko relies on."""
+        try:
+            image.find(name, want_local=False)
+        except KernelError:
+            return False
+        return True
+
+    def provider(self, target, name, kimg):
+        """The ModuleImage of the module that gives the global symbol to
+        the module target, or None.  Which modules target depends on is
+        told by what it takes from them already."""
+        here = os.path.realpath(target.path)
+        needs = {s.name for s in target.elf.symbols
+                 if s.name and not s.defined and not kimg.matches(s.name)}
+        found = []
+        for path in self.paths():
+            image = self._image(path, name) if path != here else None
+            if image is not None and self._gives(image, name) and (
+                    name in needs or
+                    any(self._gives(image, n) for n in needs)):
+                found.append(image)
+        return found[0] if len(found) == 1 else None

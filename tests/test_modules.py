@@ -35,7 +35,8 @@ sys.path.insert(0, os.path.dirname(HERE))
 import test_bmeta as tb  # noqa: E402
 import test_pipeline as tp  # noqa: E402
 from kpb import build, cli, diff, elf, extract, module  # noqa: E402
-from kpb.kernel import KernelError, KernelImage, ModuleImage  # noqa: E402
+from kpb.kernel import (KernelError, KernelImage, ModuleImage,  # noqa: E402
+                        OtherModules)
 
 FIX = os.path.join(HERE, "fixtures")
 FAKEMAKE = "%s %s" % (sys.executable,
@@ -614,6 +615,63 @@ class ModuleBuildTest(ModuleCase):
                           module.PatchModule(ko).sets[0]["funcs"]},
                          {"demo.ko"})
 
+    def test_problems_in_one_part(self):
+        # The error names the part that can be patched without the other.
+        both = os.path.join(self.tree, "fix-demo.patch")
+        with open(self.src) as fh:
+            before = fh.read()
+        after = before.replace("static int mod_state = 3;",
+                               "static int mod_state = 4;")
+        self.assertNotEqual(before, after)
+        w = self.work()
+        os.makedirs(w)
+        data = os.path.join(w, "data.patch")
+        with open(data, "w") as fh:
+            fh.writelines(difflib.unified_diff(
+                before.splitlines(True), after.splitlines(True),
+                "a/sys/dev/demo/mod_main.c", "b/sys/dev/demo/mod_main.c"))
+        with self.assertRaisesRegex(
+                build.BuildError, r"^1 problem\(s\) found; see above \(none "
+                r"in kernel: --only kernel makes a patch for that part"):
+            self.build(patches=[both, data])
+        ko, _log = self.build(patches=[both, data], only=["kernel"])
+        self.assertEqual(module.PatchModule(ko).objs, [])
+        with self.assertRaisesRegex(
+                build.BuildError, r"see above\.  A hook can set a value that "
+                r"the patch cannot: README\.md, \"What cannot be live-patch"):
+            self.build(patches=[data])
+
+    def test_a_value_set_by_a_hook_in_the_source(self):
+        # What README.md says of a fix that changes data.
+        both = os.path.join(self.tree, "fix-demo.patch")
+        with open(self.src) as fh:
+            before = fh.read()
+        w = self.work()
+        os.makedirs(w)
+        value = os.path.join(w, "value.patch")
+        with open(value, "w") as fh:
+            fh.writelines(difflib.unified_diff(
+                before.splitlines(True), (before + (
+                    "void fix_coming(void);\nvoid fix_going(void);\n"
+                    "void fix_coming(void) { mod_state = 4; }\n"
+                    "void fix_going(void) { mod_state = 3; }\n"
+                )).splitlines(True),
+                "a/sys/dev/demo/mod_main.c", "b/sys/dev/demo/mod_main.c"))
+        hooks = {"obj_coming": ["demo.ko=fix_coming"],
+                 "obj_going": ["demo.ko=fix_going"]}
+        with self.assertRaisesRegex(
+                build.BuildError, r"^the patch adds functions and changes "
+                r"none, and a live patch has to change one$"):
+            self.build(patches=[value], **hooks)
+        ko, _log = self.build(patches=[value, both], name="with_value",
+                              **hooks)
+        pm = module.PatchModule(ko)
+        self.assertEqual(pm.objhooks, [{
+            "set": "with_value", "obj": "demo.ko",
+            "coming": "fix_coming", "going": "fix_going"}])
+        self.assertIn(("mod_state", "demo.ko"),
+                      [(r["sym"], r["obj"]) for r in pm.relocs])
+
     def test_module_hooks(self):
         """--obj-coming and --obj-going: functions of the hooks file to
         run when the module's part of the patch comes into effect and
@@ -758,6 +816,241 @@ class ModuleBuildTest(ModuleCase):
             "%s:%s" % (objs["module"], objs["module_patched"]))
         self.assertEqual(rc, 1)
         self.assertIn("cannot be built with --buildpatch", err)
+
+
+@unittest.skipUnless(NEEDS, "needs clang, ld.lld, objcopy, make, patch")
+class OtherModulesTest(ModuleCase):
+    """A module that takes symbols from another one, as alias_smedia.ko
+    does from libalias.ko."""
+
+    BASE = ("int base_state = 5;\n"
+            "int __attribute__((noinline)) base_a(int x)\n"
+            "{ return x + base_state; }\n"
+            "int __attribute__((noinline)) base_b(int x)\n"
+            "{ return x * base_state; }\n"
+            # The table of names has base_b as the end of this one.
+            "int longer_base_b, longer_base_state;\n")
+    USER = ("int base_a(int);\nint base_b(int);\nint base_c(int);\n"
+            "int printf(const char *, ...);\nextern int base_state;\n"
+            "int __attribute__((noinline)) user_run(int x)\n"
+            "{ return %s; }\n")
+
+    def setUp(self):
+        side = mock.patch.object(KernelImage, "live_patch_side",
+                                 new_callable=mock.PropertyMock,
+                                 return_value="livepatch")
+        side.start()
+        self.addCleanup(side.stop)
+
+    def compile(self, d, name, text):
+        os.makedirs(d, exist_ok=True)
+        src, out = os.path.join(d, name + ".c"), os.path.join(d, name + ".o")
+        with open(src, "w") as fh:
+            fh.write(text)
+        tp.sh([tp.CC, "-c"] + tp.KFLAGS + tp.SPLIT + [src, "-o", out])
+        return out
+
+    def kld(self, d, name, text, local=()):
+        out = os.path.join(d, name + ".ko")
+        obj = self.compile(d, name, text)
+        tp.sh([tp.LD, "-r", "-o", out, obj])
+        if local:
+            tp.sh([OBJCOPY] + ["--localize-symbol=" + n for n in local] +
+                  [out])
+        return out
+
+    def extract(self, w, new="base_a(x) + base_b(x) + base_state"):
+        """The patch that makes user_run() of w/user.ko do that."""
+        old = self.compile(os.path.join(w, "o"), "user", self.USER % "base_a(x)")
+        pat = self.compile(os.path.join(w, "p"), "user", self.USER % new)
+        out = os.path.join(w, "out")
+        rc, text, err = main(
+            "extract", "--kernel", self.kernel, "--target",
+            os.path.join(w, "user.ko"), "-n", "fix_user", "-o", out,
+            "user.c:%s:%s" % (old, pat))
+        self.assertEqual(rc, 0, text + err)
+        with open(os.path.join(out, "kpb_meta.c")) as fh:
+            return out, text, fh.read()
+
+    def test_what_a_neighbour_gives(self):
+        # base_a is what user.ko takes from base.ko already; base_b and
+        # base_state are new.  A build that exports no symbol makes them
+        # local; the kernel's linker gives them to others all the same.
+        for local in ((), ("base_a", "base_b", "base_state")):
+            w = self.work()
+            base = self.kld(w, "base", self.BASE, local)
+            self.kld(w, "user", self.USER % "base_a(x)")
+            # Not a module that user.ko has to do with, and no module.
+            self.kld(w, "alone", self.BASE.replace("base_a", "alone_a"))
+            with open(os.path.join(w, "bad.ko"), "wb") as fh:
+                fh.write(b"\0base_b\0base_state\0")
+            out, text, meta_c = self.extract(w)
+            self.assertNotIn("warning", text)
+            m = ModuleImage(os.path.join(w, "user.ko"))
+            for name in ("base_a", "base_b", "base_state"):
+                self.assertIn("static ref %s (user.c, sympos 0, base.ko)" %
+                              name, text)
+                # Also as the first name that is asked for.
+                self.assertEqual(OtherModules([w]).provider(
+                    m, name, KernelImage(self.kernel)).name, "base.ko")
+            n, crc = ModuleImage(base).func_id()
+            self.assertIn('\t{ "base.ko", %d, 0x%08x },\n' % (n, crc),
+                          meta_c)
+            self.assertIn('"user_run", "user.ko", 0, 1 }', meta_c)
+            undef = {s.name for s in elf.ElfFile(
+                os.path.join(out, "kpb_tu0.o")).symbols
+                if s.name and not s.defined}
+            self.assertFalse([s for s in undef if s in (
+                "base_a", "base_b", "base_state")])
+
+    def test_where_they_are_looked_for(self):
+        # The modules built with the kernel, and those next to a target
+        # that was built elsewhere; each once.
+        w = self.work()
+        base = self.kld(w, "base", self.BASE)
+        user = self.kld(w, "user", self.USER % "base_a(x)")
+        others = build.other_modules(self.objdir, [self.ko, user, base])
+        self.assertEqual(others.paths(), sorted(
+            os.path.realpath(p) for p in (self.ko, user, base)))
+        self.assertEqual(build.other_modules(self.objdir, []).paths(),
+                         [os.path.realpath(self.ko)])
+
+    def test_only_when_there_is_one_answer(self):
+        # Two of its neighbours have the name: the kernel takes the one
+        # that was loaded first, which nobody knows here.
+        w = self.work()
+        self.kld(w, "base", self.BASE)
+        self.kld(w, "more", self.BASE)
+        self.kld(w, "user", self.USER % "base_a(x)")
+        _out, text, meta_c = self.extract(w)
+        self.assertIn("warning: external 'base_b' is not in the kernel "
+                      "symbol table, nor in one module that the patched one "
+                      "depends on", text)
+        self.assertNotIn("base.ko", meta_c)
+        # None has it.
+        w = self.work()
+        self.kld(w, "base", self.BASE)
+        self.kld(w, "user", self.USER % "base_a(x)")
+        _out, text, _meta = self.extract(w, "base_a(x) + base_c(x)")
+        self.assertIn("warning: external 'base_c' is not", text)
+        self.assertNotIn("'base_a'", text)
+        # A static of that name is not for others, and a name of the
+        # kernel is the kernel's.
+        w = self.work()
+        self.kld(w, "base", self.BASE.replace(
+            "int __attribute__((noinline)) base_b",
+            "static int __attribute__((noinline, used)) base_b") +
+            "int printf(const char *f, ...) { return f[0]; }\n")
+        user = self.kld(w, "user", self.USER % "base_a(x)")
+        others = OtherModules([w])
+        kimg = KernelImage(self.kernel)
+        m = ModuleImage(user)
+        self.assertEqual(others.provider(m, "base_a", kimg).name, "base.ko")
+        self.assertIsNone(others.provider(m, "user_run", kimg))
+        out, text, meta_c = self.extract(w, 'printf("%d", base_a(x))')
+        self.assertNotIn("warning", text)
+        self.assertNotIn("printf", meta_c)
+        self.assertIn("printf", {
+            s.name for s in elf.ElfFile(os.path.join(out, "kpb_tu0.o")).symbols
+            if not s.defined})
+        _out, text, _meta = self.extract(w)
+        self.assertIn("warning: external 'base_b' is not", text)
+
+    def test_the_records(self):
+        # inspect tells what is changed from what is only used, and
+        # checks both; a hook is for a module that is changed.
+        w = self.work()
+        base = self.kld(w, "base", self.BASE)
+        user = self.kld(w, "user", self.USER % "base_a(x)")
+        kimg, m = KernelImage(self.kernel), ModuleImage(user)
+        old = diff.ObjInfo(self.compile(os.path.join(w, "o"), "user",
+                                    self.USER % "base_a(x)"))
+        new = diff.ObjInfo(self.compile(os.path.join(w, "p"), "user",
+                                    self.USER % "base_b(x)"))
+        ex = extract.extract(diff.diff_objects(old, new), new, kimg, 0,
+                             os.path.join(w, "tu.o"), m, OtherModules([w]))
+        self.assertEqual((ex.errors, ex.warnings), ([], []))
+        self.assertEqual([o.name for o in ex.others], ["base.ko"])
+        self.assertEqual([t[0] for t in module.targets_of([ex])],
+                         ["base.ko", "user.ko"])
+        self.assertEqual(module.changed_modules([ex]), {"user.ko"})
+        with self.assertRaisesRegex(module.ModuleError, "base.ko"):
+            module.render_meta_c("fix_user", [ex], kimg.build_id, obj_hooks={
+                "base.ko": {"coming": "up"}})
+        cfile = os.path.join(w, "meta.c")
+        with open(cfile, "w") as fh:
+            fh.write(module.render_meta_c("fix_user", [ex], kimg.build_id))
+        tp.sh([tp.CC, "-c"] + tp.KFLAGS + [cfile, "-o", cfile[:-2] + ".o"])
+        ko = os.path.join(w, "fix_user.ko")
+        tp.sh([tp.LD, "-r", "-o", ko, cfile[:-2] + ".o", ex.out_path])
+        rc, out, err = main("inspect", "--kernel", self.kernel,
+                            "--target", base, "--target", user, ko)
+        self.assertEqual(rc, 0, out + err)
+        self.assertRegex(out, r"changes:   user\.ko \(1 functions, ")
+        self.assertRegex(out, r"refers to: base\.ko \(2 functions, ")
+        self.assertRegex(out, r"reloc base_b #0 = base\.ko\+0x")
+        # Another base.ko than the one the patch was made for.
+        d = os.path.join(w, "other")
+        base = self.kld(d, "base", self.BASE.replace("base_a", "base_longer"))
+        rc, out, _err = main("inspect", "--kernel", self.kernel,
+                             "--target", base, "--target", user, ko)
+        self.assertEqual(rc, 1)
+        self.assertIn("problem: built for another base.ko", out)
+
+    def test_a_new_function_of_two_modules(self):
+        # linux.ko and linux64.ko are made of the same files.
+        w = self.work()
+        old = "int __attribute__((noinline)) twin_run(int x)\n{ return x; }\n"
+        new = ("int added_state = 1;\nint added(int);\n"
+               "int added(int x)\n{ return x + added_state++; }\n"
+               "void up(void);\nvoid up(void) { added(1); }\n" +
+               old.replace("return x;", "return added(x + 1);"))
+        user = ("int %s(int);\nint __attribute__((noinline)) %s_use(int x)\n"
+                "{ return %s(x + %d); }\n")
+        k = KernelImage(self.kernel)
+        pairs = []
+        for name in ("one", "two", "third"):
+            mdir = os.path.join(w, name)
+            src = user % ("twin_run", name, "twin_run", 1)
+            objs = [self.compile(mdir, "%s_use" % name, src)]
+            if name != "third":
+                objs.append(self.compile(mdir, "twin", old))
+            tp.sh([tp.LD, "-r", "-o", os.path.join(w, name + ".ko")] + objs)
+            image = ModuleImage(os.path.join(w, name + ".ko"))
+            if name != "third":
+                pairs.append(("twin.c", objs[1], self.compile(
+                    os.path.join(mdir, "p"), "twin", new), image))
+            pairs.append(("%s_use.c" % name, objs[0], self.compile(
+                os.path.join(mdir, "p"), "%s_use" % name,
+                user % ("added", name, "added", 2)), image))
+        kmod = os.path.join(w, "kmod")
+        diffs, exs = build.analyze(pairs[:4], k, kmod)
+        self.assertEqual([e for r in diffs + exs for e in r.errors], [])
+        self.assertEqual([m for ex in exs for m in ex.missing], [])
+        out = os.path.join(w, "patch.o")
+        tp.sh([tp.LD, "-r", "-o", out] + [ex.out_path for ex in exs])
+        syms = {s.name: s for s in elf.ElfFile(out).symbols if s.name}
+        for obj in ("one.ko", "two.ko"):
+            for name in ("added", "added_state", "up"):
+                self.assertTrue(syms[extract.shared_name(obj, name)].defined)
+                self.assertNotIn(name, syms)
+        # Each module's code has its own.
+        for ex, obj in zip(exs, ("one_ko", "one_ko", "two_ko", "two_ko")):
+            self.assertEqual({s.name.split("_ko_")[0][len("__kpb_"):] + "_ko"
+                              for s in elf.ElfFile(ex.out_path).symbols
+                              if "_ko_" in s.name}, {obj})
+        # And its own hook, but the patch has no such one.
+        ups = {o: {"coming": "up", "going": "down"} for o in ("one.ko",)}
+        self.assertEqual(build.own_hooks(exs, {}, ups), {"one.ko": {
+            "coming": "__kpb_one_ko_up", "going": "down"}})
+        with self.assertRaisesRegex(build.BuildError,
+                                    "hook up is new in one.ko and in two.ko"):
+            build.own_hooks(exs, {"pre_patch": "up"}, None)
+        # Which one a third module means nobody can tell.
+        diffs, exs = build.analyze(pairs, k, kmod)
+        self.assertEqual([e for r in diffs + exs for e in r.errors], [
+            "'added' is new in one.ko and in two.ko; which of them third.ko "
+            "means cannot be told"])
 
 
 def write_module_metas(moddir, makefile):
@@ -1285,7 +1578,8 @@ class ExternalModuleTest(ModuleCase):
                      "+two\n")
         try:
             with self.assertRaisesRegex(
-                    build.BuildError, "make -n reports nothing to rebuild; "
+                    build.BuildError, "make -n reports nothing to rebuild "
+                    "when README changes; "
                     "is %s the build directory of these sources, and are "
                     "the arguments of its make the same" % self.ext):
                 self.ext_build(patches=[patch])
@@ -1410,7 +1704,8 @@ class ExternalModuleTest(ModuleCase):
                                  {"kernel"})
                 with self.assertRaisesRegex(
                         build.BuildError, "make -n reports nothing to "
-                        "rebuild; are %s and %s the build directories of "
+                        "rebuild when sys/kern/NOTES, README changes; "
+                        "are %s and %s the build directories of "
                         "this tree and of the module's sources, and are "
                         "the arguments of the module's make the same" %
                         (self.objdir, self.ext)):
@@ -1589,7 +1884,7 @@ class ModulePiecesTest(unittest.TestCase):
             target=types.SimpleNamespace(name="m%d.ko" % i,
                                          func_id=lambda: (1, 1)))
             for i in range(module.MAX_OBJS + 1)]
-        with self.assertRaisesRegex(module.ModuleError, "17 modules"):
+        with self.assertRaisesRegex(module.ModuleError, "65 modules"):
             module.render_meta_c("p", many, bytes(20))
         # A patch for the kernel alone has no list, and exports none.
         ex.funcs[0].obj = ex.relocs[0].obj = extract.KERNEL

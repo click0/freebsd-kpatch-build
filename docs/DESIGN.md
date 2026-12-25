@@ -63,7 +63,15 @@ line of the function (extents from the original source), every differing
 instruction loads an imm32 that goes to a call (directly, or through a
 callee-saved register the compiler hoisted it into), and each old value
 is a line of an untouched function that the patch maps to the new value.
-Anything else counts as a change.
+Anything else counts as a change, also a value that the patch writes in
+the source for another (`#define N 120` that becomes 121 where line 120
+becomes 121, too). The map of the lines comes from the file before the
+patches and after them, not from the numbers in the patch: `patch(1)`
+finds the place of a hunk by its lines, wherever the patch says it is,
+and several patches may change one file.
+Static data that names its own line is left out the same way: the
+structure of a fail point has `"(kern_foo.c:1234)"` in it, and the
+patch goes on with the kernel's (`diff.moved_place()`).
 
 Nor does a number clang gives a name to set it apart from another of
 the file: a static of a block (`f.buf.263`), the table of a switch (in
@@ -88,6 +96,50 @@ The parts clang makes of a static structure (`x.0`, `x.1`) are numbered
 by the fields the file uses; they get the warning when a line of the
 patch names the structure. Eight files of the 1080 of
 `LIVEPATCH-DEBUG` have writable statics that share a name.
+A string that code refers to somewhere past its beginning has a symbol
+with a number too (`.L.str.8`); such a reference is made relative to the
+section on reading, like clang's others (`ObjInfo._unname_literals()`),
+and is told by the text.
+
+A function can have two names (`__strong_reference()`, `#pragma weak`,
+as `dbuf_add_ref()` of ZFS has). It is patched once, under the global
+name; a call by the other goes to the new code when the kernel has both
+at one address, and to what the kernel has under that name when the
+linker took a function of another file for a weak one
+(`ObjInfo._settle_aliases()`, `Extractor.main_name()`). A patch that
+makes a function another name of one, or the reverse, is refused.
+
+A sysctl that the patch adds goes into it, structure and entry of the
+linker set (`diff.added_sysctls()`, `Extractor.carry_sysctls()`): a
+patch is a module, and the kernel registers the sysctls of every module
+that it loads, after `kernel/` has filled in the references, and removes
+them when it goes. So a fix can bring a switch of its own
+(`kern.ipc.tls.rx_enable` in `releng/15.1`), with a value from
+loader.conf too, or a fail point. The sysctl is there before the patch
+is enabled, and after it has been disabled, when it changes nothing.
+What it leads to must not be in a module that the patch is for
+(`check_sysctls()`): the patch can be loaded without the module, and the
+sysctl would read what is not there. Two loaded patches cannot have the
+same sysctl. The kernel keeps the first one, so a cumulative patch that
+brings a sysctl of an earlier patch again has to give it another name,
+or be loaded when the earlier one is gone (`sysctl.vm`). The same holds
+inside one patch, for a file that is part of the kernel and of a module
+(`crypto.c`, `crypto.ko`) or of two modules: each copy of the code has a
+sysctl and a variable of its own, and only the first is registered, the
+kernel's where it has one. `build` says so. That is right for a file the
+kernel has, which never loads the module then; for two modules the
+sysctl reaches the code of the first. When such a patch is unloaded the
+kernel prints `failed(22) to unregister sysctl` of the second, which was
+never registered.
+
+Assembly code is not patched, but a change of a header reaches it: make
+rebuilds every `.S` file when `genassym.c` reads the header, and that
+is most of them. So both sources are compiled there too
+(`build.settle_assembly()`). What `genassym.c` tells the assembler, the
+sizes of its symbols, and the code of the `.S` files have to be the same
+before and after the patch; if not, the patch changes a layout that
+assembly code knows, and is refused by the name of the structure or the
+file.
 
 gcc can put a part of a function elsewhere: what it takes for seldom
 run becomes `foo.cold` in a section of its own
@@ -213,6 +265,24 @@ tool computes it from `kernel.full`; the kernel counts the same way
 (finding C1 is about the upstream tool counting differently). In a
 module the symbols with that name that the module defines are counted
 (4.8).
+
+Whether a function or a variable is static is what the original object
+says, not the patched one: the running kernel has the original. A patch
+may make a global function static (then its record names the global one)
+or take `static` away, for another file to use it. That file's object
+has it as an undefined symbol then, and the tool makes a reloc of it,
+with the file it was static in: the module linker would find no symbol
+of the name, or take a static one of a third file for it.
+
+A file may be compiled for more than one of the kernel and its modules
+(`linux.ko` and `linux64.ko` share most of theirs). A global function
+that the patch adds there is made once for each, with the static
+references of that module in it, and all of them are linked into one
+patch module. So each gets a name of its own (`__kpb_linux64_ko_foo`,
+`extract.shared_globals()`): new code of `linux64.ko` calls that one,
+code of a module that has none calls the kernel's, and code that could
+mean either of two modules' is refused. A hook for a module
+(`--obj-coming linux64.ko=foo`) is found under the plain name.
 
 ## 4. Kernel side
 
@@ -375,8 +445,17 @@ Details that keep the scan honest without changing lock semantics
   left: they hold pointers to the hooks the transition ran and what
   those left behind. They are matched against old functions like any
   other frames (so a set cannot patch what the transition itself
-  runs). Functions on the sysctl path (`sysctl_root()` and its callers)
-  cannot be enabled: they are always on the requester's stack.
+  runs).
+- The requesting thread is looked at first. Functions on the way of the
+  request, from `amd64_syscall()` or `do_el0_sync()` to `sysctl_root()`,
+  are always on its stack, so a switch of all threads at once can never
+  enable a set with one of them, and waiting does not help: there is one
+  try, and the message says that a patch built with `--per-thread` gets
+  past that (4.9: the thread changes sides when it goes back to user
+  mode). `kpatch-build build` refuses such a patch without the option
+  (`REQUEST_PATH` in `kpb/kernel.py`). One of the fixes of FreeBSD 15.1
+  is of this kind (ptrace(2), with the end of a system call inlined into
+  `amd64_syscall()`).
 
 ### 4.4 Writing the text (amd64)
 
@@ -452,7 +531,7 @@ read the stacks of the threads on the CPUs.
   again: the probes in the code of that patch are silent until it is
   loaded again, and the console says so.
 - A record never points outside its module; counts are bounded
-  (32 sets, 256 functions per set, 4096 relocs).
+  (32 sets, 1024 functions per set, 64 modules, 4096 relocs).
 
 ### 4.6 Cumulative sets (atomic replace)
 
@@ -720,11 +799,24 @@ only `kernel`. What is different about a module:
   stays an ordinary undefined symbol. Per-vnet and per-CPU variables of
   the module need nothing special: the linker gives their symbols the
   address in the vnet or DPCPU area, which is what the code expects.
+- **Symbols of a module that the patched one depends on.**
+  `alias_smedia.ko` takes functions and data from `libalias.ko`, and so
+  does its new code: these are relocs, too, with the other module as
+  their object. An undefined symbol would not do, because the patch
+  depends on the kernel only, and must be loadable without the modules.
+  The other module is there whenever the patched one is: the kernel
+  loads it first and lets it go last. The tool finds it among the
+  modules built with the kernel, and those next to a target that was
+  built elsewhere (`OtherModules`): it is the one module that defines
+  the name as a global symbol and that the target takes a symbol from
+  already. When the name is one of those symbols, any module that
+  defines it will do. With two answers, or none, the name stays
+  undefined and the build warns that the patch will not load.
 - **Which build.** The kernel keeps no build-id of a module. The patch
-  lists the modules it changes: `livepatch_objs`, an array of `struct
-  livepatch_md_obj` that ends with an entry without a name. Each entry
-  holds the file name, the number of function symbols the module
-  defines and a CRC-32 over their names and sizes in symbol table
+  lists the modules it changes or refers to: `livepatch_objs`, an array
+  of `struct livepatch_md_obj` that ends with an entry without a name.
+  Each entry holds the file name, the number of function symbols the
+  module defines and a CRC-32 over their names and sizes in symbol table
   order. The kernel side computes the same from the module and takes
   only the two together that fit: a patch is refused next to a loaded
   module of another build (`EFTYPE`: `built for another cc_dctcp.ko`),
@@ -928,7 +1020,8 @@ livepatch, in the form that fits here:
   of a register, `mov`, `movzx`, `lea`, arithmetic and tests between
   registers or a register and memory, the same with an immediate,
   `sub $imm,%rsp`, `testb $1,4(%rdi)` and the like, on 16 bits too,
-  `inc`, `dec`, `not`, `neg`, shifts, `imul`, `xchg`, and with a
+  `inc`, `dec`, `not`, `neg`, shifts and rotations, `imul`, `xchg`,
+  the tests of a bit, `setcc`, `cmovcc` and `cdqe`, and with a
   `lock` prefix where memory is written; a `push` of an immediate,
   `bswap`, `pause`, `rdtsc`, `rdtscp` and the three fences, which
   have no operand to get wrong; a `nop` of any length, the long ones
@@ -945,16 +1038,18 @@ livepatch, in the form that fits here:
   sixteen, also as the stub has them (a short jump is four bytes
   longer there), with more of the function behind them, and no jump
   of the function may aim into them. On
-  the test kernel (`LIVEPATCH-MINI`, frame pointers) 17017 of the
+  the test kernel (`LIVEPATCH-MINI`, frame pointers) 17025 of the
   17159 patchable functions start so, 99.2% (13116, 76%, before
   memory operands were taken, 15755, 92%, without those relative to
   `%rip`, 16301, 95%, before the tests of a byte, the 16-bit
-  operations and the jumps, and 16972, 98.9%, before the long nops
-  and the instructions without operands; 2026-12-16);
-  `LIVEPATCH-DEBUG` 99.2% and `LIVEPATCH-GENERIC` 99.1%. Of the
-  others most start with a
-  `call` within the first five bytes (113 of the 142 in
-  `LIVEPATCH-MINI`). A stub cannot run a call: made from there it
+  operations and the jumps, 16972, 98.9%, before the long nops
+  and the instructions without operands, and 17017 before the tests
+  of a bit; 2026-12-24); `LIVEPATCH-DEBUG` 99.2% and
+  `LIVEPATCH-GENERIC` 99.1%. In the modules of a GENERIC kernel of
+  15.1 it is 92%, 10264 of 11184: some 800 of the others are routines
+  for SSE and AVX, whose registers a stub has no business with. In the
+  kernel most of the others start with a `call` within the first five
+  bytes (113 of the 134 in `LIVEPATCH-MINI`). A stub cannot run a call: made from there it
   leaves a return address into the stub on the stack of a thread that
   may sleep for as long as it likes, and made of a `push` of the
   address behind the call in the function and a `jmp`, it leaves one
@@ -964,9 +1059,12 @@ livepatch, in the form that fits here:
   kernel's own low code does (moves of control and debug registers,
   `fxsave`, `wbinvd`, `sti`, `pushf`), which is left alone on
   purpose: where the interrupt flag or a control register changes, a
-  thread must not be found in a stub in between. The last nine are
-  single instructions the rule does not list (`sbb`, `bt`, `bsr`, a
-  rotation, `cdqe`, a locked `or` of a byte, a `jmp`). A function that
+  thread must not be found in a stub in between. The last one is a
+  `jmp`. (Eight more, with `sbb`, `bt`, `bsr`, a rotation, `cdqe` or
+  a locked `or` of a byte, were left out for as long as nobody wanted
+  to change one of them; then a security fix of 15.1 did, for
+  `rack_update_pcm_ack()` of tcp_rack.ko, which starts with a `bt`.)
+  A function that
   starts with a loop used to be refused too: the compiler puts a
   `nop` of twelve bytes behind the frame so that the head of the
   loop is aligned, sixteen bytes with the frame, which is all a stub
@@ -1158,8 +1256,9 @@ long as the switch takes.
 A live patch is not the only code that changes the kernel's text while
 it runs. DTrace's fbt puts a breakpoint over the first byte of
 `push %rbp` at the entry of a function and over its `ret`; kinst puts
-one over any instruction; sdt writes a jump over the five nops of a
-tracepoint when a probe is enabled, and nops when it is disabled. Each
+one over any instruction; sdt writes a jump over the five bytes of a
+tracepoint when a probe is enabled, and nops when it is disabled (one of
+five bytes since the end of 2026, five of one byte before). Each
 remembers the bytes it replaced and puts them back later, and each
 takes for granted that nobody wrote there in between. Two writers at
 one place break that (finding A3): a breakpoint over the first byte of
@@ -1882,8 +1981,8 @@ open; the branch's form has neither.
   the instructions of a function that reads memory which may not be
   there together with the code of page faults.
 - **Always-busy functions** (the scheduler, sleep queues, idle loops,
-  long-lived kernel threads, the sysctl path) cannot be patched with a
-  stop-the-world check (A6). A set built with `--per-thread` (4.9) is
+  long-lived kernel threads, the way of a system call and of the request
+  itself) cannot be patched with a stop-the-world check (A6). A set built with `--per-thread` (4.9) is
   switched without that moment, for the functions that start with
   instructions a stub can run; but a function that a thread never
   leaves (the main loop of a kernel thread, an idle loop) keeps such a
@@ -2084,6 +2183,11 @@ open; the branch's form has neither.
     leaves another enabled set alone; a set it does not name keeps a
     function they both change (`EBUSY`); with the named set disabled
     or unloaded it is enabled like a plain one;
+  - `tests/realkernel/sysctl.vm`: a patch that adds a node and a tunable
+    (`new-sysctl.patch`). They are there while the patch is loaded, the
+    new code reads the value, `kenv` sets it before the load; the same
+    patch under a second name leaves the first one's sysctl alone, and
+    the sysctl goes with the first;
   - `tests/realkernel/module.vm`: a patch for `cc_dctcp.ko`, a module
     the test kernels are built with (a static sysctl handler that
     reads and writes a per-vnet variable of the module): loaded and
@@ -2106,7 +2210,10 @@ open; the branch's form has neither.
     of `cc_dctcp.ko` is one set with records for two modules, loaded
     and enabled before either: each half works when its module comes,
     stays when the other goes, and one switch takes the set out of
-    both;
+    both. `kpbuse.ko` (`tests/realkernel/kpbuse`) takes a function from
+    `kpbmod.ko`, and a patch for it reads a variable of that module
+    that it had nothing to do with: with both loaded, after both have
+    gone and come back, and with the other one there first;
   - `tests/realkernel/extmod.vm`: `kpbext.ko`, a test module of two
     source files with the same static names
     (`tests/realkernel/extmod`), which `run-cycle.sh` builds outside
@@ -2199,14 +2306,14 @@ open; the branch's form has neither.
     thread through `%gs`, a field of an argument, a global variable
     by `%rip`) is switched over a sleeper both ways, and the threads
     that run those instructions in the stubs meanwhile get the
-    functions' own answers; the same for six functions of the test
+    functions' own answers; the same for seven functions of the test
     module that are written by hand and start with a test of a byte,
     jumps on a condition of both lengths, a store of 16 bits and a
     locked count of a global behind a jump, with a frame and a `nop`
-    of twelve bytes before a loop, with `rdtsc` and `lfence`, and
-    with a `push` of an immediate, `pause` and `bswap`
-    (`kpbmod_entry.c`), each called through its stub, the first three
-    both ways; nothing stays allocated
+    of twelve bytes before a loop, with `rdtsc` and `lfence`, with
+    a `push` of an immediate, `pause` and `bswap`, and with a test of
+    a bit and a `setb` of what it found (`kpbmod_entry.c`), each
+    called through its stub, the first three and the last both ways; nothing stays allocated
     and no thread is left. The parts that arm64 runs too are scripts of
     their own, `perthread-module.vm` (the switches with a sleeper) and
     `perthread-kernel.vm`;

@@ -45,6 +45,9 @@ SDT_TRACEPOINT_SET = "set_sdt_tracepoint_set"
 SDT_TRACEPOINT_SIZE = 32
 SDT_TRACEPOINT_PLACE = 8
 
+# The set of the sysctls: a pointer to each struct sysctl_oid.
+SYSCTL_SET = "set_sysctl_set"
+
 # Possible distances from a 4-byte PC-relative field to the end of its
 # instruction: no immediate, imm8, imm16, imm32.
 POSSIBLE_BIASES = (4, 5, 6, 8)
@@ -99,7 +102,11 @@ class ObjInfo:
         # Of the patched object: name of a local object -> the name of
         # the same object in the original one (pair_numbered()).
         self.rename = {}
+        # Another name of a function (__strong_reference(), #pragma weak)
+        # -> the symbol in funcs.
+        self.aliases = {}
         self.owner = {}      # section index -> list of named symbols in it
+        self._unname_literals()
         for sym in self.elf.symbols:
             if not sym.name or not sym.defined or sym.shndx >= elf.SHN_LORESERVE:
                 continue
@@ -110,6 +117,7 @@ class ObjInfo:
             else:
                 continue
             self.owner.setdefault(sym.shndx, []).append(sym)
+        self._settle_aliases()
         for name, sym in self.funcs.items():
             peers = [s for s in self.owner[sym.shndx]
                      if s.type == elf.STT_FUNC]
@@ -122,6 +130,54 @@ class ObjInfo:
                                                        if p is not sym)))
         self.decode_errors = {}  # section index -> why biases are unknown
         self._set_biases()
+
+    def _unname_literals(self):
+        """clang refers to a string literal by the section and the place
+        in it, but by a symbol of its own (".L.str.8") when the reference
+        is to a place past its beginning.  Make those relative to the
+        section too: such a name says nothing (NUMBERED), the string
+        does (describe_target())."""
+        secsyms = {s.shndx: s.index for s in self.elf.symbols
+                   if s.type == elf.STT_SECTION}
+        gone = {}
+        for sym in list(self.elf.symbols):
+            if not sym.name.startswith(".L") or not sym.local or \
+                    sym.type == elf.STT_SECTION or not sym.defined or \
+                    sym.shndx >= elf.SHN_LORESERVE or \
+                    not self.sec(sym.shndx).flags & elf.SHF_MERGE:
+                continue
+            if sym.shndx not in secsyms:
+                new = elf.Symbol(len(self.elf.symbols), "",
+                                 elf.STT_SECTION, 0, sym.shndx, 0, 0, None)
+                self.elf.symbols.append(new)
+                secsyms[sym.shndx] = new.index
+            gone[sym.index] = (secsyms[sym.shndx], sym.value)
+            sym.type = elf.STT_NOTYPE       # no object of this file
+        if not gone:
+            return
+        for relas in self.elf.relas.values():
+            for r in relas:
+                if r.sym in gone:
+                    r.sym, value = gone[r.sym]
+                    r.addend += value
+
+    def _settle_aliases(self):
+        """Of the names of one function keep one in funcs and owner: a
+        global one before a weak and a static one, so that both objects
+        of a source file keep the same."""
+        rank = {elf.STB_GLOBAL: 0, elf.STB_WEAK: 1}
+        groups = {}
+        for sym in self.funcs.values():
+            groups.setdefault((sym.shndx, sym.value, sym.size),
+                              []).append(sym)
+        for group in groups.values():
+            if len(group) < 2 or not group[0].size:
+                continue
+            group.sort(key=lambda s: (rank.get(s.bind, 2), s.name))
+            for sym in group[1:]:
+                del self.funcs[sym.name]
+                self.owner[sym.shndx].remove(sym)
+                self.aliases[sym.name] = group[0]
 
     def _set_biases(self):
         """Set Rela.bias from the instruction that holds each field."""
@@ -285,6 +341,30 @@ def code_signature(obj, sym):
              for r in relas])
 
 
+# KFAIL_POINT_DEFINE() keeps "(FILE:LINE)" in the static structure of a
+# fail point.
+PLACE = re.compile(br"^(\(.+:)[0-9]+\)$")
+
+
+def moved_place(a, b):
+    """True if two results of data_signature() differ in nothing but the
+    line numbers of such places in the source: the code around the object
+    has moved, and the object the kernel has is as good."""
+    if a[0] != b[0] or len(a[1]) != len(b[1]) or a == b:
+        return False
+    for (off, typ, x), (off2, typ2, y) in zip(a[1], b[1]):
+        if (off, typ) != (off2, typ2):
+            return False
+        if x == y:
+            continue
+        if x[0] != "str" or y[0] != "str":
+            return False
+        old, new = PLACE.match(x[1]), PLACE.match(y[1])
+        if old is None or new is None or old.group(1) != new.group(1):
+            return False
+    return True
+
+
 def data_signature(obj, sym):
     sec = obj.sec(sym.shndx)
     if sec.type == elf.SHT_NOBITS:
@@ -323,7 +403,7 @@ def line_only_change(orig, osym, patched, psym, ctx):
         if lv is None:
             return False
         old, new, reg = lv
-        if not ctx.in_untouched_function(old) or ctx.map(old) != new:
+        if not ctx.moved(old, new):
             return False
         if not line_arg(isa, pbytes, pins, k, reg, {r[0] for r in prelas}):
             return False
@@ -500,6 +580,38 @@ def diff_tracepoints(orig, osec, patched, psec, res):
     return True
 
 
+def added_sysctls(orig, osec, patched, psec, res):
+    """The sysctls that only the patched object has, by the names of
+    their structures, or None when its set differs in anything else.  The
+    kernel registers those of every file it loads, so they can go into
+    the patch (extract)."""
+    def entries(obj, sec):
+        if sec is None:
+            return []
+        if any(bytes(sec.data)):
+            return None
+        relas = sorted(obj.elf.relas_for(sec.index), key=lambda r: r.offset)
+        if [r.offset for r in relas] != list(range(0, sec.size, 8)):
+            return None
+        return [(r.type, describe_target(obj, r)) for r in relas]
+    old, new = entries(orig, osec), entries(patched, psec)
+    if old is None or new is None:
+        return None
+    added = []
+    for e in new:
+        if e in old:
+            old.remove(e)
+        elif e[1][0] == "sym" and e[1][2] == 0 and \
+                e[1][1] in res.new_objects:
+            added.append(e[1][1])
+        else:
+            return None
+    return None if old else added
+
+
+DATA_CHANGED = "live patches cannot change existing data"
+
+
 class TUDiff:
     """Result of comparing one translation unit."""
 
@@ -509,6 +621,7 @@ class TUDiff:
         self.patched_path = patched_path
         self.changed = []        # function names (exist in both)
         self.line_only = []      # differ only in __LINE__ values
+        self.line_data = []      # static data that does (moved_place())
         self.new_funcs = []      # only in patched
         self.removed_funcs = []  # only in orig
         self.parts = {}          # foo.cold -> foo, a changed or a new one
@@ -516,7 +629,9 @@ class TUDiff:
         self.renamed = {}        # patched name -> original (numbers)
         self.ambiguous = []      # patched statics that cannot be paired
         self.numbered = {}       # paired by order alone: name -> all of them
+        self.rebound = {}        # static now or no longer: name -> was it
         self.probe_sites = {}    # changed or new function -> SDT sites
+        self.new_sysctls = []    # those of new_objects that are one
         self.errors = []
         self.warnings = []
 
@@ -528,10 +643,12 @@ class TUDiff:
         return {"file": self.srcfile, "orig": self.orig_path,
                 "patched": self.patched_path, "changed": self.changed,
                 "line_only": self.line_only,
+                "line_only_data": self.line_data,
                 "new_functions": self.new_funcs,
                 "removed_functions": self.removed_funcs,
                 "parts": self.parts,
                 "new_objects": self.new_objects,
+                "new_sysctls": self.new_sysctls,
                 "renamed": self.renamed, "ambiguous": self.ambiguous,
                 "probe_sites": self.probe_sites, "errors": self.errors,
                 "warnings": self.warnings}
@@ -553,6 +670,8 @@ def sysinit_targets(obj):
                 d2 = describe_target(obj, r2)
                 if d2[0] == "sym" and d2[1] in obj.funcs:
                     result.add(d2[1])
+                elif d2[0] == "sym" and d2[1] in obj.aliases:
+                    result.add(obj.aliases[d2[1]].name)
     return result
 
 
@@ -630,6 +749,22 @@ def diff_objects(orig, patched, line_ctx=None, touched=None):
                 res.line_only.append(name)
             else:
                 res.changed.append(name)
+    names = {n: s.name for n, s in orig.aliases.items()}
+    pnames = {n: s.name for n, s in patched.aliases.items()}
+    for name in sorted(set(names) | set(pnames)):
+        main = pnames.get(name)
+        if names.get(name) != main and not (
+                main in res.new_funcs and name not in orig.funcs and
+                name not in names):
+            old = names.get(name)
+            res.errors.append(
+                "'%s' is %s; not supported" % (
+                    name, "a function of its own now, and was another name "
+                    "of '%s'" % old if main is None else
+                    "another name of '%s' now, and was %s" % (
+                        main, "one of '%s'" % old if old else
+                        "a function of its own" if name in orig.funcs else
+                        "none")))
     res.removed_funcs = sorted(set(orig.funcs) - set(patched.funcs))
     settle_parts(orig, patched, res)
 
@@ -639,12 +774,21 @@ def diff_objects(orig, patched, line_ctx=None, touched=None):
         if oname not in orig.objects:
             res.new_objects.append(name)
             continue
-        if data_signature(orig, orig.objects[oname]) != \
-                data_signature(patched, psym):
+        old = data_signature(orig, orig.objects[oname])
+        new = data_signature(patched, psym)
+        if moved_place(old, new):
+            res.line_data.append(oname)
+        elif old != new:
             res.errors.append(
                 "static data '%s' changed (initializer, size or the "
-                "pointers it holds); live patches cannot change existing "
-                "data" % oname)
+                "pointers it holds); %s" % (oname, DATA_CHANGED))
+
+    # Not told apart in what follows: the target has the original's.
+    for here, there in ((orig.funcs, patched.funcs),
+                        (orig.objects, patched.objects)):
+        for name in sorted(set(here) & set(there)):
+            if here[name].local != there[name].local:
+                res.rebound[name] = here[name].local
 
     osets = {s.name: s for s in orig.elf.sections
              if s.name.startswith(LINKER_SET_PREFIX)}
@@ -654,6 +798,16 @@ def diff_objects(orig, patched, line_ctx=None, touched=None):
         if name == SDT_TRACEPOINT_SET and diff_tracepoints(
                 orig, osets.get(name), patched, psets.get(name), res):
             continue
+        if name == SYSCTL_SET:
+            added = added_sysctls(orig, osets.get(name), patched,
+                                  psets.get(name), res)
+            if added is not None:
+                res.new_sysctls = added
+                # The pointers in the set are no data of the patch.
+                res.new_objects = [
+                    n for n in res.new_objects if name not in psets or
+                    patched.objects[n].shndx != psets[name].index]
+                continue
         if name not in osets or name not in psets or \
                 linker_set_signature(orig, osets[name]) != \
                 linker_set_signature(patched, psets[name]):

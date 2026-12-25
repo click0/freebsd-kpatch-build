@@ -21,27 +21,17 @@
 #
 --- a/sys/x86/x86/cpu_machdep.c
 +++ b/sys/x86/x86/cpu_machdep.c
-@@ -45,6 +45,7 @@
- #include "opt_isa.h"
- #include "opt_kdb.h"
+@@ -47,2 +47,3 @@
  #include "opt_kstack_pages.h"
 +#include "opt_livepatch.h"
  #include "opt_maxmem.h"
- #include "opt_platform.h"
- #ifdef __i386__
-@@ -60,6 +61,9 @@
- #include <sys/kdb.h>
- #include <sys/kernel.h>
+@@ -62,2 +63,5 @@
  #include <sys/ktr.h>
 +#ifdef LIVEPATCH
 +#include <sys/livepatch.h>
 +#endif
  #include <sys/lock.h>
- #include <sys/malloc.h>
- #include <sys/mutex.h>
-@@ -1073,9 +1077,30 @@
- 	    __func__, handler);
- }
+@@ -1075,5 +1079,26 @@
  
 +#ifdef LIVEPATCH
 +static void	nmi_handle_intr1(struct trapframe *frame);
@@ -68,5 +58,3 @@
 +#endif
 +{
  	int (*func)(struct trapframe *);
- 	struct nmi_handler *hp;
- 	int rv;

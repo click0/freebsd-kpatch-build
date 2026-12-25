@@ -9,12 +9,17 @@
 # made local.  module-statics.patch changes kpbmod_show() of the second
 # file; its new code reads that file's variable and calls that file's
 # kpbmod_add(): every one of them is reached by its position among the
-# symbols of that name (counted from 0: the second file's are 1).  module-two.patch changes kpbmod_show() of the
-# first file and a function of cc_dctcp.ko: one set with records for two
-# modules, each of which comes and goes on its own.
+# symbols of that name (counted from 0: the second file's are 1).
+# module-two.patch changes kpbmod_show() of the first file and a function
+# of cc_dctcp.ko: one set with records for two modules, each of which
+# comes and goes on its own.  module-use.patch changes a function of
+# kpbuse.ko (tests/realkernel/kpbuse), which takes a function from
+# kpbmod.ko; the new code reads a variable of that module, too, and the
+# patch has it in its list without a change to it.
 #
 #	debug.kpbmod.a		1 + a_value		101, patched 3101
 #	debug.kpbmod.b		2 + b_value + 30	232, patched 5232 + b_value
+#	debug.kpbuse		3 + 10 * 4		43, patched base + 50
 #
 # Author: Vladyslav V. Prodan
 # Contact: github.com/click0
@@ -23,6 +28,7 @@
 
 @module mod_statics module-statics.patch
 @module mod_two module-two.patch
+@module mod_use module-use.patch
 @include boot.vm
 kldstat -q -n cc_dctcp.ko
 @expect-rc 1
@@ -153,6 +159,56 @@ sysctl kern.patch.mod_statics.enable=0 && kldunload mod_statics && kldunload mod
 @expect-rc 0
 kldunload kpbmod && kldunload cc_dctcp
 @expect-rc 0
+
+# A module that depends on another one, which the patch only refers to.
+kldload kpbuse
+@expect-rc 0
+kldstat -q -n kpbmod.ko
+@expect-rc 0
+sysctl -n debug.kpbuse
+@expect (?m)^43\s*$
+kldload /mnt/mod_use.ko && sysctl kern.patch.mod_use.enable=1
+@expect-rc 0
+sysctl -n kern.patch.mod_use.pending
+@expect (?m)^0\s*$
+sysctl -n debug.kpbuse
+@expect (?m)^7050\s*$
+sysctl debug.kpbmod.base=8000
+@expect-rc 0
+sysctl -n debug.kpbuse
+@expect (?m)^8050\s*$
+sysctl -n kern.patch.trampolines | grep -c mod_use
+@expect (?m)^1\s*$
+# Both go, and come back under the enabled patch, the other one first.
+kldunload kpbuse; kldstat -q -n kpbmod.ko && kldunload kpbmod; kldstat | grep -c kpb
+@expect (?m)^0\s*$
+sysctl -n kern.patch.mod_use.pending
+@expect (?m)^1\s*$
+kldload kpbuse
+@expect-rc 0
+dmesg | grep 'livepatch: mod_use' | tail -2
+@expect livepatch: mod_use\.ko: kpbuse\.ko is loaded, 1 function\(s\) redirected
+sysctl -n debug.kpbuse
+@expect (?m)^7050\s*$
+sysctl -n kern.patch.mod_use.pending
+@expect (?m)^0\s*$
+# With the other one there and the module gone, there is nothing to do.
+kldunload kpbuse; kldstat -q -n kpbmod.ko || kldload kpbmod
+@expect-rc 0
+sysctl -n kern.patch.mod_use.pending
+@expect (?m)^1\s*$
+sysctl debug.kpbmod.base=9000 && kldload kpbuse
+@expect-rc 0
+sysctl -n debug.kpbuse
+@expect (?m)^9050\s*$
+sysctl kern.patch.mod_use.enable=0
+@expect-rc 0
+sysctl -n debug.kpbuse
+@expect (?m)^43\s*$
+kldunload mod_use && kldunload kpbuse
+@expect-rc 0
+kldstat -q -n kpbmod.ko && kldunload kpbmod; kldstat | grep -c kpb
+@expect (?m)^0\s*$
 kldstat
 sysctl kern.patch
 dmesg | tail -20

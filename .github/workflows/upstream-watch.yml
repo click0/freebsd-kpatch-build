@@ -1,8 +1,9 @@
 name: upstream-watch
 
-# Weekly check of the upstream kernel live-patching work (Federico Angelilli:
-# Phabricator D59491 and branches of fedang/freebsd-src).  Opens an issue, or
-# comments on the open one, when something changes.
+# Weekly checks of the upstream kernel live-patching work (Federico Angelilli:
+# Phabricator D59491 and branches of fedang/freebsd-src), and of FreeBSD's own
+# branches, which kernel/ is applied to.  Opens an issue, or comments on the
+# open one, when something changes.
 
 on:
   schedule:
@@ -16,13 +17,25 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - script: tools/check-upstream.sh
+            label: upstream
+            description: Upstream live-patching changes
+            title: Upstream live-patching changed
+          - script: tools/check-trees.sh
+            label: freebsd-tree
+            description: FreeBSD branches that kernel/ does not apply to
+            title: kernel/ does not apply to a FreeBSD branch
     steps:
       - uses: actions/checkout@v4
-      - name: Compare with upstream
+      - name: Run ${{ matrix.script }}
         id: check
         run: |
           set +e
-          sh tools/check-upstream.sh > report.md
+          sh ${{ matrix.script }} > report.md
           rc=$?
           cat report.md
           echo "rc=$rc" >> "$GITHUB_OUTPUT"
@@ -32,14 +45,17 @@ jobs:
         if: steps.check.outputs.rc == '10'
         env:
           GH_TOKEN: ${{ github.token }}
+          LABEL: ${{ matrix.label }}
+          DESCRIPTION: ${{ matrix.description }}
+          TITLE: ${{ matrix.title }}
         run: |
-          gh label create upstream --color 0E8A16 \
-            --description "Upstream live-patching changes" --force
-          num=$(gh issue list --label upstream --state open \
+          gh label create "$LABEL" --color 0E8A16 \
+            --description "$DESCRIPTION" --force
+          num=$(gh issue list --label "$LABEL" --state open \
                   --json number --jq '.[0].number // empty')
           if [ -n "$num" ]; then
             gh issue comment "$num" --body-file report.md
           else
-            gh issue create --label upstream --body-file report.md \
-              --title "Upstream live-patching changed ($(date -u +%F))"
+            gh issue create --label "$LABEL" --body-file report.md \
+              --title "$TITLE ($(date -u +%F))"
           fi

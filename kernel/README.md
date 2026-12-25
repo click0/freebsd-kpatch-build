@@ -48,6 +48,16 @@ tree without kinst or without sdt tracepoints is left as it is there,
 and one that has the question of an earlier version of this directory
 (which did not say what would be written) gets its lines changed.
 
+The diffs are made against `main`. On 2026-12-24 they applied to `main`,
+`stable/15`, `releng/15.2` and `releng/15.1` as they were that day (the
+last has no FRED: `trap.c` is left alone). `patch(1)` is told not to
+guess, so in a tree that has changed around one of the places the script
+stops and names the file.
+
+Kernels were built and run of two of them: that day's `main`, which passed
+the test suite (`LIVEPATCH-DEBUG`, amd64), and `releng/15.1`, whose own
+fixes were its live patches (docs/UPSTREAM.md, 2026-12-24).
+
 ## Install
 
 ```sh

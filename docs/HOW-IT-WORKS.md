@@ -125,8 +125,10 @@ number because lines moved above it; such functions are reported and
 left out.
 
 A live patch replaces code, not data. The tool refuses a patch that
-changes static data or initializers, linker sets (`SYSINIT`, `SYSCTL`,
-`MODULE`, `DPCPU`, `VNET`) or assembly sources, and names the symbol.
+changes static data or initializers, linker sets (`SYSINIT`, `MODULE`,
+`DPCPU`, `VNET`, a `SYSCTL` that is there) or assembly sources, and
+names the symbol. A new `SYSCTL` goes into the patch: the kernel
+registers it when the patch is loaded, and takes it away with the patch.
 
 ## 4. How the new code finds the old kernel
 
@@ -297,7 +299,7 @@ that sleeps in the old function finishes it there and moves afterwards,
 so no thread sees old and new functions of one patch mixed.
 `sysctl kern.patch.transition` shows who is left; writing the other
 value to `enable` turns the switch round. The functions must start with
-instructions that do the same wherever they run (three of four do).
+instructions that do the same wherever they run (99 of 100 do).
 
 The scans stop the CPUs only for the threads that were on one, a
 handful, and only when no other thread is in the way: while the switch
@@ -483,8 +485,9 @@ flowchart TD
 
 ## 13. What it cannot do
 
-- Change data: static variables, initializers, structure layouts
-  (shadow variables are the way around the last one).
+- Change data: static variables, initializers, structure layouts (a
+  hook of the patch can set a value; shadow variables are the way around
+  the last one).
 - Patch assembly sources, or what the build generates other files from.
 - Patch a function that some thread never leaves: the switch gives
   `EBUSY` and names the thread, or, thread by thread, stays open until

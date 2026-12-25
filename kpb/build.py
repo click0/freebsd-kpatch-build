@@ -23,6 +23,7 @@ Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 """
 
 import concurrent.futures
+import fcntl
 import glob
 import json
 import os
@@ -32,12 +33,14 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
 from . import (a64, bmeta, diff, elf, extract, meta, module, patchmap,
                snapshot)
-from .kernel import KernelError, KernelImage, ModuleImage, comment_strings
+from .kernel import (KernelError, KernelImage, ModuleImage, OtherModules,
+                     REQUEST_PATH, comment_strings)
 
 COMPILERS = re.compile(r"(^|/)(cc|c\+\+|clang(\+\+)?(-\d+)?|gcc\d*|"
                        r"(x86_64|aarch64)-[\w.-]+-(cc|gcc|clang))$")
@@ -45,6 +48,11 @@ DROP_WITH_ARG = {"-MF", "-MT", "-MQ", "-o"}
 DROP_FLAGS = {"-MD", "-MMD", "-MP", "-Werror"}
 EXTRA_FLAGS = ["-ffunction-sections", "-fdata-sections", "-Wno-error"]
 ALWAYS_REBUILT = {"vers.c"}
+# Sources that are never linked: genassym.sh and genoffset.sh make headers
+# of the sizes of their symbols (assym.inc, ia32_assym.h, offset.inc, ...),
+# which tell assembly code, and inline functions, the layout of structures.
+GENASSYM = re.compile(r"(genassym|genoffset)\.c$")
+ASSYM_PART = re.compile(r"(sign|w[0-3])$")
 KERNEL = extract.KERNEL
 # The modules of a kernel are built by a make of their own, in
 # sys/modules, with their objects under 'modules' of the kernel's build
@@ -160,6 +168,33 @@ def patched_files(patch_path, strip, removed=False):
     return files
 
 
+class TreeLocks:
+    """One build at a time in a tree: while the patch of one is in it,
+    another would compile that patch into its own objects.  The next one
+    waits.  A file system that has no locks is left as it is."""
+
+    def __init__(self):
+        self.fds = []
+
+    def take(self, dirs):
+        # In one order for all, so that two builds with two trees each do
+        # not wait for one another.
+        for d in sorted({os.path.realpath(d) for d in dirs}):
+            fd = os.open(d, os.O_RDONLY)
+            self.fds.append(fd)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                log("waiting for another kpatch-build that works in %s" % d)
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            except OSError:
+                pass
+
+    def release(self):
+        while self.fds:
+            os.close(self.fds.pop())
+
+
 class SourcePatch:
     """Applies patches to the tree and guarantees the revert."""
 
@@ -170,6 +205,7 @@ class SourcePatch:
         self.applied = []
         self.mtimes = {}
         self.files = []         # every file the patches touch
+        self.texts = {}         # file -> before and after them (check())
         for p in patches:
             for f in patched_files(p, strip, removed=True):
                 full = os.path.join(srcdir, f)
@@ -179,9 +215,9 @@ class SourcePatch:
                     st = os.stat(full)
                     self.mtimes[full] = (st.st_atime_ns, st.st_mtime_ns)
 
-    def _patch(self, p, reverse=False, dry=False):
+    def _patch(self, p, reverse=False, dry=False, where=None):
         argv = ["patch", "-p%d" % self.strip, "-s", "-f", "-N", "-d",
-                self.srcdir, "-i", os.path.abspath(p)]
+                where or self.srcdir, "-i", os.path.abspath(p)]
         if reverse:
             argv.insert(1, "-R")
         if dry:
@@ -189,21 +225,44 @@ class SourcePatch:
         run(argv, capture=True)
 
     def check(self):
-        for p in self.patches:
-            try:
-                self._patch(p, dry=True)
-            except BuildError:
+        """Whether the patches apply, one after the other: a later one may
+        change what an earlier one has made.  Tried on copies, which also
+        tell what the patches make of each file."""
+        with tempfile.TemporaryDirectory(prefix="kpb-check.") as tmp:
+            for full in self.files:
+                to = os.path.join(tmp, os.path.relpath(full, self.srcdir))
+                os.makedirs(os.path.dirname(to), exist_ok=True)
+                if os.path.exists(full):
+                    shutil.copy(full, to)
+            for p in self.patches:
                 try:
-                    self._patch(p, reverse=True, dry=True)
-                except BuildError:
-                    pass
-                else:
-                    # What a build that was killed leaves behind.
-                    raise BuildError(
-                        "%s is in the sources of %s already: take it out "
-                        "(patch -R) and build again what was built from "
-                        "them since" % (p, self.srcdir))
-                raise
+                    self._patch(p, where=tmp)
+                except BuildError as e:
+                    try:
+                        self._patch(p, reverse=True, dry=True)
+                    except BuildError:
+                        pass
+                    else:
+                        # What a build that was killed leaves behind.
+                        raise BuildError(
+                            "%s is in the sources of %s already: take it "
+                            "out (patch -R) and build again what was built "
+                            "from them since" % (p, self.srcdir))
+                    raise BuildError("%s does not apply to %s%s: %s" % (
+                        p, self.srcdir,
+                        " with the patches before it"
+                        if p != self.patches[0] else "", e))
+            for full in self.files:
+                there = os.path.join(tmp, os.path.relpath(full, self.srcdir))
+                if os.path.exists(full) and os.path.exists(there):
+                    self.texts[os.path.realpath(full)] = (
+                        patchmap.read_text(full), patchmap.read_text(there))
+
+    def line_context(self, path):
+        """The patchmap.LineContext of a source file that the patches
+        change, or None."""
+        texts = self.texts.get(os.path.realpath(path))
+        return None if texts is None else patchmap.LineContext(*texts)
 
     def apply(self):
         for p in self.patches:
@@ -269,8 +328,8 @@ class CompileCmd:
             if a in DROP_FLAGS or a.startswith(("-MF", "-MT", "-MQ")):
                 continue
             argv.append(a)
-        return argv + (EXTRA_FLAGS if sections else ["-Wno-error"]) + \
-            ["-o", out]
+        return argv + (EXTRA_FLAGS if sections and self.src.endswith(".c")
+                       else ["-Wno-error"]) + ["-o", out]
 
 
 SEPARATORS = (";", "&&", "||", "|", "&")
@@ -873,6 +932,51 @@ def same_code(a, b, stamped=None):
     return res
 
 
+def assembly_names(path):
+    """What an object of GENASSYM tells: {name: the sizes of the symbols
+    that spell its value}."""
+    res = {}
+    for y in elf.ElfFile(path).symbols:
+        if y.name and y.type == elf.STT_OBJECT and \
+                y.shndx != elf.SHN_UNDEF:
+            name = ASSYM_PART.sub("", y.name)
+            res.setdefault(name, []).append((y.name, y.size))
+    return {k: sorted(v) for k, v in res.items()}
+
+
+def settle_assembly(cmds, orig, patched):
+    """The commands without those of assembly sources and of GENASSYM.
+    make builds all of the former again when a header changes that one of
+    the latter reads; they are out of it when both sources of the tree
+    give the same.  An error if they do not: there is no way to patch
+    them."""
+    left = []
+    same = 0
+    for c in cmds:
+        a, b = orig[c.obj], patched[c.obj]
+        if GENASSYM.search(c.src):
+            na, nb = assembly_names(a), assembly_names(b)
+            names = sorted(n for n in set(na) | set(nb)
+                           if na.get(n) != nb.get(n))
+            if names:
+                raise BuildError(
+                    "the patch changes the layout of structures that "
+                    "assembly code or inline functions know from %s (%s): "
+                    "not supported" % (os.path.basename(c.src),
+                                       listed(names)))
+        elif not c.src.endswith(".c"):
+            if same_code(a, b):
+                raise BuildError(
+                    "the patch changes the code of %s through a header: "
+                    "assembly is not supported" % c.src)
+            same += 1
+        else:
+            left.append(c)
+    if same:
+        log("%d assembly object(s) stay as they are" % same)
+    return left
+
+
 def other_functions(path, image):
     """The functions of an object, compiled as the build of the kernel
     compiles it, whose code in the kernel (or in the module; image) is
@@ -1122,6 +1226,39 @@ def check_limits(kimg, extractions):
                          (relocs, module.MAX_RELOCS))
 
 
+def check_request_path(kimg, extractions):
+    """A switch of all threads at once waits until no thread is in a
+    function of the set.  The one that asks for the switch is a thread."""
+    bad = sorted({f.name for x in extractions for f in x.funcs
+                  if f.obj == KERNEL and f.name in REQUEST_PATH})
+    if bad:
+        raise BuildError(
+            "the thread that enables a patch is in %s itself: %s" % (
+                " and ".join("%s()" % n for n in bad),
+                "only a switch thread by thread gets past that "
+                "(--per-thread)" if kimg.live_patch_side == "livepatch" else
+                "this kernel, which switches all threads at once, can never "
+                "enable it"))
+
+
+def own_hooks(extractions, hooks, obj_hooks):
+    """obj_hooks with the names the linker knows: a hook that a patch adds
+    to a file of several modules is one function for each of them
+    (extract.shared_globals())."""
+    made = {name for ex in extractions for name in ex.provides}
+    names = sorted({t[0] for t in module.targets_of(extractions)} | {KERNEL})
+    for fn in hooks.values():
+        there = [n for n in names if fn and
+                 extract.shared_name(n, fn) in made]
+        if there:
+            raise BuildError("the hook %s is new in %s; give it to one file "
+                             "only" % (fn, " and in ".join(there)))
+    return {obj: {h: extract.shared_name(obj, fn)
+                  if fn and extract.shared_name(obj, fn) in made else fn
+                  for h, fn in fns.items()}
+            for obj, fns in (obj_hooks or {}).items()}
+
+
 def write_module_sources(kmoddir, name, extractions, kimg, hooks, sources,
                          srcdir, objdir, kpath, extra, buildpatch=None,
                          replace=False, replaces=None, obj_hooks=None,
@@ -1134,12 +1271,15 @@ def write_module_sources(kmoddir, name, extractions, kimg, hooks, sources,
         check_replace(kimg, buildpatch)
     if per_thread:
         check_per_thread(kimg, buildpatch, extractions)
+    else:
+        check_request_path(kimg, extractions)
     if targets:
         check_targets(kimg, buildpatch)
     check_limits(kimg, extractions)
     if obj_hooks and not targets:
         raise BuildError("hooks for %s, but the patch changes no module" %
                          ", ".join(sorted(obj_hooks)))
+    obj_hooks = own_hooks(extractions, hooks, obj_hooks)
     if buildpatch:
         with open(os.path.join(kmoddir, "kpb_meta.c"), "w") as fh:
             fh.write(meta.render_meta_c(name, extractions, hooks, sources))
@@ -1231,15 +1371,22 @@ def kernel_image_path(objdir):
                      "first" % objdir)
 
 
+def other_modules(objdir, images):
+    """Where the modules are that one of images (their files) may depend
+    on: built with the kernel, or next to it."""
+    return OtherModules([os.path.join(objdir, MODULES_DIR)] + sorted(
+        {os.path.dirname(os.path.abspath(p)) for p in images}))
+
+
 def analyze(pairs, kimg, kmoddir, line_ctx=None, keep_line_only=False,
-            touched=None):
+            touched=None, others=None):
     """pairs: list of (srcfile, orig_obj, patched_obj), with the
     kernel.ModuleImage as a fourth item for an object of a module;
     line_ctx: {patched_obj: patchmap.LineContext}; touched: the
-    patchmap.Touched of the patches. Returns report."""
-    diffs, extractions = [], []
+    patchmap.Touched of the patches; others: the kernel.OtherModules
+    those modules may depend on.  Returns report."""
+    units, extractions = [], []
     os.makedirs(kmoddir, exist_ok=True)
-    tu = 0
     for pair in pairs:
         srcfile, o, p = pair[:3]
         target = pair[3] if len(pair) > 3 else None
@@ -1253,15 +1400,30 @@ def analyze(pairs, kimg, kmoddir, line_ctx=None, keep_line_only=False,
             d.line_only = kept
             d.kept_line_only = True
         d.target = target.name if target is not None else KERNEL
-        diffs.append(d)
+        units.append((target, d, pi))
+    exposed = extract.exposed_statics([(t, d) for t, d, _pi in units])
+    shared = extract.shared_globals(units)
+    for target, d, pi in units:
         if not d.has_changes or d.errors:
             continue
+        tu = len(extractions)
         out = os.path.join(kmoddir, "kpb_tu%d.o" % tu)
-        ex = extract.extract(d, pi, kimg, tu, out, target)
-        extractions.append(ex)
-        tu += 1
+        extractions.append(extract.extract(d, pi, kimg, tu, out, target,
+                                           others, exposed, shared))
     extract.settle_externals(extractions)
-    return diffs, extractions
+    return [d for _t, d, _pi in units], extractions
+
+
+def shared_sysctls(diffs):
+    """[(name, [kernel or module])] of the new sysctls that several
+    objects bring, a file of the kernel and of a module or of two: the
+    kernel registers the one it sees first, of the object that comes
+    first here, and what a sysctl sets is that object's own copy."""
+    where = {}
+    for d in diffs:
+        for n in d.new_sysctls:
+            where.setdefault(n, []).append(getattr(d, "target", KERNEL))
+    return sorted((n, w) for n, w in where.items() if len(w) > 1)
 
 
 def print_report(diffs, extractions, fh=sys.stderr):
@@ -1279,12 +1441,19 @@ def print_report(diffs, extractions, fh=sys.stderr):
             print("    line     %s (only __LINE__ values differ; %s)" %
                   (n, "patched anyway, --keep-line-only" if kept else
                    "left out"), file=fh)
+        for n in getattr(d, "line_data", ()):
+            print("    line     %s (static data that differs only in the "
+                  "line it names; the kernel's is used)" % n, file=fh)
         for n in d.new_funcs:
             print("    new      %s" % n, file=fh)
         for n in sorted(d.parts):
             print("    part     %s (of %s)" % (n, d.parts[n]), file=fh)
         for n in d.new_objects:
-            print("    new data %s" % n, file=fh)
+            if n not in d.new_sysctls:
+                print("    new data %s" % n, file=fh)
+        for n in d.new_sysctls:
+            print("    sysctl   %s (new; there while the patch is loaded)" %
+                  n, file=fh)
         for n in sorted(getattr(d, "renamed", {})):
             print("    renamed  %s, %s in the original (numbered by the "
                   "compiler)" % (n, d.renamed[n]), file=fh)
@@ -1307,6 +1476,22 @@ def print_report(diffs, extractions, fh=sys.stderr):
             print("    warning: %s" % w, file=fh)
         for e in ex.errors:
             print("    ERROR: %s" % e, file=fh)
+    for name, where in shared_sysctls(diffs) if extractions else ():
+        print("  note: the sysctl %s is new in %s: the kernel registers the "
+              "first alone, and says of the rest that it \"failed to "
+              "unregister\" them when the patch is unloaded" %
+              (name, " and in ".join("the kernel" if w == KERNEL else w
+                                     for w in where)), file=fh)
+
+
+def without_problems(diffs, extractions):
+    """The kernel and the modules that the patch changes and that no
+    problem was found in, when there is one elsewhere."""
+    changed = {getattr(d, "target", KERNEL) for d in diffs if d.has_changes}
+    bad = {getattr(d, "target", KERNEL) for d in diffs if d.errors}
+    bad |= {KERNEL if x.target is None else x.target.name
+            for x in extractions if x.errors}
+    return sorted(changed - bad) if bad else []
 
 
 def report_json(diffs, extractions, kimg):
@@ -1329,6 +1514,14 @@ def report_json(diffs, extractions, kimg):
 
 
 def build(args):
+    locks = TreeLocks()
+    try:
+        return build_locked(args, locks)
+    finally:
+        locks.release()
+
+
+def build_locked(args, locks):
     env = dict(os.environ)
     srcdir = os.path.abspath(args.srcdir)
     objdir = os.path.abspath(args.objdir)
@@ -1375,6 +1568,7 @@ def build(args):
                              "which directory the patches are for")
         psrc = os.path.abspath(psrc or ext[0])
         emods = external_modules(ext, env, make_argv(args), margs)
+        locks.take([psrc, srcdir] if kpatches else [psrc])
         msp = SourcePatch(psrc, args.patches, args.strip)
         if kpatches:
             ksp = SourcePatch(srcdir, kpatches,
@@ -1383,6 +1577,7 @@ def build(args):
         raise BuildError("--module-make-arg, --module-src and "
                          "--kernel-patch go with --module-dir")
     else:
+        locks.take([srcdir])
         ksp = SourcePatch(srcdir, args.patches, args.strip)
     # The kernel's build answers for the kernel and the modules built
     # with it (intree); the make of a module built outside it for that
@@ -1522,7 +1717,8 @@ def build(args):
                 if not cmds:
                     raise BuildError("the patch changes nothing of %s "
                                      "(--only)" % ", ".join(sorted(only)))
-            asm = [c.src for c in cmds.values() if not c.src.endswith(".c")]
+            asm = sorted(c.src for c in cmds.values()
+                         if not c.src.endswith(".c"))
             newer = newer_sources(cmds.values(), sps, objdir)
             if newer:
                 log("note: %d source(s) that the patch does not touch are "
@@ -1533,16 +1729,21 @@ def build(args):
                     "assembly sources are newer than their objects: %s.  The "
                     "patch does not touch them, so the tree is not the one "
                     "that was built: take the sources of the build, or build "
-                    "the kernel again" % listed(sorted(asm)))
+                    "the kernel again" % listed(asm))
+            mine = {os.path.realpath(f) for sp in sps for f in sp.files}
+            asm = [f for f in asm if os.path.realpath(f) in mine]
             if asm:
                 raise BuildError("assembly sources changed, not supported: "
-                                 "%s" % ", ".join(asm))
+                                 "%s" % listed(asm))
             if not cmds:
                 said = []
                 if len(asked) < len(parts):
                     said.append("no object depends on the patched files")
                 if asked:
-                    said.append("make -n reports nothing to rebuild")
+                    said.append("make -n reports nothing to rebuild when "
+                                "%s changes" % listed([
+                                    os.path.relpath(f, sp.srcdir)
+                                    for sp in sps for f in sp.files], 2))
                 if len(parts) > 1:
                     q = ("are %s and %s the build directories of this "
                          "tree and of the module's sources, and are the "
@@ -1553,7 +1754,9 @@ def build(args):
                          "are the arguments of its make the same "
                          "(--module-make-arg)" % mpart.where)
                 else:
-                    q = "is %s the build directory of this tree" % objdir
+                    q = ("is that part of this kernel (its architecture, "
+                         "options and modules), and is %s the build "
+                         "directory of this tree" % objdir)
                 raise BuildError("%s; %s?" % (" and ".join(said), q))
             clist = sorted(cmds.values(), key=lambda c: c.obj)
             images = {}
@@ -1567,7 +1770,9 @@ def build(args):
                     log("module %s: %d function(s), id %08x" % ((
                         c.module,) + images[c.module].func_id()))
             if not args.skip_compiler_check:
-                check_compiler(kimg, clist[0], env,
+                check_compiler(kimg, next((c for c in clist
+                                           if c.src.endswith(".c")),
+                                          clist[0]), env,
                                os.path.join(workdir, "ident"))
             log("%d object(s) affected; compiling patched sources" %
                 len(clist))
@@ -1587,6 +1792,7 @@ def build(args):
                     sp.restore_times()
         finally:
             stop.end()
+    clist = settle_assembly(clist, orig, patched)
     if not getattr(args, "skip_build_check", False):
         # Only what the patch changes goes into its module.
         mine = [c for c in clist if c.external or
@@ -1599,27 +1805,16 @@ def build(args):
 
     pairs = [(os.path.basename(c.src), orig[c.obj], patched[c.obj],
               images.get(c.module)) for c in clist]
-    # The tree is back to the original: read the sources as they were.
-    # A source file belongs to the patches of the directory it is in.
-    pmaps = [(os.path.realpath(sp.srcdir),
-              patchmap.parse_files(sp.patches, sp.strip)) for sp in sps]
-
-    def lines_of(c):
-        rels = [(os.path.relpath(os.path.realpath(c.src), root), pm)
-                for root, pm in pmaps]
-        inside = [r for r in rels if not r[0].startswith(os.pardir + os.sep)]
-        for rel, pm in inside or rels:
-            ctx = patchmap.context_for(pm, rel, c.src)
-            if ctx is not None:
-                return ctx
-        return None
-
-    line_ctx = {patched[c.obj]: lines_of(c) for c in clist}
+    made = {src: next((ctx for ctx in (sp.line_context(src) for sp in sps)
+                       if ctx is not None), None)
+            for src in {c.src for c in clist}}
+    line_ctx = {patched[c.obj]: made[c.src] for c in clist}
     kmoddir = os.path.join(workdir, "kmod")
     diffs, extractions = analyze(pairs, kimg, kmoddir, line_ctx,
                                  getattr(args, "keep_line_only", False),
                                  patchmap.touched([p for sp in sps
-                                                   for p in sp.patches]))
+                                                   for p in sp.patches]),
+                                 other_modules(objdir, images))
     log("results:")
     print_report(diffs, extractions)
     with open(os.path.join(workdir, "report.json"), "w") as fh:
@@ -1628,9 +1823,29 @@ def build(args):
     errors = [e for d in diffs for e in d.errors] + \
              [e for x in extractions for e in x.errors]
     if errors:
-        raise BuildError("%d problem(s) found; see above" % len(errors))
-    if not any(x.funcs for x in extractions):
-        raise BuildError("no function changes found")
+        fine = without_problems(diffs, extractions)
+        raise BuildError("%d problem(s) found; see above%s%s" % (
+            len(errors), "" if not fine else
+            " (none in %s: %s makes a patch for that part alone, and leaves "
+            "the rest as it is)" % (", ".join(fine), " ".join(
+                "--only " + n for n in fine)),
+            ".  A hook can set a value that the patch cannot: README.md, "
+            "\"What cannot be live-patched\""
+            if any(diff.DATA_CHANGED in e for e in errors) else ""))
+    if not any(x.funcs for x in extractions) and extractions:
+        lines = sum(len(d.line_only) for d in diffs)
+        raise BuildError(
+            "the patch adds functions and changes none, and a live patch "
+            "has to change one%s" % (
+                "" if not lines else " (--keep-line-only patches the %d "
+                "that differ only in __LINE__ values)" % lines))
+    if not extractions:
+        raise BuildError(
+            "no function changes found: the %d object(s) that the patch "
+            "reaches have the same code with it.  What it changes may be "
+            "for kernels with other options (INVARIANTS, for an assertion), "
+            "or used by a module only that was not built with this kernel "
+            "(MODULES_OVERRIDE, WITHOUT_MODULES)" % len(clist))
 
     hooks = {h: getattr(args, h) for h in meta.HOOK_NAMES}
     extra = []
@@ -1676,7 +1891,7 @@ def build(args):
     log("done: %s" % dest)
     log("load:   kldload %s" % os.path.abspath(dest))
     log("enable: sysctl kern.patch.%s.enable=1" % args.name)
-    for t in module.targets_of(extractions):
+    for name in sorted(module.changed_modules(extractions)):
         log("note:   %s is patched while it is loaded, and each time it "
-            "is loaded" % t[0])
+            "is loaded" % name)
     return dest

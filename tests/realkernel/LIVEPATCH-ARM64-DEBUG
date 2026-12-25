@@ -17,6 +17,6 @@ include		VIRT
 ident		LIVEPATCH-ARM64-DEBUG
 
 nomakeoptions	WITH_CTF		# no ctfconvert pass: faster builds
-makeoptions	MODULES_OVERRIDE="cc/cc_dctcp cc/cc_htcp kpbmod opensolaris dtrace/dtrace dtrace/fbt dtrace/kinst dtrace/sdt"
+makeoptions	MODULES_OVERRIDE="cc/cc_dctcp cc/cc_htcp kpbmod kpbuse opensolaris dtrace/dtrace dtrace/fbt dtrace/kinst dtrace/sdt"
 
 options 	LIVEPATCH		# kernel live patching (kernel/)

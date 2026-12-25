@@ -1,0 +1,12 @@
+--- a/sys/modules/kpbuse/kpbuse.c
++++ b/sys/modules/kpbuse/kpbuse.c
+@@ -27,7 +27,8 @@
+ {
+ 	int v;
+ 
+-	v = 3 + kpbmod_scale(4);
++	/* kpatch-build test: data of another module. */
++	v = kpbmod_base + kpbmod_scale(5);
+ 	return (sysctl_handle_int(oidp, &v, 0, req));
+ }
+ SYSCTL_PROC(_debug, OID_AUTO, kpbuse,

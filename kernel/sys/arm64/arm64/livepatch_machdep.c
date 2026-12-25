@@ -491,7 +491,7 @@ livepatch_md_stack(struct thread *td, uintptr_t running_sp, uintptr_t *lo,
 	uintptr_t base, top, sp;
 
 	base = (uintptr_t)td->td_kstack;
-	top = (uintptr_t)td_kstack_top(td);
+	top = base + ptoa(td->td_kstack_pages);
 	sp = running_sp != 0 ? running_sp : td->td_pcb->pcb_sp;
 	/* Outside the stack (a thread that never ran): all of it. */
 	if (sp < base || sp >= top)

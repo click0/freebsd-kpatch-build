@@ -191,18 +191,19 @@ class VmScriptsTest(unittest.TestCase):
     def test_suites(self):
         _, mods = vm.parse_script(os.path.join(RK, "suite.vm"))
         self.assertEqual([m[0] for m in mods],
-                         ["hostname_tag", "nanosleep_edom", "loadav_often",
-                          "shadow_reads",
+                         ["hostname_tag", "sysctl_one", "sysctl_two",
+                          "nanosleep_edom", "loadav_often", "shadow_reads",
                           "shadow_follow", "shadow_dtor", "cumulative",
                           "veto_tag", "only_shadow", "dctcp_shift",
                           "cc_both",
-                          "mod_statics", "mod_two", "ext_fix", "ext_both",
+                          "mod_statics", "mod_two", "mod_use", "ext_fix",
+                          "ext_both",
                           "re_probe", "mod_hold",
                           "hold_all", "mod_fault", "mod_stale", "priv_note",
                           "mod_objhook", "pt_hold",
                           "pt_all",
                           "pt_two", "pt_back", "pt_forms", "host_pt",
-                          "nano_pt", "pt_entry",
+                          "nano_pt", "pt_entry", "req_all", "req_pt",
                           "purge_null", "priv_veto", "own_probes",
                           "nmi_step", "mca_quiet"])
         # On arm64 that without what is not there: the functions written
@@ -216,7 +217,7 @@ class VmScriptsTest(unittest.TestCase):
                           "mca_quiet"])
         self.assertEqual([m[0] for m in mods if "--per-thread" in m],
                          ["pt_hold", "pt_all", "pt_two", "host_pt",
-                          "nano_pt", "pt_entry"])
+                          "nano_pt", "pt_entry", "req_pt"])
         items, mods = vm.parse_script(os.path.join(RK, "suite-upstream.vm"))
         self.assertEqual([m[0] for m in mods],
                          ["hostname_tag", "loadav_often"])
@@ -975,7 +976,8 @@ class TestModuleTest(unittest.TestCase):
                 text = f.read()
             m = re.search(r'(?m)^makeoptions\s+MODULES_OVERRIDE="([^"]*)"',
                           text)
-            self.assertIn("kpbmod", m.group(1).split(), conf)
+            for mod in ("kpbmod", "kpbuse"):
+                self.assertIn(mod, m.group(1).split(), conf)
             # dtrace.vm: DTrace and the providers that write kernel text.
             for mod in ("opensolaris", "dtrace/dtrace", "dtrace/fbt",
                         "dtrace/kinst", "dtrace/sdt"):
@@ -984,7 +986,22 @@ class TestModuleTest(unittest.TestCase):
             self.assertEqual("-fpatchable-function-entry=5" in text,
                              conf == "LIVEPATCH-NOP", conf)
         with open(os.path.join(ROOT, "tools", "vmtest", "run-cycle.sh")) as f:
-            self.assertIn("tests/realkernel/kpbmod", f.read())
+            text = f.read()
+        self.assertIn("for m in kpbmod kpbuse; do\n", text)
+        self.assertIn('"$KPB/tests/realkernel/$m"/*', text)
+
+    def test_a_module_that_depends_on_it(self):
+        """twomodules.vm: kpbuse.ko uses kpbmod_scale() already, and the
+        patch for it a variable that it has no reference to."""
+        with open(os.path.join(RK, "kpbuse", "kpbuse.c")) as f:
+            text = f.read()
+        self.assertIn("MODULE_DEPEND(kpbuse, kpbmod, 1, 1, 1);", text)
+        self.assertIn("kpbmod_scale(4)", text)
+        self.assertNotIn("kpbmod_base", text)
+        with open(os.path.join(RK, "module-use.patch")) as f:
+            self.assertIn("+\tv = kpbmod_base + kpbmod_scale(5);", f.read())
+        self.assertRegex(self.read("kpbmod_a.c"),
+                         r"(?m)^int kpbmod_base = 7000;$")
 
     @unittest.skipUnless(shutil.which("clang"), "needs clang")
     def test_a_jump_into_its_first_instructions(self):
@@ -1027,8 +1044,8 @@ class TestModuleTest(unittest.TestCase):
         with open(os.path.join(RK, "module-back.patch")) as f:
             self.assertIn('+"\tmov\t$71, %eax\\n"', f.read())
         items, mods = vm.parse_script(os.path.join(RK, "perthread.vm"))
-        self.assertIn(("pt_back", "module-back.patch", "--per-thread"),
-                      [(m[0], os.path.basename(m[1]), m[2]) for m in mods])
+        self.assertIn(("pt_back", "module-back.patch", ("--per-thread",)),
+                      [(m[0], os.path.basename(m[1]), m[2:]) for m in mods])
 
     @unittest.skipUnless(shutil.which("clang"), "needs clang")
     def test_entries_written_by_hand(self):
@@ -1041,7 +1058,7 @@ class TestModuleTest(unittest.TestCase):
         self.assertNotIn("kpbmod_entry.c", self.sources("aarch64"))
         text = self.read("kpbmod_entry.c")
         asm = re.findall(r"(?s)\n(__asm__\(.*?\);)\n", text)
-        self.assertEqual(len(asm), 6)
+        self.assertEqual(len(asm), 7)
         tmp = tempfile.mkdtemp(prefix="kpb-vm.")
         self.addCleanup(shutil.rmtree, tmp, True)
         with open(os.path.join(tmp, "entry.c"), "w") as f:
@@ -1059,6 +1076,8 @@ class TestModuleTest(unittest.TestCase):
             "loop": ([1, 4, 16, 19, 21, 23, 25, 26, 27], 16, None),
             "time": ([2, 5, 10, 11], 5, None),
             "push": ([2, 4, 6, 7, 9, 10], 6, None),
+            # What the first finds, the second reads from the carry.
+            "bit": ([4, 7, 10, 13, 14], 7, None),
         }
         for name, (ends, entry, jump) in sorted(want.items()):
             sec = [s for s in ef.sections
@@ -1100,20 +1119,22 @@ class TestModuleTest(unittest.TestCase):
             self.assertEqual(patch.count("mov\t$%d, %%eax" % n), 1, n)
         self.assertIn('+"1:\tadd\t$105, %esi\\n"', patch)
         self.assertIn('+"\tpush\t$107\\n"', patch)
+        self.assertIn('+"\tadd\t$109, %eax\\n"', patch)
         self.assertIn("+\tv += 1000;\n", patch)
         items, mods = vm.parse_script(os.path.join(RK, "perthread.vm"))
-        self.assertIn(("pt_forms", "module-entry.patch", "--per-thread"),
-                      [(m[0], os.path.basename(m[1]), m[2]) for m in mods])
+        self.assertIn(("pt_forms", "module-entry.patch", ("--per-thread",)),
+                      [(m[0], os.path.basename(m[1]), m[2:]) for m in mods])
         text = "\n".join(str(i) for _l, i in items)
         self.assertEqual(text.count(
-            "test 1 2 word 3 -1 1234 0 count 4 0 1 loop 15 time 6 push 8"),
+            "test 1 2 word 3 -1 1234 0 count 4 0 1 loop 15 time 6 push 8 "
+            "bit 9 10"),
             4)
         self.assertEqual(text.count(
             "test 101 102 word 103 -1 1234 0 count 104 0 1 loop 315 "
-            "time 106 push 108"), 2)
-        # A stub for each of the six and for the handler of the patch.
-        self.assertIn("own=20 open=1 stubs=7", text)
-        self.assertIn('"loop %d time %d push %d"', self.read(
+            "time 106 push 108 bit 109 110"), 2)
+        # A stub for each of the seven and for the handler of the patch.
+        self.assertIn("own=20 open=1 stubs=8", text)
+        self.assertIn('"loop %d time %d push %d bit %d %d"', self.read(
             "kpbmod_entry.c"))
 
     def test_machine_checks(self):

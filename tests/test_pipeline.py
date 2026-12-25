@@ -833,5 +833,92 @@ class PipelineTest(unittest.TestCase):
         self.assertNotIn("y_alt.o", cmds["y_alt.o"].variant("/w/y.o")[:-1])
 
 
+@unittest.skipUnless(have(CC) and have(LD), "needs clang and ld.lld")
+class LinkageTest(unittest.TestCase):
+    """A patch that makes a global function or variable static, or a
+    static one global: the running kernel has them as they were."""
+
+    NOINL = "int __attribute__((noinline)) "
+    ONE = (NOINL + "shown(int x)\n{ return x + 1; }\n"
+           "int shown_state = 3;\n"
+           "static " + NOINL + "hidden(int x)\n{ return x * 5; }\n"
+           "static int hidden_state = 4;\n"
+           "int one(int x)\n{ hidden_state += x; shown_state += x;\n"
+           "return shown(x) + hidden(x) + hidden_state; }\n")
+    # Another static of each of the names, earlier in the kernel.
+    TWIN = ("static " + NOINL + "hidden(int x)\n{ return x * 7; }\n"
+            "static int hidden_state = 9;\n"
+            "int twin(int x)\n{ hidden_state += x;\n"
+            "return hidden(x) + hidden_state; }\n")
+    TWO = "int two(int x)\n{ return x; }\n"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="kpb-linkage.")
+        self.addCleanup(tmp.cleanup)
+        self.tmp = tmp.name
+        self.old = {n: self.compile("old", n, t) for n, t in (
+            ("twin", self.TWIN), ("one", self.ONE), ("two", self.TWO))}
+        start = self.compile("old", "start", "void _start(void) { }\n")
+        path = os.path.join(self.tmp, "kernel.full")
+        sh([LD, "-o", path, "--build-id=sha1", "-e", "_start",
+            "-Ttext=0xffffffff80300000", "-z", "norelro", start] +
+           [self.old[n] for n in ("twin", "one", "two")])
+        self.k = KernelImage(path)
+
+    def compile(self, d, name, text):
+        os.makedirs(os.path.join(self.tmp, d), exist_ok=True)
+        src = os.path.join(self.tmp, d, name + ".c")
+        with open(src, "w") as fh:
+            fh.write(text)
+        sh([CC, "-c"] + KFLAGS + SPLIT + [src, "-o", src[:-2] + ".o"])
+        return src[:-2] + ".o"
+
+    def analyze(self, **new):
+        """What the patch that turns the files into these does:
+        (functions, relocations, errors)."""
+        pairs = [(n + ".c", self.old[n], self.compile("new", n, t))
+                 for n, t in sorted(new.items())]
+        diffs, exs = build.analyze(pairs, self.k,
+                                   os.path.join(self.tmp, "kmod"))
+        return ({(f.name, f.sympos, f.srcfile if f.local else None)
+                 for ex in exs for f in ex.funcs},
+                {(r.real_name, r.sympos, r.srcfile)
+                 for ex in exs for r in ex.relocs},
+                [e for r in diffs + exs for e in r.errors])
+
+    def test_static_now(self):
+        # As a fix of 15.1 does with tcp_pulloutofband(): changed too.
+        one = self.ONE.replace("shown(int x)\n{ return x + 1",
+                               "shown(int x)\n{ return x + 2") \
+            .replace(self.NOINL + "shown", "static " + self.NOINL + "shown") \
+            .replace("int shown_state", "static int shown_state") \
+            .replace("shown_state += x", "shown_state += 2 * x")
+        funcs, _relocs, errors = self.analyze(one=one)
+        self.assertEqual(errors, [])
+        self.assertEqual(funcs, {("shown", 0, None), ("one", 0, None)})
+        # The kernel's variable, by its global name, and no copy of it.
+        obj = elf.ElfFile(os.path.join(self.tmp, "kmod", "kpb_tu0.o"))
+        self.assertEqual([s.defined for s in obj.symbols
+                          if s.name == "shown_state"], [False])
+
+    def test_static_no_longer(self):
+        one = self.ONE.replace("static ", "")
+        two = ("int hidden(int);\nextern int hidden_state;\n"
+               "int two(int x)\n{ return hidden(x) + hidden_state; }\n")
+        # Nothing changes in one.c but the linkage; two.c takes that
+        # file's hidden() and hidden_state, not the first of the name.
+        funcs, relocs, errors = self.analyze(one=one, two=two)
+        self.assertEqual(errors, [])
+        self.assertEqual(funcs, {("two", 0, None)})
+        self.assertEqual(relocs, {("hidden", 1, "one.c"),
+                                  ("hidden_state", 1, "one.c")})
+        # Changed as well.
+        funcs, relocs, errors = self.analyze(
+            one=one.replace("x * 5", "x * 6"), two=two)
+        self.assertEqual(errors, [])
+        self.assertEqual(funcs, {("two", 0, None), ("hidden", 1, "one.c")})
+        self.assertIn(("hidden_state", 1, "one.c"), relocs)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

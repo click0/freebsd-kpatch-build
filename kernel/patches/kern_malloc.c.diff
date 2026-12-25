@@ -20,24 +20,16 @@
 #
 --- a/sys/kern/kern_malloc.c
 +++ b/sys/kern/kern_malloc.c
-@@ -44,6 +44,7 @@
-  */
- 
+@@ -46,2 +46,3 @@
  #include "opt_ddb.h"
 +#include "opt_livepatch.h"
  #include "opt_vm.h"
- 
- #include <sys/param.h>
-@@ -52,6 +53,9 @@
- #include <sys/ckdint.h>
- #include <sys/kdb.h>
+@@ -54,2 +55,5 @@
  #include <sys/kernel.h>
 +#ifdef LIVEPATCH
 +#include <sys/livepatch.h>
 +#endif
  #include <sys/lock.h>
- #include <sys/malloc.h>
- #include <sys/msan.h>
 @@ -902,6 +906,10 @@
  	uma_slab_t slab;
  	u_long size;

@@ -67,6 +67,84 @@
   by the time `kernel/` said that a set was enabled. A site that was on
   stayed so when its probe was disabled, and one that was off did not
   fire any more. `tests/realkernel/dtrace.vm`.
+- `kernel/` applies to FreeBSD's `main`, `stable/15`, `releng/15.2` and
+  `releng/15.1` as of 2026-12-24, and `apply.sh` has `patch(1)` make no
+  guesses: in `main` and `stable/15`, where a disabled SDT probe is one
+  `nop` now and not five, it would have put a line into a function that
+  has no such variable any more. `kernel/` knows both forms.
+  `tools/check-trees.sh` checks every week that it still applies.
+  The test suite passes on a kernel of that day's `main`.
+- `build` takes a patch that changes a header read by assembly code.
+  make rebuilds every `.S` file of the kernel after a change to a
+  header that `genassym.c` reads, and the tool refused all such patches
+  ("assembly sources changed"). It compiles these files too now, and
+  refuses only a patch that changes their code, or a size or offset
+  that `genassym.c` tells them.
+- `build` takes several patches of which one changes what an earlier one
+  has made (a fix and the fix for it, a cumulative patch); each was
+  checked against the unpatched source.
+- Two runs of `build` in one source tree wait for one another. They
+  had compiled each other's patch into their objects.
+- Functions with two names (`__strong_reference()`, `#pragma weak`), as
+  in ZFS's `dbuf.c`, no longer stop the build of every patch for their
+  file. A patch that turns a second name into a function, or back, is
+  refused.
+- A string that code reads from its middle, and the line number in a
+  fail point, no longer count as static data that the patch renames or
+  changes.
+- A sysctl that the patch adds goes into the patch module, with its
+  nodes, and a fail point with its sysctls: the kernel registers those
+  of every module. They were refused as a changed linker set. A sysctl
+  that leads to something in a module the patch is for is refused.
+  `tests/realkernel/sysctl.vm`. When the file is part of the kernel and
+  of a module, or of two modules, each brings the sysctl and the kernel
+  registers one: `build` says so.
+- A patch for a module that takes functions or data from another module
+  (`alias_smedia.ko` from `libalias.ko`, `linux.ko` from
+  `linux_common.ko`): the new code reaches them by position, as those of
+  its own module, and `inspect` lists the other module as `refers to:`.
+  The build warned that such a patch would not load, and it did not.
+  `tests/realkernel/twomodules.vm`, `kpbuse.ko`.
+- arm64: new code of a module can use a global variable that another
+  source file of the module defines. It was refused.
+- A patch that cannot be built because of one object it changes (a test
+  module, say) names the part that has no problem and could be patched
+  alone: `--only kernel`.
+- `build` names the files when no object depends on what the patch
+  changes, and asks about the architecture and the options too.
+- `build` takes a patch that makes a global function or variable static,
+  or takes `static` away and uses the name in another file. The first
+  was refused ("not found in the kernel"); the second was reported as a
+  symbol that is not there, or reached another file's static of the same
+  name. docs/DESIGN.md 3.
+- `build` takes a patch that adds a global function to a file which is
+  part of several modules (`linux.ko` and `linux64.ko`): the copies got
+  one name, and the link of the patch module failed with `duplicate
+  symbol`. docs/DESIGN.md 3.
+- Functions that differ only in `__LINE__` are told in three more cases:
+  when the patch applies at other lines than it says, when several
+  patches change the file, and for the function right above or below one
+  that the patch adds or removes. They were patched without need. A
+  number that the patch changes in the source is never taken for a line.
+  docs/DESIGN.md 2.
+- A patch for up to 64 modules and 1024 functions (16 and 256 before; a
+  kernel built with an earlier `kernel/` still takes no more than that).
+  One cumulative patch of the kernel fixes of FreeBSD 15.1 changes 25
+  modules and takes functions from three more.
+- A patch for a function that the request to enable it is in
+  (`amd64_syscall()`, `sysctl_root()`) needs `--per-thread`. `build`
+  says so, and so does `kernel/`, after one try and not five.
+  `tests/realkernel/perthread-kernel.vm`; docs/DESIGN.md 4.3.
+- `--per-thread` takes functions that start with a test of a bit, `adc`,
+  `sbb`, `setcc`, `cmovcc`, `bsr`, `cdqe`, a rotation, a shift by `%cl`
+  or a `push` of memory: a fix of FreeBSD 15.1 changes one
+  (`rack_update_pcm_ack()` of tcp_rack.ko, a `bt`). A kernel built with
+  an earlier `kernel/` switches such a function with all threads at once.
+  `tests/realkernel/perthread.vm`; docs/DESIGN.md 4.9.
+- README.md, "What cannot be live-patched": how to make a fix fit that
+  gives a table or a variable another value, with an example from
+  FreeBSD 15.1. The error for such a patch names the place, and a patch
+  that only adds functions gets an error of its own.
 - `docs/ANALYSIS.md`: the findings C1 to C5 in `buildpatch(8)` run on
   test modules, C1 also on a real kernel and counted in `GENERIC`; C5
   is harmless, C7 (NULL as the source file) and C8 (`sh_info`) are new.

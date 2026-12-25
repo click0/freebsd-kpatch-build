@@ -34,7 +34,7 @@ import struct
 
 from . import a64, elf
 from .diff import (DiffError, POSSIBLE_BIASES, SDT_TRACEPOINT_PLACE,
-                   SDT_TRACEPOINT_SET, SDT_TRACEPOINT_SIZE)
+                   SDT_TRACEPOINT_SET, SDT_TRACEPOINT_SIZE, SYSCTL_SET)
 from .kernel import KernelError
 from .module import SET_ENDS
 
@@ -77,6 +77,7 @@ class Extraction:
         self.srcfile = srcfile
         self.out_path = out_path
         self.target = None   # kernel.ModuleImage of a module's object
+        self.others = []     # those of other modules it refers to
         self.funcs = []      # PatchedFunc
         self.relocs = []     # LocalReloc
         self.copied = []     # unchanged locals copied into the patch
@@ -90,8 +91,9 @@ class Extraction:
 
 
 def missing_external(name):
-    return ("external '%s' is not in the kernel symbol table; the module "
-            "will fail to load unless another module provides it" % name)
+    return ("external '%s' is not in the kernel symbol table, nor in one "
+            "module that the patched one depends on; the module will fail "
+            "to load unless another module provides it" % name)
 
 
 def settle_externals(extractions):
@@ -205,7 +207,8 @@ def relax_file(path):
 
 
 class _Extractor:
-    def __init__(self, tudiff, obj, kimg, tu_id, out_path, target=None):
+    def __init__(self, tudiff, obj, kimg, tu_id, out_path, target=None,
+                 others=None, exposed=None, shared=None):
         self.d = tudiff
         self.obj = obj
         self.k = kimg
@@ -215,6 +218,9 @@ class _Extractor:
         # define comes from the kernel by name.
         self.t = target or kimg
         self.objname = target.name if target is not None else KERNEL
+        self.others = others    # for what the target takes from another
+        self.exposed = exposed or {}    # exposed_statics()
+        self.shared = shared or {}      # shared_globals()
         self.tu = tu_id
         self.res = Extraction(tu_id, obj.srcfile, out_path)
         self.res.target = target
@@ -225,7 +231,7 @@ class _Extractor:
         # the literals with the pages of such symbols.
         self.address = {}
         self.literals = {}
-        self.litsec = None
+        self.litsec = self.litsym = None
         self.included_funcs = set(tudiff.changed) | set(tudiff.new_funcs) | \
             set(tudiff.parts)
         self.originals = set()  # changed functions found in the target
@@ -238,6 +244,8 @@ class _Extractor:
         self.names = set()    # what made_name() has given out
         self.tpsecs = {}      # name -> writer section of tracepoint records
         self.tpdone = {}      # (section, record) -> None, or why left out
+        self.sysctls = {}     # patched section index -> new sysctl in it
+        self.here = None      # the section whose relocations are read
 
     # -- sections ------------------------------------------------------------
 
@@ -290,6 +298,12 @@ class _Extractor:
         self.names.add(made)
         return made
 
+    def link_name(self, name):
+        """The name by which the linker of the patch knows a global symbol
+        that the patch adds to the target."""
+        return shared_name(self.objname, name) \
+            if self.objname in self.shared.get(name, ()) else name
+
     def define(self, sym, name, bind):
         key = ("def", sym.index)
         if key not in self.symmap:
@@ -297,6 +311,8 @@ class _Extractor:
             if sym.type == elf.STT_FUNC:
                 newname = ".text." + name
             wsec = self.include_section(sym.shndx, newname)
+            if bind != elf.STB_LOCAL and name == sym.name:
+                name = self.link_name(name)
             self.symmap[key] = self.w.add_symbol(name, sym.value, sym.size,
                                                  bind, sym.type, wsec)
             if bind == elf.STB_GLOBAL:
@@ -314,12 +330,83 @@ class _Extractor:
                     self.address[self.symmap[key]] = there[0].value
         return self.symmap[key]
 
+    def main_name(self, sym):
+        """The symbol of a function by which the patch knows it, for one of
+        its other names (diff.ObjInfo.aliases): the function itself, or
+        sym when it is not the same place in the target.  A weak name may
+        be that of a function of another file there."""
+        main = self.obj.aliases.get(sym.name)
+        if main is None or not sym.defined or sym.type != elf.STT_FUNC or \
+                main.name not in self.included_funcs:
+            return sym
+        there = {s.value for s in self.t.matches(sym.name)}
+        if main.name in self.d.new_funcs and not there:
+            return main
+        # Not told: the name leads to the target's function, which leads
+        # to the new code.
+        return main if len(there) == 1 and there == {
+            s.value for s in self.t.matches(main.name)} else sym
+
+    def was_local(self, sym):
+        """Whether a symbol is static in the original, and so in the
+        target: the patch may have changed that."""
+        return self.d.rebound.get(sym.name, sym.local)
+
+    def exposed_static(self, name):
+        """The symbol for what another source file kept static until the
+        patch: it is that in the target, where the linker might take
+        another one of the name.  None when there is no such thing."""
+        for objname, image in ((self.objname, self.t), (KERNEL, self.k)):
+            srcfile = self.exposed.get((objname, name))
+            if srcfile is None:
+                continue
+            key = ("exposed", name)
+            if key not in self.symmap:
+                lname = self.made_name(self.prefix, name)
+                self.symmap[key] = wsym = self.undef(lname)
+                try:
+                    pos, ksym = image.find(name, srcfile, want_local=True)
+                except KernelError as e:
+                    self.res.errors.append(
+                        "reference to '%s', static in %s before the patch, "
+                        "cannot be satisfied: %s" % (name, srcfile, e))
+                    return wsym
+                if self.arm64:
+                    self.address[wsym] = ksym.value
+                self.res.relocs.append(LocalReloc(lname, name, pos, srcfile,
+                                                  objname))
+            return self.symmap[key]
+        return None
+
+    def shared_global(self, name):
+        """The symbol for what the patch adds to more than one of the
+        kernel and its modules: the target's own, else the kernel's."""
+        there = self.shared[name]
+        objname = self.objname if self.objname in there else KERNEL
+        if objname not in there and ("undef", name) not in self.symmap:
+            self.res.errors.append(
+                "'%s' is new in %s; which of them %s means cannot be told" %
+                (name, " and in ".join(sorted(there)), self.objname))
+        return self.undef(shared_name(objname, name) if objname in there
+                          else name)
+
     def resolve(self, sym):
         """Writer symbol standing for a named symbol of the patched object."""
+        sym = self.main_name(sym)
         name = sym.name
         if not sym.defined:
+            wsym = self.exposed_static(name)
+            if wsym is not None:
+                return wsym
+            if name in self.shared:
+                return self.shared_global(name)
             if self.t is not self.k and self.module_has_global(name):
                 return self.module_global(name)
+            if self.t is not self.k and self.others is not None and \
+                    not self.k.matches(name):
+                other = self.others.provider(self.t, name, self.k)
+                if other is not None:
+                    return self.module_global(name, other)
             bind = elf.STB_WEAK if sym.bind == elf.STB_WEAK else elf.STB_GLOBAL
             if (bind != elf.STB_WEAK and ("undef", name) not in self.symmap
                     and not self.k.matches(name)):
@@ -344,7 +431,7 @@ class _Extractor:
             self.warn_numbered(name)
         if sym.type == elf.STT_OBJECT and name in self.new_objects:
             return self.define(sym, name, sym.bind)
-        if not sym.local:
+        if not self.was_local(sym):
             if self.t is not self.k:
                 return self.module_global(name)
             self.require_kernel_global(name)
@@ -374,11 +461,23 @@ class _Extractor:
                 return self.symmap[("def", sym.index)]
             return self.define(sym, self.made_name("__kpb_new_%d_" % self.tu,
                                                    sym.name), elf.STB_GLOBAL)
-        return self.define(sym, sym.name, sym.bind)
+        wsym = self.define(sym, sym.name, sym.bind)
+        for name, main in sorted(self.obj.aliases.items()):
+            # Other objects of the patch may use the other names.
+            if main is sym and ("alias", name) not in self.symmap:
+                other = next(s for s in self.obj.elf.symbols
+                             if s.name == name and s.defined)
+                made = name if other.local else self.link_name(name)
+                self.symmap[("alias", name)] = self.w.add_symbol(
+                    made, other.value, other.size, other.bind, other.type,
+                    self.secmap[sym.shndx])
+                if not other.local:
+                    self.res.provides.add(made)
+        return wsym
 
     def original_func(self, sym):
         """The function that a changed one stands in for."""
-        if sym.local:
+        if self.was_local(sym):
             return self.kernel_local(sym)
         if self.t is not self.k:
             return self.module_global(sym.name)
@@ -398,8 +497,10 @@ class _Extractor:
             return False
         return True
 
-    def module_global(self, name):
-        """A global symbol of the module the object is part of."""
+    def module_global(self, name, other=None):
+        """A global symbol of the module the object is part of, or of the
+        other module (kernel.OtherModules)."""
+        image = other or self.t
         key = ("modglobal", name)
         if key in self.symmap:
             return self.symmap[key]
@@ -407,14 +508,19 @@ class _Extractor:
         wsym = self.undef(lname)
         self.symmap[key] = wsym
         try:
-            pos, _msym = self.t.find(name, want_local=False)
+            pos, msym = image.find(name, want_local=False)
         except KernelError as e:
             self.res.errors.append(
                 "reference to global '%s' cannot be satisfied: %s" %
                 (name, e))
             return wsym
-        self.res.relocs.append(LocalReloc(lname, name, pos,
-                                          self.obj.srcfile, self.objname))
+        if self.arm64:
+            self.address[wsym] = msym.value
+        if other is not None and other not in self.res.others:
+            self.res.others.append(other)
+        self.res.relocs.append(LocalReloc(
+            lname, name, pos, self.obj.srcfile,
+            self.objname if other is None else other.name))
         return wsym
 
     def kernel_local(self, sym):
@@ -463,12 +569,14 @@ class _Extractor:
         """Writer symbol for a named symbol that a reference leads to.
         start: it points to the first byte; address: it is not a branch
         (takes_address())."""
+        sym = self.main_name(sym)
         if not (address and start and sym.type == elf.STT_FUNC):
             return self.resolve(sym)
         if sym.name in self.originals and sym.defined:
             return self.original_func(sym)
         wsym = self.resolve(sym)
         if ("def", sym.index) in self.symmap and \
+                self.here not in self.sysctls and \
                 sym.name not in self.d.changed + self.res.addressed:
             self.res.addressed.append(sym.name)
         return wsym
@@ -556,6 +664,7 @@ class _Extractor:
         wsec.data = bytes(data)
 
     def process(self, idx):
+        self.here = idx
         if self.arm64:
             self.process_arm64(idx)
             return
@@ -641,9 +750,10 @@ class _Extractor:
         """Whether the module the patch changes defines the probe."""
         return self.t is not self.k and self.module_has_global(name)
 
-    def site_section(self, sec, name):
-        """The section of the patch for the records of the sites: sdt's
-        set, or the one of kernel/ (LIVEPATCH_SITES_SET)."""
+    def set_section(self, sec, name):
+        """The section of the patch for a linker set, for entries of sec:
+        the records of the sites (sdt's set, or the one of kernel/,
+        LIVEPATCH_SITES_SET), or new sysctls."""
         if name not in self.tpsecs:
             self.check_align(sec)
             self.tpsecs[name] = self.w.add_section(
@@ -700,10 +810,10 @@ class _Extractor:
                 if why is not None:
                     continue
                 if self.own_probe(probe):
-                    out = self.site_section(sec, LIVEPATCH_SITES_SET)
+                    out = self.set_section(sec, LIVEPATCH_SITES_SET)
                     psym = self.module_global(probe)
                 else:
-                    out = self.site_section(sec, SDT_TRACEPOINT_SET)
+                    out = self.set_section(sec, SDT_TRACEPOINT_SET)
                     psym = self.undef(probe)
                 at = len(out.data)
                 out.data += data[k * size:(k + 1) * size]
@@ -728,6 +838,54 @@ class _Extractor:
                 "%d DTrace SDT probe site(s) in '%s' left out of the patch "
                 "(%s): no probe fires there in the patched code" %
                 (len(n), name, why))
+
+    # -- new sysctls ---------------------------------------------------------
+
+    def carry_sysctls(self):
+        """Put the sysctls that the source adds into a set of the patch:
+        the kernel registers them when it loads the patch, and takes them
+        away when it unloads it, so func_at() has nothing to warn of for
+        their handlers."""
+        for name in self.d.new_sysctls:
+            sec = self.obj.elf.section(SYSCTL_SET)
+            sym = self.obj.objects[name]
+            self.sysctls[sym.shndx] = name
+            out = self.set_section(sec, SYSCTL_SET)
+            at = len(out.data)
+            out.data += bytes(8)
+            out.size = len(out.data)
+            self.w.add_rela(out, at, self.resolve(sym), self.pointer, 0)
+
+    def check_sysctls(self):
+        """A sysctl of the patch can be read as long as the patch is
+        loaded, which may be before the module that the patch is for, or
+        after it: nothing that it leads to may be in that module."""
+        away = {r.local_name: (r.real_name, r.obj) for r in self.res.relocs
+                if r.obj != KERNEL}
+        if not away:
+            return
+        for idx, name in sorted(self.sysctls.items(), key=lambda x: x[1]):
+            seen, todo = set(), [(self.secmap[idx], None)]
+            while todo:
+                sec, only = todo.pop()
+                if (sec.index, only) in seen:
+                    continue
+                seen.add((sec.index, only))
+                for offset, wsym, _type, addend in sec.relas:
+                    if only is not None and offset != only:
+                        continue
+                    if wsym.name in away:
+                        self.res.errors.append(
+                            "the new sysctl '%s' needs '%s' of %s, which "
+                            "can be absent while the patch is loaded; not "
+                            "supported" % ((name,) + away[wsym.name]))
+                        todo = []
+                        break
+                    if 0 < wsym.shndx < elf.SHN_LORESERVE:
+                        # Of the pointers of an arm64 patch only the one.
+                        todo.append((self.w.sec(wsym.shndx),
+                                     addend if wsym is self.litsym
+                                     else None))
 
     # -- driver --------------------------------------------------------------
 
@@ -758,7 +916,7 @@ class _Extractor:
             sym = fsyms[name]
             try:
                 pos, ksym = self.t.find(name, self.obj.srcfile,
-                                        want_local=sym.local)
+                                        want_local=self.was_local(sym))
             except KernelError as e:
                 self.res.errors.append(
                     "changed function '%s' not found in the %s: %s "
@@ -772,17 +930,19 @@ class _Extractor:
             self.originals.add(name)
             wsym = self.define_included_func(sym)
             func = PatchedFunc(name, wsym.name, pos, self.obj.srcfile,
-                               sym.local, self.objname)
+                               self.was_local(sym), self.objname)
             func.per_thread_problem = self.t.per_thread_problem(ksym)
             self.res.funcs.append(func)
         for name in self.d.new_funcs + sorted(self.d.parts):
             self.define_included_func(fsyms[name])
+        self.carry_sysctls()
         while True:
             while self.queue:
                 self.process(self.queue.pop(0))
             if not self.carry_sites():
                 break
         self.report_sites()
+        self.check_sysctls()
         for name in self.res.addressed:
             self.res.warnings.append(
                 "the address of '%s' is taken, and only the patch has that "
@@ -791,8 +951,46 @@ class _Extractor:
                 "the patch must not be unloaded before it is dropped" % name)
 
 
-def extract(tudiff, patched_obj, kimg, tu_id, out_path, target=None):
+def exposed_statics(diffs):
+    """{(kernel or module, name): source file} of the functions and data
+    that a patch no longer keeps static, for the other files of the patch
+    that use them now.  diffs: [(kernel.ModuleImage or None, TUDiff)]."""
+    return {(KERNEL if target is None else target.name, name): d.srcfile
+            for target, d in diffs
+            for name, was_static in d.rebound.items() if was_static}
+
+
+def shared_name(objname, name):
+    return "__kpb_%s_%s" % (_ident(objname), name)
+
+
+def shared_globals(units):
+    """{name: {kernel or module}} of the global functions and data that a
+    patch adds to more than one of them, through a file that is compiled
+    for each: the patch is linked into one module, where every one needs
+    a name of its own (shared_name()).  units: [(kernel.ModuleImage or
+    None, TUDiff, ObjInfo of the patched object)]."""
+    there = {}
+    for target, d, obj in units:
+        new = set(d.new_funcs)
+        syms = [obj.funcs[n] for n in new] + \
+            [obj.objects[n] for n in d.new_objects] + \
+            [s for s in obj.elf.symbols
+             if s.defined and s.name in obj.aliases and
+             obj.aliases[s.name].name in new]
+        for sym in syms:
+            if not sym.local:
+                there.setdefault(sym.name, set()).add(
+                    KERNEL if target is None else target.name)
+    return {name: objs for name, objs in there.items() if len(objs) > 1}
+
+
+def extract(tudiff, patched_obj, kimg, tu_id, out_path, target=None,
+            others=None, exposed=None, shared=None):
     """Write the patch object for one TU; return an Extraction.  target:
-    the kernel.ModuleImage of the module the object is part of."""
+    the kernel.ModuleImage of the module the object is part of; others:
+    the kernel.OtherModules that this one may depend on; exposed and
+    shared: the exposed_statics() and shared_globals() of the whole
+    patch."""
     return _Extractor(tudiff, patched_obj, kimg, tu_id, out_path,
-                      target).run()
+                      target, others, exposed, shared).run()

@@ -401,6 +401,9 @@ class ElfWriter:
         self._secs.append(sec)
         return sec
 
+    def sec(self, index):
+        return self._secs[index - 1]
+
     def add_symbol(self, name, value=0, size=0, bind=STB_LOCAL,
                    stype=STT_NOTYPE, section=None, shndx=None,
                    other=STV_DEFAULT):

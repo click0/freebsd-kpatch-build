@@ -48,8 +48,9 @@ kpb/a64.py            the same for arm64: what a relocation's instruction
 kpb/kernel.py         kernel.full: build-id, compiler, sympos (kernel rules);
                       ModuleImage: a foo.ko as the target of a patch
 kpb/diff.py           per-function object comparison, normalized relocations
-kpb/patchmap.py       line maps of a patch + function extents (__LINE__-only
-                      differences of debug kernels)
+kpb/patchmap.py       line map of a file before and after the patches +
+                      function extents (__LINE__-only differences of debug
+                      kernels)
 kpb/extract.py        builds the patch object, PATCH_RELOC for statics
 kpb/module.py         module records (kpatch_info), Makefile, finalize, reader
 kpb/meta.py           kpb_meta.c + Makefile for buildpatch.mk (--buildpatch)
@@ -116,9 +117,10 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       -fpatchable-function-entry=5), LIVEPATCH-ARM64,
                       LIVEPATCH-ARM64-DEBUG configs; patches
                       (hostname, nanosleep, shadow, cumulative, module,
-                      module-kernel, module-two, module-statics,
+                      module-kernel, module-two, module-use, module-statics,
                       module-hold, module-hold-all, module-hold-two,
                       callout: loadav(), which sets its callout again;
+                      new-sysctl: a node and a tunable of the patch;
                       cache-purge: a function with SDT probes;
                       priv-check: one with four probe sites;
                       entry-forms: functions whose first
@@ -136,7 +138,7 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       (module-stale) and a fifth with a function
                       written by hand whose jump a sysctl points
                       into its first instructions (module-back),
-                      and a sixth with six such functions
+                      and a sixth with seven such functions
                       (kpbmod_entry.c, module-entry) and a seventh
                       with DTrace SDT probes the module defines
                       (kpbmod_sdt.c, module-sdt) and an eighth with a
@@ -145,8 +147,10 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       ld does on arm64 (kpbmod_fault.c,
                       module-fault), which
                       run-cycle.sh copies to sys/modules/kpbmod of the
-                      tree
-                      + .vm scripts (callout.vm: a function that gives
+                      tree, as it does kpbuse/, a module that takes a
+                      function from kpbmod.ko (module-use)
+                      + .vm scripts (sysctl.vm: a sysctl that a patch
+                      adds; callout.vm: a function that gives
                       the kernel its own address; shadow.vm: shadow
                       variables and a callback, shadow-hooks.c;
                       follow.vm: variables
@@ -160,7 +164,9 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       which comes and goes, one of them also for a
                       function of the kernel; twomodules.vm: one
                       patch for cc_dctcp.ko and kpbmod.ko, one for the
-                      second of two statics of a name; extmod.vm: a
+                      second of two statics of a name, one for
+                      kpbuse.ko that reads data of kpbmod.ko;
+                      extmod.vm: a
                       patch for kpbext.ko of extmod/, a module that
                       run-cycle.sh builds outside the kernel build,
                       as a port would, and one for it and the kernel
@@ -242,6 +248,8 @@ tools/b10-workaround.sh  boot panic B10 of the upstream branch: check a
                       kern_kpatch.c, or work around it in a local checkout
 docs/CLOUD-TEST.md    real-kernel test plan: cross-build + QEMU
 tools/check-upstream.sh  compares docs/upstream.lock with upstream
+tools/check-trees.sh  does kernel/ still apply to FreeBSD's main, stable
+                      and release branches (fetches only the files it changes)
 tools/release-notes.py  checks a version and prints the text of its
                       release (for .github/workflows/release.yml)
 docs/releases/        X.Y.Z.md: the text of a release, when it has one
@@ -270,10 +278,12 @@ KPB_FUZZ_N=3000 KPB_FUZZ_SEED=7 python3 -m unittest discover -s tests/fuzz
                                            # longer fuzz run (default 300, 1)
 ./kpatch-build --help
 sh tools/check-upstream.sh                 # 0 = no change, 10 = changed
+sh tools/check-trees.sh                    # 0 = kernel/ applies, 10 = not
 ```
 
 CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
-`upstream-watch.yml` checks upstream weekly and opens an issue.
+`upstream-watch.yml` checks upstream weekly, and whether `kernel/` still
+applies to FreeBSD's branches, and opens an issue.
 
 ## Conventions
 
@@ -368,7 +378,8 @@ CI (`.github/workflows/tests.yml`) runs the suite on Ubuntu 24.04;
   return addresses (call-preceded) and trap-frame PCs in the affected
   code; disable checks the module's functions. Test changes there with
   `run-cycle.sh --overlay -k LIVEPATCH-DEBUG --suite` (`SMP=4`): hostname,
-  nanosleep, callout, shadow, follow, veto, replace, replace-set, module,
+  sysctl, nanosleep, callout, shadow, follow, veto, replace,
+  replace-set, module,
   twomodules, extmod, port (which fetches the source of a port once),
   busy, stale, objhooks, perthread, dtrace, nmi, mce and stress in one
   boot, then preload with two more. After a

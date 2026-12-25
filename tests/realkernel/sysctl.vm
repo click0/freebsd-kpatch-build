@@ -1,0 +1,81 @@
+# sysctl.vm — a patch that adds a sysctl of its own (kpatch-build)
+#
+# Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh on a tree
+# with kernel/ (also part of --suite).  new-sysctl.patch adds a node and a
+# tunable to kern_mib.c, which the new code of sysctl_hostname() reads.
+# They are in the patch module's own sysctl_set, which the kernel registers
+# as that of any module: they are there while the patch is loaded, enabled
+# or not, and the loader's variables set the tunable.  The same patch
+# under a second name: of two sysctls with one name the kernel keeps the
+# first (docs/DESIGN.md, section 2).
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.3.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+
+@module sysctl_one new-sysctl.patch
+@module sysctl_two new-sysctl.patch
+@include boot.vm
+sysctl -n kern.kpb.tag
+@expect unknown oid
+kldload /mnt/sysctl_one.ko
+@expect-rc 0
+sysctl -n kern.kpb.tag
+@expect (?m)^1\s*$
+sysctl -d kern.kpb.tag
+@expect kern\.kpb\.tag: mark the host name
+sysctl kern.patch.sysctl_one.enable=1
+@expect-rc 0
+sysctl -n kern.hostname
+@expect (?m)^kpb1-freebsd\s*$
+sysctl kern.kpb.tag=7
+@expect-rc 0
+sysctl -n kern.hostname
+@expect (?m)^kpb7-freebsd\s*$
+sysctl kern.kpb.tag=0 && sysctl -n kern.hostname
+@expect (?m)^freebsd\s*$
+sysctl kern.patch.sysctl_one.enable=0
+@expect-rc 0
+sysctl kern.kpb.tag=5 && sysctl -n kern.hostname
+@expect (?m)^freebsd\s*$
+
+# A second patch with a sysctl of that name: the first one's stays.  The
+# kernel says nothing: the second leaf is in the second patch's own node,
+# which never gets into the tree.
+kldload /mnt/sysctl_two.ko
+@expect-rc 0
+sysctl -n kern.kpb.tag
+@expect (?m)^5\s*$
+sysctl kern.patch.sysctl_two.enable=1
+@expect-rc 0
+sysctl -n kern.hostname
+@expect (?m)^kpb1-freebsd\s*$
+sysctl kern.patch.sysctl_two.enable=0
+@expect-rc 0
+# It goes with the first patch, and a new load brings it again.
+kldunload sysctl_one
+@expect-rc 0
+sysctl -n kern.kpb.tag
+@expect unknown oid
+kldunload sysctl_two
+@expect-rc 0
+dmesg | tail -3
+@expect failed\(22\) to unregister sysctl\(kpb\)
+kenv kern.kpb.tag=3 && kldload /mnt/sysctl_two.ko
+@expect-rc 0
+sysctl -n kern.kpb.tag
+@expect (?m)^3\s*$
+sysctl kern.patch.sysctl_two.enable=1
+@expect-rc 0
+sysctl -n kern.hostname
+@expect (?m)^kpb3-freebsd\s*$
+sysctl kern.patch.sysctl_two.enable=0 && kldunload sysctl_two
+@expect-rc 0
+kenv -u kern.kpb.tag
+@expect-rc 0
+sysctl -a | grep -c 'kern\.kpb'
+@expect (?m)^0\s*$
+sysctl -n kern.hostname
+@expect (?m)^freebsd\s*$
+dmesg | tail -20

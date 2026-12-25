@@ -108,9 +108,9 @@ _Static_assert(sizeof(struct livepatch_md_objhook) == 32,
 #endif
 
 #define	LIVEPATCH_MAX_SETS	32
-#define	LIVEPATCH_MAX_FUNCS	256
+#define	LIVEPATCH_MAX_FUNCS	1024
 #define	LIVEPATCH_MAX_RELOCS	4096
-#define	LIVEPATCH_MAX_OBJS	16	/* modules a patch changes */
+#define	LIVEPATCH_MAX_OBJS	64	/* modules a patch changes */
 #define	LIVEPATCH_MAX_REPLACES	64	/* sets a patch names to replace */
 #define	LIVEPATCH_MAX_OBJHOOKS	64	/* hooks of sets for modules */
 #define	LIVEPATCH_MAX_SYM	256	/* longest symbol name */
@@ -2601,10 +2601,11 @@ livepatch_on_cpu(const struct livepatch_rv *rv, const struct thread *td)
  * Call fn once for every thread that can have kernel code on its stack,
  * with every other CPU stopped: the threads on a CPU with the frame that
  * they were stopped in, then the others (sp 0), which include
- * threads that never ran or are done (TDS_INACTIVE).  own, for the
- * requester: its own frames, below the sysctl handler's, hold pointers to
- * the hooks it ran and what they left.  EAGAIN, before any call, when a
- * process lock is owned: the list of its threads may be half updated.
+ * threads that never ran or are done (TDS_INACTIVE).  The requester comes
+ * first: what it is in, another try finds it in again.  own, for it: its
+ * own frames, below the sysctl handler's, hold pointers to the hooks it
+ * ran and what they left.  EAGAIN, before any call, when a process lock is
+ * owned: the list of its threads may be half updated.
  */
 typedef int livepatch_td_fn(struct livepatch_rv *, struct thread *, uintptr_t,
     uintptr_t);
@@ -2631,12 +2632,14 @@ livepatch_threads(struct livepatch_rv *rv, livepatch_td_fn *fn)
 			return (EAGAIN);
 		}
 	}
+	error = fn(rv, rv->self_td, rv->cpu_fp[rv->master], rv->self_sp);
+	if (error != 0)
+		return (error);
 	CPU_FOREACH(cpu) {
 		td = rv->cpu_td[cpu];
-		if (td == NULL)
+		if (td == NULL || td == rv->self_td)
 			continue;
-		error = fn(rv, td, rv->cpu_fp[cpu],
-		    td == rv->self_td ? rv->self_sp : 0);
+		error = fn(rv, td, rv->cpu_fp[cpu], 0);
 		if (error != 0)
 			return (error);
 	}
@@ -2952,7 +2955,8 @@ livepatch_rendezvous(struct livepatch_rv *rv)
 /*
  * The same, again while a thread is in the way, as often as the tunable.
  * A process lock that the last try found held says less than a thread
- * that an earlier one found in the code: that one is reported.
+ * that an earlier one found in the code: that one is reported.  Where the
+ * requester itself is in the way there is nothing to wait for.
  */
 static int
 livepatch_rendezvous_tries(struct livepatch_rv *rv)
@@ -2972,7 +2976,8 @@ livepatch_rendezvous_tries(struct livepatch_rv *rv)
 			rv->seen = rv->busy;
 			seen = true;
 		}
-		if ((error != EBUSY && error != EAGAIN) || try >= tries)
+		if ((error != EBUSY && error != EAGAIN) || try >= tries ||
+		    (error == EBUSY && rv->busy.tid == curthread->td_tid))
 			break;
 		pause("lpatch", MAX(hz / 10, 1));
 	}
@@ -2988,7 +2993,12 @@ static int
 livepatch_report(const struct livepatch_set *s, const struct livepatch_rv *rv,
     int error)
 {
-	if (error == EBUSY)
+	if (error == EBUSY && rv->busy.tid == curthread->td_tid)
+		printf("livepatch: %s: the thread that asks for this is in %s "
+		    "itself (%#jx); a patch built with --per-thread gets past "
+		    "that\n", s->name, rv->busy.what,
+		    (uintmax_t)rv->busy.addr);
+	else if (error == EBUSY)
 		printf("livepatch: %s: thread %d (pid %d, %s) is in %s "
 		    "(%#jx); try again later\n", s->name, rv->busy.tid,
 		    rv->busy.pid, rv->busy.comm, rv->busy.what,

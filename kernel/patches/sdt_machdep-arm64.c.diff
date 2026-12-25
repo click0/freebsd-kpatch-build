@@ -21,15 +21,11 @@
 #
 --- a/sys/arm64/arm64/sdt_machdep.c
 +++ b/sys/arm64/arm64/sdt_machdep.c
-@@ -6,6 +6,7 @@
- 
- #include <sys/systm.h>
+@@ -8,2 +8,3 @@
  #include <sys/sdt.h>
 +#include <sys/textown.h>
  
- #include <vm/vm.h>
- #include <vm/pmap.h>
-@@ -55,6 +56,9 @@ sdt_tracepoint_patch(uintptr_t patchpoint, uintptr_t target)
+@@ -55,6 +56,9 @@
  		panic("%s: Unable to write new instruction", __func__);
  
  	instr = (((target - patchpoint) >> 2) & 0x3fffffful) | 0x14000000;
@@ -39,7 +35,7 @@
  	memcpy(addr, &instr, sizeof(instr));
  	cpu_icache_sync_range((void *)patchpoint, INSN_SIZE);
  }
-@@ -72,6 +76,8 @@ sdt_tracepoint_restore(uintptr_t patchpoint)
+@@ -72,6 +76,8 @@
  		panic("%s: Unable to write new instruction", __func__);
  
  	instr = 0xd503201f;

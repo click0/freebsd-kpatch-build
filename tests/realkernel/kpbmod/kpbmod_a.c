@@ -117,3 +117,8 @@ static moduledata_t kpbmod_mod = {
 };
 DECLARE_MODULE(kpbmod, kpbmod_mod, SI_SUB_DRIVERS, SI_ORDER_ANY);
 MODULE_VERSION(kpbmod, 1);
+
+/* What the patch for kpbuse.ko reads (tests/realkernel/kpbuse). */
+int kpbmod_base = 7000;
+SYSCTL_INT(_debug_kpbmod, OID_AUTO, base, CTLFLAG_RW, &kpbmod_base, 0,
+    "a global variable of the module");

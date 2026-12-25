@@ -2924,3 +2924,88 @@ one started goes first), a fault of the test.
 | `fuzz.vm` on `LIVEPATCH-ARM64` | the same modules (47, 43, 31, 40, 68, 66 and 44 enabled): none bad, nothing left allocated |
 
 `WITNESS` reported lock orders of `vtnet(4)` only.
+
+### 2026-12-24: the kernel fixes of FreeBSD 15.1 as live patches
+
+What a user of live patches would do was done for a whole release: the
+97 commits under `sys/` between `release/15.1.0` and the head of
+`releng/15.1` (security advisories, errata and what they took along),
+each as one patch, for a 15.1 kernel without debug options (`GENERIC`,
+`options LIVEPATCH` and the modules the fixes are for) of the release's
+sources. None was written with live patching in mind. 91 of them build:
+
+| Fixes | |
+|---|---|
+| 87 | build as they are |
+| 2 | need an option or one more module: a fix that also changes a table of a test module (`--only`), and one whose changed function only `mac_do.ko` uses, which the configuration had left out |
+| 2 | need a change by hand: they put a function into a table of operations (`fdesc_vnodeops`, `elf_linux_sysvec`), which hooks do instead (README.md, "What cannot be live-patched") |
+| 2 | no tool can do: `struct proc` grows (the mechanism that keeps `execve(2)` out), and the undo records of semaphores change their layout |
+| 1 | has no code without `INVARIANTS` (an assertion) |
+| 3 | are for arm64 or powerpc only |
+
+66 of the 91 change functions of the kernel, 30 those of modules, one
+to ten of 25 modules. The first run built far fewer. What it took:
+
+- **Trees.** `kernel/` did not apply to, or compile on, all of the
+  supported branches; `tools/check-trees.sh` and the workflow of that
+  name look after that now.
+- **A series of patches.** Fixes build on one another, so several
+  patches are given to one build, applied one after the other. The map
+  from old to new line numbers came from the numbers in the patch files
+  and was wrong for a hunk applied with an offset, for the second patch
+  of a file, and for the function next to a hunk. It is made from the
+  two texts now.
+- **What compilers and sources do.** A function that becomes static or
+  is no longer; functions with two names; strings with a symbol
+  (`.L.str.N`); a fail point, whose static data has its line in it; a
+  sysctl that a fix adds, which goes into the patch and is there while
+  it is loaded; a new global function in a file that is compiled into
+  two modules (`linux.ko` and `linux64.ko`); a header that assembly
+  reads too; a module that uses the symbols of another.
+- **Sizes.** One set was for at most 16 modules and 256 functions; it is
+  64 and 1024 now.
+- **The request's own thread.** The fix for remote requests of
+  `ptrace(2)` changes `amd64_syscall()`, and the thread that asks for
+  the switch is in it. The set needs `--per-thread`; the tool and the
+  kernel say so.
+- **First instructions.** `rack_update_pcm_ack()` of tcp_rack.ko starts
+  with a `bt`, which a stub could not run (docs/DESIGN.md 4.9).
+
+In the VM (4 CPUs) each fix was loaded, enabled, used, disabled and
+unloaded alone: files, TCP over the loopback, a ZFS pool with
+snapshots, tmpfs, fdescfs, every sysctl read. For most of them this
+shows that the switch is sound, not that the fix does what it is for;
+that was looked at where it can be seen from outside (the new sysctls,
+the access check of fdescfs). One fix panics the kernel, and that is its
+own fault: the first change for a race in `unix/stream` is wrong without
+`INVARIANTS`, and the next commit of the branch ("fix instant panic w/o
+INVARIANTS") repairs it. The two together are fine.
+
+Then as one would ship them: one cumulative patch of them all, which
+replaced five patches of single fixes. That is one switch of 218
+functions with all threads at once, or of 228, with the fix for
+`amd64_syscall()`, thread by thread, over when the sleepers were woken
+(`transition_wake`).
+
+| Run (kernel of 15.1, without debug options) | Result |
+|---|---|
+| Each fix alone | 86 good as built, with the two changed by hand 88; one with its repair; two only thread by thread |
+| Fixes that do not change the same functions, together | 64 enabled at the same time under work; each other one refused, "is already patched by" |
+| One cumulative patch, 91 patches, 218 functions, 25 modules, 810 KB | replaced five patches in one switch; `linux.ko`, `linux64.ko` and `mac_do.ko` unloaded and loaded again under it; disabled and unloaded |
+| The same thread by thread, 92 patches, 228 functions | the same, 25 threads to go at first, 17 asleep ones after five seconds, over at once when they were woken |
+
+The kernel side has changed since (limits, the request's own thread, the
+first instructions), so the usual runs again, and for the first time the
+suite on a kernel of FreeBSD's `main` of the day (5ef002b0a). One test
+patch was changed for it, whose function `main` has taken apart, and
+that tree got a macro for `erets` in `dtrace_asm.S`, which the LLVM 18
+of the host does not know (FreeBSD's own compiler is newer):
+
+| Run | Result |
+|---|---|
+| `--suite` on `LIVEPATCH-DEBUG` | 695 checks passed |
+| `fuzz.vm` on `LIVEPATCH-DEBUG` | 2100 damaged modules, those of the three module patches loaded in two orders: none bad, nothing left allocated |
+| `--suite` on `LIVEPATCH-DEBUG`, `main` of 2026-12-24 | 695 checks passed |
+| `--suite` on `LIVEPATCH-ARM64-DEBUG` | 661 checks passed |
+
+`WITNESS` reported lock orders of `vtnet(4)` only.

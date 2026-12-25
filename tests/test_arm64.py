@@ -14,7 +14,6 @@ Version: 0.3.0
 Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 """
 
-import difflib
 import os
 import shutil
 import struct
@@ -409,16 +408,13 @@ class Arm64Test(unittest.TestCase):
                "}\n\nint\nconstant(void)\n{\n\treturn (__LINE__);\n}\n")
         new = old.replace("{\n\treturn (work(x));",
                           "{\n\tx = x * 3;\n\treturn (work(x));")
-        linemap, = patchmap.parse("".join(difflib.unified_diff(
-            old.splitlines(True), new.splitlines(True), "a/l.c",
-            "b/l.c"))).values()
         self.sources["l.c"] = old
         flags = KFLAGS + SPLIT + ["-ffile-prefix-map=%s=x" % os.path.join(
             self.tmp, "lines_p"), "-ffile-prefix-map=%s=x" % os.path.join(
                 self.tmp, "lines_o")]
         o = diff.ObjInfo(self.compile("lines_o", "l.c", old, flags))
         p = diff.ObjInfo(self.compile("lines_p", "l.c", new, flags))
-        d = diff.diff_objects(o, p, patchmap.LineContext(linemap, old))
+        d = diff.diff_objects(o, p, patchmap.LineContext(old, new))
         self.assertEqual(d.line_only, ["locked"])
         self.assertEqual(sorted(d.changed), ["constant", "edited"])
         d = diff.diff_objects(o, p)
@@ -655,7 +651,7 @@ class Arm64ModuleTest(unittest.TestCase):
         self.assertEqual(kernel.problems_arm64(own, code, far=True), [])
         self.assertNotEqual(kernel.problems_arm64(own, code), [])
 
-    def extract(self, name, new, m, tag):
+    def extract(self, name, new, m, tag, others=None):
         old = diff.ObjInfo(self.compile(tag + "_o", name,
                                         self.sources[name], MFLAGS + SPLIT))
         pat = diff.ObjInfo(self.compile(tag + "_p", name, new,
@@ -663,7 +659,7 @@ class Arm64ModuleTest(unittest.TestCase):
         td = diff.diff_objects(old, pat)
         self.assertEqual(td.errors, [])
         ex = extract.extract(td, pat, self.kimg, 0, os.path.join(
-            self.tmp, tag + ".o"), target=m)
+            self.tmp, tag + ".o"), target=m, others=others)
         self.assertEqual(ex.errors, [])
         return ex
 
@@ -692,6 +688,36 @@ class Arm64ModuleTest(unittest.TestCase):
         self.assertEqual(data, [state])
         self.assertEqual([there.plt(c) for c in calls],
                          [m.find("mod_scale", "mod_main.c", True)[1].value])
+
+    def test_data_of_the_module_and_of_another(self):
+        # A page and an offset in it: where the data are says whether
+        # both fit the instructions, also when the data are global in
+        # the module, or another module's.
+        d = os.path.join(self.tmp, "base")
+        base = self.module(d, "base.ko", [self.compile(
+            "base", "base.c", "int base_state = 5;\n"
+            "int base_get(int x) { return x + base_state; }\n", MFLAGS)])
+        text = ("int base_get(int);\nextern int base_state, user_state;\n"
+                "int __attribute__((noinline)) mod_entry(int x)\n"
+                "{ return %s; }\n")
+        self.sources["user.c"] = text % "base_get(x)"
+        user = kernel.ModuleImage(self.module(d, "user.ko", [
+            self.compile("base", "user.c", self.sources["user.c"], MFLAGS),
+            self.compile("base", "data.c", "int user_state = 7;\n",
+                         MFLAGS)]))
+        ex = self.extract("user.c", text % "base_get(x) + base_state + "
+                          "user_state", user, "user",
+                          kernel.OtherModules([d]))
+        self.assertEqual(ex.warnings, [])
+        self.assertEqual(
+            sorted((r.real_name, r.sympos, r.obj) for r in ex.relocs),
+            [("base_get", 0, "base.ko"), ("base_state", 0, "base.ko"),
+             ("user_state", 0, "user.ko")])
+        pm = module.PatchModule(Arm64Test.link(self, "user", [ex]))
+        self.assertEqual([o["name"] for o in pm.objs],
+                         ["base.ko", "user.ko"])
+        m = kernel.ModuleImage(base)
+        self.assertEqual(pm.objs[0]["id"], m.func_id()[1])
 
     def test_probe_sites_of_its_own_probe(self):
         # The probe is told by the relocations of the linked module's set

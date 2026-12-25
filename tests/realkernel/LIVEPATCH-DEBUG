@@ -19,7 +19,7 @@ include		MINIMAL
 ident		LIVEPATCH-DEBUG
 
 nomakeoptions	WITH_CTF		# no ctfconvert pass: faster builds
-makeoptions	MODULES_OVERRIDE="cc/cc_dctcp cc/cc_htcp kpbmod opensolaris dtrace/dtrace dtrace/fbt dtrace/kinst dtrace/sdt"	# module.vm, twomodules.vm, dtrace.vm
+makeoptions	MODULES_OVERRIDE="cc/cc_dctcp cc/cc_htcp kpbmod kpbuse opensolaris dtrace/dtrace dtrace/fbt dtrace/kinst dtrace/sdt"	# module.vm, twomodules.vm, dtrace.vm
 
 options 	LIVEPATCH		# kernel live patching (kernel/)
 options 	FFS			# root of the BASIC-CI image (ufs.ko in MINIMAL)

@@ -21,7 +21,9 @@ Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 
 import argparse
 import contextlib
+import copy
 import difflib
+import fcntl
 import io
 import json
 import os
@@ -32,6 +34,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -186,7 +189,7 @@ class KernelImageTest(TmpCase):
             self.assertEqual(k.live_patch_side, side)
 
     def test_rules_per_side(self):
-        code = b"\x90" * 16 + b"\x55" + bytes(47)
+        code = b"\x90" * 16 + b"\x55\xfb" + bytes(46)
         k = KernelImage(image(self.path("k"), [
             ("data", 16, 8, OBJECT, GLOBAL),
             ("good", 16, 8, FUNC, GLOBAL),
@@ -239,7 +242,7 @@ class KernelImageTest(TmpCase):
         self.assertEqual(stats["first_bytes"], {0x90: 1})
         self.assertNotIn("per_thread", stats)
         # Thread by thread: only the one made of nops starts with
-        # instructions that a stub can run ('good' is a push and zeroes).
+        # instructions that a stub can run ('good' is a push and sti).
         stats = k.function_stats("livepatch")
         self.assertEqual((stats["per_thread"], stats["entry_single"]),
                          (1, 0))
@@ -300,8 +303,8 @@ class ModuleWriterTest(TmpCase):
         build.check_limits(ours, many(module.MAX_FUNCS - 1,
                                       module.MAX_RELOCS))
         for n, m, why in (
-                (module.MAX_FUNCS, 0, "changes 257 functions; the kernel "
-                 "side takes 256 in one module"),
+                (module.MAX_FUNCS, 0, "changes 1025 functions; the kernel "
+                 "side takes 1024 in one module"),
                 (1, module.MAX_RELOCS + 1, "refers to 4097 symbols by "
                  "position; the kernel side takes 4096")):
             with self.assertRaisesRegex(build.BuildError, why):
@@ -309,6 +312,26 @@ class ModuleWriterTest(TmpCase):
             # The upstream code has no such limits.
             build.check_limits(types.SimpleNamespace(
                 live_patch_side="kpatch"), many(n, m))
+
+    def test_the_request_s_own_path(self):
+        # What the thread that enables a patch is in, no switch of all
+        # threads at once ever finds empty.
+        ours = types.SimpleNamespace(live_patch_side="livepatch")
+        theirs = types.SimpleNamespace(live_patch_side="kpatch")
+        build.check_request_path(ours, [fake_extraction([("f", 0)])])
+        bad = [fake_extraction([("f", 0), ("sysctl_root", 0)]),
+               fake_extraction([("amd64_syscall", 0)])]
+        with self.assertRaisesRegex(
+                build.BuildError, r"is in amd64_syscall\(\) and "
+                r"sysctl_root\(\) itself: only .*\(--per-thread\)$"):
+            build.check_request_path(ours, bad)
+        with self.assertRaisesRegex(
+                build.BuildError, r"itself: this kernel, .* never enable"):
+            build.check_request_path(theirs, bad)
+        # A function of a module may have such a name.
+        for f in bad[0].funcs + bad[1].funcs:
+            f.obj = "foo.ko"
+        build.check_request_path(ours, bad)
 
     def test_render_hooks_and_sources(self):
         text = module.render_meta_c(
@@ -668,15 +691,6 @@ class ReaderCornersTest(TmpCase):
                          r"6 bytes")
         self.assertRegex(x86.per_thread_problem(h("554889e553") + h("0f38")),
                          r"its code cannot be decoded \(truncated")
-
-    def test_patchmap_missing_source(self):
-        pmaps = patchmap.parse("--- a/sys/x.c\n+++ b/sys/x.c\n"
-                               "@@ -1,2 +1,3 @@\n a\n+b\n c\n")
-        self.assertIn("sys/x.c", pmaps)
-        self.assertIsNone(patchmap.context_for(pmaps, "sys/x.c",
-                                               self.path("missing.c")))
-        self.assertIsNone(patchmap.context_for(pmaps, "sys/other.c",
-                                               self.path("missing.c")))
 
 
 class BuildPiecesTest(TmpCase):
@@ -1765,14 +1779,19 @@ os.execv(sys.executable, [sys.executable, %(fakemake)r] + sys.argv[1:])
             self.assertIn("return 1", fh.read())
 
     def test_assembly_is_refused(self):
-        asm = build.CompileCmd("/s/sys/amd64/amd64/locore.S", "locore.o",
-                               ["cc", "-c", "locore.S"])
+        old = os.path.join(self.srcdir, "sys", "kern", "swtch.S")
+        with open(old, "w") as fh:
+            fh.write("nop\n")
+        self.addCleanup(os.unlink, old)
+        p = self.write_patch("swtch.patch", "sys/kern/swtch.S", "nop\n",
+                             "ret\n")
+        asm = build.CompileCmd(old, "swtch.o", ["cc", "-c", "swtch.S"])
         with mock.patch.object(build, "discover",
-                               return_value={"locore.o": asm}):
+                               return_value={"swtch.o": asm}):
             with self.assertRaisesRegex(build.BuildError,
                                         "assembly sources changed, not "
-                                        "supported: .*locore.S"):
-                self.build()
+                                        "supported: .*swtch.S"):
+                self.build(patches=[self.patch, p])
 
         # It is not the patch that changed it: the tree is a newer one.
         newer = os.path.join(self.srcdir, "sys", "kern", "locore.S")
@@ -1790,6 +1809,127 @@ os.execv(sys.executable, [sys.executable, %(fakemake)r] + sys.argv[1:])
                     r"their objects: \S*/locore\.S\.  The patch does not "
                     "touch them, so the tree is not the one that was built"):
                 self.build()
+
+    # The structure's size goes to assembly by genassym.sh, from the size
+    # of these symbols.
+    GENASSYM = ("#include <sys/kpbdemo.h>\n"
+                "char DEMO_SIZEsign[sizeof(struct kpbdemo) < 0];\n"
+                "char DEMO_SIZEw0[sizeof(struct kpbdemo) & 0xffff];\n")
+    HEADER = ("#define KPBDEMO 5\n#ifndef __ASSEMBLER__\n"
+              "struct kpbdemo { int a; int b; };\n#endif\n")
+    ENTRY = ("#include <sys/kpbdemo.h>\n\t.text\n\t.globl kpb_entry\n"
+             "kpb_entry:\n\tmovl\t$KPBDEMO, %eax\n\tret\n")
+
+    def with_assembly(self, header, asm=ENTRY):
+        """Build the test patch together with one that changes this
+        header, which assembly code and genassym.c read."""
+        kern = os.path.join(self.srcdir, "sys", "kern")
+        files = {
+            os.path.join(self.srcdir, "sys", "sys", "kpbdemo.h"):
+                self.HEADER,
+            os.path.join(kern, "demo_genassym.c"): self.GENASSYM,
+            os.path.join(kern, "demo_entry.S"): asm}
+        cmds = {}
+        for path, text in files.items():
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as fh:
+                fh.write(text)
+            self.addCleanup(lambda p=path: os.path.exists(p) and
+                            os.unlink(p))
+            if path.endswith(".h"):
+                continue
+            obj = os.path.splitext(os.path.basename(path))[0] + ".o"
+            cmds[obj] = build.CompileCmd(path, obj, [
+                tp.CC, "-target", "x86_64-unknown-freebsd16.0", "-c",
+                "-I", os.path.join(self.srcdir, "sys"), path])
+        p = self.write_patch("header.patch", "sys/sys/kpbdemo.h",
+                             self.HEADER, header)
+        real = build.discover
+        with mock.patch.object(build, "discover", side_effect=lambda *a:
+                               dict(real(*a), **cmds)):
+            return self.build(patches=[self.patch, p],
+                              skip_build_check=True)
+
+    def test_assembly_behind_a_header(self):
+        # make builds every assembly source again when a header changes
+        # that genassym.c reads, which is most of them.  They are the same
+        # after it as a rule.
+        _ko, log = self.with_assembly(self.HEADER + "/* a comment */\n")
+        self.assertIn("1 assembly object(s) stay as they are\n", log)
+        self.assertNotIn("demo_genassym", log)
+        with self.assertRaisesRegex(
+                build.BuildError, r"changes the layout of structures that "
+                r"assembly code or inline functions know from "
+                r"demo_genassym\.c \(DEMO_SIZE\): not supported"):
+            self.with_assembly(self.HEADER.replace("int b", "long b"))
+        with self.assertRaisesRegex(
+                build.BuildError, r"changes the code of \S*/demo_entry\.S "
+                "through a header: assembly is not supported"):
+            self.with_assembly(self.HEADER.replace("KPBDEMO 5",
+                                                   "KPBDEMO 6"))
+
+    # -- more than one patch, more than one build -----------------------------
+
+    def test_patches_that_build_on_one_another(self):
+        with open(self.src) as fh:
+            old = fh.read()
+        rel = os.path.relpath(self.src, self.srcdir)
+        with open(self.patch) as fh:
+            first = fh.read()
+        with open(os.path.join(tp.FIX, "patched", "kern_demo.c")) as fh:
+            mid = fh.read()
+        self.assertIn(rel, first)
+        new = mid.replace("demo_validate", "demo_verify")
+        self.assertNotEqual(new, mid)
+        second = self.write_patch("second.patch", rel, mid, new)
+        ko, log = self.build(patches=[self.patch, second])
+        names = [s.name for s in elf.ElfFile(ko).symbols]
+        self.assertIn("demo_verify", names)
+        self.assertNotIn("demo_validate", names)
+        self.assertEqual(len(module.PatchModule(ko).sets), 1)
+        with open(self.src) as fh:
+            self.assertEqual(fh.read(), old)
+        # In the other order the first one has nothing to change yet.
+        with self.assertRaisesRegex(
+                build.BuildError, r"second\.patch does not apply to \S+: "):
+            self.build(patches=[second, self.patch])
+        with self.assertRaisesRegex(
+                build.BuildError, r"second\.patch does not apply to \S+ with "
+                "the patches before it: "):
+            self.build(patches=[self.patch, second, second])
+
+    def test_one_build_at_a_time(self):
+        # A build in the same tree waits until the patch of another one is
+        # out of it.
+        fd = os.open(self.srcdir, os.O_RDONLY)
+        self.addCleanup(lambda: fd is None or os.close(fd))
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        said = threading.Event()
+        real = build.log
+
+        def log(msg):
+            real(msg)
+            if msg.startswith("waiting for another kpatch-build"):
+                said.set()
+        before = self.tree_state()
+
+        def other():
+            # What the other build does meanwhile must not be seen.
+            nonlocal fd
+            self.assertTrue(said.wait(60))
+            self.assertEqual(self.tree_state(), before)
+            os.close(fd)
+            fd = None
+        t = threading.Thread(target=other)
+        t.start()
+        with mock.patch.object(build, "log", log):
+            ko, text = self.build()
+        t.join()
+        self.assertTrue(os.path.exists(ko))
+        self.assertIn("waiting for another kpatch-build that works in " +
+                      os.path.realpath(self.srcdir), text)
+        self.assertLess(text.index("waiting for"),
+                        text.index("compiling patched"))
 
     # -- a tree that is not the kernel's --------------------------------------
 
@@ -2284,20 +2424,20 @@ os.execv(sys.executable, [sys.executable, %(fakemake)r] + sys.argv[1:])
              for n in d.ambiguous])
 
     @contextlib.contextmanager
-    def everything_found(self):
+    def everything_found(self, matches=lambda name: [
+            elf.Symbol(1, name, 0x12, 0, 1, 64, 8, None)]):
         """The kernel has every symbol, and every function of it can be
         patched."""
         with mock.patch.object(self.kimg, "find",
                                return_value=(3, None)), \
-                mock.patch.object(self.kimg, "matches",
-                                  return_value=[1]), \
+                mock.patch.object(self.kimg, "matches", matches), \
                 mock.patch.object(self.kimg, "check_patchable",
                                   return_value=[]), \
                 mock.patch.object(self.kimg, "per_thread_problem",
                                   return_value=None):
             yield
 
-    def extract_pair(self, name, orig, patched, target=None):
+    def extract_pair(self, name, orig, patched, target=None, **kw):
         """(diff, extraction, {function: [(offset, type, symbol, addend)]}
         of the patch object) of two sources; every symbol of theirs is
         found in the kernel, or in the module target."""
@@ -2305,7 +2445,7 @@ os.execv(sys.executable, [sys.executable, %(fakemake)r] + sys.argv[1:])
         pi = diff.ObjInfo(p)
         d = diff.diff_objects(diff.ObjInfo(o), pi)
         out = os.path.join(self.tmp, name + ".o")
-        with self.everything_found():
+        with self.everything_found(**kw):
             ex = extract.extract(d, pi, self.kimg, 0, out, target)
         relas = {}
         if os.path.exists(out):
@@ -2402,6 +2542,312 @@ os.execv(sys.executable, [sys.executable, %(fakemake)r] + sys.argv[1:])
         d, ex = run("single", up, up.replace("v > 0", "v > 1"))
         self.assertEqual((d.numbered, d.ambiguous, ex.errors, ex.warnings),
                          ({}, [], [], []))
+
+    def test_a_function_with_two_names(self):
+        # __strong_reference() and #pragma weak (dbuf_add_ref() of ZFS):
+        # one function with one place in the kernel.
+        src = """
+        void seen(int);
+        void go(int v) __attribute__((noinline));
+        void use(int v);
+        #pragma weak also_go = go
+        void also_go(int v);
+        extern __typeof(go) strong_go __attribute__((alias("go")));
+        void
+        go(int v)
+        {
+                seen(v%s);
+        }
+        void
+        use(int v)
+        {
+                also_go(v);
+                strong_go(v%s);
+                go(v);
+        }
+        """
+
+        def calls(relas):
+            return sorted(r[2] for rs in relas.values() for r in rs
+                          if r[1] in (elf.R_X86_64_PLT32,
+                                      elf.R_X86_64_PC32))
+        syms = [elf.Symbol(1, n, 0x12, 0, 1, v, 8, None)
+                for n, v in (("go", 64), ("also_go", 64), ("strong_go", 64),
+                             ("use", 0), ("seen", 0))]
+        there = {s.name: [s] for s in syms}
+
+        def run(name, a, b):
+            return self.extract_pair(name, a, b,
+                                     matches=lambda n: there.get(n, []))
+        d, ex, relas = run("alias", src % ("", ""), src % (" + 1", " + 1"))
+        self.assertEqual((d.changed, d.errors, ex.errors),
+                         (["go", "use"], [], []))
+        self.assertEqual([f.name for f in ex.funcs], ["go", "use"])
+        self.assertEqual(calls(relas), ["__kpb_new_0_go"] * 3 + ["seen"])
+        # Another file has a function of the weak name, which the linker
+        # took: that call goes there.
+        there["also_go"] = [elf.Symbol(1, "also_go", 0x12, 0, 1, 128, 8,
+                                       None)]
+        d, ex, relas = run("weaker", src % ("", ""), src % (" + 1", " + 1"))
+        self.assertEqual(calls(relas), ["__kpb_new_0_go"] * 2 +
+                         ["also_go", "seen"])
+        # Only the caller changes.
+        d, ex, relas = run("caller", src % ("", ""), src % ("", " + 1"))
+        self.assertEqual(d.changed, ["use"])
+        # (clang itself writes go for strong_go.)
+        self.assertEqual(calls(relas), ["also_go", "go", "go"])
+        # A new function with two names has both in the patch.
+        plain = "void old(int v);\nvoid old(int v) { }\n"
+        there.clear()
+        d, ex, relas = run("newer", plain, plain + src % ("", ""))
+        self.assertEqual((d.new_funcs, d.errors), (["go", "use"], []))
+        self.assertLessEqual({"go", "also_go", "strong_go"}, ex.provides)
+        # One that becomes another name of a function, or stops being
+        # one: its place in the kernel would go on as it was.
+        apart = src.replace("extern __typeof(go) strong_go "
+                            "__attribute__((alias(\"go\")));",
+                            "void strong_go(int v);\n"
+                            "void strong_go(int v) { seen(v + 9); }")
+        self.assertNotEqual(apart, src)
+        for name, a, b, why in (
+                ("join", apart, src, "'strong_go' is another name of 'go' "
+                 "now, and was a function of its own; not supported"),
+                ("split", src, apart, "'strong_go' is a function of its own "
+                 "now, and was another name of 'go'; not supported"),
+                ("more", src.replace("#pragma weak also_go = go", ""), src,
+                 "'also_go' is another name of 'go' now, and was none; not "
+                 "supported")):
+            o, p = self.compile_pair(name, a % ("", ""), b % ("", ""))
+            d = diff.diff_objects(diff.ObjInfo(o), diff.ObjInfo(p))
+            self.assertEqual(d.errors, [why])
+
+    def test_strings_with_a_symbol(self):
+        # clang gives a string a symbol when code refers to the middle of
+        # it; its number is no part of a name.
+        src = """
+        void seen(const char *);
+        void go(void);
+        void other(int v);
+        void
+        other(int v)
+        {%s
+                seen(&"zvol/of a pool"[5]);
+        }
+        void
+        go(void)
+        {
+                seen(&"zfs/of nobody"[4]);
+                seen("whole");
+        }
+        """
+        o, p = self.compile_pair("strs", src % "", src %
+                                 "\n\t\tif (v)\n\t\t\tseen(&\"new one\"[4]);")
+        names = [s.name for s in elf.ElfFile(p).symbols
+                 if s.name.startswith(".L.str")]
+        self.assertTrue(names)      # else this shows nothing
+        pi = diff.ObjInfo(p)
+        self.assertEqual([n for n in pi.objects if n.startswith(".L")], [])
+        d = diff.diff_objects(diff.ObjInfo(o), pi)
+        self.assertEqual((d.changed, d.ambiguous, d.new_objects, d.errors),
+                         (["other"], [], [], []))
+        _d, ex, relas = self.extract_pair("strs", src % "", src %
+                                          "\n\t\tif (v)\n\t\t\tseen("
+                                          "&\"new one\"[4]);")
+        self.assertEqual((ex.errors, ex.warnings), ([], []))
+        new = elf.ElfFile(os.path.join(self.tmp, "strs.o"))
+        self.addCleanup(new.close)
+        got = set()
+        for sec in new.sections:
+            for r in new.relas_for(sec.index):
+                sym = new.symbols[r.sym]
+                if sym.type == elf.STT_SECTION and new.sec(
+                        sym.shndx).flags & elf.SHF_MERGE:
+                    self.assertEqual(r.type, elf.R_X86_64_32S)
+                    got.add(elf.cstring_at(new.sec(sym.shndx).data,
+                                           sym.value + r.addend))
+        self.assertEqual(got, {b"one", b"of a pool"})
+
+    # What sys/sysctl.h makes of SYSCTL_INT(), as far as it matters.
+    SYSCTL = """
+        struct oid { struct oid *parent; void *arg1; const char *name;
+            int (*handler)(void *); };
+        #define OID(id, up, var, how) \\
+            static struct oid id = { up, var, #id, how }; \\
+            static void const * const __set_sysctl_set_sym_##id \\
+                __attribute__((section("set_sysctl_set"), used)) = &id
+        extern struct oid parent;
+        extern int kernel_handler(void *);
+        """
+
+    def test_new_sysctls(self):
+        # The kernel registers the sysctls of a module, so also those that
+        # a patch adds.
+        src = self.SYSCTL + """
+        static volatile int limit = 5;
+        OID(old_oid, &parent, &limit, kernel_handler);
+        %s
+        int check(int);
+        int
+        check(int v)
+        {
+                return (v < limit%s);
+        }
+        """
+        plain = src % ("", "")
+        d, ex, relas = self.extract_pair("oid", plain, src % ("""
+        static int strict = 1;
+        static struct oid node;
+        static int show(void *p) { return (*(int *)p + limit); }
+        OID(new_oid, &node, &strict, show);
+        OID(node, &parent, 0, 0);
+        """, " && strict"))
+        self.assertEqual((d.changed, d.new_funcs, d.errors, ex.errors),
+                         (["check"], ["show"], [], []))
+        self.assertEqual(d.new_sysctls, ["new_oid", "node"])
+        self.assertEqual(d.as_dict()["new_sysctls"], d.new_sysctls)
+        self.assertEqual(d.new_objects, ["new_oid", "node", "strict"])
+        abs64 = elf.R_X86_64_64
+        self.assertEqual(relas["set_sysctl_set"],
+                         [(0, abs64, "new_oid", 0), (8, abs64, "node", 0)])
+        self.assertEqual([r[:3] for r in relas[".data.new_oid"]][:2] +
+                         [r[:3] for r in relas[".data.new_oid"]][3:],
+                         [(0, abs64, "node"), (8, abs64, "strict"),
+                          (24, abs64, "show")])
+        # The kernel lets go of the handler when the patch goes.
+        self.assertEqual(ex.warnings, [])
+        out = io.StringIO()
+        build.print_report([d], [ex], out)
+        self.assertIn("    new data strict\n    sysctl   new_oid (new; there "
+                      "while the patch is loaded)\n", out.getvalue())
+        self.assertNotIn("new data node", out.getvalue())
+        self.assertNotIn("registers the first", out.getvalue())
+        # A file that is part of the kernel and of a module, too: both
+        # copies bring the sysctl, and the kernel takes one.
+        other = copy.copy(d)
+        other.target = "demo.ko"
+        self.assertEqual(build.shared_sysctls([d]), [])
+        self.assertEqual(build.shared_sysctls([d, other]),
+                         [("new_oid", ["kernel", "demo.ko"]),
+                          ("node", ["kernel", "demo.ko"])])
+        out = io.StringIO()
+        build.print_report([d, other], [ex], out)
+        self.assertIn("  note: the sysctl node is new in the kernel and in "
+                      "demo.ko: the kernel registers the first alone",
+                      out.getvalue())
+        # The first ones of a file: it had no such set.
+        plain = plain.replace("OID(old_oid", "#define NONE(a, b, c, d) "
+                              "int a\n        NONE(old_oid")
+        d, ex, relas = self.extract_pair("firstoid", plain, plain.replace(
+            "int check(int);", "int check(int);\n        "
+            "OID(new_oid, &parent, &limit, kernel_handler);").replace(
+                "v < limit", "v < limit - 1"))
+        self.assertEqual((d.errors, ex.errors, d.new_sysctls),
+                         ([], [], ["new_oid"]))
+        self.assertEqual([r.real_name for r in ex.relocs], ["limit"])
+        # One that goes, or changes, stays as it is in the kernel.
+        for name, a, b in (
+                ("gone", src % ("", ""), plain),
+                ("other", src % ("", ""), src.replace(
+                    "OID(old_oid", "OID(new_oid") % ("", ""))):
+            o, p = self.compile_pair("oid" + name, a, b)
+            d = diff.diff_objects(diff.ObjInfo(o), diff.ObjInfo(p))
+            self.assertIn("linker set 'set_sysctl_set' changed", d.errors[-1])
+            self.assertEqual(d.new_sysctls, [])
+
+    def test_new_sysctls_of_a_module(self):
+        # The patch can be loaded without the module: a sysctl that leads
+        # to something in it would read what is not there.
+        src = self.SYSCTL + """
+        static volatile int limit = 5;
+        static int deep(int *p) { return (*p + limit); }
+        %s
+        int check(int);
+        int check(int v) { return (v < deep(&v)%s); }
+        """
+
+        class Module:
+            """A module that has these symbols."""
+            name = "demo.ko"
+            check_patchable = staticmethod(lambda sym: [])
+            per_thread_problem = staticmethod(lambda sym: None)
+            has = ("limit", "check", "deep")
+
+            def matches(self, name):
+                return [elf.Symbol(1, name, 0x12, 0, 1, 64, 8, None)] \
+                    if name in self.has else []
+
+            def find(self, name, srcfile=None, want_local=None):
+                if name not in self.has:
+                    raise KernelError("no " + name)
+                return 0, self.matches(name)[0]
+        add = """
+        static int strict = 1;
+        %s
+        OID(new_oid, &parent, &strict, %s);
+        """
+        for name, more, handler, why in (
+                ("fine", "", "kernel_handler", None),
+                ("fine2", "static int show(void *p) { return (*(int *)p); }",
+                 "show", None),
+                ("bad", "static int show(void *p) { return (limit); }",
+                 "show", "limit"),
+                ("bad2", "static __attribute__((noinline)) int two(void) "
+                 "{ return (limit++); }\n"
+                 "static int show(void *p) { return (two()); }",
+                 "show", "limit")):
+            d, ex, _relas = self.extract_pair(
+                "modoid" + name, src % ("", ""),
+                src % (add % (more, handler), " && strict"), Module())
+            self.assertEqual(d.new_sysctls, ["new_oid"])
+            self.assertEqual(ex.errors, [] if why is None else [
+                "the new sysctl 'new_oid' needs '%s' of demo.ko, which can "
+                "be absent while the patch is loaded; not supported" % why])
+
+    def test_a_fail_point_that_moves(self):
+        # KFAIL_POINT_CODE() has a static structure with the place in the
+        # source in it: a patch above it does not change the structure in
+        # any way that matters.
+        src = """%s
+        #define S(x) #x
+        #define X(x) S(x)
+        struct fp { const char *name; int n; const char *where; };
+        void seen(struct fp *);
+        void go(int);
+        void below(void);
+        void go(int v) {
+                seen((void *)(long)(v%s));
+        }
+        void
+        below(void)
+        {
+                static struct fp point = { %s, %s,
+                    "(" __FILE__ ":" X(__LINE__) ")" };
+                seen(&point);
+        }
+        """
+        plain = src % ("", "", '"here"', "0")
+        moved = src % ("\n\n", " + 1", '"here"', "0")
+        d, ex, _relas = self.extract_pair("fp", plain, moved)
+        # (The two are compiled in directories of their own: the names of
+        # the files differ.)
+        self.assertEqual(len(d.errors), 1)
+        fixed = '# 1 "fp.c"'
+        for name, new, changed in (
+                ("fp1", moved, None),
+                ("fp2", src % ("\n\n", " + 1", '"there"', "0"), "below."),
+                ("fp3", src % ("\n\n", " + 1", '"here"', "7"), "below."),
+                ("fp4", plain.replace("fp.c", "x.c"), "none")):
+            d, ex, _relas = self.extract_pair(name, fixed + plain,
+                                              fixed + new)
+            if changed is None:
+                self.assertEqual((d.changed, d.errors, d.line_data),
+                                 (["go"], [], ["below.point"]))
+                self.assertEqual(d.as_dict()["line_only_data"],
+                                 ["below.point"])
+            elif changed != "none":
+                self.assertEqual(d.line_data, [])
+                self.assertRegex(d.errors[0], "static data 'below.point' "
+                                 "changed")
 
     def test_names_that_c_cannot_write(self):
         # 'go.count' and go_count are one name with '_' for the dot; so

@@ -1,0 +1,18 @@
+--- a/sys/kern/kern_sysctl.c
++++ b/sys/kern/kern_sysctl.c
+@@ -2444,3 +2444,15 @@
++static int	kpb_sysctl(struct thread *, struct __sysctl_args *);
++
+ int
+ sys___sysctl(struct thread *td, struct __sysctl_args *uap)
+ {
++	int error;
++
++	/* kpatch-build test: another error, to tell the two versions apart. */
++	error = kpb_sysctl(td, uap);
++	return (error == EPERM ? EROFS : error);
++}
++
++static int
++kpb_sysctl(struct thread *td, struct __sysctl_args *uap)
++{

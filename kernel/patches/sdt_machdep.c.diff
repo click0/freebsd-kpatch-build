@@ -3,8 +3,9 @@
 # Applied by kernel/apply.sh to sys/x86/x86/sdt_machdep.c of a FreeBSD
 # source tree (made against main, 2026).  The sdt provider writes a jump
 # over the nops of a tracepoint when a probe is enabled, and nops when it
-# is disabled.  Where a live patch has replaced those bytes (a tracepoint
-# in the first bytes of a patched function), it now writes neither
+# is disabled (since December 2026 one instruction instead of the nops, the
+# one the compiler made).  Where a live patch has replaced those bytes (a
+# tracepoint in the first bytes of a patched function), it now writes neither
 # (sys/sys/textown.h) and says what it would have written: the last such
 # write is made when the patch gives the bytes up.  Both functions run
 # with every CPU stopped and interrupts disabled, as the question needs.
@@ -21,14 +22,10 @@
 #
 --- a/sys/x86/x86/sdt_machdep.c
 +++ b/sys/x86/x86/sdt_machdep.c
-@@ -6,6 +6,7 @@
- 
- #include <sys/systm.h>
+@@ -8,2 +8,3 @@
  #include <sys/sdt.h>
 +#include <sys/textown.h>
  
- #include <vm/vm.h>
- #include <vm/pmap.h>
 @@ -56,6 +57,9 @@
  	disp = target - (patchpoint + SDT_PATCH_SIZE);
  	memcpy(&instr[1], &disp, sizeof(disp));
@@ -39,12 +36,23 @@
  	old_wp = disable_wp();
  	memcpy((void *)patchpoint, instr, sizeof(instr));
  	restore_wp(old_wp);
-@@ -78,6 +82,8 @@
- 	for (int i = 0; i < SDT_PATCH_SIZE; i++)
- 		instr[i] = 0x90;
- 
-+	if (text_claimed_write(patchpoint, instr, sizeof(instr)))
-+		return;
- 	old_wp = disable_wp();
- 	memcpy((void *)patchpoint, instr, sizeof(instr));
- 	restore_wp(old_wp);
+@@ -66,4 +70,17 @@
+  */
+-void
+-sdt_tracepoint_restore(uintptr_t patchpoint)
++static void	sdt_tracepoint_restore1(uintptr_t patchpoint);
++
++void
++sdt_tracepoint_restore(uintptr_t patchpoint)
++{
++	/* _SDT_ASM_PATCH_INSTR, which does what the nops written below do. */
++	static const uint8_t nop[SDT_PATCH_SIZE] =
++	    { 0x66, 0x0f, 0x1f, 0x04, 0x00 };
++
++	if (!text_claimed_write(patchpoint, nop, sizeof(nop)))
++		sdt_tracepoint_restore1(patchpoint);
++}
++
++static void
++sdt_tracepoint_restore1(uintptr_t patchpoint)
+ {

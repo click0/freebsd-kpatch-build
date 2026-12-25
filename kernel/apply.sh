@@ -86,7 +86,7 @@ elif grep -q livepatch_link_prepare "$SYS/kern/link_elf_obj.c"; then
 	    "restore the file (git checkout) and run this again"
 else
 	HOOKS=todo
-	(cd "$1" && patch -p1 -N -s --dry-run < "$DIFF") > /dev/null ||
+	(cd "$1" && patch -p1 -N -s -F0 --dry-run < "$DIFF") > /dev/null ||
 	    die "patches/link_elf_obj.c.diff does not apply to $1"
 fi
 # The linker of modules that are shared objects, for arm64.
@@ -98,11 +98,14 @@ if grep -q link_elf_livepatch_relocate "$LINK"; then
 	LINKS=done
 else
 	LINKS=todo
-	(cd "$1" && patch -p1 -N -s --dry-run < "$LINKDIFF") > /dev/null ||
+	(cd "$1" && patch -p1 -N -s -F0 --dry-run < "$LINKDIFF") > /dev/null ||
 	    die "patches/link_elf.c.diff does not apply to $1"
 fi
 
 # The other writers of kernel text (sys/sys/textown.h).
+# patch(1) is told not to guess (-F0), here and below: in a tree that has
+# changed around one of these places the script stops, where a guess could
+# compile to something else or not at all.
 SDT=$SYS/x86/x86/sdt_machdep.c
 SDTDIFF=$HERE/patches/sdt_machdep.c.diff
 if [ ! -f "$SDT" ]; then
@@ -113,7 +116,7 @@ elif grep -q text_claimed "$SDT"; then
 	SDTS=older
 else
 	SDTS=todo
-	(cd "$1" && patch -p1 -N -s --dry-run < "$SDTDIFF") > /dev/null ||
+	(cd "$1" && patch -p1 -N -s -F0 --dry-run < "$SDTDIFF") > /dev/null ||
 	    die "patches/sdt_machdep.c.diff does not apply to $1"
 fi
 # The same for arm64.
@@ -125,7 +128,7 @@ elif grep -q text_claimed_write "$SDT64"; then
 	SDT64S=done
 else
 	SDT64S=todo
-	(cd "$1" && patch -p1 -N -s --dry-run < "$SDT64DIFF") > /dev/null ||
+	(cd "$1" && patch -p1 -N -s -F0 --dry-run < "$SDT64DIFF") > /dev/null ||
 	    die "patches/sdt_machdep-arm64.c.diff does not apply to $1"
 fi
 # FILE, then the lines that must be there once each: the store, and the
@@ -241,7 +244,7 @@ if grep -q livepatch_md_nmi_enter "$NMI"; then
 	NMIS=done
 else
 	NMIS=todo
-	(cd "$1" && patch -p1 -N -s --dry-run < "$NMIDIFF") > /dev/null ||
+	(cd "$1" && patch -p1 -N -s -F0 --dry-run < "$NMIDIFF") > /dev/null ||
 	    die "patches/cpu_machdep.c.diff does not apply to $1"
 fi
 # Machine checks that come while a switch is made (livepatch_md_mc_enter()).
@@ -252,7 +255,7 @@ if grep -q livepatch_md_mc_enter "$MC"; then
 	MCS=done
 else
 	MCS=todo
-	(cd "$1" && patch -p1 -N -s --dry-run < "$MCDIFF") > /dev/null ||
+	(cd "$1" && patch -p1 -N -s -F0 --dry-run < "$MCDIFF") > /dev/null ||
 	    die "patches/mca.c.diff does not apply to $1"
 fi
 # Memory that is freed (LIVEPATCH_OBJECT_FREED(), LIVEPATCH_PAGE_FREED(),
@@ -264,7 +267,7 @@ for f in kern/kern_malloc.c vm/uma_core.c vm/vm_kern.c vm/vm_page.c; do
 		continue
 	fi
 	FREES="$FREES $f"
-	(cd "$1" && patch -p1 -N -s --dry-run \
+	(cd "$1" && patch -p1 -N -s -F0 --dry-run \
 	    < "$HERE/patches/$(basename "$f").diff") > /dev/null ||
 	    die "patches/$(basename "$f").diff does not apply to $1"
 done
@@ -278,8 +281,13 @@ for f in amd64/amd64/exception.S amd64/amd64/trap.c kern/kern_thread.c \
 	if grep -q -e livepatch_md_bpt -e LIVEPATCH_THREAD_NEW "$SYS/$f"; then
 		continue
 	fi
+	# What trap.c.diff changes is the entry of FRED, which 15.1 has not.
+	if [ "$f" = amd64/amd64/trap.c ] &&
+	    ! grep -q '^trap_fred_k(' "$SYS/$f"; then
+		continue
+	fi
 	POKES="$POKES $f"
-	(cd "$1" && patch -p1 -N -s --dry-run \
+	(cd "$1" && patch -p1 -N -s -F0 --dry-run \
 	    < "$HERE/patches/$(basename "$f").diff") > /dev/null ||
 	    die "patches/$(basename "$f").diff does not apply to $1"
 done
@@ -291,7 +299,7 @@ if grep -q livepatch_link_stays "$KLD"; then
 	KLDS=done
 else
 	KLDS=todo
-	(cd "$1" && patch -p1 -N -s --dry-run < "$KLDDIFF") > /dev/null ||
+	(cd "$1" && patch -p1 -N -s -F0 --dry-run < "$KLDDIFF") > /dev/null ||
 	    die "patches/kern_linker.c.diff does not apply to $1"
 fi
 if [ "$CHECK" = 1 ]; then
@@ -344,35 +352,35 @@ if ! grep -q 'SHN_FREEBSD_KPATCH' "$SYS/sys/elf_common.h"; then
 	say "defined SHN_FREEBSD_KPATCH in sys/sys/elf_common.h"
 fi
 if [ "$HOOKS" = todo ]; then
-	(cd "$1" && patch -p1 -N -s < "$DIFF")
+	(cd "$1" && patch -p1 -N -s -F0 < "$DIFF")
 	rm -f "$SYS/kern/link_elf_obj.c.orig"
 	say "patched sys/kern/link_elf_obj.c"
 fi
 if [ "$LINKS" = todo ]; then
-	(cd "$1" && patch -p1 -N -s < "$LINKDIFF")
+	(cd "$1" && patch -p1 -N -s -F0 < "$LINKDIFF")
 	rm -f "$LINK.orig"
 	say "patched sys/kern/link_elf.c"
 fi
 
 if [ "$KLDS" = todo ]; then
-	(cd "$1" && patch -p1 -N -s < "$KLDDIFF")
+	(cd "$1" && patch -p1 -N -s -F0 < "$KLDDIFF")
 	rm -f "$KLD.orig"
 	say "patched sys/kern/kern_linker.c"
 fi
 
 if [ "$NMIS" = todo ]; then
-	(cd "$1" && patch -p1 -N -s < "$NMIDIFF")
+	(cd "$1" && patch -p1 -N -s -F0 < "$NMIDIFF")
 	rm -f "$NMI.orig"
 	say "patched sys/x86/x86/cpu_machdep.c"
 fi
 if [ "$MCS" = todo ]; then
-	(cd "$1" && patch -p1 -N -s < "$MCDIFF")
+	(cd "$1" && patch -p1 -N -s -F0 < "$MCDIFF")
 	rm -f "$MC.orig"
 	say "patched sys/x86/x86/mca.c"
 fi
 
 for f in $FREES $POKES; do
-	(cd "$1" && patch -p1 -N -s < "$HERE/patches/$(basename "$f").diff")
+	(cd "$1" && patch -p1 -N -s -F0 < "$HERE/patches/$(basename "$f").diff")
 	rm -f "$SYS/$f.orig"
 	say "patched sys/$f"
 done
@@ -382,12 +390,12 @@ if ! grep -q 'kern/subr_textown\.c' "$SYS/conf/files"; then
 	say "added subr_textown.c to sys/conf/files"
 fi
 if [ "$SDTS" = todo ]; then
-	(cd "$1" && patch -p1 -N -s < "$SDTDIFF")
+	(cd "$1" && patch -p1 -N -s -F0 < "$SDTDIFF")
 	rm -f "$SDT.orig"
 	say "patched sys/x86/x86/sdt_machdep.c"
 fi
 if [ "$SDT64S" = todo ]; then
-	(cd "$1" && patch -p1 -N -s < "$SDT64DIFF")
+	(cd "$1" && patch -p1 -N -s -F0 < "$SDT64DIFF")
 	rm -f "$SDT64.orig"
 	say "patched sys/arm64/arm64/sdt_machdep.c"
 fi

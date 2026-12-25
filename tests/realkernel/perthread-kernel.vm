@@ -10,7 +10,8 @@
 # in the old, or is woken on request and sleeps on in the new), and in a
 # loop with four loops of short sleeps around it.  Last, a patch for
 # functions whose first instructions read memory (on arm64 they save a
-# frame, behind the instruction that signs the return address).
+# frame, behind the instruction that signs the return address), and one
+# for a function that the request to enable it is in (sys___sysctl()).
 #
 # Author: Vladyslav V. Prodan
 # Contact: github.com/click0
@@ -20,6 +21,8 @@
 @module host_pt hostname.patch --per-thread
 @module nano_pt nanosleep.patch --per-thread
 @module pt_entry entry-forms.patch --per-thread
+@module req_all sysctl-request.patch
+@module req_pt sysctl-request.patch --per-thread
 @include boot.vm
 
 # A function of the kernel that several processes call all the time,
@@ -177,6 +180,37 @@ pkill -x sleep
 kldunload pt_entry
 @expect-rc 0
 rm -f /tmp/pt.entry
+
+# The system call that sysctl(8) makes.  All threads at once it cannot be
+# switched: the thread that asks is in it, and one try shows that.  Thread
+# by thread it is: that thread changes sides when it goes back to user
+# mode.  (Everything that sleeps under sysctl(8) is long gone.)
+kldload /mnt/req_all.ko && kldload /mnt/req_pt.ko
+@expect-rc 0
+su -m nobody -c 'sysctl kern.hostname=nobody'
+@expect-rc 1
+@expect Operation not permitted
+sh -c 'a=$(sysctl -n kern.patch.stops); sysctl kern.patch.req_all.enable=1; r=$?; echo "rc=$r stops=$(($(sysctl -n kern.patch.stops) - a)) enabled=$(sysctl -n kern.patch.req_all.enable)"'
+@expect Device busy
+@expect rc=1 stops=1 enabled=0
+dmesg | grep 'livepatch: req_all:' | tail -1
+@expect livepatch: req_all: the thread that asks for this is in sys___sysctl itself \(0x[0-9a-f]+\); a patch built with --per-thread gets past that
+sysctl kern.patch.req_pt.enable=1
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n kern.patch.req_pt.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n kern.patch.req_pt.transition kern.patch.req_pt.enable'
+@expect (?s)(^|\n)0\s+1\s*$
+su -m nobody -c 'sysctl kern.hostname=nobody'
+@expect-rc 1
+@expect Read-only file system
+sysctl kern.patch.req_pt.enable=0
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n kern.patch.req_pt.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n kern.patch.req_pt.transition kern.patch.req_pt.enable'
+@expect (?s)(^|\n)0\s+0\s*$
+su -m nobody -c 'sysctl kern.hostname=nobody'
+@expect-rc 1
+@expect Operation not permitted
+kldunload req_pt && kldunload req_all
+@expect-rc 0
 service cron onestart
 sysctl kern.patch.transition_period=1000
 @expect-rc 0

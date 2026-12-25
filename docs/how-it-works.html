@@ -253,7 +253,8 @@ compared function by function. An example: a patch that fixes <code>foo()</code>
     <tr><td>bar()</td><td><span lang="en">same code, same references</span><span lang="uk">той самий код і посилання</span></td><td><span class="tag u"><span lang="en">unchanged</span><span lang="uk">не змінена</span></span></td><td><span lang="en">stays in the kernel; the patch calls the kernel's copy</span><span lang="uk">лишається в ядрі; патч викликає ядрову копію</span></td></tr>
     <tr><td>baz()</td><td><span lang="en">only a <code>__LINE__</code> number moved</span><span lang="uk">зсунувся лише номер <code>__LINE__</code></span></td><td><span class="tag u"><span lang="en">line only</span><span lang="uk">лише рядок</span></span></td><td><span lang="en">reported, left out (kernels with <code>WITNESS</code>, <code>INVARIANTS</code>)</span><span lang="uk">повідомляється, у патч не йде (ядра з <code>WITNESS</code>, <code>INVARIANTS</code>)</span></td></tr>
     <tr><td>static int limit = 8;</td><td><span lang="en">initializer differs</span><span lang="uk">ініціалізатор відрізняється</span></td><td><span class="tag x"><span lang="en">refused</span><span lang="uk">відмова</span></span></td><td><span lang="en">the tool stops and names the symbol</span><span lang="uk">інструмент зупиняється і називає символ</span></td></tr>
-    <tr><td>SYSCTL_INT(...)</td><td><span lang="en">a linker set differs</span><span lang="uk">відрізняється linker set</span></td><td><span class="tag x"><span lang="en">refused</span><span lang="uk">відмова</span></span></td><td><span lang="en">also <code>SYSINIT</code>, <code>MODULE</code>, <code>DPCPU</code>, <code>VNET</code>, assembly sources</span><span lang="uk">також <code>SYSINIT</code>, <code>MODULE</code>, <code>DPCPU</code>, <code>VNET</code>, асемблерні файли</span></td></tr>
+    <tr><td>SYSCTL_INT(...)</td><td><span lang="en">only in the patched object</span><span lang="uk">лише в об'єкті з патчем</span></td><td><span class="tag n"><span lang="en">new</span><span lang="uk">новий</span></span></td><td><span lang="en">goes into the patch; it is there while the patch is loaded</span><span lang="uk">іде в патч; є, поки патч завантажено</span></td></tr>
+    <tr><td>SYSINIT(...)</td><td><span lang="en">a linker set differs</span><span lang="uk">відрізняється linker set</span></td><td><span class="tag x"><span lang="en">refused</span><span lang="uk">відмова</span></span></td><td><span lang="en">also a <code>SYSCTL</code> that is there, <code>MODULE</code>, <code>DPCPU</code>, <code>VNET</code>, assembly sources</span><span lang="uk">також наявний <code>SYSCTL</code>, <code>MODULE</code>, <code>DPCPU</code>, <code>VNET</code>, асемблерні файли</span></td></tr>
   </table>
   <figcaption><span lang="en">A reference is compared by what it points to (a symbol's name, a string's text, a
   constant's bytes), not by where that lies in the file. A live patch replaces code, not data.</span><span lang="uk">Посилання
@@ -390,7 +391,7 @@ The write to <code>enable</code> returns at once.</p>
   thread is in the way. A thread that sleeps in the old function finishes it there and moves afterwards, so no thread sees old and new
   functions of one patch mixed. <code>sysctl kern.patch.transition</code> shows who is left; writing the other
   value to <code>enable</code> turns the switch round. The functions must start with instructions that do the same
-  wherever they run (three of four do): the stub runs them for the old code. On a kernel built with
+  wherever they run (99 of 100 do): the stub runs them for the old code. On a kernel built with
   <code>-fpatchable-function-entry=5</code> every function starts with one <code>nop</code> that makes room for
   the jump: there every function can be switched this way, and the switch starts without reading a
   stack or stopping the CPUs: the jump goes in while they run, a breakpoint first, and a CPU that meets the
@@ -400,7 +401,7 @@ The write to <code>enable</code> returns at once.</p>
   закінчує її там і переходить опісля, тож жоден потік не бачить старих і нових функцій одного патча впереміш.
   <code>sysctl kern.patch.transition</code> показує, хто лишився; запис протилежного значення в
   <code>enable</code> розвертає перемикання назад. Функції мають починатися з інструкцій, які роблять те саме,
-  хоч би де їх виконували (так починаються три з чотирьох): для старого коду їх виконує заглушка. На ядрі,
+  хоч би де їх виконували (так починаються 99 зі 100): для старого коду їх виконує заглушка. На ядрі,
   зібраному з <code>-fpatchable-function-entry=5</code>, кожна функція починається з одного <code>nop</code>,
   який дає місце для переходу: там так можна перемикати кожну функцію, і перемикання починається, не читаючи
   жодного стека й не зупиняючи процесорів: перехід записується, поки вони працюють, спершу точка зупину, і
@@ -527,14 +528,14 @@ kldunload fix_foo</pre>
 
 <h2 id="s13">13. <span lang="en">What it cannot do</span><span lang="uk">Чого воно не вміє</span></h2>
 <ul lang="en">
-  <li>Change data: static variables, initializers, structure layouts (shadow variables are the way around the last one).</li>
+  <li>Change data: static variables, initializers, structure layouts (a hook of the patch can set a value; shadow variables are the way around the last one).</li>
   <li>Patch assembly sources, or what the build generates other files from.</li>
   <li>Patch a function that some thread never leaves: the switch gives <code>EBUSY</code> and names the thread, or, thread by thread, stays open until it is turned round (a thread whose sleep a signal could end can be woken: <code>kern.patch.transition_wake</code>).</li>
   <li>Other architectures than amd64 and, with less of it, arm64: there a
     switch thread by thread stops the CPUs for a moment when it starts.</li>
 </ul>
 <ul lang="uk">
-  <li>Змінювати дані: статичні змінні, ініціалізатори, розкладку структур (для останнього є тіньові змінні).</li>
+  <li>Змінювати дані: статичні змінні, ініціалізатори, розкладку структур (значення може поставити зворотний виклик патча, для останнього є тіньові змінні).</li>
   <li>Патчити асемблерні файли або те, з чого збирання генерує інші файли.</li>
   <li>Патчити функцію, з якої якийсь потік ніколи не виходить: перемикання повертає <code>EBUSY</code> і називає потік, а потік за потоком лишається відкритим, доки його не розвернуть назад (потік, сон якого міг би перервати сигнал, можна розбудити: <code>kern.patch.transition_wake</code>).</li>
   <li>Інші архітектури, крім amd64 і, з меншими можливостями, arm64: там

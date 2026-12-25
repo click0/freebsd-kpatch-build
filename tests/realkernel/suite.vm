@@ -13,6 +13,7 @@
 # Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 
 @include hostname.vm
+@include sysctl.vm
 @include nanosleep.vm
 @include callout.vm
 @include shadow.vm

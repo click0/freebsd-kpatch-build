@@ -124,12 +124,15 @@ Checks before anything is built:
   `buildpatch` that can select the wrong symbol (finding C1 in
   [docs/ANALYSIS.md](docs/ANALYSIS.md));
 * changes that a live patch cannot express are refused: modified static data
-  or initializers, linker sets (SYSINIT, SYSCTL, MODULE, DPCPU, VNET),
-  assembly sources. A changed SYSINIT callback gets a warning. The
-  DTrace SDT probe sites of a changed function go into the patch with
-  it, so its probes fire in the new code as well; those of a probe that
-  another module than the patched one defines stay out, and the build
-  says so.
+  or initializers, linker sets (SYSINIT, MODULE, DPCPU, VNET, a sysctl
+  that changes; a new sysctl goes into the patch, and is there while the
+  patch is loaded), assembly sources (a header that they include may
+  change, as long as their code stays the same). A changed SYSINIT
+  callback gets a warning.
+  The DTrace SDT probe sites of a changed function go into the patch
+  with it, so its probes fire in the new code as well; those of a probe
+  that another module than the patched one defines stay out, and the
+  build says so.
 
 ## Requirements
 
@@ -247,16 +250,17 @@ A patch for a function that some thread is always in. Enabling a
 patch waits for a moment at which no thread is in the functions it
 changes, and fails with `EBUSY` when there is none in a few seconds: a
 function that threads sleep in (`kern_clock_nanosleep()` while any
-`sleep` runs) may never have one. A patch built with `--per-thread` is
-switched thread by thread instead: `sysctl kern.patch.fix_foo.enable=1`
+`sleep` runs) may never have one, and one that the request itself goes
+through (`amd64_syscall()`, `sysctl_root()`) never has. A patch built
+with `--per-thread` is switched thread by thread instead: `sysctl kern.patch.fix_foo.enable=1`
 returns at once, every thread that is outside the functions runs the
 new code from then on, and a thread that is in one finishes it in the
 old code and moves when it has left. `kern.patch.transition` shows who
 is left; writing the other value to `enable` turns the switch round.
 Until it is complete no other patch can be switched. The functions
-must start with instructions the kernel can run elsewhere (three of
-four do on a kernel with frame pointers; `build` names the ones that
-do not, `kernel-info --functions` counts the ones that do). On a
+must start with instructions the kernel can run elsewhere (99 of 100
+do; `build` names the ones that do not, `kernel-info --functions`
+counts the ones that do). On a
 kernel built with `makeoptions
 CONF_CFLAGS="-fpatchable-function-entry=5"` every C function starts
 with one `nop` that makes room for the jump: all of them can be
@@ -276,8 +280,10 @@ finds the objects of the modules that the patch changes, and the patch
 then changes those functions in the modules. This needs `kernel/`. A
 module may be loaded before or after the patch and may come and go
 while the patch is loaded: it is patched each time it is loaded, before
-its code runs. Module and patch must be the same build; of two that do
-not fit, the one loaded second is refused. For a file that is compiled into the kernel and into modules,
+its code runs. The new code can use what another module gives the
+patched one (`libalias.ko` for `alias_smedia.ko`). Module and patch must
+be the same build; of two that do not fit, the one loaded second is
+refused. For a file that is compiled into the kernel and into modules,
 `--only kernel` (or `--only foo.ko`) picks what the patch is for
 ([docs/DESIGN.md](docs/DESIGN.md#48-modules-as-targets)).
 The four callbacks of a patch run when it is enabled or disabled, not
@@ -366,20 +372,53 @@ kpatch-build inspect --kernel kernel.full fix.ko             # records, checked
 
 ## What cannot be live-patched
 
-* changes to existing static/global data, initializers or structure layouts;
-* new or changed `SYSINIT`, `SYSCTL`, `MODULE`, `DPCPU`, `VNET` entries
-  (linker sets);
+* changes to existing static/global data, initializers or structure layouts
+  (a value can be set by a hook, see below);
+* new or changed `SYSINIT`, `MODULE`, `DPCPU`, `VNET` entries (linker
+  sets), and changed `SYSCTL` entries; new ones can;
 * assembly files;
 * code in kernel modules (`.ko`) on the upstream kernel side, which
   supports only the kernel itself as a target (`kernel/` patches
   modules too, whenever they are loaded);
 * functions the kernel side refuses (see above), and functions that are
   always on some thread's stack (the scheduler, sleep queues, idle
-  loops): `--per-thread` on `kernel/` gets past the ones that every
-  thread leaves now and then, not past a loop that a kernel thread
-  never leaves; the few functions an NMI or a machine check runs
+  loops, and what the request to enable the patch goes through:
+  `amd64_syscall()`, `sysctl_root()`): `--per-thread` on `kernel/` gets
+  past the ones that every thread leaves now and then, not past a loop
+  that a kernel thread never leaves; the few functions an NMI or a machine check runs
   before `kernel/` can hold it back (`trap()`, `nmi_handle_intr()`,
   `mca_intr()`; [docs/DESIGN.md](docs/DESIGN.md#6-limitations)).
+
+A fix that gives existing data another value (one more function in a
+table of operations, a larger limit) can be made fit: leave that line
+out of the patch and set the value in a hook. The hook may stand in the
+patched source file, where the file's static data is in reach. In
+FreeBSD 15.1 the fix that gives fdescfs a `VOP_ACCESS()` method is one of
+these; with its line of `fdesc_vnodeops` taken out, it gets
+
+```c
+void	fix_coming(void);
+void	fix_going(void);
+
+void
+fix_coming(void)
+{
+	fdesc_vnodeops.vop_access = fdesc_access;
+}
+
+void
+fix_going(void)
+{
+	fdesc_vnodeops.vop_access = VOP_NULL;	/* as it was */
+}
+```
+
+at the end of `fdesc_vnops.c`, and is built with `--obj-coming
+fdescfs.ko=fix_coming --obj-going fdescfs.ko=fix_going`; for data of the
+kernel the hooks are `--post-patch` and `--post-unpatch`. A patch has to
+change one function at least. Where a fix only adds some, as this one,
+`--keep-line-only` takes the functions whose line numbers have moved. A
+structure that grows is for a shadow variable, not for a hook.
 
 A function that gives the kernel its own address (a callout that sets
 itself again, a handler) can be patched like any other: where the new
@@ -494,8 +533,9 @@ the place of two enabled ones (and 60 times under load);
 `module.vm`
 patches functions of a module (`cc_dctcp.ko`) that comes and goes while
 the patch is loaded, alone and together with a function of the kernel;
-`twomodules.vm` has one patch for two modules and one for a module of
-two files with statics of the same name (`tests/realkernel/kpbmod`);
+`twomodules.vm` has one patch for two modules, one for a module of
+two files with statics of the same name (`tests/realkernel/kpbmod`), and
+one for a module that depends on another (`tests/realkernel/kpbuse`);
 `busy.vm` keeps a thread asleep in the code a switch would change, old
 or new, and checks that enabling, replacing and disabling fail with
 `EBUSY` and change nothing; `stale.vm` is the other half: a sleeper

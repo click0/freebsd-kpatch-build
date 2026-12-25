@@ -358,25 +358,31 @@ ENTRY_MAX = 16          # LIVEPATCH_TEXT_MAX of the kernel side
 INSN_MAX = 15           # no instruction is longer
 # opcode -> bytes of the immediate after its ModRM (4: 2 after a 66)
 _MOVABLE_OPS = dict.fromkeys(
-    (0x01, 0x03, 0x09, 0x0B, 0x21, 0x23, 0x29, 0x2B, 0x31, 0x33, 0x38,
-     0x39, 0x3A, 0x3B, 0x63, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8A,
-     0x8B, 0x8D, 0xD0, 0xD1, 0xFE, 0xFF), 0)
+    (0x63, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8A, 0x8B, 0x8D, 0xD0,
+     0xD1, 0xD2, 0xD3, 0xFE, 0xFF), 0)
+# add, or, adc, sbb, and, sub, xor, cmp in their four forms with a ModRM
+_MOVABLE_OPS.update((op, 0) for op in range(0x40) if op & 7 < 4)
 _MOVABLE_OPS.update({0x6B: 1, 0x80: 1, 0x83: 1, 0xC0: 1, 0xC1: 1, 0xC6: 1,
                      0x69: 4, 0x81: 4, 0xC7: 4, 0xF6: 0, 0xF7: 0})
 # opcode -> the /r it is taken with (f6 and f7 /0 have an immediate)
 _MOVABLE_REG = {0xC6: (0,), 0xC7: (0,), 0xF6: (0, 2, 3), 0xF7: (0, 2, 3),
-                0xFE: (0, 1), 0xFF: (0, 1), 0xC0: (4, 5, 7),
-                0xC1: (4, 5, 7), 0xD0: (4, 5, 7), 0xD1: (4, 5, 7)}
+                0xFE: (0, 1), 0xFF: (0, 1, 6)}
+_MOVABLE_REG.update(dict.fromkeys(
+    (0xC0, 0xC1, 0xD0, 0xD1, 0xD2, 0xD3), (0, 1, 4, 5, 7)))
 # what may follow a lock prefix, with memory as its destination
-_MOVABLE_LOCK = frozenset((0x01, 0x09, 0x21, 0x29, 0x31, 0x80, 0x81, 0x83,
-                           0x86, 0x87, 0xF6, 0xF7, 0xFE, 0xFF))
-# after 0f: movzx, movsx, imul; cmpxchg and xadd
-_MOVABLE_0F = frozenset((0xAF, 0xB0, 0xB1, 0xB6, 0xB7, 0xBE, 0xBF, 0xC0,
-                         0xC1))
-_MOVABLE_0F_LOCK = frozenset((0xB0, 0xB1, 0xC0, 0xC1))
-# op $imm, %al and op $imm, %eax: add, or, and, sub, xor, cmp, test
-_MOVABLE_ACC = frozenset((0x04, 0x05, 0x0C, 0x0D, 0x24, 0x25, 0x2C, 0x2D,
-                          0x34, 0x35, 0x3C, 0x3D, 0xA8, 0xA9))
+_MOVABLE_LOCK = frozenset([0x80, 0x81, 0x83, 0x86, 0x87, 0xF6, 0xF7, 0xFE,
+                           0xFF] + [op for op in range(0x38) if op & 7 < 2])
+# after 0f: movzx, movsx, imul; cmpxchg and xadd; cmovcc and setcc; bt,
+# bts, btr, btc, bsf and bsr
+_MOVABLE_0F = frozenset([0xAF, 0xB0, 0xB1, 0xB6, 0xB7, 0xBE, 0xBF, 0xC0,
+                         0xC1, 0xA3, 0xAB, 0xB3, 0xBA, 0xBB, 0xBC, 0xBD] +
+                        list(range(0x40, 0x50)) + list(range(0x90, 0xA0)))
+_MOVABLE_0F_LOCK = frozenset((0xAB, 0xB0, 0xB1, 0xB3, 0xBA, 0xBB, 0xC0,
+                              0xC1))
+# op $imm, %al and op $imm, %eax: add, or, adc, sbb, and, sub, xor, cmp;
+# test
+_MOVABLE_ACC = frozenset([0xA8, 0xA9] + [op for op in range(0x40)
+                                         if op & 7 in (4, 5)])
 
 
 def _movable_modrm(code, pos, end):
@@ -457,6 +463,8 @@ def _movable(code, pos, end):
     imm = -1
     if plain and op & 0xF0 == 0x50:                 # push, pop
         return (i if rex & 0x0E == 0 else 0), 0
+    if plain and op in (0x98, 0x99):                # cltq, cltd, cqto
+        return i, 0
     if plain and not rex and 0x70 <= op <= 0x7F:    # jcc rel8
         return (i + 1 if n - i >= 1 else 0), 1
     if plain and not rex and op == 0x6A:            # push $imm8
@@ -492,8 +500,8 @@ def _movable(code, pos, end):
             return i, 0
         if op not in _MOVABLE_0F:
             return 0, 0
-        imm = 0
-        reg = None
+        imm = int(op == 0xBA)                           # bt $imm8, r/m
+        reg = (4, 5, 6, 7) if op == 0xBA else None
         lockable = op in _MOVABLE_0F_LOCK
     else:
         imm = _MOVABLE_OPS.get(op)
@@ -510,6 +518,8 @@ def _movable(code, pos, end):
     r = (m >> 3) & 7
     if reg is not None and r not in reg:
         return 0, 0
+    if not two and op == 0xFF and r == 6 and not plain:     # push r/m
+        return 0, 0
     if not two and op in (0xF6, 0xF7) and r == 0:       # test $imm, r/m
         imm = 1 if op == 0xF6 else wide
     # In %gs only at a fixed offset: no base, no index.
@@ -518,8 +528,9 @@ def _movable(code, pos, end):
     if not two and op == 0x8D and m >> 6 == 3:
         return 0, 0
     if lock and (not lockable or m >> 6 == 3 or (
-            not two and ((op in (0x80, 0x81, 0x83) and r == 7) or
-                         (op in (0xF6, 0xF7) and r == 0)))):
+            r == 4 and op == 0xBA if two else
+            (op in (0x80, 0x81, 0x83) and r == 7) or
+            (op in (0xF6, 0xF7) and r == 0))):
         return 0, 0
     i += k + imm
     return (i if i <= n else 0), 0
@@ -529,13 +540,15 @@ def movable(code, pos, end):
     """Length of the instruction at code[pos:end] if a stub of kernel/ may
     run it in a function's place, else 0.  The rule of
     livepatch_md_movable() there, which must stay the same: endbr64; push
-    and pop of a register; mov of an immediate to a register; mov, movzx,
-    movsx, movsxd, lea, xchg, add, sub, and, or, xor, cmp, test and imul
-    between registers or a register and memory, and the same arithmetic,
-    test and mov with an immediate, also in the short forms for %al and
-    %eax; not, neg, inc, dec and the shifts shl, shr and sar by one or by
-    an immediate; cmpxchg and xadd; all of these on 16 bits too (one 66),
-    and those that write memory with a lock prefix; memory addressed by
+    and pop of a register, push of memory; mov of an immediate to a
+    register; mov, movzx, movsx, movsxd, lea, xchg, add, adc, sub, sbb,
+    and, or, xor, cmp, test and imul between registers or a register and
+    memory, and the same arithmetic, test and mov with an immediate, also
+    in the short forms for %al and %eax; not, neg, inc, dec and the shifts
+    shl, shr, sar, rol and ror by one, by an immediate or by %cl; cltq and
+    its kin; cmpxchg and xadd; bt, bts, btr, btc, bsf and bsr; setcc and
+    cmovcc; all of these on 16 bits too (one 66), and those that write
+    memory with a lock prefix; memory addressed by
     registers, at a fixed offset in %gs or by %rip (the stub corrects
     that displacement); a jump on a condition with a distance of 8 or 32
     bits (the stub's copy of it aims at the same place); nop in its forms

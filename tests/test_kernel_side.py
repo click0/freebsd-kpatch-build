@@ -1234,6 +1234,8 @@ text_deferred_bytes(uintptr_t addr, uint8_t bytes[TEXT_DEFERRED_LEN])
 	if (addr != kept)
 		return (0);
 	memset(bytes, keptbyte, 5);
+	if (keptbyte == 0x66)
+		memcpy(bytes, "\x66\x0f\x1f\x04", 5);
 	return (5);
 }
 static void
@@ -1331,6 +1333,9 @@ static struct sdt_tracepoint ours[] = {
 };
 #define	NOURS	(sizeof(ours) / sizeof(ours[0]))
 
+/* sdt puts back one nop, as since December 2026, and not five. */
+static bool single;
+
 /* sdt's write at a site of the module. */
 static void
 sdt(size_t at, bool on)
@@ -1339,6 +1344,8 @@ sdt(size_t at, bool on)
 
 	if (on)
 		livepatch_md_redirect(b, A(mod.text + at), A(mod.text + 60), 0);
+	else if (single)
+		livepatch_md_tracepoint_nop(b);
 	else
 		memset(b, 0x90, 5);
 	inside = true;
@@ -1427,7 +1434,7 @@ stays(const char *what, int mode)
 }
 
 int
-main(void)
+main(int argc, char **argv __unused)
 {
 	struct file lf = { mod.text, sizeof(mod.text), modset, modset + 3,
 	    1, "m.ko" };
@@ -1438,6 +1445,7 @@ main(void)
 	uint8_t jump[16], trap = 0xcc;
 	size_t i;
 
+	single = argc > 1;
 	for (i = 0; i < NOURS; i++)
 		(void)livepatch_md_tracepoint_nop((void *)ours[i].patchpoint);
 	(void)livepatch_md_tracepoint_nop(mod.text + 32);
@@ -1481,7 +1489,7 @@ main(void)
 	show("claimed");
 	/* ...but by the write that was kept out of it. */
 	kept = A(mod.text + 32);
-	keptbyte = 0x90;
+	keptbyte = single ? 0x66 : 0x90;
 	stop(&claim, 1);
 	show("kept-off");
 	keptbyte = 0xe9;
@@ -1542,12 +1550,8 @@ main(void)
                             "-o", exe, src], stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, universal_newlines=True)
         self.assertEqual(p.returncode, 0, p.stdout)
-        p = subprocess.run([exe], stdout=subprocess.PIPE,
-                           stderr=subprocess.STDOUT, universal_newlines=True,
-                           timeout=60)
-        self.assertEqual(p.returncode, 0, p.stdout)
         # what, the five sites, writes that followed, writes by a stop
-        self.assertEqual(p.stdout.splitlines(), [
+        expected = [
             "unbound nnnnn 0 0",
             "own 1 1 1",
             "others nnnnn 0 0",
@@ -1568,7 +1572,13 @@ main(void)
             "silent until it is loaded again",
             "dying=0 sites=0 after nnnnn 0 0",
             # Its sets are not used again, but the sites are still sdt's.
-            "dying=1 sites=1 half jnjnn 0 1"])
+            "dying=1 sites=1 half jnjnn 0 1"]
+        for args in ([], ["one-nop"]):
+            p = subprocess.run([exe] + args, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT,
+                               universal_newlines=True, timeout=60)
+            self.assertEqual(p.returncode, 0, p.stdout)
+            self.assertEqual(p.stdout.splitlines(), expected, args)
 
     # -- the machine-dependent part of a switch thread by thread -------------
 
@@ -2055,6 +2065,7 @@ typedef int lwpid_t;
 struct livepatch_rv {
 	struct livepatch_busy busy, seen;
 };
+static struct thread { lwpid_t td_tid; } self = { 7 }, *curthread = &self;
 static volatile uintptr_t half = 0x7fffa000269e1e2eULL;
 static int livepatch_tries = 3, hz = 1000, calls, found;
 static uintptr_t top;
@@ -2082,8 +2093,8 @@ livepatch_rendezvous(struct livepatch_rv *rv)
 	__builtin_unwind_init();
 	scan();
 	calls++;
-	if (*script == 'b') {
-		rv->busy.tid = 100 + calls;
+	if (*script == 'b' || *script == 's') {
+		rv->busy.tid = *script == 's' ? 7 : 100 + calls;
 		rv->busy.pid = 200 + calls;
 		strcpy(rv->busy.comm, "a sleeper");
 		rv->busy.what = "a function";
@@ -2097,6 +2108,7 @@ livepatch_rendezvous(struct livepatch_rv *rv)
 	}
 	switch (*script++) {
 	case 'b':
+	case 's':
 		return (EBUSY);
 	case 'l':
 		return (EAGAIN);
@@ -2334,6 +2346,9 @@ livepatch_md_branch(uintptr_t at)
                     ("lbl", "EBUSY 3 0 102 a sleeper a function 1"),
                     ("lll", "EAGAIN 3 0 1 locked the process lock 0"),
                     ("be", "EIO 2 0 101 a sleeper a function 1"),
+                    # The requester stays in the way however long it waits.
+                    ("s0", "EBUSY 1 0 7 a sleeper a function 1"),
+                    ("bs0", "EBUSY 2 0 7 a sleeper a function 1"),
                     ("0", "0 1 0 0  - 0")):
                 q = subprocess.run([exe, script], stdout=subprocess.PIPE,
                                    universal_newlines=True, timeout=60)
@@ -2429,7 +2444,7 @@ livepatch_md_branch(uintptr_t at)
                  ("f6050000000001c3", 7), ("f7470400010000c3", 7),
                  ("f737909090c3", 0), ("f7d89090905d", 5),
                  ("a8019090905d", 5), ("3d00010000c3", 5),
-                 ("1500010000c3", 0),
+                 ("1500010000c3", 5),
                  # 16 bits: one 66, with an immediate of two bytes
                  ("6689c8909090c3", 5), ("66c70701009090", 5),
                  ("66b80100c3", 0), ("66b8010090c3", 5),
@@ -2444,12 +2459,29 @@ livepatch_md_branch(uintptr_t at)
                  # and dec (not what else ff is: call, jmp, push), imul,
                  # xchg
                  ("b0019090905d", 5), ("48b8000000000000000090", 10),
-                 ("c1e8029090c3", 5), ("c1c8029090c3", 0),
+                 ("c1e8029090c3", 5), ("c1c8029090c3", 5),
                  ("d1e89090905d", 5), ("ff07909090c3", 5),
                  ("ff17909090c3", 0), ("ff27909090c3", 0),
-                 ("ff37909090c3", 0), ("6bc7039090c3", 5),
+                 ("ff37909090c3", 5), ("6bc7039090c3", 5),
                  ("69c700010000c3", 6), ("0fafc79090c3", 5),
                  ("8707909090c3", 5),
+                 # a bit of memory (rack_update_pcm_ack() of tcp_rack.ko
+                 # starts so), adc and sbb, bytes, setcc and cmovcc, bsr,
+                 # cltq, a push of memory, a shift by %cl
+                 ("480fba67293d0f83c3", 6), ("480fba57293dc3", 0),
+                 ("f0480fba2f01c3", 6), ("f0480fba2701c3", 0),
+                 ("480fa337909090", 5), ("f0480fab37c3", 5),
+                 ("f0480fa337c3", 0), ("f04811379090c3", 5),
+                 ("f04813379090c3", 0), ("19f79090905d", 5),
+                 ("223790909090c3", 5), ("f0083790905d", 5),
+                 ("f0383790905d", 0), ("0f94c09090c3", 5),
+                 ("0f4fc79090c3", 5), ("480f454708c3", 5),
+                 ("0fbdc79090c3", 5), ("f30fbdc79090c3", 0),
+                 ("4898909090c3", 5), ("6698909090c3", 0),
+                 ("ff7710909090c3", 5), ("66ff77109090c3", 0),
+                 ("65ff34250000000090c3", 0), ("fe37909090c3", 0),
+                 ("48d3e09090c3", 5), ("c1d0029090c3", 0),
+                 ("0f38909090c3", 0), ("0fa49090905d", 0),
                  # a jump on a condition: not into the instructions
                  # that run in the stub, and no more of them than the
                  # stub has room for with 32 bits of distance each
@@ -2483,6 +2515,8 @@ livepatch_md_branch(uintptr_t at)
                  ("554889e5660fce5dc3", 0), ("554889e50f095dc3", 0),
                  ("554889e5fb5dc3", 0), ("554889e50f20c05dc3", 0)]
         single = {"48b80000000000000000", "f0480fb10f9090c3",
+                  "1500010000c3", "480fba67293d0f83c3", "f0480fba2f01c3",
+                  "f0480fab37c3", "480f454708c3",
                   "f6050000000001c3", "f7470400010000c3", "3d00010000c3",
                   "66c70701009090", "6681ec0001c3",
                   "6566890425000000009090", "48b8000000000000000090",
@@ -2509,7 +2543,8 @@ livepatch_md_branch(uintptr_t at)
                              "47 c7 b6 8d 63 c6 08 24 74 75 7e f0 f6 f7 "
                              "fe ff c1 d1 a8 a9 3d 69 6b af b1 87 02 fc "
                              "01 b0 84 07 2e 66 66 6a 68 31 f9 ae f8 "
-                             "ce c8 f3 90")
+                             "ce c8 f3 90 ba a3 ab bb bc bd 94 45 11 13 1b "
+                             "98 99 d3 22 67 f0 08")
         cases = [bytes.fromhex(h) for h, _n in known]
         for _ in range(3000):
             n = rng.randrange(0, 20)
@@ -2540,7 +2575,10 @@ livepatch_md_branch(uintptr_t at)
             "0f85f0ffffff", "f6470401", "f6050000000001", "f7d8",
             "66c7070100", "6689c8", "66b80100", "66833f00", "f0ff07",
             "f083070100"[:8], "f00fb10f", "c1e802", "d1e8", "ff07", "ff17",
-            "b001", "3d00010000", "a801", "6bc703", "0fafc7", "8707")]
+            "b001", "3d00010000", "a801", "6bc703", "0fafc7", "8707",
+            "480fba67293d", "f0480fba2f01", "0fa337", "f00fb337", "1137",
+            "19f7", "2237", "0f94c0", "0f4fc7", "0fbdc7", "4898", "4899",
+            "ff7710", "48d3e0", "c1c002", "66c1c608")]
         for _ in range(3000):
             cases.append(b"".join(rng.choice(parts)
                                   for _ in range(rng.randrange(1, 7))))
@@ -3977,6 +4015,10 @@ fbt_unload(void)
                     before.append(line[1:])
                 elif line.startswith("@@") and before:
                     before.append("/* ... */")
+            if rel == POKE_DIFFS[1][0]:
+                # The function that is changed, by which apply.sh tells
+                # a kernel with FRED.
+                before.append("trap_fred_k(struct trapframe_fred *frame)")
             self.put(rel, "\n".join(before) + "\n")
 
     def put(self, rel, text):
@@ -4101,7 +4143,12 @@ fbt_unload(void)
         sdt = self.get(self.SDT)
         self.assertEqual(sdt.count(
             "\tif (text_claimed_write(patchpoint, instr, sizeof(instr)))\n"
-            "\t\treturn;\n"), 2)
+            "\t\treturn;\n"), 1)
+        # The other question is a function around the one that was there.
+        self.assertIn(
+            "\tif (!text_claimed_write(patchpoint, nop, sizeof(nop)))\n"
+            "\t\tsdt_tracepoint_restore1(patchpoint);\n}\n\nstatic void\n"
+            "sdt_tracepoint_restore1(uintptr_t patchpoint)\n{\n", sdt)
         self.assertIn("#include <sys/textown.h>\n", sdt)
         self.assertIn("\nkern/subr_textown.c\t\tstandard\n",
                       self.get("sys/conf/files"))
@@ -4117,7 +4164,8 @@ fbt_unload(void)
         mc = self.get(self.MC)
         self.assertIn("\tif (livepatch_md_mc_enter())\n\t\treturn;\n"
                       "\tmca_intr1();\n\tlivepatch_md_mc_exit();\n", mc)
-        self.assertIn('#endif\n#include "opt_livepatch.h"\n', mc)
+        self.assertIn('\n#include "opt_livepatch.h"\n\n#include '
+                      '<sys/param.h>\n', mc)
         self.assertFalse(os.path.exists(
             os.path.join(self.tmp, self.MC + ".orig")))
         # The three ways out of linker_file_unload() with the file
@@ -4199,6 +4247,11 @@ fbt_unload(void)
         self.assertEqual([self.get(rel) for rel in files], first)
         # A tree with the question of an earlier version, which did not
         # say what would be written: those lines are changed in place.
+        # (sdt's two looked the same then.)
+        first[files.index(self.SDT)] = (
+            "\tif (text_claimed_write(patchpoint, instr, sizeof(instr)))\n"
+            "\t\treturn;\n" * 2)
+        self.put(self.SDT, first[files.index(self.SDT)])
         for rel, what in ((self.FBT, "&val, "), (self.KINST, "&val, "),
                           (self.SDT, "instr, ")):
             text = self.get(rel)
@@ -4234,6 +4287,36 @@ fbt_unload(void)
         self.assertIn("cddl/dev/fbt makes the probes it left out", out)
         self.assertNotIn("asks before it writes", out)
         self.assertEqual([self.get(rel) for rel in files], first)
+
+    @unittest.skipUnless(shutil.which("patch"), "needs patch")
+    def test_no_guess_and_no_fred(self):
+        # FreeBSD 15.1 has no trap_fred_k() in trap.c: that file is left
+        # as it is, and the rest is changed.
+        trap = POKE_DIFFS[1][0]
+        text = self.get(trap)
+        self.assertRegex(text, r"(?m)^trap_fred_k\(")
+        old = text.replace("trap_fred_k(", "trap_other(")
+        self.put(trap, old)
+        rc, out = self.apply()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.get(trap), old)
+        self.assertIn("livepatch_md_bpt", self.get(POKE_DIFFS[0][0]))
+        rc, out = self.apply("-n")
+        self.assertIn("breakpoints and new threads: done)", out)
+        # A place where only one line of the context is another: no
+        # guess is made.
+        mc = self.get(self.MC)
+        os.unlink(os.path.join(self.tmp, self.MC))
+        self.setUp()
+        changed = self.get(self.MC).replace("\tint count;\n",
+                                            "\tint n;\n")
+        self.assertNotEqual(changed, self.get(self.MC))
+        self.assertNotIn(changed, mc)
+        self.put(self.MC, changed)
+        for args in (("-n",), ()):
+            rc, out = self.apply(*args)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("mca.c.diff does not apply", out)
 
     @unittest.skipUnless(shutil.which("patch"), "needs patch")
     def test_a_tree_that_is_different(self):
