@@ -2995,10 +2995,12 @@ livepatch_report(const struct livepatch_set *s, const struct livepatch_rv *rv,
     int error)
 {
 	if (error == EBUSY && rv->busy.tid == curthread->td_tid)
+		/* One that could not is told of before this. */
 		printf("livepatch: %s: the thread that asks for this is in %s "
-		    "itself (%#jx); a patch built with --per-thread gets past "
-		    "that\n", s->name, rv->busy.what,
-		    (uintmax_t)rv->busy.addr);
+		    "itself (%#jx); %s gets past that\n", s->name,
+		    rv->busy.what, (uintmax_t)rv->busy.addr,
+		    s->perthread == 0 ? "a patch built with --per-thread" :
+		    "only a switch thread by thread");
 	else if (error == EBUSY)
 		printf("livepatch: %s: thread %d (pid %d, %s) is in %s "
 		    "(%#jx); try again later\n", s->name, rv->busy.tid,

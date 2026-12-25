@@ -1948,7 +1948,11 @@ that a set without room for veneers has redirected, when a cumulative
 set with it replaces that. The kernel says so and switches all threads
 at once. A cumulative set may change the length of a redirection in
 such a switch, one way or the other: the replaced set's bytes go back
-first (`livepatch_rv_master()`; `perthread-arm64.vm`).
+first (`livepatch_rv_master()`; `perthread-arm64.vm`). When all threads
+at once is no way either, because the set changes what the request
+itself runs in (4.3), the sets that it replaces have to be disabled
+first, or built with `--per-thread` in the first place, as for the
+fixes of FreeBSD 15.1 (docs/UPSTREAM.md, 2026-12-25).
 
 **No NMIs and no machine checks to hold back** (4.11): FreeBSD uses no
 NMI on arm64, and an SError stops the kernel. The counters of 4.11 do

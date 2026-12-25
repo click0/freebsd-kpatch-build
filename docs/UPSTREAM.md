@@ -3012,3 +3012,47 @@ of the host does not know (FreeBSD's own compiler is newer):
 | `nop.vm` on `LIVEPATCH-NOP`, 2026-12-25 | 124 checks passed |
 
 `WITNESS` reported lock orders of `vtnet(4)` only.
+
+### 2026-12-25: the same fixes on arm64
+
+The 97 fixes of the day before for the other architecture: a 15.1
+kernel for arm64 (`GENERIC`, `options LIVEPATCH`, the modules the fixes
+are for, no debug options), built on Linux like the patches.
+
+| Fixes | |
+|---|---|
+| 85 | build as they are, two of them for arm64 alone |
+| 3 | need one more module, `ocs_fc.ko`, which FreeBSD builds for amd64 only and the configuration had left out |
+| 1 | needs an option: a table of a test module (`--only`) |
+| 2 | need the same change by hand as on amd64, hooks for `fdesc_vnodeops` and `elf_linux_sysvec` |
+| 2 | no tool can do: the structures that grow |
+| 1 | has no code without `INVARIANTS` |
+| 3 | are for amd64 or powerpc only |
+
+The tool chose the same functions as on amd64, but for what the two
+compilers inline. The two fixes that change the path of a system call
+(`do_el0_sync()` here) need `--per-thread`, as there.
+
+Three things did not work, and one of them is not about arm64:
+
+- **A fail point that is set when its patch goes.** One fix brings
+  `debug.fail_point.crypto.inject_badmsg`. The test had set it, and some
+  fixes later the kernel panicked in `fail_point_garbage_collect()`: it
+  keeps the settings of all fail points in a list, and that one's fail
+  point was gone with the patch. FreeBSD has this flaw for every module
+  with a fail point of its own. On amd64 the memory was still mapped,
+  so the run of the day before went past it. `kernel/` now takes such
+  settings back (docs/DESIGN.md, section 2). `sysctl.vm` looks at the
+  number of settings in `vmstat -m`: two are left without the repair,
+  none with it.
+- **Three first instructions.** `elf64_parse_notes()`,
+  `elf32_parse_notes()` and `ktls_enable_rx()` start with a test that
+  branches or with the address of a page, which a stub could not run,
+  so the cumulative patch could not be switched thread by thread. It can
+  now (4.13).
+- **Patches for modules without `--per-thread`.** On arm64 a cumulative
+  patch cannot replace them thread by thread, and with
+  `do_el0_sync()` in it not with all threads at once either. The kernel
+  says both. That stays as it is (4.13); built with the option they are
+  replaced like the others, and `kernel/README.md` advises it.
+
