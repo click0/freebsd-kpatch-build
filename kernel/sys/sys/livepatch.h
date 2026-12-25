@@ -672,7 +672,9 @@ const char *livepatch_md_entry_jumps(const uint8_t *text, size_t size,
  * from the stub, and a jump on a condition a distance of 32 bits to where
  * it aimed.  On arm64 the stub is reached through a veneer, like a
  * replacement, and what that took back of the entry is done again before
- * them.  0, or ERANGE for a target out of reach.
+ * them; an address relative to the program counter is loaded there, and a
+ * test that branches chooses between two addresses.  0, or ERANGE for a
+ * target out of reach.
  */
 int	livepatch_md_stub(uint8_t *code, uintptr_t at, uintptr_t on,
 	    uintptr_t off, const uint8_t *entry, size_t len, uintptr_t resume);

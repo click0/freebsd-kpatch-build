@@ -3318,7 +3318,8 @@ int main(void)
 	const char *why;
 	unsigned long long v;
 	uint8_t insn[LIVEPATCH_TEXT_MAX];
-	size_t len, n;
+	uint32_t insn32, used;
+	size_t k, len, n;
 	long off, on;
 	int error;
 
@@ -3344,14 +3345,19 @@ int main(void)
 				printf("%%d\n", error);
 				continue;
 			}
-			/* An address stands behind 'ldr x16, .+8'. */
-			for (n = 0; n + 16 <= sizeof(code); n += 4) {
-				if (memcmp(code + n, "\x50\0\0\x58", 4) != 0)
+			/* An address stands where an 'ldr xN, .+k' reads. */
+			for (n = 0, used = 0; n < sizeof(code); n += 4) {
+				memcpy(&insn32, code + n, 4);
+				if ((used >> n / 4 & 1) != 0 ||
+				    insn32 >> 24 != 0x58)
 					continue;
-				memcpy(w, code + n + 8, 8);
+				k = n + (insn32 >> 5 & 0x7ffff) * 4;
+				if (k + 8 > sizeof(code))
+					return (6);
+				used |= 3u << k / 4;
+				memcpy(w, code + k, 8);
 				w[0] -= t;
-				memcpy(code + n + 8, w, 8);
-				n += 12;
+				memcpy(code + k, w, 8);
 			}
 			hex(code, sizeof(code));
 		} else if (sscanf(line, "C %%zu %%8999s", &len, a) == 2) {
@@ -3525,6 +3531,7 @@ int main(void)
                     "psr": cls.PSR, "defines": "\n".join(defines),
                     "body": "\n".join(body(n) for n in (
                         "livepatch_md_insn", "livepatch_md_b_target",
+                        "livepatch_md_cond_target",
                         "livepatch_md_landing", "livepatch_md_head",
                         "livepatch_md_long", "livepatch_md_framed",
                         "livepatch_md_auth",
@@ -3541,7 +3548,8 @@ int main(void)
                         "livepatch_md_check", "livepatch_md_retaddr",
                         "livepatch_md_call_target", "livepatch_md_plt",
                         "livepatch_md_ip", "livepatch_md_movable",
-                        "livepatch_md_entry", "livepatch_md_far")),
+                        "livepatch_md_entry", "livepatch_md_quad",
+                        "livepatch_md_far", "livepatch_md_moved")),
                     "stub": body("livepatch_md_stub")})
             cls.exe = os.path.join(cls.tmp, "md")
             p = subprocess.run([CC, "-std=gnu11", "-O1", "-Wall", "-Werror",
@@ -3674,14 +3682,23 @@ int main(void)
                "ldr x8, [x0]", "ldr w8, [x0, #0x40]", "str x30, [sp, #-16]!",
                "ldrb w0, [x0, x1]", "ldrsw x0, [x1, #4]", "ldur x0, [x1, #-8]",
                "prfm pldl1keep, [x0]", "ldadd x0, x1, [x2]",
-               "ldr d0, [x0]", "str q1, [sp, #16]", "ldtr x0, [x1]")
+               "ldr d0, [x0]", "str q1, [sp, #16]", "ldtr x0, [x1]",
+               "dmb sy", "dmb ishld", "dmb osh",
+               # Which the stub does in another way.
+               "adr x0, .+8", "adr x30, .-1", "adrp x0, #4096",
+               "adrp x8, #-4096", "cbz x0, .+8", "cbnz w3, .+4",
+               "cbz w0, .+4096", "cbnz xzr, .+4096", "tbnz w0, #3, .+8",
+               "tbz x9, #63, .+4096")
         not_ = ("ret", "b .", "bl .", "br x3", "blr x3", "b.eq .+8",
-                "cbz x0, .+8", "tbnz w0, #3, .+8", "adr x0, .+8",
-                "adrp x0, #4096", "ldr x0, .+8", "ldrsw x0, .+8",
+                "ldr x0, .+8", "ldrsw x0, .+8",
                 "ldr q0, .+16", "prfm pldl1keep, .+8", "mrs x8, sp_el0",
-                "msr daifset, #2", "isb", "dsb sy", "svc #0", "brk #1",
+                "msr daifset, #2", "isb", "dsb sy", "clrex", "sb", "svc #0", "brk #1",
                 "hint #34", "xpaclri", "autiasp", "paciasp", "bti c",
                 "wfi", "at s1e1r, x0",
+                # Back, and further than an add reaches.
+                "cbz x0, .", "cbz x0, .-4", "cbnz w3, .+4100",
+                "tbz w0, #3, .", "tbnz x0, #40, .-32768",
+                "tbz w0, #3, .+4100",
                 # A pair of a read and a write that belong together.
                 "ldxr x0, [x1]", "stxr w0, x1, [x2]", "ldaxr w0, [x1]",
                 "ldar x0, [x1]", "ld1 { v0.16b }, [x0]", "udf #0",
@@ -3690,6 +3707,8 @@ int main(void)
                 # paciasppc), or with a key at all.
                 ".inst 0xf380001f", ".inst 0xdac1a3fe", "pacia x30, sp",
                 # What the stub uses itself.
+                "adr x16, .+8", "adrp x17, #4096", "cbz x16, .+8",
+                "cbnz w17, .+8", "tbz w16, #3, .+8", "tbnz x17, #32, .+8",
                 "mov x16, x0", "mov w17, #1", "movk x17, #1", "mov x0, x17",
                 "add x0, x16, #1", "add x0, x1, w16, uxtw",
                 "madd x0, x1, x2, x16", "extr x0, x1, x16, #3",
@@ -3715,7 +3734,12 @@ int main(void)
             w = rng.getrandbits(32)
             if rng.random() < 0.7:      # the classes with a rule
                 w = w & ~0x1E000000 | rng.choice((0x10, 0x12, 0x8, 0xA, 0xC,
-                                                  0x18, 0x1A)) << 24
+                                                  0x18, 0x1A, 0x14, 0x16,
+                                                  )) << 24
+            if rng.random() < 0.3:      # tests that do not branch far
+                w &= ~0xFE0000 | rng.getrandbits(24)
+            if rng.random() < 0.02:     # barriers and others like them
+                w = 0xD503301F | rng.getrandbits(7) << 5
             if rng.random() < 0.3:      # a name that must not be there
                 at = rng.choice((0, 5, 10, 16))
                 w = w & ~(31 << at) | rng.choice((16, 17)) << at
@@ -3761,6 +3785,28 @@ int main(void)
                 add(on, off, entry, "nop", "nop",
                     "%s%s w16, #%d, .+8; b .+%d; %s" % (
                         look, test, bit, to - 12, own))
+        # Its first instruction takes the program counter.
+        load = "%sldr %s, .+20; ldr x16, .+8; ret x16; .quad %d; .quad %d"
+        test = "%sldr x16, .+16; %s, .+8; add x16, x16, #%d; ret x16; " \
+            ".quad %d"
+        for pad, again in (("", ""), ("bti c; ", ""),
+                           ("paciasp; ", "paciasp; ")):
+            n = 4100 if pad == "" else 4104
+            for ins, own in (
+                    ("adr x9, .+16", load % (again, "x9", n, n + 12)),
+                    ("adr x0, .-1", load % (again, "x0", n, n - 5)),
+                    ("adrp x8, #0", load % (again, "x8", n, 4096)),
+                    ("adrp x8, #0x7000", load % (again, "x8", n, 0x8000)),
+                    ("adrp x3, #-0x3000", load % (again, "x3", n, -0x2000)),
+                    ("cbz x3, .+24", test % (again, "cbnz x3", 20, n)),
+                    ("cbnz w2, .+4", test % (again, "cbz w2", 0, n)),
+                    ("cbz w0, .+4096", test % (again, "cbnz w0", 4092, n)),
+                    ("tbz w1, #3, .+8", test % (again, "tbnz w1, #3", 4,
+                                                n)),
+                    ("tbnz x30, #63, .+4096", test % (
+                        again, "tbz x30, #63", 4092, n))):
+                add(0, 256, pad + ins, "nop", "nop",
+                    "%stbnz w16, #%d, .+8; b .+244; %s" % (look, bit, own))
         # Both are replacements: of two patches, wherever they are.
         for (at_on, j_on) in pads:
             for (at_off, j_off) in pads:
@@ -3770,9 +3816,122 @@ int main(void)
                                                       j_on))
         lines += ["S 0 0 1f2003d5 00 00",
                   # Not what livepatch_md_entry() says.
-                  "S 0 256 " + "1f2003d5" * 3 + " 00 00", "S 0 256 zz 00 00"]
-        want += [str(errno.EINVAL)] * 3
+                  "S 0 256 " + "1f2003d5" * 3 + " 00 00", "S 0 256 zz 00 00",
+                  "S 0 256 %s 00 00" % self.asm("cbz x0, .+4100"),
+                  "S 0 256 %s 00 00" % self.asm("tbz x0, #1, .-4")]
+        want += [str(errno.EINVAL)] * 3 + [str(errno.ERANGE)] * 2
         self.assertEqual(self.ask(lines), want)
+
+    def run_stub(self, code, regs, flags):
+        """What a stub of the harness does, an instruction at a time:
+        where it goes, with x16 left out of the registers it changes."""
+        regs = dict(regs)
+        words = struct.unpack("<%dI" % (len(code) // 4), code)
+        at = 0
+        for _ in range(20):
+            w = words[at // 4]
+            rd = w & 31
+            val = 0 if rd == 31 else regs[rd]
+            if w == 0xF9400E50:         # ldr x16, [x18, #0x18]
+                regs[16] = "thread"
+            elif w == 0xB9410610:       # ldr w16, [x16, #0x104]
+                self.assertEqual(regs[16], "thread")
+                regs[16] = flags
+            elif w >> 24 == 0x58:       # ldr xN, <literal>
+                to = at + (w >> 5 & 0x7FFFF) * 4
+                if rd != 31:
+                    regs[rd] = struct.unpack_from("<q", code, to)[0]
+            elif w & 0x7C000000 == 0x34000000:
+                if w & 0x02000000:      # tbz, tbnz
+                    val = val >> (w >> 26 & 32 | w >> 19 & 31) & 1
+                    way = w >> 5 & 0x3FFF
+                else:                   # cbz, cbnz
+                    val &= (1 << (64 if w >> 31 else 32)) - 1
+                    way = w >> 5 & 0x7FFFF
+                if (val != 0) == bool(w >> 24 & 1):
+                    at += way * 4
+                    continue
+            elif w & 0xFFC003FF == 0x91000210:
+                regs[16] += w >> 10 & 0xFFF
+            elif w in (a64.PACIASP, a64.PACIBSP):
+                regs["signed"] = w
+            elif w >> 26 == 5:          # b
+                return at + (w & 0x3FFFFFF) * 4, regs
+            elif w == 0xD65F0200:       # ret x16
+                return regs[16], regs
+            else:
+                self.fail("%#x at %d" % (w, at))
+            at += 4
+        self.fail("no end")
+
+    def test_stubs_do_what_the_instruction_does(self):
+        rng = random.Random(1601)
+        cases = []
+        for _ in range(400):
+            r = rng.choice([i for i in range(32) if i not in (16, 17, 18)])
+            pad = rng.choice(("", "bti c; ", "paciasp; ", "pacibsp; "))
+            here = 4096 + (4 if pad else 0)
+            way = 4 * rng.choice((1, 2, 3, rng.randrange(1, 1025), 1024))
+            kind = rng.choice(("cb", "tb", "adr", "adrp"))
+            wide = rng.choice("xw")
+            name = "%s%s" % (wide, "zr" if r == 31 else r)
+            if kind == "cb":
+                n = rng.randrange(2)
+                text = "cb%sz %s, .+%d" % ("n" * n, name, way)
+            elif kind == "tb":
+                n = rng.randrange(2)
+                b = rng.randrange(64 if wide == "x" else 32)
+                text = "tb%sz %s, #%d, .+%d" % ("n" * n, name, b, way)
+            elif kind == "adr":
+                way = rng.randrange(-(1 << 20), 1 << 20)
+                text = "adr %s, .%+d" % ("xzr" if r == 31 else "x%d" % r,
+                                         way)
+            else:
+                way = rng.randrange(-(1 << 20), 1 << 20) << 12
+                text = "adrp %s, #%d" % ("xzr" if r == 31 else "x%d" % r,
+                                         way)
+            for val in (0, 1 << rng.randrange(64), rng.getrandbits(64),
+                        (1 << 64) - 1, 1 << 32):
+                regs = {i: rng.getrandbits(64) for i in range(31)}
+                regs[r] = 0 if r == 31 else val
+                after, to = dict(regs), here + 4
+                after.pop(31, None)
+                if kind == "cb":
+                    v = regs[r] & (1 << (64 if wide == "x" else 32)) - 1
+                    if (v != 0) == bool(n):
+                        to = here + way
+                elif kind == "tb":
+                    if regs[r] >> b & 1 == n:
+                        to = here + way
+                elif r != 31:
+                    after[r] = here + way if kind == "adr" else \
+                        (here & ~0xFFF) + way
+                if pad.startswith("pac"):
+                    after["signed"] = a64.PACIASP if "ia" in pad else \
+                        a64.PACIBSP
+                cases.append((pad + text, regs, after, to))
+        texts = sorted({c[0] for c in cases})
+        # Of twelve bytes at most: all at once.
+        code = self.asm("; ".join(t + "; nop; .balign 16" for t in texts))
+        codes = {t: code[32 * i:][:24 if ";" in t else 16]
+                 for i, t in enumerate(texts)}
+        want = {t: str(4 if t.count(";") == 0 else 8) for t in texts}
+        got = self.ask(["Y " + codes[t] for t in texts])
+        self.assertEqual(dict(zip(texts, got)), want)
+        for on, off, flags in ((0, 256, 1 << 22), (512, 0, 0)):
+            stubs = dict(zip(texts, self.ask(
+                ["S %d %d %s 00 00" % (on, off, codes[t][:-8])
+                 for t in texts])))
+            for text, regs, after, to in cases:
+                code = bytes.fromhex(stubs[text])
+                regs.pop(31, None)
+                end, left = self.run_stub(code, regs, flags)
+                left[16] = after[16]
+                self.assertEqual((end, left), (to, after), text)
+                # Any other thread.
+                end, left = self.run_stub(code, regs, flags ^ 1 << 22)
+                left[16] = regs[16]
+                self.assertEqual((end, left), (on or off, regs), text)
 
     def test_plt(self):
         # An entry of a module's PLT, and what is not one.

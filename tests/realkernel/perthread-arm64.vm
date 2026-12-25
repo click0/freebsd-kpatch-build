@@ -12,6 +12,14 @@
 #					+2000 pt_all, hold_all
 #	debug.kpbmod.a		101	3101 pt_all, hold_all
 #
+# Then functions of the kernel whose first instruction takes the program
+# counter, which a stub has to do in another way (4.13 again): pt_first.
+#
+#	kern.boottrace.log	none	"kpb: no trace"		(adrp)
+#	dev.cpu.%parent		none	"kpb: none"		(cbz, branches)
+#	files of /dev		few	4242 more than free	(cbz, does not)
+#	a read of 4243 bytes	as is	from a byte further on	(tbnz)
+#
 # Author: Vladyslav V. Prodan
 # Contact: github.com/click0
 # Version: 0.3.0
@@ -21,6 +29,7 @@
 @module hold_all module-hold-all.patch --replace
 @module pt_hold module-hold.patch --per-thread
 @module pt_all module-hold-all.patch --replace --per-thread
+@module pt_first entry-forms-arm64.patch --per-thread
 @include boot.vm
 sysctl -n kern.patch.veneers kern.patch.veneers_patch
 @expect (?s)^0\s+0\s*$
@@ -91,3 +100,42 @@ kldunload pt_hold && kldunload kpbmod
 @expect-rc 0
 sysctl -n kern.patch.veneers kern.patch.veneers_patch
 @expect (?s)^0\s+0\s*$
+
+# The four functions, and the one that sleep(1) sleeps in, which keeps
+# the switch open.  Every other thread runs what it is to run by then:
+# the new code while it is enabled, the functions' own, by way of the
+# stubs, while it is disabled.
+echo 'echo "log=$(sysctl -n kern.boottrace.log)"' > /tmp/pt.look
+echo 'echo "parent=$(sysctl -n dev.cpu.%parent)"' >> /tmp/pt.look
+echo "df -i /dev | awk 'NR == 2 { print \"dev=\" \$6 }'" >> /tmp/pt.look
+echo 'dd if=/tmp/pt.f bs=4243 count=1 2> /dev/null | cut -c1-4' >> /tmp/pt.look
+jot -b 0123456789 -s '' 1000 > /tmp/pt.f; sh /tmp/pt.look > /tmp/pt.own; cat /tmp/pt.own
+@expect (?m)^log=\s*parent=\s*dev=\d+\s+0123\s*$
+kldload /mnt/pt_first.ko
+@expect-rc 0
+sysctl -n kern.patch.pt_first.per_thread
+@expect (?m)^1\s*$
+daemon -f sleep 300
+@expect-rc 0
+sleep 1
+sysctl kern.patch.pt_first.enable=1
+@expect-rc 0
+sh /tmp/pt.look; sysctl -n kern.patch.transition
+@expect (?m)^log=kpb: no trace\s+parent=kpb: none\s+dev=4242\s+1234\s*$
+@expect (?m)^pt_first: enabling, scan \d+, \d+ thread\(s\) to go: .*\(pid \d+, sleep\) in kern_clock_nanosleep
+sh -c 'sysctl kern.patch.transition_wake=1 > /dev/null || exit 1; n=0; until [ "$(sysctl -n kern.patch.pt_first.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; echo "open=$(sysctl -n kern.patch.pt_first.transition) enabled=$(sysctl -n kern.patch.pt_first.enable)"'
+@expect-rc 0
+@expect open=0 enabled=1\s
+sysctl kern.patch.pt_first.enable=0
+@expect-rc 0
+sh -c 'i=0; while [ $i -lt 20 ]; do sh /tmp/pt.look | cmp - /tmp/pt.own || exit 1; i=$((i+1)); done; echo "own=$i open=$(sysctl -n kern.patch.pt_first.transition)"'
+@expect-rc 0
+@expect own=20 open=1\s
+sh -c 'sysctl kern.patch.transition_wake=1 > /dev/null || exit 1; n=0; until [ "$(sysctl -n kern.patch.pt_first.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; echo "open=$(sysctl -n kern.patch.pt_first.transition) enabled=$(sysctl -n kern.patch.pt_first.enable)"; sh /tmp/pt.look | cmp - /tmp/pt.own && echo same'
+@expect-rc 0
+@expect open=0 enabled=0\s
+@expect (?m)^same\s*$
+pkill -x sleep
+@expect-rc 0
+kldunload pt_first
+@expect-rc 0

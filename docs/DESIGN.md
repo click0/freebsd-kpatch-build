@@ -1905,16 +1905,37 @@ over another), two addresses with their branches take the place of what
 follows the test, for the other patch may be anywhere. One instruction
 is all a stub runs of a function, so none can be jumped into, nobody can
 be stopped in the middle of what the branch replaces, and the start of a
-switch reads no stack. The instruction has to do the same in the stub:
-arithmetic, loads and stores by registers and `nop`; no branch, nothing
-that takes the program counter (`adr`, `adrp`, a load of a literal), no
-system instruction, no half of an exclusive access, and none that names
-`x16` or `x17`, of which the stub needs the first
-(`livepatch_md_movable()`, `a64.movable()`; a test compares the two on
-random words and with the assembler's instructions). 22338 of the 23144
-functions of `LIVEPATCH-ARM64` start so (96.5%); of the 677 others that
-can be patched 395 start with a test that branches and 268 with the
-address of a page.
+switch reads no stack.
+
+The instruction has to do the same in the stub: arithmetic, loads and
+stores by registers, `nop` and the barrier `dmb`; no other system
+instruction, no half of an exclusive access, and none that names `x16`
+or `x17`, of which the stub needs the first. Of the instructions that take the program counter the
+stub has another way to do two kinds. The address of a page or of a
+place near by (`adrp`, `adr`) it loads. A test of a register that
+branches (`cbz`, `cbnz`, `tbz`, `tbnz`), as in a function that returns
+at once when an argument is `NULL`, it turns round, and either skips or
+does the step from the one address to the other:
+
+```
+ldr  xN, 3f                        ldr  x16, 2f
+ldr  x16, 2f                       cbnz xN, 1f         ; for cbz
+ret  x16                           add  x16, x16, #<how far it branches>
+2: .quad <function + 4 or 8>       1: ret x16
+3: .quad <the address>             2: .quad <function + 4 or 8>
+```
+
+A test that branches back, or by more than an `add` holds (4 KB), stays
+where it is, and so do `b`, `bl` and the load of a literal
+(`livepatch_md_movable()`, `livepatch_md_moved()`, `a64.movable()`; a
+test compares the rules on random words and with the assembler's
+instructions, and another one runs the stubs step by step next to what
+the instruction does). 23007 of the 23148 functions of `LIVEPATCH-ARM64`
+start so (99.4%), all but 6 of those that can be patched: four read a
+system register or write one, and two load vectors in a way of their
+own. Before stubs had a way with the program counter it was 96.5%, and
+three functions that the fixes of FreeBSD 15.1 change were among the
+others.
 
 A start still stops the CPUs once (`LIVEPATCH_MD_POKE`), where that of
 amd64 stops nothing: the architecture lets a CPU run an instruction

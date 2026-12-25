@@ -457,9 +457,7 @@ class Arm64Test(unittest.TestCase):
             _d, ex, _ko = self.build_patch("pt", "kern_demo.c", fh.read())
         # The one makes a frame first, the other the address of a page.
         self.assertEqual({f.name: f.per_thread_problem for f in ex.funcs},
-                         {"demo_helper": None, "demo_handler":
-                          "starts with an instruction that cannot run "
-                          "elsewhere"})
+                         {"demo_helper": None, "demo_handler": None})
         ko = self.link("pt2", [ex], per_thread=True)
         build.check_module(ko, "arm_demo", [ex], self.kimg, True)
         lo = Loaded(ko, self.kimg)
@@ -473,8 +471,8 @@ class Arm64Test(unittest.TestCase):
         # Why a function is not switched so.
         for code, why in (
                 ((a64.BTI_C, 0xA9BF7BFD), "ends with the instruction"),
-                ((0x90000000, 0xD65F03C0), "cannot run elsewhere"),
-                ((a64.BTI_C, 0xB4000040, 0xD65F03C0), "cannot run elsew")):
+                ((0xD5384100, 0xD65F03C0), "cannot run elsewhere"),
+                ((a64.BTI_C, 0xB4008020, 0xD65F03C0), "cannot run elsew")):
             self.assertIn(why, a64.per_thread_problem(
                 struct.pack("<%dI" % len(code), *code)))
 

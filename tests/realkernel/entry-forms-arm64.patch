@@ -1,0 +1,62 @@
+--- a/sys/kern/kern_boottrace.c
++++ b/sys/kern/kern_boottrace.c
+@@ -471,7 +471,10 @@
+ 	struct sbuf *sbuf;
+ 	int error;
+ 
+-	if (!boottrace_enabled || req->newptr != NULL)
++	/* kpatch-build test: say so when nothing is traced. */
++	if (!boottrace_enabled)
++		return (SYSCTL_OUT_STR(req, "kpb: no trace"));
++	if (req->newptr != NULL)
+ 		return (0);
+ 
+ 	sbuf = sbuf_new(NULL, NULL, 0, SBUF_AUTOEXTEND);
+--- a/sys/kern/kern_time.c
++++ b/sys/kern/kern_time.c
+@@ -522,6 +522,9 @@
+ 	int error;
+ 	bool is_abs_real, precise;
+ 
++	/* kpatch-build test: a request of 4242 s fails with EDOM. */
++	if (rqt->tv_sec == 4242)
++		return (EDOM);
+ 	if (rqt->tv_nsec < 0 || rqt->tv_nsec >= NS_PER_SEC)
+ 		return (EINVAL);
+ 	if ((flags & ~TIMER_ABSTIME) != 0)
+--- a/sys/kern/subr_bus.c
++++ b/sys/kern/subr_bus.c
+@@ -241,7 +241,8 @@
+ 
+ 	switch (arg2) {
+ 	case DEVCLASS_SYSCTL_PARENT:
+-		value = dc->parent ? dc->parent->name : "";
++		/* kpatch-build test: a name for no parent. */
++		value = dc->parent ? dc->parent->name : "kpb: none";
+ 		break;
+ 	default:
+ 		return (EINVAL);
+--- a/sys/kern/vfs_syscalls.c
++++ b/sys/kern/vfs_syscalls.c
+@@ -290,6 +290,9 @@
+ 	error = VFS_STATFS(mp, buf);
+ 	if (error != 0)
+ 		goto out;
++	/* kpatch-build test: the devfs has 4242 files. */
++	if (strcmp(buf->f_fstypename, "devfs") == 0)
++		buf->f_files = buf->f_ffree + 4242;
+ 	if (priv_check_cred_vfs_generation(td->td_ucred))
+ 		prison_enforce_statfs(td->td_ucred, mp, buf);
+ out:
+--- a/sys/kern/vfs_vnops.c
++++ b/sys/kern/vfs_vnops.c
+@@ -1037,6 +1037,9 @@
+ 
+ 	if ((flags & FOF_OFFSET) == 0)
+ 		uio->uio_offset = foffset_lock(fp, flags);
++	/* kpatch-build test: 4243 bytes are read or written a byte later. */
++	if (uio->uio_resid == 4243)
++		uio->uio_offset++;
+ }
+ 
+ void

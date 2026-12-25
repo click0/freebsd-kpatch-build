@@ -141,6 +141,12 @@
   (`rack_update_pcm_ack()` of tcp_rack.ko, a `bt`). A kernel built with
   an earlier `kernel/` switches such a function with all threads at once.
   `tests/realkernel/perthread.vm`; docs/DESIGN.md 4.9.
+- arm64: a switch thread by thread takes functions that start with the
+  address of a page (`adrp`, `adr`), with a test that branches (`cbz`,
+  `cbnz`, `tbz`, `tbnz`) or with the barrier `dmb`, 99.4% of a kernel's
+  instead of 96.5%. The stub
+  loads the address, and turns the test round to choose between two
+  addresses. `tests/realkernel/perthread-arm64.vm`; docs/DESIGN.md 4.13.
 - A patch that brings a fail point (fail(9)) can be unloaded while the
   fail point is set. FreeBSD keeps the setting in a list with a pointer
   into the module that is gone, and the next `sysctl -a` could panic the
