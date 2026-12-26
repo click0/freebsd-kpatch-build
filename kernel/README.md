@@ -87,11 +87,12 @@ The same options and commands, with less behind them: the switch of a set
 built with `--per-thread` stops the CPUs once when it starts
 (`kern.patch.transition_poke` is 0), and there are no NMIs or machine
 checks to hold back. `kern.patch.veneers` counts the ways from the kernel
-to the loaded patches: one for each function of the kernel, two in a set
-built with `--per-thread` (1024 at most). For a function of a module such
-a set brings the room for them itself (`kern.patch.veneers_patch`); any
-other set redirects it in place. Either way the function has to have 16
-bytes, 24 when it signs its return address. How it is done:
+to the loaded patches: one for each function of the kernel, two in a
+patch built with `--per-thread` or one that changes a module, too (1024
+at most). For functions of modules a patch brings the room for them
+itself (`kern.patch.veneers_patch`); where the module is too far from the
+patch for that, the function is redirected in place. Such a function has
+to have 16 bytes, 24 when it signs its return address. How it is done:
 `../docs/DESIGN.md`, 4.13.
 
 ## Use
@@ -226,10 +227,7 @@ there every such function can be switched thread by thread (otherwise
 99 of 100, those that start with instructions which can run elsewhere),
 and the start of a switch reads no stack and stops nothing.
 
-On arm64 a patch for a module's functions is better built with
-`--per-thread` even when it needs no such switch itself: only then has it
-room for the short way out of them, and a later cumulative patch can
-replace it thread by thread. See `../docs/DESIGN.md`, 4.4, 4.9 and 4.13.
+See `../docs/DESIGN.md`, 4.4, 4.9 and 4.13.
 
 ### DTrace
 

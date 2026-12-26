@@ -1280,6 +1280,7 @@ def write_module_sources(kmoddir, name, extractions, kimg, hooks, sources,
         raise BuildError("hooks for %s, but the patch changes no module" %
                          ", ".join(sorted(obj_hooks)))
     obj_hooks = own_hooks(extractions, hooks, obj_hooks)
+    stubs = module.brings_stubs(extractions, kimg.elf.e_machine, per_thread)
     if buildpatch:
         with open(os.path.join(kmoddir, "kpb_meta.c"), "w") as fh:
             fh.write(meta.render_meta_c(name, extractions, hooks, sources))
@@ -1292,14 +1293,14 @@ def write_module_sources(kmoddir, name, extractions, kimg, hooks, sources,
         fh.write(module.render_meta_c(name, extractions, kimg.build_id,
                                       hooks, sources, replace,
                                       replaces or (), obj_hooks,
-                                      per_thread))
+                                      per_thread, stubs))
     with open(os.path.join(kmoddir, module.RELOCS_LIST), "w") as fh:
         fh.write(module.render_relocs_list(extractions))
     with open(os.path.join(kmoddir, "Makefile"), "w") as fh:
         fh.write(module.render_makefile(name, objs, srcdir,
                                         finalize_command(), extra, targets,
                                         bool(replaces), bool(obj_hooks),
-                                        per_thread))
+                                        stubs))
 
 
 def check_module(ko, name, extractions, kimg, per_thread=False):
@@ -1330,7 +1331,8 @@ def check_module(ko, name, extractions, kimg, per_thread=False):
     if pm.marked != want:
         problems.append("marked symbols %r, expected %r" % (pm.marked, want))
     problems += module.set_problems(pm) + module.stub_problems(pm)
-    if per_thread and pm.stubs is None:
+    if pm.stubs is None and \
+            module.brings_stubs(extractions, pm.elf.e_machine, per_thread):
         problems.append("no room for stubs")
     if per_thread != any(st["flags"] & module.SET_PERTHREAD
                          for st in pm.sets):

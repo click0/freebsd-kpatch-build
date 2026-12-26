@@ -23,6 +23,7 @@ import tempfile
 import types
 import unittest
 import zlib
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
@@ -268,12 +269,13 @@ class Arm64Test(unittest.TestCase):
         p = diff.ObjInfo(self.compile(d + "_p", name, new, KFLAGS + SPLIT))
         return diff.diff_objects(o, p), o, p
 
-    def link(self, d, exs, obj_hooks=None, more=(), per_thread=False):
+    def link(self, d, exs, obj_hooks=None, more=(), per_thread=False,
+             stubs=False):
         """The module of extractions (and the objects more), linked as
         kmod.mk does it."""
         mo = self.compile(d, "kpb_meta.c", module.render_meta_c(
             "arm_demo", exs, self.kimg.build_id, obj_hooks=obj_hooks,
-            per_thread=per_thread), MFLAGS)
+            per_thread=per_thread, stubs=stubs), MFLAGS)
         kld = os.path.join(self.tmp, d, "arm_demo.kld")
         ko = os.path.join(self.tmp, d, "arm_demo.ko")
         sh([LD, "-m", "aarch64elf", "--no-relax", "-z", "bti-report=error",
@@ -730,6 +732,37 @@ class Arm64ModuleTest(unittest.TestCase):
         self.assertEqual(data, [state])
         self.assertEqual([there.plt(c) for c in calls],
                          [m.find("mod_scale", "mod_main.c", True)[1].value])
+
+    def test_room_for_veneers_without_the_option(self):
+        # Every patch of a module has it, so that a later one can replace
+        # it thread by thread; one of the kernel has only with the option.
+        with open(os.path.join(FIX, "module_patched", "mod_main.c")) as fh:
+            ex = self.extract("mod_main.c", fh.read(),
+                              kernel.ModuleImage(self.ko), "room")
+        d = os.path.join(self.tmp, "room")
+        os.makedirs(d, exist_ok=True)
+        with mock.patch.object(KernelImage, "live_patch_side", "livepatch"):
+            build.write_module_sources(d, "arm_demo", [ex], self.kimg, {},
+                                       None, "/usr/src", "/obj", None, ())
+        with open(os.path.join(d, "Makefile")) as fh:
+            self.assertRegex(fh.read(), r"(?m)^EXPORT_SYMS=.*\b%s$" %
+                             module.STUBS_SYMBOL)
+        with open(os.path.join(d, "kpb_meta.c")) as fh:
+            self.assertIn(".pushsection .text.livepatch_stubs", fh.read())
+        ko = Arm64Test.link(self, "room", [ex], stubs=True)
+        build.check_module(ko, "arm_demo", [ex], self.kimg)
+        pm = module.PatchModule(ko)
+        self.assertEqual(pm.sets[0]["flags"], 0)
+        self.assertEqual(pm.stubs, {
+            "size": 2 * module.stub_room(elf.EM_AARCH64), "exec": True})
+        with self.assertRaisesRegex(build.BuildError, "no room for stubs$"):
+            build.check_module(Arm64Test.link(self, "room0", [ex]),
+                               "arm_demo", [ex], self.kimg)
+        self.assertFalse(module.brings_stubs([ex], elf.EM_X86_64, False))
+        for f in ex.funcs:
+            f.obj = module.KERNEL
+        self.assertFalse(module.brings_stubs([ex], elf.EM_AARCH64, False))
+        self.assertTrue(module.brings_stubs([ex], elf.EM_AARCH64, True))
 
     def test_data_of_the_module_and_of_another(self):
         # A page and an offset in it: where the data are says whether
