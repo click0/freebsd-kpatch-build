@@ -31,7 +31,9 @@ One or two changes per mutant, of these kinds:
              type (of those the stock linker applies to such a module)
     marked   a symbol marked SHN_FREEBSD_KPATCH: another reloc index, or
              the mark removed
-    mark     the mark put on an undefined symbol
+    mark     the mark put on an undefined symbol (for both: no index that
+             there is for a symbol which data of the patch point to, see
+             _no_other())
     info     the kpatch_info symbol: value, size, section, binding
     string   a byte of a string the records point to, or its terminator
     site     a record of a DTrace SDT probe site (m_site() below)
@@ -220,6 +222,15 @@ class Seed:
                        if s.shndx == module.SHN_FREEBSD_KPATCH]
         self.undefined = [s.index for s in symbols
                           if s.index and s.shndx == elf.SHN_UNDEF]
+        # Symbols whose address the patch keeps in data of its own, the
+        # parent of a sysctl that it adds for one: the kernel's linker
+        # follows that before it asks the kernel side anything.
+        self.in_data = {
+            struct.unpack_from("<Q", self.data, off + 8)[0] >> 32
+            for off, _target, _r_off in self._relocations(ef, [
+                s.name for s in ef.sections if s.is_alloc and
+                s.flags & elf.SHF_WRITE and s.name not in RECORD_SECTIONS +
+                SITE_SECTIONS and not s.name.startswith(".got")])}
         self.info_sym = [s.index for s in symbols
                          if s.name == module.METADATA_SYMBOL][0]
         self.stubs_sym = ([s.index for s in symbols
@@ -458,15 +469,28 @@ def m_marked(seed, buf, rng):
                       (1 << 64) - 1, rng.getrandbits(64)))
     if new == old:
         new = old + 1
+    new = _no_other(seed, index, new)
     _put(buf, off, 64, new)
     return "symbol %d: reloc index %d -> %d" % (index, old, new)
+
+
+def _no_other(seed, index, new):
+    """The reloc index new for the symbol, or for one that data of the
+    patch point to one that there is not.  With another symbol's the
+    patch is a sound one whose author has written the wrong name into it:
+    the kernel side cannot tell, and the kernel goes where that leads
+    (a sysctl whose parent was a number of cc_dctcp.ko: a panic in
+    sysctl_register_oid(), as with any module like that)."""
+    return seed.nrelocs if index in seed.in_data and new < seed.nrelocs \
+        else new
 
 
 def m_mark(seed, buf, rng):
     if not seed.undefined:
         return None
     index = rng.choice(seed.undefined)
-    new = rng.choice((0, 1, seed.nrelocs, 4096, (1 << 64) - 1))
+    new = _no_other(seed, index, rng.choice(
+        (0, 1, seed.nrelocs, 4096, (1 << 64) - 1)))
     _put(buf, seed.sym(index, SYM_SHNDX), 16, module.SHN_FREEBSD_KPATCH)
     _put(buf, seed.sym(index, SYM_VALUE), 64, new)
     return "symbol %d: marked, reloc index %d" % (index, new)

@@ -13,6 +13,7 @@ Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 """
 
 import os
+import random
 import re
 import shutil
 import struct
@@ -414,6 +415,36 @@ class ModuleMutantTest(unittest.TestCase):
             pm.elf.close()
         self.assertGreater(stubs, 5)
         self.assertGreater(flags, 0)
+
+    def test_what_data_of_the_patch_point_to(self):
+        # Such a symbol never becomes another one that there is: nothing
+        # is damaged then, and the kernel follows the pointer.
+        helper = tp.PipelineTest("test_native_module")
+        ex, ko = helper.build_native_module("mutants_data")
+        names = [r.local_name for r in module.reloc_order([ex])]
+        src = ko[:-3] + "_own.c"
+        with open(src, "w") as fh:
+            fh.write("extern int parent, %s;\nint *own[2] = { &parent, "
+                     "&%s };\n" % (names[0], names[0]))
+        tp.sh([tp.CC, "-c"] + tp.KFLAGS + [src, "-o", src[:-2] + ".o"])
+        tp.sh([tp.LD, "-r", "-o", ko[:-3] + "_own.ko", ko, src[:-2] + ".o"])
+        module.finalize(ko[:-3] + "_own.ko", names)
+        seed = fuzzmod.Seed(ko[:-3] + "_own.ko")
+        self.assertEqual(fuzzmod.Seed(ko).in_data, set())
+        ef = elf.ElfFile(ko[:-3] + "_own.ko")
+        self.addCleanup(ef.close)
+        self.assertEqual({ef.symbols[i].name for i in seed.in_data},
+                         {"parent", names[0]})
+        self.assertGreater(seed.nrelocs, 1)
+        there = {True: set(), False: set()}
+        rng = random.Random(1)
+        for change in (fuzzmod.m_mark, fuzzmod.m_marked) * 300:
+            m = re.match(r"symbol (\d+): .*reloc index (?:\d+ -> )?(\d+)$",
+                         change(seed, bytearray(seed.data), rng))
+            if m:
+                there[int(m.group(1)) in seed.in_data].add(
+                    int(m.group(2)) < seed.nrelocs)
+        self.assertEqual(there, {True: {False}, False: {True, False}})
 
     def test_probe_sites(self):
         # The records of probe sites are damaged in a module that carries
