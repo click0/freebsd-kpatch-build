@@ -692,6 +692,40 @@ class ReaderCornersTest(TmpCase):
         self.assertRegex(x86.per_thread_problem(h("554889e553") + h("0f38")),
                          r"its code cannot be decoded \(truncated")
 
+    def test_a_function_without_a_way_out(self):
+        h = bytes.fromhex
+        # push %rbp; mov %rsp, %rbp; call; jmp back to the call.
+        loop = "554889e5" "e800000000" "ebf9"
+        self.assertTrue(x86.endless(h(loop)))
+        self.assertTrue(x86.endless(h("554889e5" "e800000000" "e9f6ffffff")))
+        # The loop ends in a call that does not return, with a trap behind
+        # it: a thread that is told to go away.
+        self.assertTrue(x86.endless(h(
+            "554889e5" "e800000000" "85c0" "75f7" "e800000000" "0f0b")))
+        # No loop: a panic().
+        self.assertFalse(x86.endless(h("554889e5" "e800000000" "0f0b")))
+        for out, what in (("c3", "ret"), ("f3c3", "rep ret"),
+                          ("c20800", "ret $8"), ("cb", "lret"),
+                          ("48cf", "iretq"), ("480f07", "sysretq"),
+                          ("480f35", "sysexitq"), ("ffe0", "jmp *%rax"),
+                          ("41ffe3", "jmp *%r11"),
+                          ("ff24c500000000", "jmp *table(,%rax,8)"),
+                          ("eb10", "jmp behind the end"),
+                          ("e900010000", "jmp to another function"),
+                          ("0f8400010000", "je to another function"),
+                          ("ebe0", "jmp before the start")):
+            self.assertFalse(x86.endless(h(loop + out)), what)
+        # A call through a pointer and a byte of an operand are none.
+        for on in ("ffd0", "ff5008", "b8c3c3c3c3", "0f05"):
+            self.assertTrue(x86.endless(h(loop + on)), on)
+        # A module: the linker fills in the jump to another function.
+        tail = h(loop + "e900000000" "0f0b")
+        self.assertTrue(x86.endless(tail))
+        self.assertTrue(x86.endless(tail, (5,)))
+        self.assertFalse(x86.endless(tail, (5, 12)))
+        self.assertFalse(x86.endless(h(loop + "0f38")))
+        self.assertFalse(x86.endless(b""))
+
 
 class BuildPiecesTest(TmpCase):
     """build.py without a compiler."""
@@ -2434,7 +2468,8 @@ os.execv(sys.executable, [sys.executable, %(fakemake)r] + sys.argv[1:])
                 mock.patch.object(self.kimg, "check_patchable",
                                   return_value=[]), \
                 mock.patch.object(self.kimg, "per_thread_problem",
-                                  return_value=None):
+                                  return_value=None), \
+                mock.patch.object(self.kimg, "endless", return_value=False):
             yield
 
     def extract_pair(self, name, orig, patched, target=None, **kw):
@@ -2779,6 +2814,7 @@ os.execv(sys.executable, [sys.executable, %(fakemake)r] + sys.argv[1:])
             name = "demo.ko"
             check_patchable = staticmethod(lambda sym: [])
             per_thread_problem = staticmethod(lambda sym: None)
+            endless = staticmethod(lambda sym: False)
             has = ("limit", "check", "deep")
 
             def matches(self, name):
@@ -3073,6 +3109,7 @@ os.execv(sys.executable, [sys.executable, %(fakemake)r] + sys.argv[1:])
         module.find.return_value = (4, None)
         module.check_patchable.return_value = []
         module.per_thread_problem.return_value = None
+        module.endless.return_value = False
         for name, target in (("addr", None), ("addrmod", module)):
             d, ex, relas = self.extract_pair(name, orig, patched, target)
             self.assertEqual(d.changed, ["again", "table", "tick"])

@@ -292,6 +292,15 @@ class Arm64Test(unittest.TestCase):
         names = [r.local_name for r in module.reloc_order(exs)]
         for _i in range(2):             # the second time: no change
             self.assertEqual(module.finalize(ko, names), len(names))
+        # What the boot loader of 14.5 and 15.1 wants to find
+        # (stand/common/load_elf.c): a set of metadata, which is empty.
+        ends = [s for s in elf.ElfFile(ko).dynsymbols
+                if s.name in ("__start_set_modmetadata_set",
+                              "__stop_set_modmetadata_set")]
+        self.assertEqual([(s.type, s.defined) for s in ends],
+                         [(elf.STT_NOTYPE, True)] * 2)
+        self.assertEqual(ends[0].value, ends[1].value)
+        self.assertNotEqual(ends[0].value, 0)
         return ko
 
     def build_patch(self, d, name, new):
@@ -484,6 +493,32 @@ class Arm64Test(unittest.TestCase):
             self.assertIn(why, a64.per_thread_problem(
                 struct.pack("<%dI" % len(code), *code)))
 
+    def test_a_function_without_a_way_out(self):
+        def endless(*words):
+            return a64.endless(struct.pack("<%dI" % len(words), *words))
+
+        # bti c; stp x29, x30, [sp, #-16]!; bl; b back to the bl.
+        loop = (a64.BTI_C, 0xA9BF7BFD, 0x94000100, 0x17FFFFFF)
+        self.assertTrue(endless(*loop))
+        # cbnz w0 back to the bl, then a call that does not return.
+        self.assertTrue(endless(*loop[:3], 0x35FFFFE0, 0x94000100))
+        self.assertFalse(endless(*loop[:3], 0xD4200000))        # no loop
+        for word, what in (
+                (0xD65F03C0, "ret"), (0xD65F0BFF, "retaa"),
+                (0xD65F0FFF, "retab"), (0xD69F03E0, "eret"),
+                (0xD69F0BFF, "eretaa"), (0xD61F0200, "br x16"),
+                (0xD71F0A11, "braa x16, x17"),
+                (0x14000100, "b to another function"),
+                (0x54000800, "b.eq to another function"),
+                (0x17FFFF00, "b before the start")):
+            self.assertFalse(endless(*loop, word), what)
+        for word, what in ((0xD63F0200, "blr x16"),
+                           (0xD73F0A11, "blraa x16, x17"),
+                           (0xD503201F, "nop"), (0xD5033FDF, "isb"),
+                           (0xD4000001, "svc")):
+            self.assertTrue(endless(*loop, word), what)
+        self.assertFalse(endless())
+
     def test_references(self):
         _d, ex, ko = self.build_patch("refs", "refs.c",
                                       REFS % ("+ 1", "ref_all"))
@@ -643,6 +678,7 @@ class Arm64ModuleTest(unittest.TestCase):
         self.assertEqual(m.check_patchable(sym), [])
         self.assertIsNone(a64.per_thread_problem(code))
         self.assertIsNone(m.per_thread_problem(sym))
+        self.assertFalse(m.endless(sym))
         need = "%d" % 24
         text = kernel.problems_arm64(types.SimpleNamespace(
             name="f", size=20, type=elf.STT_FUNC), code[:20], far=True)

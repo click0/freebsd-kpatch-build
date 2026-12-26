@@ -272,6 +272,22 @@ def render_stubs(count):
             '"\t.popsection\\n");', ""]
 
 
+def render_no_modules():
+    """An empty set of module metadata, for arm64.  The boot loader takes
+    a linked file without that set for a damaged one ("input/output
+    error") in FreeBSD 14.5, 15.1 and before; an empty one will do.  The
+    linker makes the two symbols, as for the sets of sys/module.h."""
+    name = "set_modmetadata_set"
+    return ["#ifdef __aarch64__",
+            "/* No modules in here; the boot loader looks for the set. */",
+            "__asm__("] + \
+        ['"\t.globl\t%s%s\\n"' % (end, name) for end in SET_ENDS] + \
+        ['"\t.pushsection %s,\\"aw\\",@progbits\\n"' % name,
+         '"\t.p2align\t3\\n"',
+         '"\t.popsection\\n");',
+         "#endif", ""]
+
+
 def render_meta_c(set_name, extractions, build_id, hooks=None, sources=None,
                   replace=False, replaces=(), obj_hooks=None,
                   per_thread=False):
@@ -373,6 +389,7 @@ def render_meta_c(set_name, extractions, build_id, hooks=None, sources=None,
             out.append("\t{ %s, %s, %s, %s }," % (
                 _cstr(set_name), _cstr(obj), coming or "0", going or "0"))
         out += ["\t{ 0, 0, 0, 0 },", "};", ""]
+    out += render_no_modules()
     bid = ", ".join("0x%02x" % b for b in build_id)
     out += ["struct kpb_info %s %s = {" % (METADATA_SYMBOL,
                                           sec % ".kpatch.info"),

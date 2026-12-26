@@ -3101,3 +3101,96 @@ And the usual runs:
 | `fuzz.vm` on `LIVEPATCH-DEBUG` and on `LIVEPATCH-ARM64-DEBUG` | 2100 damaged modules each: none bad, nothing left allocated |
 
 `WITNESS` reported lock orders of `vtnet(4)` only.
+
+### 2026-12-26: FreeBSD 14
+
+`kernel/` was written against `main` and had been built for 15.1. The
+same files now go into `stable/14`, `releng/14.5` and `releng/14.4` as
+well (all as of this day; the support of the last ends with the year).
+What was different there:
+
+- `trap()` itself hands out NMIs, there is no list of handlers, so it
+  gets a frame around it that asks whether a switch is being made
+  (docs/DESIGN.md 4.11).
+- An SDT probe is a test in the code and not an instruction that sdt
+  writes. Nothing has to be moved with a function (4.10).
+- `linker_file_unload()` has another body. The diff puts a frame around
+  it now, on every branch, instead of a line at each of its returns.
+- On arm64 `arm64_get_writable_addr()` and `cpu_icache_sync_range()` take
+  a number for an address, not a pointer.
+- No FRED, no lookup of CTF in `link_elf.c`, other unused bits in
+  `struct thread`, and `MINIMAL` without debug options
+  (`LIVEPATCH-DEBUG14` names them).
+
+The suite is the same one. `dtrace.vm` expects no sites of sdt on 14, the
+handler of `kpbmod_nmi.c` sits where that of hwpmc(4) does, and
+`nanosleep.patch` uses a variable that every branch has. (And
+`run-cycle.sh` no longer starts the build with SIGINT ignored, as a shell
+leaves it in the background: the tests of bmake fail then.)
+
+Then the fixes, as for 15.1 (2026-12-24): the 45 commits under `sys/`
+between `release/14.5.0` and the head of `releng/14.5`, each as one
+patch for a 14.5 kernel without debug options (`GENERIC`, `options
+LIVEPATCH` and the modules the fixes are for):
+
+| Fixes | |
+|---|---|
+| 38 | build as they are |
+| 2 | build with `--per-thread` only: they change `amd64_syscall()` |
+| 3 | need a change by hand: a method in `fdesc_vnodeops` and one in `elf_linux_sysvec`, which hooks set, and one that leaves the table of methods of `snd_uaudio.ko`, where the method now answers what the default does |
+| 1 | no tool can do: the undo records of semaphores change their layout |
+| 1 | has no code without `INVARIANTS` |
+
+They and the suite showed three things about the tool:
+
+- **Names with a line number.** `TUNABLE_INT()` and its like name the
+  structures they make after the line they stand on. The fix for
+  `ptrace(2)` moves the one in `kern_sig.c`, and the build refused it:
+  "linker set 'set_sysinit_set' changed". With one line put in front of
+  the first such macro of each of the 47 files of that kernel that have
+  one, 45 were refused for no reason; now the tool finds nothing changed
+  in any of them (docs/DESIGN.md 2).
+- **A function that never returns.** The fix for a record type of TLS 1.3
+  ends in `ktls_work_thread()`, where the compiler has inlined the rest.
+  That is the main loop of a kernel thread, and `kernel/` cannot switch it
+  while the thread is in there, which is always. In a VM where nothing
+  had used TLS in the kernel yet the patch went on and off; after one
+  connection of `openssl s_server` with `Options = KTLS` there were four
+  such threads, and it was refused: "fix08: thread 100153 (pid 850,
+  thr_0) is in ktls_work_thread". The tool had not said that this can
+  happen. `build` warns now; 80 of the 37007 functions of that kernel are
+  such (docs/DESIGN.md 6).
+- **The boot loader and a patch for arm64.** `preload.vm` failed on arm64:
+  "can't load file '/boot/kernel.kpatch/dctcp_shift.ko': input/output
+  error". A module of arm64 is a linked file, and the loader of 14.5 and
+  15.1 takes one without a set of module metadata for damaged
+  (`stand/common/load_elf.c`; `stable/14`, `releng/15.2` and later do
+  not, so the runs with a loader of 15.2 never saw it). A patch has no
+  modules in it. The tool now gives it a set that is empty.
+
+The runs (4 CPUs each, in QEMU). The fixes, with the same work as for
+15.1 (files on UFS, tmpfs and ZFS, TCP, ping, `procstat`, `sockstat`,
+`sysctl -a`; for ptrace(2) `truss`, `gcore` and SIGSTOP):
+
+| Run (14.5 for amd64, without debug options) | Result |
+|---|---|
+| each fix alone | 43 good, two of them thread by thread; the one of `ktls_work_thread()` before a thread was in there |
+| fixes that do not change the same functions, together | 28 enabled at the same time under work; each of the 10 others refused with the name of a function that was patched already |
+| one cumulative patch, 42 patches, 109 functions, 13 modules | replaced five patches in one switch; `linux.ko` and `linux64.ko` unloaded and loaded again under it; disabled and unloaded |
+| the same thread by thread, 44 patches, 124 functions | the same; and once more alone, with `truss` and `gcore` before, with and after it. 19 to 23 threads to go at first, 15 to 19 after five seconds, over at once when they were woken |
+
+`gcore -k` is not among them: it says "coredump: Device busy" on the
+unchanged kernel of 14.5-RELEASE too.
+
+And the usual ones:
+
+| Run | Result |
+|---|---|
+| `--suite` on `LIVEPATCH-DEBUG14` (14.5, amd64) | 704 checks passed; no report of `WITNESS` |
+| `--suite` on `LIVEPATCH-ARM64-DEBUG14` (14.5, arm64) | 678 checks passed; `WITNESS` reported a lock order of `vtnet(4)` only |
+| `--suite` on `LIVEPATCH-DEBUG` (`main`, amd64) | 704 checks passed; `WITNESS` reported lock orders of `vtnet(4)` and sysctl only |
+| `--suite` on `LIVEPATCH-ARM64-DEBUG` (`main`, arm64) | 678 checks passed; the same |
+| `fuzz.vm` on all four | 2100 damaged modules each: none bad, nothing left allocated |
+
+The runs on arm64 are those with the empty set of module metadata in
+every patch.

@@ -528,9 +528,10 @@ class _Extractor:
         if key in self.symmap:
             return self.symmap[key]
         # Its name in the original, where clang numbered it otherwise
-        # (diff.pair_numbered()).
-        name = self.d.renamed.get(sym.name, sym.name) \
-            if sym.type == elf.STT_OBJECT else sym.name
+        # (diff.pair_numbered()), or a macro did (diff.pair_lines()).
+        name = sym.name
+        if sym.type == elf.STT_OBJECT:
+            name = self.d.renamed.get(name, self.d.line_names.get(name, name))
         try:
             pos, ksym = self.t.find(name, self.obj.srcfile,
                                     want_local=True)
@@ -932,6 +933,12 @@ class _Extractor:
             func = PatchedFunc(name, wsym.name, pos, self.obj.srcfile,
                                self.was_local(sym), self.objname)
             func.per_thread_problem = self.t.per_thread_problem(ksym)
+            if self.t.endless(ksym):
+                self.res.warnings.append(
+                    "'%s' never returns: while a thread stays in it, as a "
+                    "kernel thread does in its main loop, the patch can be "
+                    "neither enabled nor disabled (--per-thread: the switch "
+                    "does not end)" % name)
             self.res.funcs.append(func)
         for name in self.d.new_funcs + sorted(self.d.parts):
             self.define_included_func(fsyms[name])

@@ -21,10 +21,10 @@
 #
 --- a/sys/kern/kern_thread.c
 +++ b/sys/kern/kern_thread.c
-@@ -33,2 +33,3 @@
- #include "opt_hwt_hooks.h"
+@@ -31,2 +31,3 @@
+ #include "opt_witness.h"
 +#include "opt_livepatch.h"
- 
+ #include "opt_hwpmc_hooks.h"
 @@ -37,2 +38,5 @@
  #include <sys/kernel.h>
 +#ifdef LIVEPATCH

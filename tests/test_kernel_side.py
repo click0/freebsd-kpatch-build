@@ -45,9 +45,11 @@ MD = os.path.join(KERNEL, "sys", "amd64", "amd64", "livepatch_machdep.c")
 MD64 = os.path.join(KERNEL, "sys", "arm64", "arm64", "livepatch_machdep.c")
 DIFF = os.path.join(KERNEL, "patches", "link_elf_obj.c.diff")
 DIFF64 = os.path.join(KERNEL, "patches", "link_elf.c.diff")
+CTF_DIFF = os.path.join(KERNEL, "patches", "link_elf-ctf.c.diff")
 SDT_DIFF = os.path.join(KERNEL, "patches", "sdt_machdep.c.diff")
 SDT64_DIFF = os.path.join(KERNEL, "patches", "sdt_machdep-arm64.c.diff")
 NMI_DIFF = os.path.join(KERNEL, "patches", "cpu_machdep.c.diff")
+NMI14_DIFF = os.path.join(KERNEL, "patches", "trap-nmi.c.diff")
 MC_DIFF = os.path.join(KERNEL, "patches", "mca.c.diff")
 KLD_DIFF = os.path.join(KERNEL, "patches", "kern_linker.c.diff")
 FREE_DIFFS = tuple((rel, os.path.join(KERNEL, "patches", os.path.basename(
@@ -170,11 +172,12 @@ class KernelSideTest(unittest.TestCase):
             self.assertRegex(diff, r"(?m)^\+%s\(linker_file_t lf\)$" % again)
             self.assertRegex(header, r"\b%s\(" % again)
             self.assertIn("SHN_FREEBSD_KPATCH", diff)
-        # An unload that is refused after it has begun: told wherever
-        # linker_file_unload() returns with the file loaded.
+        self.assertIn("SHN_FREEBSD_KPATCH", read(CTF_DIFF))
+        # An unload that is refused after it has begun: told whenever
+        # linker_file_unload() returns an error.
         self.assertEqual(re.findall(r"(?m)^\+.*\b(livepatch_\w+)\(",
                                     read(KLD_DIFF)),
-                         ["livepatch_link_stays"] * 3)
+                         ["livepatch_link_stays"])
         self.assertRegex(header, r"\blivepatch_link_stays\(")
         self.assertRegex(mi, r"(?m)^livepatch_link_stays\(")
         # The live-patching code is asked before the notes of fbt go and
@@ -3139,6 +3142,7 @@ int main(void)
                      os.path.join(rk, "nmi.vm"),
                      os.path.join(rk, "LIVEPATCH-MINI"),
                      os.path.join(rk, "LIVEPATCH-DEBUG"),
+                     os.path.join(rk, "LIVEPATCH-DEBUG14"),
                      os.path.join(rk, "LIVEPATCH-GENERIC"),
                      os.path.join(rk, "LIVEPATCH-NOP"),
                      os.path.join(rk, "KPATCH-DEBUG"),
@@ -3519,7 +3523,8 @@ int main(void)
                                   r"LIVEPATCH_(?:(?:TEXT|FRAME)_MAX|"
                                   r"VENEER_SIZE)\t.*)$", read(HEADER))
             defines += re.findall(r"(?m)^#define\t(?:LIVEPATCH_STUB_SIZE|"
-                                  r"TDF_LIVEPATCH)\t.*$", read(HEADER))
+                                  r"TDF_LIVEPATCH(?=\t+TDF_UNUSED12))\t.*$",
+                                  read(HEADER))
 
             def body(name):
                 m = re.search(r"(?m)^[a-z][a-z_0-9 *]*\n%s\(" % name, md)
@@ -4258,7 +4263,9 @@ fbt_unload(void)
         self.put("sys/conf/files", "kern/subr_trap.c\t\tstandard\n")
         self.put("sys/conf/options", "")
         self.put("sys/sys/elf_common.h",
-                 "#define\tSHN_FREEBSD_CACHED\t(SHN_LOOS + 0)\n")
+                 "#define\tSHN_LOOS\t0xff20\n"
+                 "#define\tSHN_FREEBSD_CACHED\tSHN_LOOS\n"
+                 "#define\tSHN_HIOS\t0xff3f\n")
         os.makedirs(os.path.join(self.tmp, "sys/amd64/amd64"))
         self.put(self.FBT, self.PROVIDER % {
             "p": "fbt", "f": "fbtp_patchpoint", "sp": " ",
@@ -4287,17 +4294,27 @@ fbt_unload(void)
                           (self.NMI, NMI_DIFF),
                           (self.KLD, KLD_DIFF),
                           (self.MC, MC_DIFF)) + FREE_DIFFS + POKE_DIFFS:
-            before = []
-            for line in read(diff).split("\n"):
-                if line[:1] in (" ", "-") and not line.startswith("--- "):
-                    before.append(line[1:])
-                elif line.startswith("@@") and before:
-                    before.append("/* ... */")
+            before = self.before(diff)
             if rel == POKE_DIFFS[1][0]:
                 # The function that is changed, by which apply.sh tells
                 # a kernel with FRED.
                 before.append("trap_fred_k(struct trapframe_fred *frame)")
+            elif rel == self.LINK64:
+                # The lookup with a diff of its own.
+                before += ["link_elf_lookup_debug_symbol_ctf(void)"]
+                before += self.before(CTF_DIFF)
             self.put(rel, "\n".join(before) + "\n")
+
+    @staticmethod
+    def before(diff):
+        """The lines that DIFF was made against, as far as it shows."""
+        before = []
+        for line in read(diff).split("\n"):
+            if line[:1] in (" ", "-") and not line.startswith("--- "):
+                before.append(line[1:])
+            elif line.startswith("@@") and before:
+                before.append("/* ... */")
+        return before
 
     def put(self, rel, text):
         path = os.path.join(self.tmp, rel)
@@ -4320,7 +4337,7 @@ fbt_unload(void)
         self.assertEqual(rc, 0, out)
         self.assertIn("DTrace sdt: todo, fbt: todo, kinst: todo; "
                       "NMI handler: todo; machine check handler: todo; "
-                      "arm64: linker hooks: todo, sdt: todo, fbt: todo, "
+                      "arm64: linker hooks: todo, ctf, sdt: todo, fbt: todo, "
                       "kinst: todo; kinst's copies: todo; "
                       "allocators: todo; refused unloads: todo; "
                       "breakpoints and new threads: "
@@ -4390,8 +4407,16 @@ fbt_unload(void)
         self.assertEqual(self.get(self.SDT64).count(
             "\tif (text_claimed_write(patchpoint, &instr, sizeof(instr)))\n"
             "\t\treturn;\n"), 2)
+        link = self.get(self.LINK64)
         self.assertIn("\nlink_elf_livepatch_relocate(linker_file_t lf)\n",
-                      self.get(self.LINK64))
+                      link)
+        # Each lookup of a name passes the references of a patch by.
+        self.assertGreaterEqual(link.count("!= SHN_FREEBSD_KPATCH"), 2)
+        self.assertIn("!= SHN_FREEBSD_KPATCH",
+                      link[link.index("link_elf_lookup_debug_symbol_ctf("):])
+        self.assertIn("\n#define\tSHN_FREEBSD_KPATCH\t(SHN_LOOS + 1)\t"
+                      "/* Live patch reference. */\n#define\tSHN_HIOS",
+                      self.get("sys/sys/elf_common.h"))
         for arch in ("amd64", "arm64"):
             self.assertEqual(self.get("sys/conf/files." + arch).split(), [
                 arch + "/%s/livepatch_machdep.c" % arch, "optional",
@@ -4446,16 +4471,17 @@ fbt_unload(void)
                       '<sys/param.h>\n', mc)
         self.assertFalse(os.path.exists(
             os.path.join(self.tmp, self.MC + ".orig")))
-        # The three ways out of linker_file_unload() with the file
-        # loaded, after the handlers were asked.
+        # linker_file_unload() with a frame around it, which sees every
+        # way out with the file loaded; without the option as it was.
         kld = self.get(self.KLD)
-        told = "#ifdef LIVEPATCH\n%slivepatch_link_stays(file);\n#endif\n"
-        self.assertEqual(kld.count(told % "\t\t\t"), 3)
-        self.assertIn("&error);\n\t\tif (error != 0) {\n" +
-                      told % "\t\t\t" + "\t\t\treturn (EBUSY);\n\t\t}\n",
-                      kld)
-        self.assertEqual(kld.count(told % "\t\t\t" +
-                                   "\t\t\treturn (error);\n"), 2)
+        self.assertIn("\terror = linker_file_unload1(file, flags);\n"
+                      "\tif (error != 0)\n"
+                      "\t\tlivepatch_link_stays(file);\n"
+                      "\treturn (error);\n}\n\nstatic int\n"
+                      "linker_file_unload1(linker_file_t file, int flags)\n"
+                      "#else\nint\n"
+                      "linker_file_unload(linker_file_t file, int flags)\n"
+                      "#endif\n{\n\tmodule_t mod, next;\n", kld)
         self.assertIn('#include "opt_livepatch.h"\n', kld)
         self.assertFalse(os.path.exists(
             os.path.join(self.tmp, self.KLD + ".orig")))
@@ -4595,6 +4621,67 @@ fbt_unload(void)
             rc, out = self.apply(*args)
             self.assertEqual(rc, 1, out)
             self.assertIn("mca.c.diff does not apply", out)
+
+    @unittest.skipUnless(shutil.which("patch"), "needs patch")
+    def test_freebsd_14(self):
+        # SDT probes that are no tracepoints, NMIs that trap() hands out,
+        # no FRED, no lookup for the types of DDB, and another type in
+        # the providers of arm64.
+        os.unlink(os.path.join(self.tmp, self.SDT))
+        os.unlink(os.path.join(self.tmp, self.SDT64))
+        trap = POKE_DIFFS[1][0]
+        self.put(trap, "\n".join(self.before(NMI14_DIFF)) + "\n")
+        nmi = ("nmi_handle_intr(u_int type, struct trapframe *frame)\n"
+               "{\n}\n")
+        self.put(self.NMI, nmi)
+        self.put(self.LINK64, "\n".join(self.before(DIFF64)) + "\n")
+        self.put("sys/sys/elf_common.h",
+                 "#define\tSHN_FBSD_CACHED\tSHN_LOOS\n"
+                 "#define\tSHN_HIOS\t0xff3f\n")
+        for rel in (self.FBT64, self.KINST64):
+            self.put(rel, self.get(rel).replace("void *addr;",
+                                                "vm_offset_t addr;"))
+        rc, out = self.apply("-n")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("DTrace sdt: none, fbt: todo, kinst: todo; "
+                      "NMI handler: todo; machine check handler: todo; "
+                      "arm64: linker hooks: todo, sdt: none, fbt: todo, "
+                      "kinst: todo; ", out)
+        rc, out = self.apply()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("patched sys/amd64/amd64/trap.c\n", out)
+        self.assertNotIn("cpu_machdep.c", out)
+        self.assertEqual(self.get(self.NMI), nmi)
+        text = self.get(trap)
+        self.assertIn("\tnmi = frame->tf_trapno == T_NMI;\n"
+                      "\tif (nmi && livepatch_md_nmi_enter())\n"
+                      "\t\treturn;\n\ttrap1(frame);\n\tif (nmi)\n"
+                      "\t\tlivepatch_md_nmi_exit();\n", text)
+        self.assertIn("\n__nosanitizeaddress __nosanitizememory\nvoid\n"
+                      "trap(struct trapframe *frame)\n", text)
+        self.assertNotIn("livepatch_md_bpt", text)
+        self.assertIn("(SHN_LOOS + 1)", self.get("sys/sys/elf_common.h"))
+        for rel in (self.FBT64, self.KINST64):
+            self.assertIn("{\n\tvm_offset_t addr;\n\tregister_t intr;\n",
+                          self.get(rel))
+        # Again: nothing changes.
+        files = (trap, self.LINK64, self.FBT64, self.KINST64, self.KLD,
+                 "sys/sys/elf_common.h")
+        first = [self.get(rel) for rel in files]
+        rc, out = self.apply("-n")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("NMI handler: done; ", out)
+        self.assertNotIn("todo", out)
+        rc, out = self.apply()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual([self.get(rel) for rel in files], first)
+        # trap() that is another: no guess is made.
+        os.unlink(os.path.join(self.tmp, trap))
+        self.put(trap, "\n".join(self.before(NMI14_DIFF)).replace(
+            "\nvoid\ntrap(", "\nint\ntrap(") + "\n")
+        rc, out = self.apply("-n")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("patches/trap-nmi.c.diff does not apply", out)
 
     @unittest.skipUnless(shutil.which("patch"), "needs patch")
     def test_a_tree_that_is_different(self):

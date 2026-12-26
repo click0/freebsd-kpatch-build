@@ -67,8 +67,26 @@
   by the time `kernel/` said that a set was enabled. A site that was on
   stayed so when its probe was disabled, and one that was off did not
   fire any more. `tests/realkernel/dtrace.vm`.
+- A patch that moves the lines of a `TUNABLE_INT()`, `TUNABLE_STR()` and
+  the like is no longer refused with `linker set 'set_sysinit_set'
+  changed`. These macros name what they make after their line; the tool
+  pairs the names by the lines that the patch moves. Found with the fix
+  for `ptrace(2)` in FreeBSD 14.5. docs/DESIGN.md 2.
+- `build` warns of a changed function that never returns: the patch
+  cannot be enabled, nor disabled, while a kernel thread runs in it. The
+  fix of FreeBSD 14.5 for a record type of TLS 1.3 is one
+  (`ktls_work_thread()`). README.md, "What cannot be live-patched".
+- A patch for arm64 can be loaded by the boot loader of FreeBSD 14.5 and
+  15.1 (`<name>_load="YES"` in `loader.conf`), which said "input/output
+  error" and went on without it. docs/DESIGN.md 4.13.
+- `kernel/` works on FreeBSD 14. The same files go into `stable/14`,
+  `releng/14.5` and `releng/14.4`: `apply.sh` has a diff of its own for
+  the place where `trap()` hands out the NMIs there
+  (`patches/trap-nmi.c.diff`). SDT probes are not patched in place in
+  these branches, so there is nothing to do for them. Test kernel:
+  `tests/realkernel/LIVEPATCH-DEBUG14`; docs/CLOUD-TEST.md.
 - `kernel/` applies to FreeBSD's `main`, `stable/15`, `releng/15.2` and
-  `releng/15.1` as of 2026-12-24, and `apply.sh` has `patch(1)` make no
+  `releng/15.1` as of 2026-12-26, and `apply.sh` has `patch(1)` make no
   guesses: in `main` and `stable/15`, where a disabled SDT probe is one
   `nop` now and not five, it would have put a line into a function that
   has no such variable any more. `kernel/` knows both forms.

@@ -73,7 +73,14 @@ finds the place of a hunk by its lines, wherever the patch says it is,
 and several patches may change one file.
 Static data that names its own line is left out the same way: the
 structure of a fail point has `"(kern_foo.c:1234)"` in it, and the
-patch goes on with the kernel's (`diff.moved_place()`).
+patch goes on with the kernel's (`diff.moved_place()`). The structures of
+`TUNABLE_INT()` and its like (`sys/kernel.h`) have the line in their
+names (`__tunable_int_195`, `__Tunable_init_195_sys_init`): they are
+paired by the map of the lines (`diff.pair_lines()`), where the names
+alone would say that the linker set of the initializers has changed, or
+take one for that of the line before. Only data that no function uses
+are paired so: new code that uses data named after a line is told by the
+names.
 
 Nor does a number clang gives a name to set it apart from another of
 the file: a static of a block (`f.buf.263`), the table of a switch (in
@@ -331,8 +338,8 @@ Nothing else in the linker or the scheduler changes: no fields in
 `struct linker_file` or `struct thread`.
 (`linker_file_unload()` tells when it leaves a file loaded that the
 handlers of `kld_unload_try` had let go: one call,
-`livepatch_link_stays()`, at each of its three returns,
-`kernel/patches/kern_linker.c.diff`. The other writers of kernel text
+`livepatch_link_stays()`, in a frame around the function that looks at
+what it returns, `kernel/patches/kern_linker.c.diff`. The other writers of kernel text
 get a question to ask before they write, 4.10: a few lines in three
 DTrace providers. The trap path asks
 about a breakpoint only while entries are written with the other CPUs
@@ -1478,6 +1485,12 @@ are under the CDDL, so no diff of them is kept here: it inserts its own
 lines next to lines it finds (the store, the place where the
 function's range is known, and where kinst gets and gives back the
 memory of its trampolines), and stops if a file is not as expected.
+FreeBSD 14 has no tracepoints: a probe of `sys/sdt.h` is a test of
+`sdt_probes_enabled` and of the probe's number, in the code of every
+kernel and of every patch. sdt writes no code there, there is no set of
+sites to move with a function, and `kernel/` leaves out what it does for
+them. The probes fire in new code as they do in the kernel's.
+
 For sdt (`sys/x86/x86/sdt_machdep.c`, BSD-2-Clause) there is
 `kernel/patches/sdt_machdep.c.diff`. The upstream branch has no
 counterpart; a registry like this one is what finding A3 suggests.
@@ -1521,6 +1534,15 @@ a second, so "during the stop" is not a rare moment.
 
 So the NMI stacks need no scan: while stacks are read and text is
 written, no CPU is in a handler on one.
+
+In FreeBSD 14 there is no list of handlers, and `nmi_handle_intr()` gets
+only what is left: `trap()` itself hands an NMI to the debugger's stop
+and to hwpmc(4) before it. There `trap()` gets a frame around it that
+asks (`kernel/patches/trap-nmi.c.diff`, which `apply.sh` takes when
+`nmi_handle_intr()` has the older arguments). That frame is exempt from
+the sanitizers, because it reads the registers before the rest has told
+them that it may. `trap()` is in the list of what cannot be patched on
+every branch.
 
 A start without a stop (4.4, 4.9) holds them back in the same way,
 from the first breakpoint at an entry until the round after the last
@@ -1782,6 +1804,13 @@ them, although the variables are elsewhere, and corrects the address
 when it relocates; the hook in `elf_lookup()` does the same for a
 reference by position.
 
+A patch is such a shared object, too, and the boot loader of FreeBSD 14.5,
+15.1 and before takes one without a set of module metadata for a damaged
+file ("input/output error"): it looks for the two ends of
+`set_modmetadata_set` in the symbol table and goes no further without
+them. A patch has no module in it, so the tool gives it a set that is
+empty (`module.render_no_modules()`).
+
 **Landing pads.** With branch target identification (BTI) a call
 through a pointer may land on `bti c`, or on the `paciasp` that signs
 the return address, and on nothing else. That instruction stays, and
@@ -2027,7 +2056,11 @@ open; the branch's form has neither.
   instructions a stub can run; but a function that a thread never
   leaves (the main loop of a kernel thread, an idle loop) keeps such a
   switch from ever completing, and nothing wakes a thread that sleeps
-  in one. What the stubs themselves run (`curthread`, a flag test)
+  in one. `build` warns of a changed function that has a loop and no way
+  out, neither a return nor a jump to another function (`endless()` of
+  `kpb/x86.py` and `kpb/a64.py`: 80 of the 37007 functions of a 14.5
+  kernel); one that ends when it is told to is not known from one that
+  does not. What the stubs themselves run (`curthread`, a flag test)
   cannot be patched in any way.
 - **One switch thread by thread at a time**, and while it is under way
   no other set is switched and the modules it concerns neither come

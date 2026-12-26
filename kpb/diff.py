@@ -67,6 +67,10 @@ LINE_ARG_WINDOW = 20
 NUMBERED = re.compile(r"^(.+)\.([0-9]+)$")
 
 
+# A number in a name that may be that of the line a macro stands on.
+LINE_NUMBER = re.compile(r"(?<![0-9])[1-9][0-9]*(?![0-9])")
+
+
 # What gcc calls the part of a function that it has put elsewhere because
 # it seldom runs (paths to a panic, to a cold function).
 COLD_PART = re.compile(r"^(.+)\.cold(\.[0-9]+)?$")
@@ -632,6 +636,7 @@ class TUDiff:
         self.parts = {}          # foo.cold -> foo, a changed or a new one
         self.new_objects = []    # only in patched
         self.renamed = {}        # patched name -> original (numbers)
+        self.line_names = {}     # the same, named after a line
         self.ambiguous = []      # patched statics that cannot be paired
         self.numbered = {}       # paired by order alone: name -> all of them
         self.rebound = {}        # static now or no longer: name -> was it
@@ -654,7 +659,8 @@ class TUDiff:
                 "parts": self.parts,
                 "new_objects": self.new_objects,
                 "new_sysctls": self.new_sysctls,
-                "renamed": self.renamed, "ambiguous": self.ambiguous,
+                "renamed": self.renamed, "line_names": self.line_names,
+                "ambiguous": self.ambiguous,
                 "probe_sites": self.probe_sites, "errors": self.errors,
                 "warnings": self.warnings}
 
@@ -731,6 +737,58 @@ def pair_numbered(orig, patched, res, touched=None):
     return rename
 
 
+def pair_lines(orig, patched, ctx):
+    """{name in patched: name in orig} of the local objects that a macro
+    has named after its line, which the patch has moved: TUNABLE_INT() of
+    sys/kernel.h makes __tunable_int_195, __Tunable_init_195_sys_init and
+    a pointer to it in set_sysinit_set.  Names alone would tell wrong
+    even where both objects have one: that of the next line, say.
+
+    Only of what no function of either object uses.  Such data are
+    compared, and nothing more; no code can come to the wrong ones when a
+    name has its number from somewhere else."""
+    if ctx is None:
+        return {}
+
+    def numbers(o):
+        g = {}
+        for name, sym in o.objects.items():
+            if sym.local:
+                for m in LINE_NUMBER.finditer(name):
+                    g.setdefault((name[:m.start()], name[m.end():]),
+                                 {})[int(m.group(0))] = name
+        return g
+    go, gp = numbers(orig), numbers(patched)
+    moved = {key: old for key, old in go.items()
+             if key in gp and set(old) != set(gp[key])}
+    if not moved:
+        return {}
+    used = used_by_code(orig) | used_by_code(patched)
+    pairs = {}
+    for key, old in sorted(moved.items()):
+        new = gp[key]
+        if used & (set(old.values()) | set(new.values())):
+            continue
+        for line, name in sorted(old.items()):
+            to = ctx.map(line)
+            if to != line and to in new:
+                pairs.setdefault(new[to], name)
+    return pairs
+
+
+def used_by_code(obj):
+    """The names of the objects that the functions of obj refer to."""
+    used = set()
+    for sym in obj.funcs.values():
+        for r in obj.relas_in(sym.shndx, sym.value, sym.value + sym.size):
+            to = obj.elf.symbols[r.sym]
+            if to.type == elf.STT_SECTION:
+                _off, to = obj.section_target(r)
+            if to is not None:
+                used.add(to.name)
+    return used
+
+
 def diff_objects(orig, patched, line_ctx=None, touched=None):
     """Compare two ObjInfo instances of the same TU.  line_ctx: the
     patch's LineContext of the TU's source file (kpb/patchmap.py), or None
@@ -740,8 +798,13 @@ def diff_objects(orig, patched, line_ctx=None, touched=None):
         raise DiffError("source file mismatch: %s vs %s" %
                         (orig.srcfile, patched.srcfile))
     res = TUDiff(patched.srcfile, orig.path, patched.path)
-    patched.rename = res.renamed = pair_numbered(orig, patched, res,
-                                                 touched)
+    res.renamed = pair_numbered(orig, patched, res, touched)
+    res.line_names = pair_lines(orig, patched, line_ctx)
+    patched.rename = dict(res.line_names, **res.renamed)
+    # One that is new on a line where another was before is not that one.
+    patched.rename.update(
+        (name, name + " (new)") for name in res.line_names.values()
+        if name in patched.objects and name not in patched.rename)
 
     for name in sorted(patched.funcs):
         if name not in orig.funcs:
