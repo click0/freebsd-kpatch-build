@@ -73,7 +73,14 @@ finds the place of a hunk by its lines, wherever the patch says it is,
 and several patches may change one file.
 Static data that names its own line is left out the same way: the
 structure of a fail point has `"(kern_foo.c:1234)"` in it, and the
-patch goes on with the kernel's (`diff.moved_place()`).
+patch goes on with the kernel's (`diff.moved_place()`). The structures of
+`TUNABLE_INT()` and its like (`sys/kernel.h`) have the line in their
+names (`__tunable_int_195`, `__Tunable_init_195_sys_init`): they are
+paired by the map of the lines (`diff.pair_lines()`), where the names
+alone would say that the linker set of the initializers has changed, or
+take one for that of the line before. Only data that no function uses
+are paired so: new code that uses data named after a line is told by the
+names.
 
 Nor does a number clang gives a name to set it apart from another of
 the file: a static of a block (`f.buf.263`), the table of a switch (in

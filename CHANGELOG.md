@@ -67,6 +67,11 @@
   by the time `kernel/` said that a set was enabled. A site that was on
   stayed so when its probe was disabled, and one that was off did not
   fire any more. `tests/realkernel/dtrace.vm`.
+- A patch that moves the lines of a `TUNABLE_INT()`, `TUNABLE_STR()` and
+  the like is no longer refused with `linker set 'set_sysinit_set'
+  changed`. These macros name what they make after their line; the tool
+  pairs the names by the lines that the patch moves. Found with the fix
+  for `ptrace(2)` in FreeBSD 14.5. docs/DESIGN.md 2.
 - `kernel/` works on FreeBSD 14. The same files go into `stable/14`,
   `releng/14.5` and `releng/14.4`: `apply.sh` has a diff of its own for
   the place where `trap()` hands out the NMIs there

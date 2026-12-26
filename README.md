@@ -475,7 +475,8 @@ The numbers clang gives statics of one name (`f.buf.263`) and the tables
 of switches count through the file, and a patch that adds a string
 renumbers them: the tool pairs them with the original's in order
 (`renamed` in the report), and refuses new code that uses a static of a
-name the patch adds one more of.
+name the patch adds one more of. What `TUNABLE_INT()` and its like name
+after their line is paired by the lines the patch moves.
 
 ## Testing
 

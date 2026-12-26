@@ -528,9 +528,10 @@ class _Extractor:
         if key in self.symmap:
             return self.symmap[key]
         # Its name in the original, where clang numbered it otherwise
-        # (diff.pair_numbered()).
-        name = self.d.renamed.get(sym.name, sym.name) \
-            if sym.type == elf.STT_OBJECT else sym.name
+        # (diff.pair_numbered()), or a macro did (diff.pair_lines()).
+        name = sym.name
+        if sym.type == elf.STT_OBJECT:
+            name = self.d.renamed.get(name, self.d.line_names.get(name, name))
         try:
             pos, ksym = self.t.find(name, self.obj.srcfile,
                                     want_local=True)
