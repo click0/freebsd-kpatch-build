@@ -933,6 +933,12 @@ class _Extractor:
             func = PatchedFunc(name, wsym.name, pos, self.obj.srcfile,
                                self.was_local(sym), self.objname)
             func.per_thread_problem = self.t.per_thread_problem(ksym)
+            if self.t.endless(ksym):
+                self.res.warnings.append(
+                    "'%s' never returns: while a thread stays in it, as a "
+                    "kernel thread does in its main loop, the patch can be "
+                    "neither enabled nor disabled (--per-thread: the switch "
+                    "does not end)" % name)
             self.res.funcs.append(func)
         for name in self.d.new_funcs + sorted(self.d.parts):
             self.define_included_func(fsyms[name])

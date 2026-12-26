@@ -484,6 +484,32 @@ class Arm64Test(unittest.TestCase):
             self.assertIn(why, a64.per_thread_problem(
                 struct.pack("<%dI" % len(code), *code)))
 
+    def test_a_function_without_a_way_out(self):
+        def endless(*words):
+            return a64.endless(struct.pack("<%dI" % len(words), *words))
+
+        # bti c; stp x29, x30, [sp, #-16]!; bl; b back to the bl.
+        loop = (a64.BTI_C, 0xA9BF7BFD, 0x94000100, 0x17FFFFFF)
+        self.assertTrue(endless(*loop))
+        # cbnz w0 back to the bl, then a call that does not return.
+        self.assertTrue(endless(*loop[:3], 0x35FFFFE0, 0x94000100))
+        self.assertFalse(endless(*loop[:3], 0xD4200000))        # no loop
+        for word, what in (
+                (0xD65F03C0, "ret"), (0xD65F0BFF, "retaa"),
+                (0xD65F0FFF, "retab"), (0xD69F03E0, "eret"),
+                (0xD69F0BFF, "eretaa"), (0xD61F0200, "br x16"),
+                (0xD71F0A11, "braa x16, x17"),
+                (0x14000100, "b to another function"),
+                (0x54000800, "b.eq to another function"),
+                (0x17FFFF00, "b before the start")):
+            self.assertFalse(endless(*loop, word), what)
+        for word, what in ((0xD63F0200, "blr x16"),
+                           (0xD73F0A11, "blraa x16, x17"),
+                           (0xD503201F, "nop"), (0xD5033FDF, "isb"),
+                           (0xD4000001, "svc")):
+            self.assertTrue(endless(*loop, word), what)
+        self.assertFalse(endless())
+
     def test_references(self):
         _d, ex, ko = self.build_patch("refs", "refs.c",
                                       REFS % ("+ 1", "ref_all"))
@@ -643,6 +669,7 @@ class Arm64ModuleTest(unittest.TestCase):
         self.assertEqual(m.check_patchable(sym), [])
         self.assertIsNone(a64.per_thread_problem(code))
         self.assertIsNone(m.per_thread_problem(sym))
+        self.assertFalse(m.endless(sym))
         need = "%d" % 24
         text = kernel.problems_arm64(types.SimpleNamespace(
             name="f", size=20, type=elf.STT_FUNC), code[:20], far=True)

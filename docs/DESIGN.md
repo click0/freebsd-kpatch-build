@@ -2049,7 +2049,11 @@ open; the branch's form has neither.
   instructions a stub can run; but a function that a thread never
   leaves (the main loop of a kernel thread, an idle loop) keeps such a
   switch from ever completing, and nothing wakes a thread that sleeps
-  in one. What the stubs themselves run (`curthread`, a flag test)
+  in one. `build` warns of a changed function that has a loop and no way
+  out, neither a return nor a jump to another function (`endless()` of
+  `kpb/x86.py` and `kpb/a64.py`: 80 of the 37007 functions of a 14.5
+  kernel); one that ends when it is told to is not known from one that
+  does not. What the stubs themselves run (`curthread`, a flag test)
   cannot be patched in any way.
 - **One switch thread by thread at a time**, and while it is under way
   no other set is switched and the modules it concerns neither come

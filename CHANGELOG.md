@@ -72,6 +72,10 @@
   changed`. These macros name what they make after their line; the tool
   pairs the names by the lines that the patch moves. Found with the fix
   for `ptrace(2)` in FreeBSD 14.5. docs/DESIGN.md 2.
+- `build` warns of a changed function that never returns: the patch
+  cannot be enabled, nor disabled, while a kernel thread runs in it. The
+  fix of FreeBSD 14.5 for a record type of TLS 1.3 is one
+  (`ktls_work_thread()`). README.md, "What cannot be live-patched".
 - `kernel/` works on FreeBSD 14. The same files go into `stable/14`,
   `releng/14.5` and `releng/14.4`: `apply.sh` has a diff of its own for
   the place where `trap()` hands out the NMIs there
