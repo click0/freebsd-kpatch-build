@@ -163,6 +163,14 @@ WORK=$WORK/r145 SRC=$WORK/src-145 MAKEOBJDIRPREFIX=$WORK/obj SMP=4 \
 The suite is the one of `main`. DTrace's sdt writes no code there, which
 `dtrace.vm` sees by `kern.osreldate`.
 
+For arm64 (`--arch arm64 -k LIVEPATCH-ARM64-DEBUG14`) the image is that of
+`releases/VM-IMAGES/14.5-RELEASE/aarch64/Latest`. A release image runs
+`freebsd-update` when it boots for the first time; in QEMU that was not
+over after five minutes. Boot the fresh image once by hand with the QEMU
+command that `vm.py` prints, press Ctrl-C when the console says `Looking
+up update.FreeBSD.org mirrors`, log in, run `sysrc
+firstboot_freebsd_update_enable=NO` and shut it down.
+
 The VM image is not reset between runs; scripts that leave files behind
 should remove them first (`stress.vm` does).
 

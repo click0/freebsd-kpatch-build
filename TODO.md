@@ -431,6 +431,14 @@ not a plan to replace the author's subsystem.
       4.13), and a fail point that is set when its patch is unloaded, on
       both architectures (`livepatch_fail_points_gone()`, `sysctl.vm`;
       docs/DESIGN.md 2).
+- [x] FreeBSD 14: `kernel/` goes into `stable/14` and `releng/14.5`, the
+      suite and `fuzz.vm` run on both architectures there, and the fixes
+      of 14.5 were live patches of its kernel (2026-12-26;
+      `LIVEPATCH-DEBUG14`, `LIVEPATCH-ARM64-DEBUG14`; docs/DESIGN.md
+      4.10, 4.11; docs/UPSTREAM.md). They showed two things about the
+      tool: names that `TUNABLE_INT()` makes of its line
+      (`diff.pair_lines()`), and a changed function that never returns
+      (`endless()`), of which `build` warns now.
 - [ ] arm64, what is left: an arm64 machine that is not QEMU.
 
 ## Upstream items worth tracking
