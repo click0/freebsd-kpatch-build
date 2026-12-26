@@ -1804,6 +1804,13 @@ them, although the variables are elsewhere, and corrects the address
 when it relocates; the hook in `elf_lookup()` does the same for a
 reference by position.
 
+A patch is such a shared object, too, and the boot loader of FreeBSD 14.5,
+15.1 and before takes one without a set of module metadata for a damaged
+file ("input/output error"): it looks for the two ends of
+`set_modmetadata_set` in the symbol table and goes no further without
+them. A patch has no module in it, so the tool gives it a set that is
+empty (`module.render_no_modules()`).
+
 **Landing pads.** With branch target identification (BTI) a call
 through a pointer may land on `bti c`, or on the `paciasp` that signs
 the return address, and on nothing else. That instruction stays, and

@@ -76,6 +76,9 @@
   cannot be enabled, nor disabled, while a kernel thread runs in it. The
   fix of FreeBSD 14.5 for a record type of TLS 1.3 is one
   (`ktls_work_thread()`). README.md, "What cannot be live-patched".
+- A patch for arm64 can be loaded by the boot loader of FreeBSD 14.5 and
+  15.1 (`<name>_load="YES"` in `loader.conf`), which said "input/output
+  error" and went on without it. docs/DESIGN.md 4.13.
 - `kernel/` works on FreeBSD 14. The same files go into `stable/14`,
   `releng/14.5` and `releng/14.4`: `apply.sh` has a diff of its own for
   the place where `trap()` hands out the NMIs there

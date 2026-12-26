@@ -292,6 +292,15 @@ class Arm64Test(unittest.TestCase):
         names = [r.local_name for r in module.reloc_order(exs)]
         for _i in range(2):             # the second time: no change
             self.assertEqual(module.finalize(ko, names), len(names))
+        # What the boot loader of 14.5 and 15.1 wants to find
+        # (stand/common/load_elf.c): a set of metadata, which is empty.
+        ends = [s for s in elf.ElfFile(ko).dynsymbols
+                if s.name in ("__start_set_modmetadata_set",
+                              "__stop_set_modmetadata_set")]
+        self.assertEqual([(s.type, s.defined) for s in ends],
+                         [(elf.STT_NOTYPE, True)] * 2)
+        self.assertEqual(ends[0].value, ends[1].value)
+        self.assertNotEqual(ends[0].value, 0)
         return ko
 
     def build_patch(self, d, name, new):
