@@ -140,8 +140,8 @@ On the FreeBSD build host:
 
 * the kernel source tree **at the exact commit of the running kernel**, with
   a kernel side: `kernel/` of this repository (`kernel/apply.sh /usr/src`,
-  then `options LIVEPATCH` in the kernel configuration) or the author's
-  live-patching branch;
+  then `options LIVEPATCH` in the kernel configuration; for FreeBSD 14, 15
+  and `main`) or the author's live-patching branch;
 * the kernel build directory of that kernel (`kernel.full` and the object
   files), for example `/usr/obj/usr/src/amd64.amd64/sys/GENERIC`. Keep it
   for every kernel you deploy: a patch is built against it. `build`
@@ -385,9 +385,10 @@ kpatch-build inspect --kernel kernel.full fix.ko             # records, checked
   loops, and what the request to enable the patch goes through:
   `amd64_syscall()`, `sysctl_root()`): `--per-thread` on `kernel/` gets
   past the ones that every thread leaves now and then, not past a loop
-  that a kernel thread never leaves; the few functions an NMI or a machine check runs
-  before `kernel/` can hold it back (`trap()`, `nmi_handle_intr()`,
-  `mca_intr()`; [docs/DESIGN.md](docs/DESIGN.md#6-limitations)).
+  that a kernel thread never leaves (`build` warns of such a function);
+  the few functions an NMI or a machine check runs before `kernel/` can
+  hold it back (`trap()`, `nmi_handle_intr()`, `mca_intr()`;
+  [docs/DESIGN.md](docs/DESIGN.md#6-limitations)).
 
 A fix that gives existing data another value (one more function in a
 table of operations, a larger limit) can be made fit: leave that line
@@ -475,7 +476,16 @@ The numbers clang gives statics of one name (`f.buf.263`) and the tables
 of switches count through the file, and a patch that adds a string
 renumbers them: the tool pairs them with the original's in order
 (`renamed` in the report), and refuses new code that uses a static of a
-name the patch adds one more of.
+name the patch adds one more of. What `TUNABLE_INT()` and its like name
+after their line is paired by the lines the patch moves.
+
+A changed function that never returns, as the main loop of a kernel
+thread, gets a warning: from the moment such a thread runs, the patch can
+be neither enabled nor disabled, and with `--per-thread` the switch does
+not end. A thread that starts after the patch was enabled runs the new
+code, so there may be a moment for it: the threads of kernel TLS start
+with its first use, those of a module with the module (enable the patch,
+then load the module again).
 
 ## Testing
 

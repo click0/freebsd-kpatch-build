@@ -5,7 +5,7 @@
 # While a thread sleeps in nanosleep(2) the set cannot be enabled (the old
 # kern_clock_nanosleep() is on its stack); once it is gone, it can.  The
 # patched function then fails 4242 s requests with EDOM, and 4243 s
-# requests also clear the static nanosleep_precise with an immediate store,
+# requests also set the static allow_insane_settime with an immediate store,
 # which checks the relocation of static data (instruction-end bias).
 #
 # Author: Vladyslav V. Prodan
@@ -18,8 +18,8 @@
 # cron sleeps in nanosleep(2) between its minutes.
 service cron onestop
 pkill -x sleep; true
-sysctl -n kern.timecounter.nanosleep_precise
-@expect (?m)^1\s*$
+sysctl -n debug.allow_insane_settime
+@expect (?m)^0\s*$
 
 kldload /mnt/nanosleep_edom.ko
 @expect-rc 0
@@ -48,13 +48,13 @@ sysctl kern.patch.trampolines
 sleep 4242
 @expect-rc 1
 @expect Numerical argument out of domain
-sysctl -n kern.timecounter.nanosleep_precise
-@expect (?m)^1\s*$
+sysctl -n debug.allow_insane_settime
+@expect (?m)^0\s*$
 sleep 4243
 @expect-rc 1
-sysctl -n kern.timecounter.nanosleep_precise
-@expect (?m)^0\s*$
-sysctl kern.timecounter.nanosleep_precise=1
+sysctl -n debug.allow_insane_settime
+@expect (?m)^1\s*$
+sysctl debug.allow_insane_settime=0
 @expect-rc 0
 sleep 0.2
 @expect-rc 0

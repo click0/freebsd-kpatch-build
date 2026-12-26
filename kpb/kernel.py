@@ -293,6 +293,12 @@ class KernelImage:
             return "code bytes not found in image"
         return self.insns.per_thread_problem(code)
 
+    def endless(self, sym):
+        """Whether a thread that is in the function stays there
+        (x86.endless())."""
+        code = self.code(sym)
+        return code is not None and self.insns.endless(code)
+
     def entry_single(self, sym):
         """Whether one instruction makes room for the jump at the start
         of the function (x86.entry_single())."""
@@ -637,6 +643,16 @@ class ModuleImage:
         if code is None:
             return "code bytes not found in image"
         return self.insns.per_thread_problem(code)
+
+    def endless(self, sym):
+        """Like KernelImage.endless()."""
+        code = self.code(sym)
+        if code is None:
+            return False
+        relocated = () if self.linked else [
+            r.offset - sym.value for r in self.elf.relas_for(sym.shndx)
+            if sym.value <= r.offset < sym.value + sym.size]
+        return self.insns.endless(code, relocated)
 
 
 class OtherModules:

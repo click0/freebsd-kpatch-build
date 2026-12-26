@@ -5,9 +5,10 @@
 # of kld_unload_try first, where the live-patching code agrees and lets
 # nobody use the patch from then on, and then the modules in the file, any
 # of which may still refuse.  Nobody was told of that; now
-# livepatch_link_stays() (sys/sys/livepatch.h) is, wherever the function
-# returns with the file still loaded.  All of it is inside
-# #ifdef LIVEPATCH.
+# livepatch_link_stays() (sys/sys/livepatch.h) is, whenever the function
+# returns an error: the file is still loaded then.  The function gets a
+# frame around it for that, so that the diff does not depend on what is in
+# it.  All of it is inside #ifdef LIVEPATCH.
 #
 # License: the changed file is BSD-2-Clause (Doug Rabson); these changes
 # are contributed under the same terms, as the FreeBSD license guide
@@ -21,47 +22,38 @@
 #
 --- a/sys/kern/kern_linker.c
 +++ b/sys/kern/kern_linker.c
-@@ -33,2 +33,3 @@
- #include "opt_hwt_hooks.h"
+@@ -30,2 +30,3 @@
+ #include "opt_kld.h"
 +#include "opt_livepatch.h"
- 
+ #include "opt_hwpmc_hooks.h"
 @@ -45,2 +46,5 @@
  #include <sys/linker.h>
 +#ifdef LIVEPATCH
 +#include <sys/livepatch.h>
 +#endif
  #include <sys/lock.h>
-@@ -742,8 +746,12 @@
- 	error = 0;
- 	if ((file->flags & LINKER_FILE_LINKED) != 0) {
- 		EVENTHANDLER_INVOKE(kld_unload_try, file, &error);
--		if (error != 0)
-+		if (error != 0) {
-+#ifdef LIVEPATCH
-+			livepatch_link_stays(file);
-+#endif
- 			return (EBUSY);
-+		}
- 	}
+@@ -721,5 +725,24 @@
  
- 	KLD_DPF(FILE, ("linker_file_unload: file is unloading,"
-@@ -765,6 +773,9 @@
- 			 * event?
- 			 */
- 			MOD_SUNLOCK;
 +#ifdef LIVEPATCH
-+			livepatch_link_stays(file);
++static int	linker_file_unload1(linker_file_t file, int flags);
++
++/* A live patch that is to be unloaded and stays is told so. */
+ int
+ linker_file_unload(linker_file_t file, int flags)
+ {
++	int error;
++
++	error = linker_file_unload1(file, flags);
++	if (error != 0)
++		livepatch_link_stays(file);
++	return (error);
++}
++
++static int
++linker_file_unload1(linker_file_t file, int flags)
++#else
++int
++linker_file_unload(linker_file_t file, int flags)
 +#endif
- 			return (error);
- 		}
- 	}
-@@ -789,6 +800,9 @@
- 			    " failed unload\n", module_getname(mod)));
- 			MOD_SUNLOCK;
- #endif
-+#ifdef LIVEPATCH
-+			livepatch_link_stays(file);
-+#endif
- 			return (error);
- 		}
- 		MOD_XLOCK;
++{
+ 	module_t mod, next;

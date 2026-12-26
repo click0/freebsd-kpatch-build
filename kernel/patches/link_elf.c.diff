@@ -27,9 +27,8 @@ index d7aeefa25..b947a50f0 100644
  #include "opt_gdb.h"
 +#include "opt_livepatch.h"
  
-@@ -68,6 +69,12 @@
- 
- #include "linker_if.h"
+@@ -67,4 +68,10 @@
+ #include <sys/link_elf.h>
  
 +/* A live patch is a relocatable object on amd64 (link_elf_obj.c). */
 +#if defined(LIVEPATCH) && !defined(__amd64__)
@@ -37,9 +36,8 @@ index d7aeefa25..b947a50f0 100644
 +#define	LINK_ELF_LIVEPATCH
 +#endif
 +
- #ifdef DDB_CTF
- #include <ddb/db_ctf.h>
- #endif
+ #include "linker_if.h"
+ 
 @@ -975,12 +982,23 @@
  	int error;
  
@@ -171,16 +169,6 @@ index d7aeefa25..b947a50f0 100644
  			    (symp->st_value != 0 &&
  			    (ELF_ST_TYPE(symp->st_info) == STT_FUNC ||
  			    ELF_ST_TYPE(symp->st_info) == STT_GNU_IFUNC))) {
-@@ -1650,7 +1729,8 @@
- 	for (i = 0, symp = ef->ddbsymtab; i < ef->ddbsymcnt; i++, symp++) {
- 		strp = ef->ddbstrtab + symp->st_name;
- 		if (strcmp(name, strp) == 0) {
--			if (symp->st_shndx != SHN_UNDEF ||
-+			if ((symp->st_shndx != SHN_UNDEF &&
-+			    symp->st_shndx != SHN_FREEBSD_KPATCH) ||
- 			    (symp->st_value != 0 &&
- 				(ELF_ST_TYPE(symp->st_info) == STT_FUNC ||
- 				    ELF_ST_TYPE(symp->st_info) ==
 @@ -1937,6 +2017,29 @@
  
  	sym = ef->symtab + symidx;

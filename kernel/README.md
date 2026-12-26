@@ -23,10 +23,10 @@ leave any idea from it.
 | `sys/kern/kern_livepatch.c` | `sys/kern/` | records, sysctls, transitions (rendezvous + stack scan), cumulative sets, modules as targets, shadow variables |
 | `sys/amd64/amd64/livepatch_machdep.c` | `sys/amd64/amd64/` | `jmp rel32`, text write, stack bounds and frame pointers, NMIs and machine checks held back during a switch |
 | `sys/arm64/arm64/livepatch_machdep.c` | `sys/arm64/arm64/` | the same for arm64: a branch to a veneer in the kernel's text or, for a function of a module, in the patch (else what the veneer holds, in place), text write, stack bounds |
-| `patches/link_elf_obj.c.diff`, `patches/link_elf.c.diff` | `sys/kern/link_elf_obj.c`, `sys/kern/link_elf.c` | four hooks in the module linker of amd64 and in that of arm64, one function for the live-patching code |
+| `patches/link_elf_obj.c.diff`, `patches/link_elf.c.diff`, `patches/link_elf-ctf.c.diff` | `sys/kern/link_elf_obj.c`, `sys/kern/link_elf.c` | four hooks in the module linker of amd64 and in that of arm64, one function for the live-patching code (`-ctf`: a lookup that FreeBSD 14 has not) |
 | `sys/sys/textown.h`, `sys/kern/subr_textown.c` | `sys/sys/`, `sys/kern/` | who writes the kernel's text where: the entries that hold a jump of a patch, and the question other writers ask before they write (in every kernel) |
 | `patches/sdt_machdep.c.diff`, `patches/sdt_machdep-arm64.c.diff` | `sys/x86/x86/sdt_machdep.c`, `sys/arm64/arm64/sdt_machdep.c` | DTrace's sdt asks that question |
-| `patches/cpu_machdep.c.diff` | `sys/x86/x86/cpu_machdep.c` | the handler of an NMI asks first whether a switch is being made |
+| `patches/cpu_machdep.c.diff`, or `patches/trap-nmi.c.diff` in FreeBSD 14 | `sys/x86/x86/cpu_machdep.c`, `sys/amd64/amd64/trap.c` | the handler of an NMI asks first whether a switch is being made |
 | `patches/mca.c.diff` | `sys/x86/x86/mca.c` | the handler of a machine check asks the same |
 | `patches/kern_malloc.c.diff`, `patches/uma_core.c.diff`, `patches/vm_kern.c.diff`, `patches/vm_page.c.diff` | `sys/kern/kern_malloc.c`, `sys/vm/uma_core.c`, `sys/vm/vm_kern.c`, `sys/vm/vm_page.c` | `free(9)`, `uma_zfree(9)` and `kmem_free(9)` report what they are given, and a page that is freed its `struct vm_page`, while a patch has asked for its shadow variables to go with their objects |
 | `patches/exception.S.diff`, `patches/trap.c.diff` | `sys/amd64/amd64/exception.S`, `sys/amd64/amd64/trap.c` | a breakpoint in kernel mode goes to the live-patching code first while it writes jumps with the other CPUs running (`trap.c`: with FRED) |
@@ -48,15 +48,20 @@ tree without kinst or without sdt tracepoints is left as it is there,
 and one that has the question of an earlier version of this directory
 (which did not say what would be written) gets its lines changed.
 
-The diffs are made against `main`. On 2026-12-24 they applied to `main`,
-`stable/15`, `releng/15.2` and `releng/15.1` as they were that day (the
-last has no FRED: `trap.c` is left alone). `patch(1)` is told not to
-guess, so in a tree that has changed around one of the places the script
-stops and names the file.
+The diffs are made against `main`. On 2026-12-26 they applied to `main`,
+`stable/15`, `releng/15.2`, `releng/15.1`, `stable/14`, `releng/14.5` and
+`releng/14.4` as they were that day. `patch(1)` is told not to guess, so
+in a tree that has changed around one of the places the script stops and
+names the file; `tools/check-trees.sh` looks at the branches every week.
 
-Kernels were built and run of two of them: that day's `main`, which passed
-the test suite (`LIVEPATCH-DEBUG`, amd64), and `releng/15.1`, whose own
-fixes were its live patches (docs/UPSTREAM.md, 2026-12-24).
+What the branches lack is left out: FRED before 15.2, and in FreeBSD 14
+the SDT probes that are patched in place. A probe there is a test in the
+code, which needs nothing from `kernel/` (DTrace's fbt and kinst ask
+before they write as elsewhere).
+
+Kernels were built and run of `main`, `releng/15.1` and `releng/14.5`, for
+amd64 and for arm64 (docs/UPSTREAM.md); for the others only the diffs
+were applied.
 
 ## Install
 
@@ -378,16 +383,17 @@ contributions; the rest of the kpatch-build repository is BSD 3-Clause.
 Each file starts with the FreeBSD template for new files (copyright line
 and `SPDX-License-Identifier: BSD-2-Clause`), followed by the repository's
 own header, which can be dropped for a submission. The changes in
-`patches/link_elf_obj.c.diff`, `patches/link_elf.c.diff`, the two for
+`patches/link_elf_obj.c.diff`, the two for `link_elf.c`, the two for
 `sdt_machdep.c`,
 `patches/mca.c.diff`, `patches/uma_core.c.diff`,
 `patches/kern_linker.c.diff` and
 `patches/kern_thread.c.diff` are contributed under those files'
 BSD-2-Clause terms, the ones in `patches/cpu_machdep.c.diff`,
-`patches/trap.c.diff`, `patches/kern_malloc.c.diff`,
+`patches/trap.c.diff`, `patches/trap-nmi.c.diff`,
+`patches/kern_malloc.c.diff`,
 `patches/exception.S.diff` and `patches/kern_fork.c.diff` under those
 files' (the 4-clause BSD license of the University of California for
-the first two, its 3-clause license for the other three), and the ones
+the first three, its 3-clause license for the other three), and the ones
 in `patches/vm_kern.c.diff` and `patches/vm_page.c.diff` under
 BSD-3-Clause, the University's part of those files' terms
 (BSD-3-Clause AND MIT-CMU). The lines that

@@ -33,10 +33,9 @@
 # that must be there.  A tree without one of the providers' files is left
 # as it is for that provider.
 #
-# And patches/cpu_machdep.c.diff is applied: the handler of an NMI asks
-# whether a switch is being made (sys/x86/x86/cpu_machdep.c);
-# patches/mca.c.diff: the handler of a machine check asks the same
-# (sys/x86/x86/mca.c); and
+# patches/cpu_machdep.c.diff: the handler of an NMI asks whether a switch
+# is being made (trap() in FreeBSD 14: patches/trap-nmi.c.diff);
+# patches/mca.c.diff: the handler of a machine check asks the same; and
 # patches/kern_malloc.c.diff, patches/uma_core.c.diff,
 # patches/vm_kern.c.diff and patches/vm_page.c.diff: free(9),
 # uma_zfree(9), kmem_free(9) and a page that is freed report what they
@@ -45,10 +44,10 @@
 # A switch thread by thread may write its jumps while the CPUs run, a
 # breakpoint first: patches/exception.S.diff and patches/trap.c.diff
 # (FRED) have the trap code ask about a breakpoint in kernel mode before
-# DTrace does (sys/amd64/amd64), and patches/kern_thread.c.diff and
-# patches/kern_fork.c.diff mark the threads that are created while such a
-# switch marks every thread (sys/kern).  patches/kern_linker.c.diff tells
-# of an unload that is refused half way.
+# DTrace does, and patches/kern_thread.c.diff and patches/kern_fork.c.diff
+# mark the threads that are created while such a switch marks every
+# thread.  patches/kern_linker.c.diff tells of an unload that is refused
+# half way.
 #
 # Running it again on the same tree is safe.  -n only checks that the tree
 # can take the changes.  Then add 'options LIVEPATCH' to the kernel config.
@@ -100,6 +99,13 @@ else
 	LINKS=todo
 	(cd "$1" && patch -p1 -N -s -F0 --dry-run < "$LINKDIFF") > /dev/null ||
 	    die "patches/link_elf.c.diff does not apply to $1"
+	# One more lookup, which FreeBSD 14 has not.
+	if grep -q '^link_elf_lookup_debug_symbol_ctf(' "$LINK"; then
+		LINKS="todo, ctf"
+		(cd "$1" && patch -p1 -N -s -F0 --dry-run \
+		    < "$HERE/patches/link_elf-ctf.c.diff") > /dev/null ||
+		    die "patches/link_elf-ctf.c.diff does not apply to $1"
+	fi
 fi
 
 # The other writers of kernel text (sys/sys/textown.h).
@@ -145,7 +151,8 @@ FBT64_RANGE='^	limit = (uint32_t \*)(symval->value + symval->size);$'
 KINST64=$SYS/cddl/dev/kinst/aarch64/kinst_isa.c
 KINST64_STORE='^	\*(kinst_patchval_t \*)addr = val;$'
 KINST64_RANGE='^	limit = (kinst_patchval_t \*)(symval->value + symval->size);$'
-ALIAS='^	void \*addr;$'
+# (void * there, vm_offset_t in FreeBSD 14)
+ALIAS='^	v[a-z_]* \**addr;$'
 provider() {	# FILE STORE RANGE: none, done or todo
 	[ -f "$1" ] || { echo none; return; }
 	if grep -q text_claimed_write "$1"; then
@@ -236,16 +243,24 @@ if [ "$FBTS" != none ] || [ "$FBT64S" != none ]; then
 fi
 FBTR=$FBTS
 [ "$FBTS$FBTN" != donetodo ] || FBTR=older
-# NMIs that come while a switch is made (livepatch_md_nmi_enter()).
+# NMIs that come while a switch is made (livepatch_md_nmi_enter()).  In
+# FreeBSD 14 trap() hands them out itself, and nmi_handle_intr() gets what
+# is left.
 NMI=$SYS/x86/x86/cpu_machdep.c
 NMIDIFF=$HERE/patches/cpu_machdep.c.diff
 [ -f "$NMI" ] || die "no sys/x86/x86/cpu_machdep.c in $1"
+if grep -q '^nmi_handle_intr(u_int type, struct trapframe \*frame)$' "$NMI"
+then
+	NMI=$SYS/amd64/amd64/trap.c
+	NMIDIFF=$HERE/patches/trap-nmi.c.diff
+	[ -f "$NMI" ] || die "no sys/amd64/amd64/trap.c in $1"
+fi
 if grep -q livepatch_md_nmi_enter "$NMI"; then
 	NMIS=done
 else
 	NMIS=todo
 	(cd "$1" && patch -p1 -N -s -F0 --dry-run < "$NMIDIFF") > /dev/null ||
-	    die "patches/cpu_machdep.c.diff does not apply to $1"
+	    die "patches/$(basename "$NMIDIFF") does not apply to $1"
 fi
 # Machine checks that come while a switch is made (livepatch_md_mc_enter()).
 MC=$SYS/x86/x86/mca.c
@@ -343,7 +358,7 @@ if ! grep -q 'kern/kern_livepatch\.c' "$SYS/conf/files.arm64"; then
 	say "added the files to sys/conf/files.arm64"
 fi
 if ! grep -q 'SHN_FREEBSD_KPATCH' "$SYS/sys/elf_common.h"; then
-	sed -i.orig '/^#define[[:space:]]*SHN_FREEBSD_CACHED[[:space:]]/a\
+	sed -i.orig '/^#define[[:space:]]*SHN_HIOS[[:space:]]/i\
 #define	SHN_FREEBSD_KPATCH	(SHN_LOOS + 1)	/* Live patch reference. */
 ' "$SYS/sys/elf_common.h"
 	rm -f "$SYS/sys/elf_common.h.orig"
@@ -356,8 +371,10 @@ if [ "$HOOKS" = todo ]; then
 	rm -f "$SYS/kern/link_elf_obj.c.orig"
 	say "patched sys/kern/link_elf_obj.c"
 fi
-if [ "$LINKS" = todo ]; then
+if [ "$LINKS" != done ]; then
 	(cd "$1" && patch -p1 -N -s -F0 < "$LINKDIFF")
+	[ "$LINKS" = todo ] || (cd "$1" &&
+	    patch -p1 -N -s -F0 < "$HERE/patches/link_elf-ctf.c.diff")
 	rm -f "$LINK.orig"
 	say "patched sys/kern/link_elf.c"
 fi
@@ -371,7 +388,7 @@ fi
 if [ "$NMIS" = todo ]; then
 	(cd "$1" && patch -p1 -N -s -F0 < "$NMIDIFF")
 	rm -f "$NMI.orig"
-	say "patched sys/x86/x86/cpu_machdep.c"
+	say "patched sys/${NMI#"$SYS"/}"
 fi
 if [ "$MCS" = todo ]; then
 	(cd "$1" && patch -p1 -N -s -F0 < "$MCDIFF")

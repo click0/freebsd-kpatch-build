@@ -79,6 +79,13 @@
 #include <machine/pcb.h>
 #include <machine/vmparam.h>
 
+/* What <machine/cpufunc.h> takes as an address: a number in FreeBSD 14. */
+#if __FreeBSD_version >= 1500000
+typedef void		*a64_va_t;
+#else
+typedef vm_offset_t	a64_va_t;
+#endif
+
 #define	A64_LEN			4
 #define	A64_NOP			0xd503201fU
 #define	A64_BTI_C		0xd503245fU
@@ -433,7 +440,7 @@ livepatch_md_relocate(linker_file_t lf)
 void
 livepatch_md_write(uintptr_t addr, const uint8_t *bytes, size_t len)
 {
-	void *alias;
+	a64_va_t alias;
 	uint32_t i;
 	size_t n;
 
@@ -441,13 +448,13 @@ livepatch_md_write(uintptr_t addr, const uint8_t *bytes, size_t len)
 	    ("%s: %zu bytes at %#lx", __func__, len, addr));
 	/* Page by page they may be anywhere. */
 	for (n = 0; n < len; n += A64_LEN) {
-		if (!arm64_get_writable_addr((void *)(addr + n), &alias))
+		if (!arm64_get_writable_addr((a64_va_t)(addr + n), &alias))
 			panic("livepatch: cannot write the text at %#lx",
 			    addr + n);
 		memcpy(&i, bytes + n, sizeof(i));
 		*(volatile uint32_t *)alias = i;
 	}
-	cpu_icache_sync_range((void *)addr, len);
+	cpu_icache_sync_range((a64_va_t)addr, len);
 }
 
 void

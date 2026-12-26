@@ -691,12 +691,20 @@ class TestModuleTest(unittest.TestCase):
         self.assertIn("kpbmod_nmi.c", self.sources("amd64"))
         self.assertNotIn("kpbmod_nmi.c", self.sources("aarch64"))
         text = self.read("kpbmod_nmi.c")
-        self.assertIn("nmi_register_handler(kpbmod_nmi);", text)
+        # From FreeBSD 15 on there is a list of handlers; before, the
+        # place of hwpmc(4) is taken, and no CPU is left in the handler.
+        new, old = re.search(
+            r"(?s)#if __FreeBSD_version >= 1500000\n(\tif \(on\).*?)"
+            r"#else\n(.*?)#endif", text).groups()
+        self.assertIn("nmi_register_handler(kpbmod_nmi);", new)
+        self.assertIn("nmi_remove_handler(kpbmod_nmi);", new)
+        self.assertRegex(old, r"(?s)&pmc_intr,.*on \? kpbmod_nmi : NULL"
+                              r".*smp_rendezvous\(")
         self.assertRegex(text, r"(?m)^static __noinline void\n"
                                r"kpbmod_nmi_step\(void\)")
         # The module does not go with its handler registered.
-        self.assertRegex(text, r"(?s)kpbmod_nmi_fini\(.*?nmi_remove_handler"
-                               r"\(kpbmod_nmi\);.*SYSUNINIT\(kpbmod_nmi,")
+        self.assertRegex(text, r"(?s)kpbmod_nmi_fini\(.*?kpbmod_nmi_take"
+                               r"\(false\);.*SYSUNINIT\(kpbmod_nmi,")
         # No name of the other files, whose statics are found by position.
         for name in self.STATICS:
             self.assertNotRegex(text, r"\b%s\b" % name)
@@ -972,7 +980,8 @@ class TestModuleTest(unittest.TestCase):
     def test_configs_name_it(self):
         for conf in ("LIVEPATCH-MINI", "LIVEPATCH-DEBUG",
                      "LIVEPATCH-GENERIC", "LIVEPATCH-NOP",
-                     "LIVEPATCH-ARM64", "LIVEPATCH-ARM64-DEBUG"):
+                     "LIVEPATCH-ARM64", "LIVEPATCH-ARM64-DEBUG",
+                     "LIVEPATCH-DEBUG14", "LIVEPATCH-ARM64-DEBUG14"):
             with open(os.path.join(RK, conf)) as f:
                 text = f.read()
             m = re.search(r'(?m)^makeoptions\s+MODULES_OVERRIDE="([^"]*)"',

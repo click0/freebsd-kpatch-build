@@ -8,6 +8,10 @@
  * NMIs of the test do not get to the kernel's own last resort, which
  * writes a line to the log for each.
  *
+ * FreeBSD 14 has no list of handlers.  There it is hwpmc(4)'s place that
+ * the module takes, for the time without it: every NMI that does not stop
+ * the CPU for another one goes there.
+ *
  * A file of its own, so that the lines of the other two, which the
  * patches for them name, stay where they are.
  *
@@ -21,6 +25,10 @@
 #include <sys/systm.h>
 #include <sys/kernel.h>
 #include <sys/sysctl.h>
+#if __FreeBSD_version < 1500000
+#include <sys/smp.h>
+#include <sys/pmckern.h>
+#endif
 
 #include <machine/atomic.h>
 #include <machine/frame.h>
@@ -49,6 +57,24 @@ kpbmod_nmi(struct trapframe *frame __unused)
 	return (1);
 }
 
+static void
+kpbmod_nmi_take(bool on)
+{
+
+#if __FreeBSD_version >= 1500000
+	if (on)
+		nmi_register_handler(kpbmod_nmi);
+	else
+		nmi_remove_handler(kpbmod_nmi);
+#else
+	atomic_store_rel_ptr((uintptr_t *)&pmc_intr,
+	    (uintptr_t)(on ? kpbmod_nmi : NULL));
+	/* No CPU is in the handler once it has been here. */
+	smp_rendezvous(smp_no_rendezvous_barrier, NULL,
+	    smp_no_rendezvous_barrier, NULL);
+#endif
+}
+
 static int
 kpbmod_nmi_set(SYSCTL_HANDLER_ARGS)
 {
@@ -60,10 +86,7 @@ kpbmod_nmi_set(SYSCTL_HANDLER_ARGS)
 		return (error);
 	v = (v != 0);
 	if (v != kpbmod_nmi_on) {
-		if (v != 0)
-			nmi_register_handler(kpbmod_nmi);
-		else
-			nmi_remove_handler(kpbmod_nmi);
+		kpbmod_nmi_take(v != 0);
 		kpbmod_nmi_on = v;
 	}
 	return (0);
@@ -78,7 +101,7 @@ kpbmod_nmi_fini(void *arg __unused)
 {
 
 	if (kpbmod_nmi_on != 0) {
-		nmi_remove_handler(kpbmod_nmi);
+		kpbmod_nmi_take(false);
 		kpbmod_nmi_on = 0;
 	}
 }

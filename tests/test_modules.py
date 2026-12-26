@@ -956,6 +956,34 @@ class OtherModulesTest(ModuleCase):
         _out, text, _meta = self.extract(w)
         self.assertIn("warning: external 'base_b' is not", text)
 
+    def test_a_loop_without_an_end(self):
+        # The main loop of a kernel thread: told, because the patch cannot
+        # be enabled while the thread runs.  A function whose last call is
+        # a jump, which only a relocation leads out, returns.
+        user = ("int base_a(int);\n"
+                "int __attribute__((noinline)) user_run(int x)\n"
+                "{ while (x-- > 0) base_a(x); return base_a(%s); }\n"
+                "void user_thread(void *arg)\n"
+                "{ for (;;) base_a(*(int *)arg + %s); }\n")
+        w = self.work()
+        self.kld(w, "base", self.BASE)
+        m = ModuleImage(self.kld(w, "user", user % (1, 1)))
+        self.assertEqual({n: m.endless(m.find(n, "user.c")[1])
+                          for n in ("user_run", "user_thread")},
+                         {"user_run": False, "user_thread": True})
+        old = diff.ObjInfo(self.compile(os.path.join(w, "o"), "user",
+                                        user % (1, 1)))
+        new = diff.ObjInfo(self.compile(os.path.join(w, "p"), "user",
+                                        user % (2, 2)))
+        ex = extract.extract(diff.diff_objects(old, new), new,
+                             KernelImage(self.kernel), 0,
+                             os.path.join(w, "tu.o"), m, OtherModules([w]))
+        self.assertEqual(sorted(f.name for f in ex.funcs),
+                         ["user_run", "user_thread"])
+        self.assertEqual(ex.errors, [])
+        self.assertEqual(len(ex.warnings), 1)
+        self.assertRegex(ex.warnings[0], "^'user_thread' never returns: ")
+
     def test_the_records(self):
         # inspect tells what is changed from what is only used, and
         # checks both; a hook is for a module that is changed.

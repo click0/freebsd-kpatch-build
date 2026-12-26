@@ -183,6 +183,25 @@ def entry_problem(code):
     return None
 
 
+def endless(code, relocated=()):
+    """Whether a thread that calls the function with this code stays in it
+    (x86.endless()).  A module is linked here: nothing is relocated."""
+    loop = False
+    for off in range(0, len(code) - INSN + 1, INSN):
+        w = word(code, off)
+        # br, ret, eret and drps, with or without a pointer to check; the
+        # same with a link (blr) is a call.
+        if w & 0xFE000000 == 0xD6000000 and w >> 21 & 7 != 1:
+            return False
+        t = branch_target(code, off)
+        if t is None:
+            continue
+        if not 0 <= t < len(code):
+            return False
+        loop = loop or t <= off
+    return loop
+
+
 def movable(w):
     """May a stub run the instruction w in the function's place
     (livepatch_md_movable() of kernel/sys/arm64/arm64/livepatch_machdep.c)?

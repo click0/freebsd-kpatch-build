@@ -82,6 +82,11 @@ class X86FuzzTest(fuzzlib.FuzzCase):
             self.assertTrue(why is None or isinstance(why, str))
             if why is None:
                 self.assertGreaterEqual(x86.entry_len(code), x86.JMP_LEN)
+            # What is told to have no way out has a jump back, and none
+            # that a relocation could lead elsewhere.
+            if x86.endless(code):
+                self.assertFalse(x86.endless(code, range(len(code))))
+                self.assertFalse(x86.endless(code + b"\xc3"))
             insns = x86.decode(code)        # the whole run, or DecodeError
             self.assertEqual(insns[0].start, 0)
             self.assertEqual(insns[-1].end, len(code))

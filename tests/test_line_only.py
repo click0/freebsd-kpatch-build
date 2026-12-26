@@ -580,5 +580,128 @@ class LineOnlyDiffTest(unittest.TestCase):
                                 ["constant", "edited", "locked", "looped"]])
 
 
+TUNABLES = """\
+#define	CONCAT1(a, b)	a ## b
+#define	CONCAT(a, b)	CONCAT1(a, b)
+struct sysinit { int sub; void (*func)(const void *); const void *arg; };
+struct tunable_int { const char *path; int *var; };
+void	tunable_int_init(const void *);
+#define	SET(set, sym)	static void const * const \\
+	CONCAT(__set_sysinit_set_sym_, sym) \\
+	__attribute__((__section__("set_sysinit_set"), __used__)) = &sym
+#define	SYSINIT1(sym, func, arg)	static struct sysinit sym = { \\
+	7, func, arg }; SET(sysinit_set, sym)
+#define	TUNABLE_INT(path, var)						\\
+	static struct tunable_int CONCAT(__tunable_int_, __LINE__) = { path, var }; \\
+	SYSINIT1(CONCAT(CONCAT(__Tunable_init_, __LINE__), _sys_init),	\\
+	    tunable_int_init, &CONCAT(__tunable_int_, __LINE__))
+#define	COUNT(by)	do { static int CONCAT(count_, __LINE__);	\\
+	CONCAT(count_, __LINE__) += (by); use(&CONCAT(count_, __LINE__)); \\
+} while (0)
+void	use(int *);
+int	a, b, c;
+
+int
+edited(int x)
+{
+	return (x);
+}
+
+TUNABLE_INT("kern.a", &a);
+TUNABLE_INT("kern.b", &b);
+TUNABLE_INT("kern.c",
+    &c);
+
+void
+counted(void)
+{
+	COUNT(1);
+}
+"""
+
+
+@unittest.skipUnless(shutil.which(CC), "needs clang")
+class LineNamesTest(unittest.TestCase):
+    """What a macro names after the line it stands on (sys/kernel.h)."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="kpb-lines-")
+        self.addCleanup(shutil.rmtree, self.tmp)
+
+    def compare(self, *edits, ctx=True):
+        objs = []
+        text = TUNABLES
+        for old, new in edits:
+            self.assertEqual(text.count(old), 1, old)
+            text = text.replace(old, new)
+        for tag, t in (("o", TUNABLES), ("p", text)):
+            d = os.path.join(self.tmp, tag)
+            os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, "t.c"), "w") as f:
+                f.write(t)
+            objs.append(os.path.join(d, "t.o"))
+            subprocess.run([CC, "-c"] + CFLAGS + [
+                os.path.join(d, "t.c"), "-o", objs[-1]], check=True)
+        first = 1 + text[:text.index('TUNABLE_INT("kern.a"')].count("\n")
+        return first, diff.diff_objects(
+            diff.ObjInfo(objs[0], "t.c"), diff.ObjInfo(objs[1], "t.c"),
+            patchmap.LineContext(TUNABLES, text) if ctx else None)
+
+    EDIT = ("	return (x);\n", "	x++;\n	return (x);\n")
+
+    def test_the_lines_move(self):
+        # By one, so that two of three names are there before and after,
+        # each for the tunable of the line before.
+        n, d = self.compare(self.EDIT)
+        self.assertEqual((d.errors, d.warnings), ([], []))
+        self.assertEqual(d.changed, ["counted", "edited"])
+        want = {}
+        for k in (n, n + 1, n + 3):
+            for name in ("__tunable_int_%d", "__Tunable_init_%d_sys_init",
+                         "__set_sysinit_set_sym___Tunable_init_%d_sys_init"):
+                want[name % k] = name % (k - 1)
+        self.assertEqual(d.line_names, want)
+        self.assertEqual(d.as_dict()["line_names"], want)
+        # What code uses is not taken for the same: the static of
+        # counted() may be, and the patch says that it is a new one.
+        self.assertEqual([x.rsplit("_", 1)[0] for x in d.new_objects],
+                         ["counted.count"])
+        self.assertEqual(d.renamed, {})
+        # Without the patch nothing says that these are lines.
+        _n, d = self.compare(self.EDIT, ctx=False)
+        self.assertEqual(d.line_names, {})
+        self.assertTrue(any("'set_sysinit_set' changed" in e
+                            for e in d.errors), d.errors)
+
+    def test_nothing_moves(self):
+        _n, d = self.compare(("	return (x);", "	return (x + 1);"))
+        self.assertEqual((d.errors, d.changed, d.line_names, d.new_objects),
+                         ([], ["edited"], {}, []))
+
+    def test_one_more(self):
+        # A new one takes the line, and so the name, of the first.
+        n, d = self.compare(('TUNABLE_INT("kern.a"',
+                             'TUNABLE_INT("kern.a0", &a);\n'
+                             'TUNABLE_INT("kern.a"'))
+        self.assertEqual(len(d.errors), 1, d.errors)
+        self.assertIn("linker set 'set_sysinit_set' changed", d.errors[0])
+        self.assertEqual([x for x in d.new_objects if "count" not in x], [
+            "__Tunable_init_%d_sys_init" % (n - 1),
+            "__set_sysinit_set_sym___Tunable_init_%d_sys_init" % (n - 1),
+            "__tunable_int_%d" % (n - 1)])
+
+    def test_one_is_another(self):
+        # The line that it is named after has moved, and is the same; what
+        # it stands for is not.
+        n, d = self.compare(self.EDIT, ('"kern.c"', '"kern.d"'))
+        self.assertIn("static data '__tunable_int_%d' changed" % (n + 2),
+                      "\n".join(d.errors))
+        # One less: no other takes its place.
+        _n, d = self.compare(self.EDIT, ('TUNABLE_INT("kern.b", &b);\n', ""))
+        self.assertEqual(len(d.errors), 1, d.errors)
+        self.assertIn("linker set 'set_sysinit_set' changed", d.errors[0])
+        self.assertEqual([x for x in d.new_objects if "count" not in x], [])
+
+
 if __name__ == "__main__":
     unittest.main()

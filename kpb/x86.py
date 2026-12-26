@@ -629,6 +629,44 @@ def jump_target(code, ins):
     return ins.end + rel
 
 
+def _leaves(code, ins):
+    """Whether the instruction at ins may lead out of a function for good:
+    a return (ret, iret, sysret, sysexit) or a jump through a pointer,
+    which may be one to a case of a switch as well."""
+    pos = ins.start
+    while pos < ins.end and (code[pos] in PREFIXES or
+                             0x40 <= code[pos] <= 0x4F):
+        pos += 1
+    op = code[pos:ins.end]
+    return op[:1] in (b"\xc2", b"\xc3", b"\xca", b"\xcb", b"\xcf") or \
+        op[:2] in (b"\x0f\x07", b"\x0f\x35") or \
+        op[:1] == b"\xff" and (op[1] >> 3) & 7 in (4, 5)
+
+
+def endless(code, relocated=()):
+    """Whether a thread that calls the function with this code stays in it:
+    it has a loop and no way out, neither a return nor a jump to another
+    function (the main loop of a kernel thread).  relocated: the offsets
+    in code that the linker still fills in (a module); a jump with such a
+    field leads to another function.  False when in doubt."""
+    try:
+        insns = decode(code)
+    except DecodeError:
+        return False
+    loop = False
+    for ins in insns:
+        if _leaves(code, ins):
+            return False
+        t = jump_target(code, ins)
+        if t is None:
+            continue
+        if not 0 <= t < len(code) or \
+                any(ins.start < r < ins.end for r in relocated):
+            return False
+        loop = loop or t <= ins.start
+    return loop
+
+
 def per_thread_problem(code):
     """Why kernel/ cannot switch the function with this code thread by
     thread, or None.  Its first instructions then run in a stub while the

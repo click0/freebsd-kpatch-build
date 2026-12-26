@@ -1,0 +1,65 @@
+# trap-nmi.c.diff — NMIs wait for a live patch, FreeBSD 14 (kpatch-build)
+#
+# Applied by kernel/apply.sh to sys/amd64/amd64/trap.c of a FreeBSD source
+# tree (made against stable/14, 2026) where trap() itself hands an NMI to
+# those it may be for.  From FreeBSD 15 on that is nmi_handle_intr()'s, and
+# cpu_machdep.c.diff changes it instead; what is said there holds here:
+# the live-patching code is asked first, and during a switch the NMI is
+# put off (livepatch_md_nmi_enter(), sys/sys/livepatch.h).  All of it is
+# inside #ifdef LIVEPATCH.
+#
+# License: the changed file is under the 4-clause BSD license of the
+# University of California; these changes are contributed under the same
+# terms, as the FreeBSD license guide expects for changes to an existing
+# file, without a copyright line of their own.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.3.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+#
+--- a/sys/amd64/amd64/trap.c
++++ b/sys/amd64/amd64/trap.c
+@@ -50,2 +50,3 @@
+ #include "opt_kdb.h"
++#include "opt_livepatch.h"
+ 
+@@ -60,2 +61,5 @@
+ #include <sys/ktr.h>
++#ifdef LIVEPATCH
++#include <sys/livepatch.h>
++#endif
+ #include <sys/lock.h>
+@@ -225,5 +229,32 @@
+ 
++#ifdef LIVEPATCH
++static void	trap1(struct trapframe *frame);
++
++/*
++ * A live patch is switched with the CPUs stopped, which an NMI does not
++ * respect.  One that comes meanwhile is put off and sent again after the
++ * switch, so that its handlers do not run code that is being replaced.
++ * trap1() tells the sanitizers that the frame can be read.
++ */
++__nosanitizeaddress __nosanitizememory
+ void
+ trap(struct trapframe *frame)
+ {
++	bool nmi;
++
++	nmi = frame->tf_trapno == T_NMI;
++	if (nmi && livepatch_md_nmi_enter())
++		return;
++	trap1(frame);
++	if (nmi)
++		livepatch_md_nmi_exit();
++}
++
++static void
++trap1(struct trapframe *frame)
++#else
++void
++trap(struct trapframe *frame)
++#endif
++{
+ 	ksiginfo_t ksi;

@@ -343,15 +343,24 @@ void	livepatch_shadow_page_freed(const void *m);
  * user mode.  It is one of the bits of td_flags that <sys/proc.h> keeps
  * free: should that bit be given a use, this no longer compiles.
  */
+#if __FreeBSD_version >= 1500000
 #define	TDF_LIVEPATCH		TDF_UNUSED12
+#else
+#define	TDF_LIVEPATCH		TDF_UNUSED10
+#endif
 
 /*
  * The thread looks at the switch under way before it returns to user
  * mode, where it is outside all code of the kernel, and changes sides
  * there.  One of the numbers <sys/proc.h> keeps for code outside the
- * base system (the one handled after signals and suspension).
+ * base system (the one handled after signals and suspension; it is
+ * spelled like that in FreeBSD 14).
  */
+#if __FreeBSD_version >= 1500000
 #define	TDA_LIVEPATCH		TDA_MOD4
+#else
+#define	TDA_LIVEPATCH		TAD_MOD4
+#endif
 
 /*
  * A switch thread by thread that writes the entries while the CPUs run

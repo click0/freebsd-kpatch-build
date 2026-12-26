@@ -1,0 +1,20 @@
+#
+# LIVEPATCH-ARM64-DEBUG14 — LIVEPATCH-ARM64-DEBUG for a release or stable branch (kpatch-build)
+#
+# There VIRT has no debug options, so they are named here.  FreeBSD 14
+# has the modules of LIVEPATCH-ARM64-DEBUG as well.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.3.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+#
+
+include		VIRT
+ident		LIVEPATCH-ARM64-DEBUG14
+include		"std.debug"
+
+nomakeoptions	WITH_CTF		# no ctfconvert pass: faster builds
+makeoptions	MODULES_OVERRIDE="cc/cc_dctcp cc/cc_htcp kpbmod kpbuse opensolaris dtrace/dtrace dtrace/fbt dtrace/kinst dtrace/sdt"
+
+options 	LIVEPATCH		# kernel live patching (kernel/)

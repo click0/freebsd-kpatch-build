@@ -70,7 +70,8 @@ kpb/build.py          FreeBSD pipeline: patch, meta files or make -n
 kpb/cli.py            subcommands: build, diff, extract, finalize, inspect,
                       kernel-info, hooks-template, snapshot, index
 kernel/               kernel side: sys/ overlay, link_elf_obj.c.diff
-                      (link_elf.c.diff: the same hooks for arm64), apply.sh
+                      (link_elf.c.diff, link_elf-ctf.c.diff: the same
+                      hooks for arm64), apply.sh
                       (sys/kern/subr_textown.c, sys/sys/textown.h: the
                       patched entries, which other writers of kernel
                       text ask about; patches/sdt_machdep.c.diff puts
@@ -78,7 +79,8 @@ kernel/               kernel side: sys/ overlay, link_elf_obj.c.diff
                       into fbt and kinst, and into fbt.c what makes
                       the probes fbt left out; patches/cpu_machdep.c.diff:
                       the handler of an NMI asks whether a switch is
-                      being made, and patches/mca.c.diff: the handler
+                      being made (trap-nmi.c.diff: trap() does, in
+                      FreeBSD 14), and patches/mca.c.diff: the handler
                       of a machine check does; patches/kern_malloc.c.diff,
                       uma_core.c.diff and vm_kern.c.diff: free(9),
                       uma_zfree(9) and kmem_free(9) report what they
@@ -112,10 +114,12 @@ tests/fuzz/           fuzz tests (README.md there): test_fuzz_*.py, one
                       (damaged copies of a module), fuzz-guest.sh
                       (loads them)
 tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
-                      LIVEPATCH-DEBUG, LIVEPATCH-GENERIC, LIVEPATCH-NOP
+                      LIVEPATCH-DEBUG (LIVEPATCH-DEBUG14: for a release
+                      or stable branch), LIVEPATCH-GENERIC, LIVEPATCH-NOP
                       (a nop at every function's entry,
                       -fpatchable-function-entry=5), LIVEPATCH-ARM64,
-                      LIVEPATCH-ARM64-DEBUG configs; patches
+                      LIVEPATCH-ARM64-DEBUG (LIVEPATCH-ARM64-DEBUG14)
+                      configs; patches
                       (hostname, nanosleep, shadow, cumulative, module,
                       module-kernel, module-two, module-use, module-statics,
                       module-hold, module-hold-all, module-hold-two,
@@ -458,11 +462,21 @@ applies to FreeBSD's branches, and opens an issue.
   handler takes the sites in the file out of its lists, which it does
   not undo when the unload is refused. A later refusal comes back
   through `livepatch_link_stays()` (`kernel/patches/kern_linker.c.diff`,
-  called where `linker_file_unload()` returns with the file loaded):
+  called where `linker_file_unload()` returns an error):
   the sets can be enabled again unless a module of the file is gone
   (`nmodules`), and sites sdt has forgotten are turned off for good
   (`livepatch_rv_silence()`): sdt would leave one that is on calling
   DTrace with probe number 0. `veto.vm`, `dtrace.vm`.
+- `kernel/` is one set of files for all branches from 14 on
+  (docs/DESIGN.md 4.10, 4.11; `kernel/README.md`). Where the branches
+  differ, a diff puts a frame around a function whose body differs
+  (`kern_linker.c.diff`, `trap-nmi.c.diff`) or stands alone and is
+  applied when its function is there (`link_elf-ctf.c.diff`,
+  `trap.c.diff`), and `sys/livepatch.h` asks `__FreeBSD_version`. After
+  a change to `kernel/` run `sh tools/check-trees.sh`; after one to a
+  diff also the suite on 14 (`LIVEPATCH-DEBUG14`, docs/CLOUD-TEST.md).
+  A VM script tells 14 by `kern.osreldate` where it expects something
+  else (`tp` in `dtrace.vm`).
 - Extensions of `kernel/` that the upstream branch does not have: a
   cumulative set (`build --replace`, `LIVEPATCH_SET_REPLACE` =
   `module.SET_REPLACE`, bit 0 of the set flags, which upstream ignores;
@@ -600,7 +614,8 @@ applies to FreeBSD's branches, and opens an issue.
   `nop.vm` check it.
 - An NMI does not wait for stopped CPUs (docs/DESIGN.md 4.11).
   `nmi_handle_intr()` calls `livepatch_md_nmi_enter()` first
-  (`kernel/patches/cpu_machdep.c.diff`): while the CPUs are stopped
+  (`kernel/patches/cpu_machdep.c.diff`; in FreeBSD 14 a frame around
+  `trap()` does, `trap-nmi.c.diff`): while the CPUs are stopped
   for a switch (`livepatch_md_nmi_hold()` in `livepatch_rv_action()`,
   which also waits for the handlers that had begun) an NMI is put off,
   and its CPU sends itself one after the release
