@@ -3194,3 +3194,77 @@ And the usual ones:
 
 The runs on arm64 are those with the empty set of module metadata in
 every patch.
+
+### 2026-12-26: the fixes of 14.5 on arm64
+
+The 45 fixes of the entry above once more, for a 14.5 kernel for arm64
+(`GENERIC`, `options LIVEPATCH`, the modules the fixes are for, no debug
+options):
+
+| Fixes | |
+|---|---|
+| 37 | build as they are |
+| 2 | build with `--per-thread` only: they change `do_el0_sync()` |
+| 3 | need the same change by hand as on amd64 |
+| 1 | no tool can do: the undo records of semaphores change their layout |
+| 1 | has no code without `INVARIANTS` |
+| 1 | is for amd64 only (`vmm.ko` on Intel) |
+
+The tool chooses the same functions as on amd64, fix by fix, but for the
+sound drivers, of which the two configurations had different ones,
+`linux.ko`, and two functions. One is in every fix of `tcp_bbr.ko` on
+amd64 alone, for a line number too far from its call, as for 15.1. The
+other is `xatrr_to_extattr()` in the fix for extended attributes of
+Linux, on arm64 alone: the compiler makes a table of a constant array
+in the original and none after the change, so its code does differ.
+
+**A cumulative patch over patches for modules.** The switch thread by
+thread was refused first: "cumpt: not switched thread by thread
+(fdesc_setattr: more than one instruction leads to a replacement)". That
+is the limit written down for 15.1 the day before: the patch for
+`fdescfs.ko` had been built without `--per-thread`, so it had no room for
+the short way out of a module's function. It was known and still took a
+search to see which of the five patches was meant, and a user who has
+such a patch enabled can only disable it first, which opens the hole it
+closes. `build` now gives the room to every patch that changes a module
+of arm64 (`module.brings_stubs()`, docs/DESIGN.md 4.13). Nothing else
+changes: not how the patch itself is switched, not the kernel side, not a
+patch for the kernel alone or for amd64. All fixes were built again with
+it: the same functions, the room in the 17 that change a module and had
+none, and the cumulative patch replaced five of them thread by thread.
+
+**A mutant that was none.** `fuzz.vm` ended in a panic on 14.5 then, in
+`sysctl_register_oid()`: with the room in `dctcp_shift.ko` other mutants
+come out of the same seed, and in one the parent of the patch's own
+sysctl was marked, with the index of a variable of `cc_dctcp.ko`. That is
+a sound patch that names the wrong symbol, and the kernel's linker goes
+there while it loads the module, as it would with any other. `fuzzmod.py`
+no longer makes that one. It was the only one of the 2100 that changed,
+for 14.5 and for `main` alike, and none of those for amd64 did.
+
+**The boot loader of 15.1.** That it takes an arm64 module without a set
+of module metadata for damaged had been read in its source only
+(the entry above). `preload.vm` with the `loader.efi` of 15.1-RELEASE:
+a patch of the tool before the empty set gives "can't load file
+'/boot/kernel.kpatch/dctcp_shift.ko': input/output error", one of today
+is loaded.
+
+The runs (4 CPUs each, in QEMU), the fixes with the same work as on
+amd64:
+
+| Run (14.5 for arm64, without debug options) | Result |
+|---|---|
+| each fix alone | 42 good, two of them thread by thread |
+| fixes that do not change the same functions, together | 28 enabled at the same time under work; each of the 9 others refused with the name of a function that was patched already |
+| one cumulative patch, 42 patches, 88 functions, 20 modules | replaced five patches in one switch; `linux64.ko` unloaded and loaded again under it; disabled and unloaded |
+| the same thread by thread, 44 patches, 102 functions | the same, over five patches built without `--per-thread`; and once more alone, with `truss` and `gcore` before, with and after it. 11 to 15 threads to go at first, 6 to 11 after five seconds, over when they were woken |
+
+And the usual ones, those for arm64 with the new room, that for amd64 of
+the merged `main` before it, which builds the same patches there:
+
+| Run | Result |
+|---|---|
+| `--suite` on `LIVEPATCH-ARM64-DEBUG` (`main`, arm64) | 686 checks passed; `WITNESS` reported lock orders of `vtnet(4)` and sysctl only |
+| `--suite` on `LIVEPATCH-ARM64-DEBUG14` (14.5, arm64) | 686 checks passed; `WITNESS` reported a lock order of `vtnet(4)` only |
+| `--suite` on `LIVEPATCH-DEBUG` (`main`, amd64) | 704 checks passed; `WITNESS` reported lock orders of `vtnet(4)` and sysctl only |
+| `fuzz.vm` on all three | 2100 damaged modules each: none bad, nothing left allocated |

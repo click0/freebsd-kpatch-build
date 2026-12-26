@@ -439,6 +439,11 @@ not a plan to replace the author's subsystem.
       tool: names that `TUNABLE_INT()` makes of its line
       (`diff.pair_lines()`), and a changed function that never returns
       (`endless()`), of which `build` warns now.
+- [x] arm64: the kernel fixes of FreeBSD 14.5 as live patches
+      (2026-12-26; docs/UPSTREAM.md), and room for veneers in every patch
+      for a module, so that a cumulative patch replaces one built without
+      `--per-thread` thread by thread (`module.brings_stubs()`,
+      `perthread-arm64.vm`; docs/DESIGN.md 4.13).
 - [ ] arm64, what is left: an arm64 machine that is not QEMU.
 
 ## Upstream items worth tracking
