@@ -331,8 +331,8 @@ Nothing else in the linker or the scheduler changes: no fields in
 `struct linker_file` or `struct thread`.
 (`linker_file_unload()` tells when it leaves a file loaded that the
 handlers of `kld_unload_try` had let go: one call,
-`livepatch_link_stays()`, at each of its three returns,
-`kernel/patches/kern_linker.c.diff`. The other writers of kernel text
+`livepatch_link_stays()`, in a frame around the function that looks at
+what it returns, `kernel/patches/kern_linker.c.diff`. The other writers of kernel text
 get a question to ask before they write, 4.10: a few lines in three
 DTrace providers. The trap path asks
 about a breakpoint only while entries are written with the other CPUs
@@ -1478,6 +1478,12 @@ are under the CDDL, so no diff of them is kept here: it inserts its own
 lines next to lines it finds (the store, the place where the
 function's range is known, and where kinst gets and gives back the
 memory of its trampolines), and stops if a file is not as expected.
+FreeBSD 14 has no tracepoints: a probe of `sys/sdt.h` is a test of
+`sdt_probes_enabled` and of the probe's number, in the code of every
+kernel and of every patch. sdt writes no code there, there is no set of
+sites to move with a function, and `kernel/` leaves out what it does for
+them. The probes fire in new code as they do in the kernel's.
+
 For sdt (`sys/x86/x86/sdt_machdep.c`, BSD-2-Clause) there is
 `kernel/patches/sdt_machdep.c.diff`. The upstream branch has no
 counterpart; a registry like this one is what finding A3 suggests.
@@ -1521,6 +1527,15 @@ a second, so "during the stop" is not a rare moment.
 
 So the NMI stacks need no scan: while stacks are read and text is
 written, no CPU is in a handler on one.
+
+In FreeBSD 14 there is no list of handlers, and `nmi_handle_intr()` gets
+only what is left: `trap()` itself hands an NMI to the debugger's stop
+and to hwpmc(4) before it. There `trap()` gets a frame around it that
+asks (`kernel/patches/trap-nmi.c.diff`, which `apply.sh` takes when
+`nmi_handle_intr()` has the older arguments). That frame is exempt from
+the sanitizers, because it reads the registers before the rest has told
+them that it may. `trap()` is in the list of what cannot be patched on
+every branch.
 
 A start without a stop (4.4, 4.9) holds them back in the same way,
 from the first breakpoint at an entry until the round after the last

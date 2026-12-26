@@ -140,8 +140,8 @@ On the FreeBSD build host:
 
 * the kernel source tree **at the exact commit of the running kernel**, with
   a kernel side: `kernel/` of this repository (`kernel/apply.sh /usr/src`,
-  then `options LIVEPATCH` in the kernel configuration) or the author's
-  live-patching branch;
+  then `options LIVEPATCH` in the kernel configuration; for FreeBSD 14, 15
+  and `main`) or the author's live-patching branch;
 * the kernel build directory of that kernel (`kernel.full` and the object
   files), for example `/usr/obj/usr/src/amd64.amd64/sys/GENERIC`. Keep it
   for every kernel you deploy: a patch is built against it. `build`

@@ -67,8 +67,14 @@
   by the time `kernel/` said that a set was enabled. A site that was on
   stayed so when its probe was disabled, and one that was off did not
   fire any more. `tests/realkernel/dtrace.vm`.
+- `kernel/` works on FreeBSD 14. The same files go into `stable/14`,
+  `releng/14.5` and `releng/14.4`: `apply.sh` has a diff of its own for
+  the place where `trap()` hands out the NMIs there
+  (`patches/trap-nmi.c.diff`). SDT probes are not patched in place in
+  these branches, so there is nothing to do for them. Test kernel:
+  `tests/realkernel/LIVEPATCH-DEBUG14`; docs/CLOUD-TEST.md.
 - `kernel/` applies to FreeBSD's `main`, `stable/15`, `releng/15.2` and
-  `releng/15.1` as of 2026-12-24, and `apply.sh` has `patch(1)` make no
+  `releng/15.1` as of 2026-12-26, and `apply.sh` has `patch(1)` make no
   guesses: in `main` and `stable/15`, where a disabled SDT probe is one
   `nop` now and not five, it would have put a line into a function that
   has no such variable any more. `kernel/` knows both forms.
