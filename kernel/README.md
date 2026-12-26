@@ -218,9 +218,13 @@ makeoptions	CONF_CFLAGS="-fpatchable-function-entry=5"
 
 every C function starts with one `nop` that makes room for the jump:
 there every such function can be switched thread by thread (otherwise
-about three of four, those that start with instructions which can run
-elsewhere), and the start of a switch reads no stack and stops
-nothing. See `../docs/DESIGN.md`, 4.4 and 4.9.
+99 of 100, those that start with instructions which can run elsewhere),
+and the start of a switch reads no stack and stops nothing.
+
+On arm64 a patch for a module's functions is better built with
+`--per-thread` even when it needs no such switch itself: only then has it
+room for the short way out of them, and a later cumulative patch can
+replace it thread by thread. See `../docs/DESIGN.md`, 4.4, 4.9 and 4.13.
 
 ### DTrace
 

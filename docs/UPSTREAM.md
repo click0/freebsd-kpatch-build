@@ -3012,3 +3012,92 @@ of the host does not know (FreeBSD's own compiler is newer):
 | `nop.vm` on `LIVEPATCH-NOP`, 2026-12-25 | 124 checks passed |
 
 `WITNESS` reported lock orders of `vtnet(4)` only.
+
+### 2026-12-25: the same fixes on arm64
+
+The 97 fixes of the day before for the other architecture: a 15.1
+kernel for arm64 (`GENERIC`, `options LIVEPATCH`, the modules the fixes
+are for, no debug options), built on Linux like the patches.
+
+| Fixes | |
+|---|---|
+| 85 | build as they are, two of them for arm64 alone |
+| 3 | need one more module, `ocs_fc.ko`, which FreeBSD builds for amd64 only and the configuration had left out |
+| 1 | needs an option: a table of a test module (`--only`) |
+| 2 | need the same change by hand as on amd64, hooks for `fdesc_vnodeops` and `elf_linux_sysvec` |
+| 2 | no tool can do: the structures that grow |
+| 1 | has no code without `INVARIANTS` |
+| 3 | are for amd64 or powerpc only |
+
+The tool chooses the same functions as on amd64, fix by fix, but for
+drivers and a module that arm64 does not have (`linux.ko`, sound cards of
+a PC), what the compiler inlines in two of them, and one function of
+`tcp_bbr.ko` with a line number too far from its call. The two fixes
+that change the path of a system call (`do_el0_sync()` here) need
+`--per-thread`, as there.
+
+It did not at first, and that comparison was worth more than the port:
+
+- **Line numbers in a kernel without debug options.** `vn_lock()` hands
+  its `__LINE__` to `VOP_LOCK1()` in a structure on the stack, and
+  without `INVARIANTS` that is a call through the vnode's table of
+  operations. The tool knew direct calls only, so a fix that moved lines
+  in `vfs_vnops.c` replaced every function with a `vn_lock()` below it:
+  17 functions for one, 22 for one. Nor did it know a pushed argument
+  (amd64). The code was right, there was only more of it, and more that
+  has to be left by every thread. With the logs of the day before the 92
+  fixes that were built again for amd64 changed 371 functions, now 252
+  (some of that from the line map of the day before). `llvm-objdump` of
+  both objects says the same: the functions left out differ in line
+  numbers alone.
+
+Three things did not work, and one of them is not about arm64:
+
+- **A fail point that is set when its patch goes.** One fix brings
+  `debug.fail_point.crypto.inject_badmsg`. The test had set it, and some
+  fixes later the kernel panicked in `fail_point_garbage_collect()`: it
+  keeps the settings of all fail points in a list, and that one's fail
+  point was gone with the patch. FreeBSD has this flaw for every module
+  with a fail point of its own; the run on amd64 the day before did not
+  hit it. `kernel/` now takes such
+  settings back (docs/DESIGN.md, section 2). `sysctl.vm` looks at the
+  number of settings in `vmstat -m`: two are left without the repair,
+  none with it.
+- **Three first instructions.** `elf64_parse_notes()`,
+  `elf32_parse_notes()` and `ktls_enable_rx()` start with a test that
+  branches or with the address of a page, which a stub could not run,
+  so the cumulative patch could not be switched thread by thread. It can
+  now (4.13).
+- **Patches for modules without `--per-thread`.** On arm64 a cumulative
+  patch cannot replace them thread by thread, and with
+  `do_el0_sync()` in it not with all threads at once either. The kernel
+  says both. That stays as it is (4.13); built with the option they are
+  replaced like the others, and `kernel/README.md` advises it.
+
+All of it was built again with the new rule for line numbers and run in
+the VM (4 CPUs) with the same work as on amd64. The kernels had the new
+kernel side but for the text of one message. The rule looked 12
+instructions far for the call when most of the single fixes were built;
+with the 20 of now the cumulative patches were built, and eight single
+fixes again (52, 67, 69, 82, 85 to 87, 89: on amd64 with the same
+functions as before, so the modules in the run there were the first
+ones):
+
+| Run (kernels of 15.1, without debug options) | Result |
+|---|---|
+| arm64, each fix alone | 88 good, two of them the ones changed by hand; one with its repair; two only thread by thread |
+| arm64, fixes that do not change the same functions, together | 66 enabled at the same time under work; each other one refused |
+| arm64, one cumulative patch, 94 patches, 175 functions, 23 modules, 689 KB | replaced five patches in one switch; `linux64.ko` and `mac_do.ko` unloaded and loaded again under it; disabled and unloaded |
+| arm64, the same thread by thread, 95 patches, 184 functions | the same; 23 threads to go at first, 17 after five seconds, over at once when they were woken |
+| amd64, the 12 fixes with fewer functions now and the one with the fail point, alone; all that go together | 13 good alone; 63 enabled at the same time |
+| amd64, the cumulative patch, 189 functions (218 the day before), and thread by thread, 199 (228) | as the day before |
+
+And the usual runs:
+
+| Run | Result |
+|---|---|
+| `--suite` on `LIVEPATCH-DEBUG` | 703 checks passed |
+| `--suite` on `LIVEPATCH-ARM64-DEBUG` | 677 checks passed |
+| `fuzz.vm` on `LIVEPATCH-DEBUG` and on `LIVEPATCH-ARM64-DEBUG` | 2100 damaged modules each: none bad, nothing left allocated |
+
+`WITNESS` reported lock orders of `vtnet(4)` only.

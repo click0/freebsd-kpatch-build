@@ -64,6 +64,7 @@
 #include <sys/endian.h>
 #include <sys/errno.h>
 #include <sys/eventhandler.h>
+#include <sys/fail.h>
 #include <sys/gsb_crc32.h>
 #include <sys/kernel.h>
 #include <sys/kthread.h>
@@ -2994,10 +2995,12 @@ livepatch_report(const struct livepatch_set *s, const struct livepatch_rv *rv,
     int error)
 {
 	if (error == EBUSY && rv->busy.tid == curthread->td_tid)
+		/* One that could not is told of before this. */
 		printf("livepatch: %s: the thread that asks for this is in %s "
-		    "itself (%#jx); a patch built with --per-thread gets past "
-		    "that\n", s->name, rv->busy.what,
-		    (uintmax_t)rv->busy.addr);
+		    "itself (%#jx); %s gets past that\n", s->name,
+		    rv->busy.what, (uintmax_t)rv->busy.addr,
+		    s->perthread == 0 ? "a patch built with --per-thread" :
+		    "only a switch thread by thread");
 	else if (error == EBUSY)
 		printf("livepatch: %s: thread %d (pid %d, %s) is in %s "
 		    "(%#jx); try again later\n", s->name, rv->busy.tid,
@@ -4706,6 +4709,32 @@ livepatch_link_stays(linker_file_t lf)
 
 static void	livepatch_shadow_unload(linker_file_t lf);
 
+/*
+ * The fail points that a patch brought (fail(9)) go with it.  kern_fail.c
+ * keeps each setting in a list, with a pointer to its fail point, until a
+ * later request of any fail point finds that it is not in use any more:
+ * one that is still set would be looked up in memory that is gone, and
+ * fail_point_destroy() alone leaves it there.  Their sysctls, which lead
+ * to them, are not registered any more, and no thread is in the code.
+ * kpatch-build looks for the name of this function in a kernel.
+ */
+static __noinline void
+livepatch_fail_points_gone(linker_file_t lf)
+{
+	struct fail_point *fp;
+	struct sysctl_oid **start, **stop, **oidp;
+
+	if (linker_file_lookup_set(lf, "sysctl_set", &start, &stop, NULL) != 0)
+		return;
+	for (oidp = start; oidp < stop; oidp++) {
+		if ((*oidp)->oid_handler != fail_point_sysctl)
+			continue;
+		fp = (*oidp)->oid_arg1;
+		fp->fp_setting = NULL;
+		fail_point_destroy(fp);
+	}
+}
+
 void
 livepatch_link_unload(linker_file_t lf)
 {
@@ -4747,6 +4776,9 @@ livepatch_link_unload(linker_file_t lf)
 	/* Waits for running handlers, which take the lock. */
 	if (f->registered)
 		sysctl_ctx_free(&f->ctx);
+	/* Without its relocations the set leads nowhere yet. */
+	if (f->linked)
+		livepatch_fail_points_gone(lf);
 	livepatch_file_free(f);
 }
 

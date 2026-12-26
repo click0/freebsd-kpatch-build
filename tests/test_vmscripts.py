@@ -192,7 +192,8 @@ class VmScriptsTest(unittest.TestCase):
         _, mods = vm.parse_script(os.path.join(RK, "suite.vm"))
         self.assertEqual([m[0] for m in mods],
                          ["hostname_tag", "sysctl_one", "sysctl_two",
-                          "nanosleep_edom", "loadav_often", "shadow_reads",
+                          "fail_name", "nanosleep_edom", "loadav_often",
+                          "shadow_reads",
                           "shadow_follow", "shadow_dtor", "cumulative",
                           "veto_tag", "only_shadow", "dctcp_shift",
                           "cc_both",
@@ -216,8 +217,8 @@ class VmScriptsTest(unittest.TestCase):
                          ["re_probe", "pt_back", "pt_forms", "nmi_step",
                           "mca_quiet"])
         self.assertEqual([m[0] for m in mods if "--per-thread" in m],
-                         ["pt_hold", "pt_all", "pt_two", "host_pt",
-                          "nano_pt", "pt_entry", "req_pt"])
+                         ["pt_hold", "pt_all", "pt_two", "pt_first",
+                          "host_pt", "nano_pt", "pt_entry", "req_pt"])
         items, mods = vm.parse_script(os.path.join(RK, "suite-upstream.vm"))
         self.assertEqual([m[0] for m in mods],
                          ["hostname_tag", "loadav_often"])

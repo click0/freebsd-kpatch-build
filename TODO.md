@@ -71,7 +71,8 @@ here; the work on this repository's own kernel side has a section below.
       below.)*
 - [x] Detect `__LINE__`-only differences (kernels with `WITNESS` or
       `INVARIANTS`) and report them separately (`kpb/patchmap.py`; left
-      out of the patch unless `--keep-line-only`).
+      out of the patch unless `--keep-line-only`). Since 2026-12-25 also
+      `vn_lock()` in kernels without them, a call through a pointer.
 - [x] Two boots of `preload.vm` (the patch from the loader) hung in
       QEMU on 2026-12-16, one on `LIVEPATCH-GENERIC` and one on
       `LIVEPATCH-DEBUG`: one CPU held in the timer interrupt
@@ -423,6 +424,13 @@ not a plan to replace the author's subsystem.
       refused unload leaves no SDT probe site to nobody (2026-12-24;
       `patches/kern_linker.c.diff`, `livepatch_link_stays()`; `veto.vm`,
       `dtrace.vm`; docs/DESIGN.md 4.5).
+- [x] arm64: the kernel fixes of FreeBSD 15.1 as live patches, one by
+      one and all in one (2026-12-25; docs/UPSTREAM.md), and what they
+      showed: first instructions that take the program counter in a stub
+      (`livepatch_md_moved()`, `perthread-arm64.vm`; docs/DESIGN.md
+      4.13), and a fail point that is set when its patch is unloaded, on
+      both architectures (`livepatch_fail_points_gone()`, `sysctl.vm`;
+      docs/DESIGN.md 2).
 - [ ] arm64, what is left: an arm64 machine that is not QEMU.
 
 ## Upstream items worth tracking

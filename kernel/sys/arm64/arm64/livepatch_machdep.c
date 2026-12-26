@@ -89,9 +89,13 @@
 #define	A64_AUTIBSP		0xd50323ffU
 #define	A64_LDR_X16_8		0x58000050U	/* ldr x16, .+8 */
 #define	A64_LDR_X16_12		0x58000070U	/* ldr x16, .+12 */
+#define	A64_LDR_X16_16		0x58000090U	/* ldr x16, .+16 */
+#define	A64_LDR_20		0x580000a0U	/* ldr x<0-31>, .+20 */
 #define	A64_BR_X16		0xd61f0200U
 #define	A64_RET_X16		0xd65f0200U
 #define	A64_BR_X17		0xd61f0220U
+#define	A64_ADD_X16		0x91000210U	/* add x16, x16, #<12 bits> */
+#define	A64_ADD_MAX		0xfffU
 #define	A64_BRK			0xd4200000U
 #define	A64_B			0x14000000U
 #define	A64_BL			0x94000000U
@@ -103,6 +107,14 @@
 #define	A64_IS_BRK(i)		(((i) & 0xffe0001fU) == A64_BRK)
 /* blr, blraa(z), blrab(z) */
 #define	A64_IS_BLR(i)		(((i) & 0xfefff000U) == 0xd63f0000U)
+/* A barrier of memory accesses, of any kind and domain. */
+#define	A64_IS_DMB(i)		(((i) & 0xfffff0ffU) == 0xd50330bfU)
+#define	A64_IS_ADR(i)		(((i) & 0x1f000000U) == 0x10000000U)
+#define	A64_IS_ADRP(i)		(((i) & 0x9f000000U) == 0x90000000U)
+#define	A64_IS_BCOND(i)		(((i) & 0xff000000U) == 0x54000000U)
+/* cbz and cbnz test a register, tbz and tbnz a bit of it. */
+#define	A64_IS_CB(i)		(((i) & 0x7e000000U) == 0x34000000U)
+#define	A64_IS_TB(i)		(((i) & 0x7e000000U) == 0x36000000U)
 
 static inline uint32_t
 livepatch_md_insn(uintptr_t addr)
@@ -115,6 +127,15 @@ static inline uintptr_t
 livepatch_md_b_target(uint32_t i, uintptr_t at)
 {
 	return (at + ((int64_t)(int32_t)(i << 6) >> 6) * A64_LEN);
+}
+
+/* The same for b.cond, cbz, cbnz, tbz and tbnz. */
+static inline uintptr_t
+livepatch_md_cond_target(uint32_t i, uintptr_t at)
+{
+	if (A64_IS_TB(i))
+		return (at + ((int64_t)(int32_t)(i << 13) >> 18) * A64_LEN);
+	return (at + ((int64_t)(int32_t)(i << 8) >> 13) * A64_LEN);
 }
 
 /* May 'blr' and 'br x16' land on it? */
@@ -724,11 +745,8 @@ livepatch_md_check(uintptr_t addr, size_t size, size_t len, const char **why)
 		i = livepatch_md_insn(p);
 		if ((i & A64_B_MASK) == A64_B)			/* b */
 			to = livepatch_md_b_target(i, p);
-		else if ((i & 0xff000000U) == 0x54000000U ||	/* b.cond */
-		    (i & 0x7e000000U) == 0x34000000U)		/* cb(n)z */
-			to = p + ((int64_t)(int32_t)(i << 8) >> 13) * A64_LEN;
-		else if ((i & 0x7e000000U) == 0x36000000U)	/* tb(n)z */
-			to = p + ((int64_t)(int32_t)(i << 13) >> 18) * A64_LEN;
+		else if (A64_IS_BCOND(i) || A64_IS_CB(i) || A64_IS_TB(i))
+			to = livepatch_md_cond_target(i, p);
 		else
 			continue;
 		if (to == at) {
@@ -811,12 +829,14 @@ livepatch_md_poke(struct livepatch_md_poke *v __unused, size_t n __unused)
 
 /*
  * The first instruction that is replaced, when a stub runs it in the
- * function's place (sys/livepatch.h).  It has to do the same there: no
- * branch, nothing that takes the program counter (an address relative to
- * it, a signature made with it), no system instruction and no exclusive
- * access.  And the stub uses x16, before it
- * and to go on behind it: an instruction that names x16 or x17 stays where
- * it is.  a64.movable() of the tool has the same rule.
+ * function's place (sys/livepatch.h).  It has to do the same there: nothing
+ * that takes the program counter (a literal, a signature made with it), no
+ * system instruction but 'dmb' and no exclusive access.  Of those that do
+ * take it the stub has another way to do two: an address relative to it
+ * (adr, adrp), and a test that branches (cbz, cbnz, tbz, tbnz) forward by
+ * no more than an add can hold.  And the stub uses x16, before it and to
+ * go on behind it: an instruction that names x16 or x17 stays where it is.
+ * a64.movable() of the tool has the same rule.
  */
 static bool
 livepatch_md_ip(uint32_t reg)
@@ -830,12 +850,15 @@ livepatch_md_movable(uint32_t i)
 	bool rm, ra;
 
 	rm = ra = false;
-	if (i == A64_NOP)
+	if (i == A64_NOP || A64_IS_DMB(i))
 		return (true);
+	if (A64_IS_ADR(i))
+		return (!livepatch_md_ip(i));
+	if (A64_IS_CB(i) || A64_IS_TB(i))
+		return (!livepatch_md_ip(i) &&
+		    livepatch_md_cond_target(i, 0) - A64_LEN <= A64_ADD_MAX);
 	if ((i & 0x1c000000U) == 0x10000000U) {
-		/* Data processing, immediate; not adr, adrp. */
-		if ((i & 0x1f000000U) == 0x10000000U)
-			return (false);
+		/* Data processing, immediate. */
 		if ((i & 0x1f800000U) == 0x12800000U)	/* movz, movk */
 			return (!livepatch_md_ip(i));
 		if ((i & 0x1f800000U) == 0x13800000U) {	/* extr */
@@ -911,7 +934,23 @@ livepatch_md_entry_jumps(const uint8_t *text __unused, size_t size __unused,
  *
  * To the function's own code: what the veneer before the stub took back
  * (autiasp) is done again, then the instruction that is replaced, and the
- * way to the one behind it, where only 'ret x16' may land.
+ * way to the one behind it, where only 'ret x16' may land.  When that is
+ * 'adr' or 'adrp', the stub loads the address:
+ *
+ *	ldr	xN, 3f
+ *	ldr	x16, 2f
+ *	ret	x16
+ * 2:	.quad	<the instruction behind it>
+ * 3:	.quad	<the address>
+ *
+ * and a test that branches is turned round, to skip what makes the one
+ * address the other:
+ *
+ *	ldr	x16, 2f
+ *	cbnz	xN, 1f		(for cbz)
+ *	add	x16, x16, #<how far it branches>
+ * 1:	ret	x16
+ * 2:	.quad	<the instruction behind it>
  */
 _Static_assert(powerof2(TDF_LIVEPATCH) && TDF_LIVEPATCH != 0,
     "TDF_LIVEPATCH is one bit");
@@ -922,7 +961,16 @@ _Static_assert(offsetof(struct thread, td_flags) % 4 == 0 &&
 _Static_assert(sizeof(((struct thread *)NULL)->td_flags) == 4, "td_flags");
 
 #define	A64_STUB_WORDS	(LIVEPATCH_STUB_SIZE / A64_LEN)
-_Static_assert(A64_STUB_WORDS >= 11, "a stub fits its room");
+_Static_assert(A64_STUB_WORDS >= 12, "a stub fits its room");
+
+static size_t
+livepatch_md_quad(uint32_t *w, uintptr_t v)
+{
+
+	w[0] = (uint32_t)v;
+	w[1] = (uint32_t)(v >> 32);
+	return (2);
+}
 
 static size_t
 livepatch_md_far(uint32_t *w, uint32_t branch, uintptr_t to)
@@ -930,9 +978,46 @@ livepatch_md_far(uint32_t *w, uint32_t branch, uintptr_t to)
 
 	w[0] = A64_LDR_X16_8;
 	w[1] = branch;
-	w[2] = (uint32_t)to;
-	w[3] = (uint32_t)(to >> 32);
-	return (4);
+	return (2 + livepatch_md_quad(&w[2], to));
+}
+
+/*
+ * The instruction i of the function, and on to the one behind it.  0 when
+ * it branches further than livepatch_md_movable() lets it.
+ */
+static size_t
+livepatch_md_moved(uint32_t *w, uint32_t i, uintptr_t resume)
+{
+	uintptr_t at, to;
+	size_t n;
+
+	n = 0;
+	at = resume - A64_LEN;
+	if (A64_IS_CB(i) || A64_IS_TB(i)) {
+		to = livepatch_md_cond_target(i, at) - resume;
+		if (to > A64_ADD_MAX)
+			return (0);
+		w[n++] = A64_LDR_X16_16;
+		i &= ~(A64_IS_TB(i) ? 0x0007ffe0U : 0x00ffffe0U);
+		w[n++] = (i ^ 0x01000000U) | 2 << 5;
+		w[n++] = A64_ADD_X16 | (uint32_t)to << 10;
+		w[n++] = A64_RET_X16;
+		n += livepatch_md_quad(&w[n], resume);
+	} else if (A64_IS_ADR(i)) {
+		w[n++] = A64_LDR_20 | (i & 31);
+		n += livepatch_md_far(&w[n], A64_RET_X16, resume);
+		/* 21 bits, of which the lowest two stand apart. */
+		to = ((int64_t)(int32_t)(i << 8) >> 13) * 4 + (i >> 29 & 3);
+		if (A64_IS_ADRP(i))
+			to = (at & ~(uintptr_t)0xfff) + (to << 12);
+		else
+			to += at;
+		n += livepatch_md_quad(&w[n], to);
+	} else {
+		w[n++] = i;
+		n += livepatch_md_far(&w[n], A64_RET_X16, resume);
+	}
+	return (n);
 }
 
 int
@@ -941,7 +1026,7 @@ livepatch_md_stub(uint8_t *code, uintptr_t at, uintptr_t on, uintptr_t off,
 {
 	uint32_t w[A64_STUB_WORDS], i;
 	uintptr_t to;
-	size_t n;
+	size_t k, n;
 	bool own;
 
 	own = on == 0 || off == 0;
@@ -971,8 +1056,11 @@ livepatch_md_stub(uint8_t *code, uintptr_t at, uintptr_t on, uintptr_t off,
 			if (i == A64_PACIASP || i == A64_PACIBSP)
 				w[n++] = i;
 		}
-		memcpy(&w[n++], entry + len - A64_LEN, A64_LEN);
-		n += livepatch_md_far(&w[n], A64_RET_X16, resume);
+		memcpy(&i, entry + len - A64_LEN, sizeof(i));
+		k = livepatch_md_moved(&w[n], i, resume);
+		if (k == 0)
+			return (ERANGE);
+		n += k;
 	} else {
 		n += livepatch_md_far(&w[n], livepatch_md_br(off), off);
 		n += livepatch_md_far(&w[n], livepatch_md_br(on), on);

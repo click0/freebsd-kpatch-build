@@ -127,6 +127,12 @@
   that the patch adds or removes. They were patched without need. A
   number that the patch changes in the source is never taken for a line.
   docs/DESIGN.md 2.
+- Functions with a `vn_lock()` below a change are no longer patched
+  because of the number of their line. In a kernel without `INVARIANTS`
+  this number goes to a call through a pointer, which the tool did not
+  take for a call; nor did it know a number that is pushed, the seventh
+  argument of a function on amd64. A fix of FreeBSD 15.1 in
+  `vfs_vnops.c` replaced 17 functions for one. docs/DESIGN.md 2.
 - A patch for up to 64 modules and 1024 functions (16 and 256 before; a
   kernel built with an earlier `kernel/` still takes no more than that).
   One cumulative patch of the kernel fixes of FreeBSD 15.1 changes 25
@@ -141,6 +147,18 @@
   (`rack_update_pcm_ack()` of tcp_rack.ko, a `bt`). A kernel built with
   an earlier `kernel/` switches such a function with all threads at once.
   `tests/realkernel/perthread.vm`; docs/DESIGN.md 4.9.
+- arm64: a switch thread by thread takes functions that start with the
+  address of a page (`adrp`, `adr`), with a test that branches (`cbz`,
+  `cbnz`, `tbz`, `tbnz`) or with the barrier `dmb`, 99.4% of a kernel's
+  instead of 96.5%. The stub
+  loads the address, and turns the test round to choose between two
+  addresses. `tests/realkernel/perthread-arm64.vm`; docs/DESIGN.md 4.13.
+- A patch that brings a fail point (fail(9)) can be unloaded while the
+  fail point is set. FreeBSD keeps the setting in a list with a pointer
+  into the module that is gone, and the next `sysctl -a` could panic the
+  kernel; `kernel/` takes it back. For a kernel without that `build` says
+  to set the fail point to `off` first. `tests/realkernel/sysctl.vm`;
+  docs/DESIGN.md 2.
 - README.md, "What cannot be live-patched": how to make a fix fit that
   gives a table or a variable another value, with an example from
   FreeBSD 15.1. The error for such a patch names the place, and a patch

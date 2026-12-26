@@ -56,6 +56,7 @@ WIDE_RELOCS = frozenset((R_ABS64, R_PREL64))    # eight bytes, not four
 
 PAGE = 4096
 INSN = 4
+ADD_MAX = 0xFFF     # the largest immediate of an add
 _WORD = struct.Struct("<I")
 
 BTI_C, BTI_JC = 0xD503245F, 0xD50324DF
@@ -185,16 +186,23 @@ def entry_problem(code):
 def movable(w):
     """May a stub run the instruction w in the function's place
     (livepatch_md_movable() of kernel/sys/arm64/arm64/livepatch_machdep.c)?
-    It does the same wherever it is: no branch, nothing that takes the
-    program counter, no system instruction, no exclusive access.  And it
-    names neither x16 nor x17: the stub uses x16."""
+    It does the same wherever it is: nothing that takes the program
+    counter, no system instruction but dmb, no exclusive access.  Of those
+    that do take it the stub has another way to do two: an address
+    relative to it (adr, adrp), and a test that branches (cbz, cbnz, tbz,
+    tbnz) forward by no more than an add can hold.  And it names neither
+    x16 nor x17: the stub uses x16."""
     regs = [w, w >> 5]
-    if w == 0xD503201F:                 # nop
+    if w == 0xD503201F or w & 0xFFFFF0FF == 0xD50330BF:     # nop, dmb
         return True
-    if w & 0x1C000000 == 0x10000000:    # data processing, immediate
-        if w & 0x1F000000 == 0x10000000:            # adr, adrp
+    if w & 0x7C000000 == 0x34000000:    # cbz, cbnz, tbz, tbnz
+        regs = [w]
+        if not 0 <= branch_target(_WORD.pack(w), 0) - INSN <= ADD_MAX:
             return False
-        if w & 0x1F800000 == 0x12800000:            # movz, movn, movk
+    elif w & 0x1C000000 == 0x10000000:  # data processing, immediate
+        if w & 0x1F000000 == 0x10000000:            # adr, adrp
+            regs = [w]
+        elif w & 0x1F800000 == 0x12800000:          # movz, movn, movk
             regs = [w]
         elif w & 0x1F800000 == 0x13800000:          # extr
             if w & 0x60000000:                      # autiasppc
@@ -261,9 +269,12 @@ def mov_reg(code, ins):
 
 
 def branch(code, ins):
-    """('call', target) for bl, ('jmp', target) for b, else None; target is
-    the offset the field encodes."""
+    """('call', target) for bl, ('call', None) for blr, a call through a
+    pointer, ('jmp', target) for b, else None; target is the offset the
+    field encodes."""
     w = word(code, ins.start)
+    if w & 0xFFFFFC1F == 0xD63F0000:
+        return "call", None
     if w & 0x7C000000 != 0x14000000:
         return None
     rel = w & 0x3FFFFFF

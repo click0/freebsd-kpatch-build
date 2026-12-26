@@ -299,16 +299,23 @@ class X86HelpersTest(unittest.TestCase):
     def test_helpers(self):
         code = bytes.fromhex("ba7b000000" "41bdc4010000" "c74424087b000000"
                              "4489e1" "418bcd" "48b87b00000000000000"
-                             "e800000000" "ebfe")
+                             "e800000000" "ebfe" "68c4010000" "6a7b"
+                             "ff9028010000" "41ffd3" "ffe0" "ff30")
         ins = x86.decode(code)
-        self.assertEqual(x86.mov_imm32(code, ins[0]), (1, 2))      # edx
-        self.assertEqual(x86.mov_imm32(code, ins[1]), (7, 13))     # r13d
-        self.assertEqual(x86.mov_imm32(code, ins[2]), (15, None))  # stack
+        self.assertEqual(x86.load_imm32(code, ins[0]), (1, 2))      # edx
+        self.assertEqual(x86.load_imm32(code, ins[1]), (7, 13))     # r13d
+        self.assertEqual(x86.load_imm32(code, ins[2]), (15, None))  # stack
         self.assertEqual(x86.mov_reg(code, ins[3]), (12, 1))       # r12d->ecx
         self.assertEqual(x86.mov_reg(code, ins[4]), (13, 1))       # r13d->ecx
-        self.assertIsNone(x86.mov_imm32(code, ins[5]))             # movabs
+        self.assertIsNone(x86.load_imm32(code, ins[5]))             # movabs
         self.assertEqual(x86.branch(code, ins[6])[0], "call")
         self.assertEqual(x86.branch(code, ins[7]), ("jmp", ins[7].start))
+        self.assertEqual(x86.load_imm32(code, ins[8]),
+                         (ins[8].start + 1, None))                  # push
+        self.assertIsNone(x86.load_imm32(code, ins[9]))             # push imm8
+        # call *0x128(%rax), call *%r11; not jmp *%rax and push (%rax)
+        self.assertEqual([x86.branch(code, i) for i in ins[10:]],
+                         [("call", None), ("call", None), None, None])
 
 
 def le32(v):
@@ -375,6 +382,9 @@ class LineOnlyRulesTest(unittest.TestCase):
         store = bytes.fromhex("c7442408")
         self.assertTrue(self.line_only(self.body(120, store),
                                        self.body(121, store)))
+        # pushed, as the seventh argument
+        self.assertTrue(self.line_only(self.body(120, b"\x68"),
+                                       self.body(121, b"\x68")))
 
     def test_not_without_the_patch_or_in_a_touched_function(self):
         a, b = self.body(120), self.body(121)
@@ -450,6 +460,13 @@ class LineOnlyRulesTest(unittest.TestCase):
                                         code_of(121, b"\xeb\x12")))
         self.assertFalse(self.line_only(code_of(120, b"\xeb\x7f"),
                                         code_of(121, b"\xeb\x7f")))
+        # a call through a pointer, as vn_lock() ends in one; a jump
+        # through one may be a switch
+        for op, want in (("ff9028010000", True), ("41ffd3", True),
+                         ("ffe0", False)):
+            a = self.PUSH + b"\xba" + le32(120) + bytes.fromhex(op) + \
+                self.TAIL
+            self.assertIs(self.line_only(a, self.relined(a)), want, op)
         # a loop without a call
         loop = self.PUSH + b"\xba" + le32(120) + b"\xeb\xfe"
         self.assertFalse(self.line_only(loop, self.relined(loop)))
