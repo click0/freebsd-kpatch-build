@@ -166,7 +166,10 @@ done < <(awk '{ for (i = 3; i < NF; i++)
 export XAR=$LLVM_BIN/llvm-ar XNM=$LLVM_BIN/llvm-nm \
     XOBJCOPY=$LLVM_BIN/llvm-objcopy XSIZE=$LLVM_BIN/llvm-size \
     XSTRINGS=$LLVM_BIN/llvm-strings XSTRIPBIN=$LLVM_BIN/llvm-strip
-MK=("$SRC/tools/build/make.py" "--cross-bindir=$LLVM_BIN"
+# bmake is built with its tests, two of which send themselves SIGINT: a
+# script that is started in the background has it ignored.
+MK=(env --default-signal=INT
+    "$SRC/tools/build/make.py" "--cross-bindir=$LLVM_BIN"
     TARGET="$ARCH" TARGET_ARCH="$CPUARCH")
 mk() { (cd "$SRC" && "${MK[@]}" "$@"); }
 
