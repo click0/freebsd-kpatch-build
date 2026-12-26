@@ -3187,6 +3187,10 @@ And the usual ones:
 | Run | Result |
 |---|---|
 | `--suite` on `LIVEPATCH-DEBUG14` (14.5, amd64) | 704 checks passed; no report of `WITNESS` |
+| `--suite` on `LIVEPATCH-ARM64-DEBUG14` (14.5, arm64) | 678 checks passed; `WITNESS` reported a lock order of `vtnet(4)` only |
 | `--suite` on `LIVEPATCH-DEBUG` (`main`, amd64) | 704 checks passed; `WITNESS` reported lock orders of `vtnet(4)` and sysctl only |
 | `--suite` on `LIVEPATCH-ARM64-DEBUG` (`main`, arm64) | 678 checks passed; the same |
-| `fuzz.vm` on `LIVEPATCH-DEBUG14`, `LIVEPATCH-DEBUG` and `LIVEPATCH-ARM64-DEBUG` | 2100 damaged modules each: none bad, nothing left allocated |
+| `fuzz.vm` on all four | 2100 damaged modules each: none bad, nothing left allocated |
+
+The runs on arm64 are those with the empty set of module metadata in
+every patch.
