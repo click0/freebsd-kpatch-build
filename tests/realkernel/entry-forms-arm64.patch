@@ -14,16 +14,15 @@
  	sbuf = sbuf_new(NULL, NULL, 0, SBUF_AUTOEXTEND);
 --- a/sys/kern/kern_time.c
 +++ b/sys/kern/kern_time.c
-@@ -522,6 +522,9 @@
- 	int error;
- 	bool is_abs_real, precise;
- 
+@@ -525,5 +525,8 @@
+ 	if (rqt->tv_nsec < 0 || rqt->tv_nsec >= NS_PER_SEC)
+ 		return (EINVAL);
 +	/* kpatch-build test: a request of 4242 s fails with EDOM. */
 +	if (rqt->tv_sec == 4242)
 +		return (EDOM);
- 	if (rqt->tv_nsec < 0 || rqt->tv_nsec >= NS_PER_SEC)
- 		return (EINVAL);
  	if ((flags & ~TIMER_ABSTIME) != 0)
+ 		return (EINVAL);
+ 	switch (clock_id) {
 --- a/sys/kern/subr_bus.c
 +++ b/sys/kern/subr_bus.c
 @@ -241,7 +241,8 @@

@@ -26,6 +26,11 @@
 # probe and the compiler the tracepoint, too: nothing differs but the
 # length of a call.
 #
+# In FreeBSD 14 an SDT probe is no tracepoint: its code reads a variable and
+# the probe's number each time, sdt writes no code, and neither does
+# kernel/ for it (tp=0).  The probes fire all the same, in the new code as
+# in the old.
+#
 # Author: Vladyslav V. Prodan
 # Contact: github.com/click0
 # Version: 0.3.0
@@ -56,6 +61,8 @@ printf '%s\n' 'mkdir /tmp/kpb-dt && rmdir /tmp/kpb-dt' 'sysctl kern.hostname=fre
 @expect-rc 0
 nop=$(sysctl -n kern.ident | grep -c NOP); echo "nop=$nop"
 @expect nop=[01]
+tp=$(($(sysctl -n kern.osreldate) >= 1500000)); echo "tracepoints=$tp"
+@expect tracepoints=[01]
 case $(uname -p) in aarch64) call=4 ;; *) call=5 ;; esac; echo "call=$call"
 @expect call=[45]
 sysctl -n kern.text_claims
@@ -228,7 +235,7 @@ sh /tmp/dt-op.sh
 @expect-rc 0
 dt_off
 @expect fired=[1-9]
-r=$(sysctl -n kern.text_refusals); echo "kept_out=$((r - r0 >= 2)) want=$((1 - nop))"
+r=$(sysctl -n kern.text_refusals); echo "kept_out=$((r - r0 >= 2)) want=$((tp * (1 - nop)))"
 @expect kept_out=(\d) want=\1\b
 
 # The set is disabled under the probe: the jump sdt was kept from writing
@@ -242,7 +249,7 @@ r=$(sysctl -n kern.text_refusals); echo "kept_out=$((r - r0 >= 2)) want=$((1 - n
 @timeout 120
 dt_on 'vfs:namecache:purge:done'
 @expect (?m)^1\s*$
-d=$(sysctl -n kern.text_deferred); echo "deferred=$((d > 0)) want=$((1 - nop)) ($d)"
+d=$(sysctl -n kern.text_deferred); echo "deferred=$((d > 0)) want=$((tp * (1 - nop))) ($d)"
 @expect deferred=(\d) want=\1\b
 sysctl kern.patch.purge_null.enable=0
 @expect-rc 0
@@ -251,7 +258,7 @@ sysctl -n kern.text_deferred
 @timeout 120
 dt_second 'vfs:namecache:purge:done'
 @expect second=[1-9]
-r=0; sysctl kern.patch.purge_null.enable=1 || r=1; echo "refused=$r want=$((1 - nop))"
+r=0; sysctl kern.patch.purge_null.enable=1 || r=1; echo "refused=$r want=$((tp * (1 - nop)))"
 @expect refused=(\d) want=\1\b
 dt_off
 @expect fired=[1-9]
@@ -284,8 +291,8 @@ kldload /mnt/priv_note.ko
 @expect-rc 0
 sysctl kern.patch.priv_note.enable=1
 @expect-rc 0
-s1=$(sysctl -n kern.patch.probe_sites); echo "written=$((s1 - s0))"
-@expect written=[1-9]
+s1=$(sysctl -n kern.patch.probe_sites); echo "written=$((s1 > s0)) want=$tp ($((s1 - s0)))"
+@expect written=(\d) want=\1\b
 @timeout 120
 dt_second "$OK"
 @expect second=1\b
@@ -339,16 +346,16 @@ sysctl kern.patch.priv_veto.enable=0
 kldunload priv_veto
 @expect-rc 1
 @expect Device busy
-dmesg | tail -3
-@expect livepatch: priv_veto\.ko stays loaded; the SDT probes in its code are silent until it is loaded again
+echo "silent=$(dmesg | tail -3 | grep -c 'livepatch: priv_veto\.ko stays loaded; the SDT probes in its code are silent until it is loaded again') want=$tp"
+@expect silent=(\d) want=\1\b
 s2=$(sysctl -n kern.patch.probe_sites); sysctl kern.patch.priv_veto.enable=1
 @expect-rc 0
 echo "written=$(($(sysctl -n kern.patch.probe_sites) - s2))"
 @expect written=0\b
 su -m nobody -c 'sysctl kern.hostname=nobody' > /dev/null 2>&1; sysctl -n kern.hostname
 @expect (?m)^freebsd\s*$
-dt_off
-@expect fired=0\b
+dt_off; echo "silent=$(grep -c 'fired=0' /tmp/dt.out) want=$tp"
+@expect fired=[01]\s+silent=(\d) want=\1\b
 # The probe has no number now: a site left on would hand 0 to DTrace.
 su -m nobody -c 'sysctl kern.hostname=nobody' > /dev/null 2>&1; sysctl -n kern.hostname
 @expect (?m)^freebsd\s*$
@@ -405,14 +412,14 @@ f0=$(sysctl -n kern.patch.probe_follows); echo "follows=$f0"
 @timeout 120
 dt_on 'kpbmod:::odd'
 @expect (?m)^1\s*$
-echo "on=$(($(sysctl -n kern.patch.probe_follows) - f0))"
-@expect on=1\b
+echo "on=$(($(sysctl -n kern.patch.probe_follows) - f0)) want=$tp"
+@expect on=(\d) want=\1\b
 pass 2 3
 @expect (?m)^1004\s*$
 dt_off
 @expect fired=3\b
-echo "off=$(($(sysctl -n kern.patch.probe_follows) - f0))"
-@expect off=2\b
+echo "off=$(($(sysctl -n kern.patch.probe_follows) - f0)) want=$((2 * tp))"
+@expect off=(\d) want=\1\b
 # The only site of the other probe is the entry of the old function, in
 # the bytes of the patch's jump: sdt is kept from writing there, and the
 # site of the new code is written all the same.
@@ -421,7 +428,7 @@ c0=$(sysctl -n debug.kpbmod.sdt_calls); echo "calls=$c0"
 @timeout 120
 dt_on 'kpbmod:::enter'
 @expect (?m)^1\s*$
-echo "deferred=$(sysctl -n kern.text_deferred) want=$((1 - nop))"
+echo "deferred=$(sysctl -n kern.text_deferred) want=$((tp * (1 - nop)))"
 @expect deferred=(\d) want=\1\b
 pass 2 3
 @expect (?m)^1004\s*$
@@ -434,8 +441,8 @@ echo "calls=$(($(sysctl -n debug.kpbmod.sdt_calls) - c0))"
 @expect calls=2001\b
 dt_off
 @expect fired=3\b
-echo "more=$(($(sysctl -n kern.patch.probe_follows) - f0))"
-@expect more=4\b
+echo "more=$(($(sysctl -n kern.patch.probe_follows) - f0)) want=$((4 * tp))"
+@expect more=(\d) want=\1\b
 
 # A probe that is on before the patch: the stop that enables the set
 # writes the site, and sdt's writes are followed from then on.
@@ -446,8 +453,8 @@ dt_on 'kpbmod:::odd'
 @expect (?m)^1\s*$
 s0=$(sysctl -n kern.patch.probe_sites); f0=$(sysctl -n kern.patch.probe_follows); kldload /mnt/own_probes.ko && sysctl kern.patch.own_probes.enable=1
 @expect-rc 0
-echo "written=$(($(sysctl -n kern.patch.probe_sites) - s0))"
-@expect written=1\b
+echo "written=$(($(sysctl -n kern.patch.probe_sites) - s0)) want=$tp"
+@expect written=(\d) want=\1\b
 pass 3
 @expect (?m)^1004\s*$
 # The module stays while its probe is on, as without a patch.
@@ -457,8 +464,8 @@ pass 3
 @expect (?m)^1004\s*$
 dt_off
 @expect fired=4\b
-echo "off=$(($(sysctl -n kern.patch.probe_follows) - f0))"
-@expect off=1\b
+echo "off=$(($(sysctl -n kern.patch.probe_follows) - f0)) want=$tp"
+@expect off=(\d) want=\1\b
 # With the probe off it goes, though the patch that has a site of it is
 # enabled, and when it comes again its new probe has that site too.
 kldunload kpbmod
@@ -472,8 +479,8 @@ pass 3
 @expect (?m)^1004\s*$
 dt_off
 @expect fired=2\b
-echo "again=$(($(sysctl -n kern.patch.probe_follows) - f0))"
-@expect again=3\b
+echo "again=$(($(sysctl -n kern.patch.probe_follows) - f0)) want=$((3 * tp))"
+@expect again=(\d) want=\1\b
 sysctl kern.patch.own_probes.enable=0 && kldunload own_probes && kldunload kpbmod
 @expect-rc 0
 sysctl -n kern.text_deferred kern.text_claims
