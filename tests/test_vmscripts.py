@@ -980,7 +980,8 @@ class TestModuleTest(unittest.TestCase):
     def test_configs_name_it(self):
         for conf in ("LIVEPATCH-MINI", "LIVEPATCH-DEBUG",
                      "LIVEPATCH-GENERIC", "LIVEPATCH-NOP",
-                     "LIVEPATCH-ARM64", "LIVEPATCH-ARM64-DEBUG"):
+                     "LIVEPATCH-ARM64", "LIVEPATCH-ARM64-DEBUG",
+                     "LIVEPATCH-DEBUG14", "LIVEPATCH-ARM64-DEBUG14"):
             with open(os.path.join(RK, conf)) as f:
                 text = f.read()
             m = re.search(r'(?m)^makeoptions\s+MODULES_OVERRIDE="([^"]*)"',

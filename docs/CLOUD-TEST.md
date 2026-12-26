@@ -142,6 +142,27 @@ and the port's driver. `-k LIVEPATCH-ARM64-DEBUG` runs it with
 (some minutes); a run of `hostname.vm` takes about five after that, of
 which the kernel is less than two.
 
+FreeBSD 14 (`LIVEPATCH-DEBUG14`: `MINIMAL` of a release or stable branch
+has no debug options, so this configuration names them) is a tree, an
+image and a `WORK` of their own as well:
+
+```sh
+git clone --depth 1 --branch releng/14.5 \
+    https://github.com/freebsd/freebsd-src $WORK/src-145
+mkdir -p $WORK/r145 && cd $WORK/r145
+U=https://download.freebsd.org/releases/CI-IMAGES/14.5-RELEASE/amd64/Latest
+F=FreeBSD-14.5-RELEASE-amd64-BASIC-CI-ufs.raw
+curl -fLO $U/$F.xz && curl -fLO $U/CHECKSUM.SHA256 && sha256sum $F.xz
+grep $F.xz CHECKSUM.SHA256                               # compare
+unxz -k $F.xz && cp --sparse=always $F vm.raw
+cd $KPB
+WORK=$WORK/r145 SRC=$WORK/src-145 MAKEOBJDIRPREFIX=$WORK/obj SMP=4 \
+    tools/vmtest/run-cycle.sh --overlay -k LIVEPATCH-DEBUG14 --suite
+```
+
+The suite is the one of `main`. DTrace's sdt writes no code there, which
+`dtrace.vm` sees by `kern.osreldate`.
+
 The VM image is not reset between runs; scripts that leave files behind
 should remove them first (`stress.vm` does).
 
