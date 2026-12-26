@@ -3074,8 +3074,14 @@ Three things did not work, and one of them is not about arm64:
   says both. That stays as it is (4.13); built with the option they are
   replaced like the others, and `kernel/README.md` advises it.
 
-All of it was built again with the tool and the kernel side as they are
-now, and run in the VM (4 CPUs) with the same work as on amd64:
+All of it was built again with the new rule for line numbers and run in
+the VM (4 CPUs) with the same work as on amd64. The kernels had the new
+kernel side but for the text of one message. The rule looked 12
+instructions far for the call when most of the single fixes were built;
+with the 20 of now the cumulative patches were built, and eight single
+fixes again (52, 67, 69, 82, 85 to 87, 89: on amd64 with the same
+functions as before, so the modules in the run there were the first
+ones):
 
 | Run (kernels of 15.1, without debug options) | Result |
 |---|---|
@@ -3083,7 +3089,7 @@ now, and run in the VM (4 CPUs) with the same work as on amd64:
 | arm64, fixes that do not change the same functions, together | 66 enabled at the same time under work; each other one refused |
 | arm64, one cumulative patch, 94 patches, 175 functions, 23 modules, 689 KB | replaced five patches in one switch; `linux64.ko` and `mac_do.ko` unloaded and loaded again under it; disabled and unloaded |
 | arm64, the same thread by thread, 95 patches, 184 functions | the same; 23 threads to go at first, 17 after five seconds, over at once when they were woken |
-| amd64, the fixes with fewer functions now, alone and with the others | 13 good alone; 63 enabled at the same time |
+| amd64, the 12 fixes with fewer functions now and the one with the fail point, alone; all that go together | 13 good alone; 63 enabled at the same time |
 | amd64, the cumulative patch, 189 functions (218 the day before), and thread by thread, 199 (228) | as the day before |
 
 And the usual runs:
