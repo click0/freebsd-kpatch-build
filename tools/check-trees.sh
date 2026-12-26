@@ -17,9 +17,9 @@
 
 set -u
 
-# main, the stable branches with SDT probes that are patched in place, and
-# their releases that are still supported (freebsd.org/security/).
-BRANCHES="main stable/15 releng/15.2 releng/15.1"
+# main, the stable branches from 14 on, and their releases that are still
+# supported (freebsd.org/security/).
+BRANCHES="main stable/15 releng/15.2 releng/15.1 stable/14 releng/14.5 releng/14.4"
 URL="${KPB_FREEBSD_URL:-https://raw.githubusercontent.com/freebsd/freebsd-src}"
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 

@@ -1,0 +1,30 @@
+# link_elf-ctf.c.diff — the lookup of a symbol for DDB (kpatch-build)
+#
+# Applied by kernel/apply.sh to sys/kern/link_elf.c of a FreeBSD source
+# tree (made against main, 2026) whose DDB finds the types of a symbol
+# (link_elf_lookup_debug_symbol_ctf(), which FreeBSD 14 has not).  What
+# link_elf.c.diff does in the other lookups: a SHN_FREEBSD_KPATCH symbol
+# never resolves to its index.
+#
+# License: the changed file is BSD-2-Clause (Doug Rabson); these changes
+# are contributed under the same terms, as the FreeBSD license guide
+# expects for changes to an existing file, without a copyright line of
+# their own.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.3.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+#
+--- a/sys/kern/link_elf.c
++++ b/sys/kern/link_elf.c
+@@ -1731,7 +1802,8 @@
+ 	for (i = 0, symp = ef->ddbsymtab; i < ef->ddbsymcnt; i++, symp++) {
+ 		strp = ef->ddbstrtab + symp->st_name;
+ 		if (strcmp(name, strp) == 0) {
+-			if (symp->st_shndx != SHN_UNDEF ||
++			if ((symp->st_shndx != SHN_UNDEF &&
++			    symp->st_shndx != SHN_FREEBSD_KPATCH) ||
+ 			    (symp->st_value != 0 &&
+ 				(ELF_ST_TYPE(symp->st_info) == STT_FUNC ||
+ 				    ELF_ST_TYPE(symp->st_info) ==
