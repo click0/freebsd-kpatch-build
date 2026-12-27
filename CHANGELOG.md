@@ -98,7 +98,10 @@
   `nop` now and not five, it would have put a line into a function that
   has no such variable any more. `kernel/` knows both forms.
   `tools/check-trees.sh` checks every week that it still applies.
-  The test suite passes on a kernel of that day's `main`.
+  The test suite passes on a kernel of that day's `main`, and on
+  15.2-RELEASE for amd64 and arm64, compiled with the LLVM 21 of that
+  release; 130 fixes from `stable/15` were live patches of its kernel
+  (docs/UPSTREAM.md, 2026-12-27).
 - `build` takes a patch that changes a header read by assembly code.
   make rebuilds every `.S` file of the kernel after a change to a
   header that `genassym.c` reads, and the tool refused all such patches

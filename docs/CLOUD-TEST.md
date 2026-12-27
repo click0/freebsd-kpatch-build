@@ -68,7 +68,7 @@ it is not part of FreeBSD, and `run-cycle.sh` copies its directory to
 three times. `run-cycle.sh` leaves `NO_MODULES=yes` out for a config
 with such a line and puts the modules on the transfer disk, `boot.vm`
 copies them next to the kernel under test. The copies go through
-`tools/vmtest/relaxko.py`: the host's clang 18 reads
+`tools/vmtest/relaxko.py`: the host's clang 18 (not clang 21) reads
 `__stack_chk_guard` through the GOT (`R_X86_64_REX_GOTPCRELX`), which
 the kernel's module loader refuses ("unexpected relocation type 42");
 the script rewrites those references as direct ones, as the tool does
@@ -170,6 +170,22 @@ over after five minutes. Boot the fresh image once by hand with the QEMU
 command that `vm.py` prints, press Ctrl-C when the console says `Looking
 up update.FreeBSD.org mirrors`, log in, run `sysrc
 firstboot_freebsd_update_enable=NO` and shut it down.
+
+FreeBSD 15.2 (`releng/15.2`) takes the same two configurations.
+`releases/CI-IMAGES/15.2-RELEASE` has a `BASIC-CI` image for arm64 too,
+which does not run `freebsd-update`. To have the kernel compiled as the
+release was, give the rig that version of LLVM (21.1.8;
+<https://apt.llvm.org> has `clang-21`, `lld-21` and `llvm-21` for the
+host's Ubuntu):
+
+```sh
+LLVM_BIN=/usr/lib/llvm-21/bin WORK=$WORK/r152 SRC=$WORK/src-152 \
+    MAKEOBJDIRPREFIX=$WORK/r152/obj SMP=4 tools/vmtest/run-cycle.sh \
+    --overlay -k LIVEPATCH-DEBUG14 --suite
+```
+
+Both architectures can use one tree at the same time: the kernel of the
+one waits while a patch of the other is in the sources.
 
 The VM image is not reset between runs; scripts that leave files behind
 should remove them first (`stress.vm` does).

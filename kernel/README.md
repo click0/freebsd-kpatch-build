@@ -59,7 +59,8 @@ the SDT probes that are patched in place. A probe there is a test in the
 code, which needs nothing from `kernel/` (DTrace's fbt and kinst ask
 before they write as elsewhere).
 
-Kernels were built and run of `main`, `releng/15.1` and `releng/14.5`, for
+Kernels were built and run of `main`, `releng/15.2` (15.2-RELEASE, with
+the LLVM 21.1.8 of that release), `releng/15.1` and `releng/14.5`, for
 amd64 and for arm64 (docs/UPSTREAM.md); for the others only the diffs
 were applied.
 

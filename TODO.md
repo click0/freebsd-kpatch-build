@@ -444,6 +444,12 @@ not a plan to replace the author's subsystem.
       for a module, so that a cumulative patch replaces one built without
       `--per-thread` thread by thread (`module.brings_stubs()`,
       `perthread-arm64.vm`; docs/DESIGN.md 4.13).
+- [x] FreeBSD 15.2-RELEASE: the suite and `fuzz.vm` on both
+      architectures, with the LLVM 21 of that release, and the fixes in
+      `stable/15` since then as live patches of its kernel (2026-12-27;
+      docs/UPSTREAM.md). They showed that a variable or a sysctl was left
+      out when no function of its file changes (`extract.wanted_data()`;
+      docs/DESIGN.md 2).
 - [ ] arm64, what is left: an arm64 machine that is not QEMU.
 
 ## Upstream items worth tracking
