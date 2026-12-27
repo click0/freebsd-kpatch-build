@@ -798,6 +798,54 @@ class BuildPiecesTest(TmpCase):
         with open(c) as fh:
             self.assertEqual(fh.read(), "a\n")
 
+    @unittest.skipUnless(shutil.which("patch"), "needs patch")
+    def test_tree_without_backups(self):
+        """A patch whose hunk has moved: patch(1) would leave FILE.orig
+        in the tree, and write over the user's own."""
+        src = os.path.join(self.tmp, "src")
+        os.makedirs(src)
+        text = "new\n" + "".join("%d\n" % i for i in range(1, 31))
+        for name, to in (("a.c", text), ("b.c", text),
+                         ("b.c.orig", "of the user\n")):
+            with open(os.path.join(src, name), "w") as fh:
+                fh.write(to)
+        p = self.path("x.patch")
+        with open(p, "w") as fh:
+            for name in ("a.c", "b.c"):
+                fh.write("--- a/%s\n+++ b/%s\n@@ -9,5 +9,5 @@\n 9\n 10\n"
+                         "-11\n+eleven\n 12\n 13\n" % (name, name))
+
+        def tree():
+            res = {}
+            for name in os.listdir(src):
+                with open(os.path.join(src, name)) as fh:
+                    res[name] = fh.read()
+            return res
+
+        before = tree()
+        sp = build.SourcePatch(src, [p], 1)
+        sp.check()
+        self.assertEqual(tree(), before)
+        sp.apply()
+        there = text.replace("\n11\n", "\neleven\n")
+        self.assertEqual(tree(), dict(before, **{"a.c": there,
+                                                 "b.c": there}))
+        sp.revert()
+        self.assertEqual(tree(), before)
+
+    def test_backups_of_both_patches(self):
+        """GNU patch(1) and FreeBSD's do not know each other's option."""
+        for said, option in (
+                ("GNU patch 2.7.6\nCopyright (C) 2003",
+                 ["--no-backup-if-mismatch"]),
+                ("patch 2.0-12u11 FreeBSD", ["-V", "none"])):
+            with mock.patch.object(
+                    build.subprocess, "run",
+                    return_value=types.SimpleNamespace(stdout=said + "\n")):
+                self.assertEqual(build.no_backups(), option)
+        with mock.patch.object(build.subprocess, "run", side_effect=OSError):
+            build.no_backups()
+
     def test_make_n_lines(self):
         out = "\n".join([
             "cc -c -O2 'unbalanced.c",                  # not a shell line

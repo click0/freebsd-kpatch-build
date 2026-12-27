@@ -195,6 +195,23 @@ class TreeLocks:
             os.close(self.fds.pop())
 
 
+def no_backups():
+    """The option that keeps patch(1) from leaving FILE.orig in the tree,
+    or from writing over one that is there.  FreeBSD's makes one of each
+    file it patches, GNU's of a file with a hunk that has moved; neither
+    knows the option of the other."""
+    try:
+        said = subprocess.run(["patch", "--version"], check=False,
+                              stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL,
+                              universal_newlines=True).stdout
+    except OSError:
+        said = ""                       # the real call tells the user
+    return ["--no-backup-if-mismatch"] if "GNU patch" in said else \
+        ["-V", "none"]
+
+
 class SourcePatch:
     """Applies patches to the tree and guarantees the revert."""
 
@@ -206,6 +223,7 @@ class SourcePatch:
         self.mtimes = {}
         self.files = []         # every file the patches touch
         self.texts = {}         # file -> before and after them (check())
+        self.quiet = no_backups()
         for p in patches:
             for f in patched_files(p, strip, removed=True):
                 full = os.path.join(srcdir, f)
@@ -217,7 +235,8 @@ class SourcePatch:
 
     def _patch(self, p, reverse=False, dry=False, where=None):
         argv = ["patch", "-p%d" % self.strip, "-s", "-f", "-N", "-d",
-                where or self.srcdir, "-i", os.path.abspath(p)]
+                where or self.srcdir] + self.quiet + [
+                "-i", os.path.abspath(p)]
         if reverse:
             argv.insert(1, "-R")
         if dry:
