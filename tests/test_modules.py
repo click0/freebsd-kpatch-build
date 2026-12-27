@@ -660,8 +660,8 @@ class ModuleBuildTest(ModuleCase):
         hooks = {"obj_coming": ["demo.ko=fix_coming"],
                  "obj_going": ["demo.ko=fix_going"]}
         with self.assertRaisesRegex(
-                build.BuildError, r"^the patch adds functions and changes "
-                r"none, and a live patch has to change one$"):
+                build.BuildError, r"^the patch adds functions or data and "
+                r"changes no function, and a live patch has to change one$"):
             self.build(patches=[value], **hooks)
         ko, _log = self.build(patches=[value, both], name="with_value",
                               **hooks)

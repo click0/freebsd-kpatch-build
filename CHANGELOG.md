@@ -184,6 +184,11 @@
   kernel; `kernel/` takes it back. For a kernel without that `build` says
   to set the fail point to `off` first. `tests/realkernel/sysctl.vm`;
   docs/DESIGN.md 2.
+- `build` takes along a global variable that a patch adds to a file for
+  another file to use, and a new sysctl, when no function of that file
+  changes. They were left out: the patch was built with a warning that the
+  variable is missing, and the kernel did not load it; a sysctl alone
+  was missing without a word. docs/DESIGN.md 2.
 - `build` leaves no `FILE.orig` in the source tree, and does not write
   over one that is there. FreeBSD's `patch(1)` makes such a file of each
   source it changes, GNU's of one in which a hunk has moved.

@@ -1424,6 +1424,8 @@ def analyze(pairs, kimg, kmoddir, line_ctx=None, keep_line_only=False,
         units.append((target, d, pi))
     exposed = extract.exposed_statics([(t, d) for t, d, _pi in units])
     shared = extract.shared_globals(units)
+    for (_t, d, _pi), names in zip(units, extract.wanted_data(units)):
+        d.wanted = names
     for target, d, pi in units:
         if not d.has_changes or d.errors:
             continue
@@ -1522,7 +1524,7 @@ def print_report(diffs, extractions, fh=sys.stderr):
 def without_problems(diffs, extractions):
     """The kernel and the modules that the patch changes and that no
     problem was found in, when there is one elsewhere."""
-    changed = {getattr(d, "target", KERNEL) for d in diffs if d.has_changes}
+    changed = {getattr(d, "target", KERNEL) for d in diffs if d.changed}
     bad = {getattr(d, "target", KERNEL) for d in diffs if d.errors}
     bad |= {KERNEL if x.target is None else x.target.name
             for x in extractions if x.errors}
@@ -1870,8 +1872,8 @@ def build_locked(args, locks):
     if not any(x.funcs for x in extractions) and extractions:
         lines = sum(len(d.line_only) for d in diffs)
         raise BuildError(
-            "the patch adds functions and changes none, and a live patch "
-            "has to change one%s" % (
+            "the patch adds functions or data and changes no function, and "
+            "a live patch has to change one%s" % (
                 "" if not lines else " (--keep-line-only patches the %d "
                 "that differ only in __LINE__ values)" % lines))
     if not extractions:

@@ -642,12 +642,17 @@ class TUDiff:
         self.rebound = {}        # static now or no longer: name -> was it
         self.probe_sites = {}    # changed or new function -> SDT sites
         self.new_sysctls = []    # those of new_objects that are one
+        self.wanted = []         # of new_objects, for extract.wanted_data()
         self.errors = []
         self.warnings = []
 
     @property
     def has_changes(self):
-        return bool(self.changed or self.new_funcs)
+        """Whether there is something of the object for the patch to
+        bring.  A sysctl that the source adds comes with nothing else, and
+        so may a variable that another file uses."""
+        return bool(self.changed or self.new_funcs or self.new_sysctls or
+                    self.wanted)
 
     def as_dict(self):
         return {"file": self.srcfile, "orig": self.orig_path,
