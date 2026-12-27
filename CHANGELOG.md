@@ -5,6 +5,9 @@
 - The port (`port/sysutils/kpatch-build`) follows release 0.4.0, and is
   for arm64 (`aarch64`) too. `tools/vmtest/port-check.sh --arch arm64`
   checks it in the arm64 VM.
+- README.uk.md is a full translation of README.md, section by section.
+  It was a shorter text of its own, without the table of the options of
+  `build` and the section "What cannot be live-patched".
 
 ## 0.4.0 (2026-12-27)
 
