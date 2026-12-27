@@ -595,7 +595,7 @@ VM has no network: the packages for it are fetched on the host.
 * Idea and kernel live-patching subsystem: **Federico Angelilli**
   ([FreeBSD GSoC 2026 project "Live-patching for the FreeBSD kernel"](https://wiki.freebsd.org/SummerOfCode2026Projects),
   Phabricator [D59491](https://reviews.freebsd.org/D59491))
-* Version: 0.3.0
+* Version: 0.4.0
 * License: BSD 3-Clause "New" or "Revised" License (see [LICENSE](LICENSE));
   the kernel side in `kernel/` is BSD 2-Clause ([kernel/LICENSE](kernel/LICENSE)),
   the license FreeBSD asks for in new contributions
