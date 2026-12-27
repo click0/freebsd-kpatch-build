@@ -1,5 +1,7 @@
 # Live patches for published kernels
 
+[Українською](PUBLISHING.uk.md)
+
 For whoever builds kernels for other machines (a release, an appliance
 image, a fleet) and wants to fix them later without a reboot. A live
 patch fits one kernel, the one whose build it was made against; so every

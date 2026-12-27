@@ -1,5 +1,7 @@
 # Design: live patching for FreeBSD with kpatch-build
 
+[Українською](DESIGN.uk.md)
+
 This document describes how the pieces of this repository fit together:
 the build tool, the module format and the kernel side in `kernel/`. It
 also records why things are done this way and what is still missing.

@@ -20,9 +20,10 @@ ordinary source diffs: the FreeBSD counterpart of Linux `kpatch-build` /
 - `kernel/` is an **experimental reference implementation** (owner's
   decision, 2026-12-08): for testing the tool on a kernel side this
   project controls and for trying out the design changes of ANALYSIS.md.
-  Keep it labelled so in README.md, README.uk.md, kernel/README.md and
-  docs/DESIGN.md. Never present it as a replacement for, or a competitor
-  to, the author's subsystem; that subsystem stays the primary target.
+  Keep it labelled so in README.md, kernel/README.md, docs/DESIGN.md
+  and their translations. Never present it as a replacement for, or a
+  competitor to, the author's subsystem; that subsystem stays the primary
+  target.
 - Status: experimental, amd64; `kernel/` also arm64, with less of it
   (since 2026-12-22, QEMU only). Tested on a synthetic kernel, against
   the real upstream `buildpatch(8)`, and in QEMU on real kernels since
@@ -34,7 +35,7 @@ ordinary source diffs: the FreeBSD counterpart of Linux `kpatch-build` /
 
 The owner writes in Ukrainian (sometimes Russian). Answer in Ukrainian.
 Code, comments, commit messages and English docs stay in English;
-README.uk.md is the Ukrainian README.
+`X.uk.md` is the Ukrainian translation of `X.md`.
 
 ## Layout
 
@@ -273,6 +274,8 @@ docs/HOW-IT-WORKS.md  what the tool and kernel/ do, in pictures (Mermaid);
                       (tests/test_docs.py compares their shape)
 docs/PUBLISHING.md    live patches for published kernels: snapshot and
                       index, step by step
+*.uk.md               Ukrainian translations: README, kernel/README,
+                      docs/ANALYSIS, DESIGN, HOW-IT-WORKS, PUBLISHING
 docs/UPSTREAM.md      tracked upstream state and log
 docs/drafts/          texts for the owner to send upstream (Status line)
 ```
@@ -335,7 +338,12 @@ applies to FreeBSD's branches, and opens an issue.
   (kernel/LICENSE), as FreeBSD asks for new contributions. The owner
   decided (2026-12-06) to keep the rest of the repository BSD 3-Clause;
   do not propose relicensing it.
-- Keep README.md and README.uk.md in sync.
+- Keep README.md and README.uk.md in sync, and so kernel/README.md,
+  docs/ANALYSIS.md, docs/DESIGN.md and docs/PUBLISHING.md with their
+  `.uk.md`: full translations, section by section, with the same
+  headings, tables, lists and code blocks. A change to one is a change
+  to the other in the same PR. A Ukrainian document links the Ukrainian
+  form of another where there is one.
 
 ## Upstream code: rules
 
@@ -929,7 +937,9 @@ releases are refused there; starting a workflow is not). The workflow
    set up. The port
    installs `kpb/*.py`, `kernel/` and the documents of `KPB_DOCS` in
    its Makefile: a release that adds a subdirectory to `kpb/` or
-   renames one of those documents changes the port too.
+   renames one of those documents changes the port too. The release
+   after 0.4.0 is the first with `docs/DESIGN.uk.md` and
+   `docs/PUBLISHING.uk.md`: add both to `KPB_DOCS` then.
 
 Only when the owner asks for a release.
 

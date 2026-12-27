@@ -8,6 +8,9 @@
 - README.uk.md is a full translation of README.md, section by section.
   It was a shorter text of its own, without the table of the options of
   `build` and the section "What cannot be live-patched".
+- `kernel/README.md`, `docs/DESIGN.md`, `docs/ANALYSIS.md` and
+  `docs/PUBLISHING.md` in Ukrainian, too: the `.uk.md` files next to
+  them. README.uk.md and the Ukrainian overview link them.
 
 ## 0.4.0 (2026-12-27)
 

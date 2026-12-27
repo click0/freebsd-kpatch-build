@@ -1,5 +1,7 @@
 # kernel/ — live-patching kernel side for FreeBSD (amd64, arm64)
 
+[Українською](README.uk.md)
+
 An overlay for a stock FreeBSD source tree that lets the kernel load and
 apply the live patches `kpatch-build` writes. It implements the module
 format of Federico Angelilli's GSoC 2026 work (D59491, branch
