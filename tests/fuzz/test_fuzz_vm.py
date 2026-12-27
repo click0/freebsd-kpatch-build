@@ -8,7 +8,7 @@ asks of the VM driver.
 
 Author: Vladyslav V. Prodan
 Contact: github.com/click0
-Version: 0.3.0
+Version: 0.4.0
 Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 """
 

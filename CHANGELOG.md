@@ -1,7 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 (2026-12-27)
 
+The entries are in no order of time. `docs/releases/0.4.0.md` has the
+short version.
+
+- Version 0.4.0 (`kpb/__init__.py`, file headers, READMEs).
 - arm64, for functions of the kernel and of its modules. The tool
   compares, extracts and links arm64 objects (`kpb/a64.py`: the kernel's
   data is reached through a table of addresses, because a module is
