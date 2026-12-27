@@ -98,6 +98,13 @@ esac
 log() { echo "run-cycle: $(date -u +%H:%M:%S) $*" >&2; }
 fail() { log "FAILED: $*"; exit 4; }
 
+# Two cycles may share a tree, one for each architecture.  The patches
+# that one of them builds are in the sources meanwhile, and the kernel or
+# the modules of the other must not be compiled from those: the lock is
+# the one that kpatch-build takes.
+exec 9< "$SRC" || fail "no tree at $SRC"
+flock -n 9 || { log "waiting for another build in $SRC"; flock 9; }
+
 if [ "$OVERLAY" = 1 ]; then
 	log "applying kernel/ to $SRC"
 	"$KPB/kernel/apply.sh" "$SRC" >&2 || fail "kernel/apply.sh"
@@ -227,6 +234,7 @@ sys.path.insert(0, sys.argv[1])
 from kpb.kernel import KernelImage
 print(KernelImage(sys.argv[2]).build_id_hex)' "$KPB" "$KOBJ/kernel.full")
 log "kernel $KOBJ/kernel.full, build-id $BUILD_ID"
+exec 9<&-			# kpatch-build wants it for the patches
 
 BP=$WORK/bin/buildpatch
 BPARG=

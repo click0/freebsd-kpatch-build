@@ -184,6 +184,12 @@
   kernel; `kernel/` takes it back. For a kernel without that `build` says
   to set the fail point to `off` first. `tests/realkernel/sysctl.vm`;
   docs/DESIGN.md 2.
+- `build` leaves no `FILE.orig` in the source tree, and does not write
+  over one that is there. FreeBSD's `patch(1)` makes such a file of each
+  source it changes, GNU's of one in which a hunk has moved.
+- `tools/vmtest/run-cycle.sh` holds the lock of the source tree while it
+  builds the kernel, as `kpatch-build` does while a patch is in the
+  tree: a second cycle, for the other architecture, waits.
 - README.md, "What cannot be live-patched": how to make a fix fit that
   gives a table or a variable another value, with an example from
   FreeBSD 15.1. The error for such a patch names the place, and a patch
