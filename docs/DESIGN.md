@@ -141,6 +141,13 @@ sysctl reaches the code of the first. When such a patch is unloaded the
 kernel prints `failed(22) to unregister sysctl` of the second, which was
 never registered.
 
+New data otherwise comes with the code that refers to it. A file can add
+a variable for another one to use, or a sysctl, and none of its own
+functions differs: the fix for AMD's erratum 1718 puts both into `pmap.c`,
+and what uses them is in `machdep.c` and `mp_machdep.c`.
+`extract.wanted_data()` looks for such variables among what the objects
+of the patch leave undefined, so that the patch defines them.
+
 A fail point (fail(9)) that a patch adds has one more hold on the kernel.
 `kern_fail.c` keeps the settings of all fail points in one list, each with
 a pointer to its fail point, and goes through it whenever any fail point

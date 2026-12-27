@@ -3268,3 +3268,81 @@ the merged `main` before it, which builds the same patches there:
 | `--suite` on `LIVEPATCH-ARM64-DEBUG14` (14.5, arm64) | 686 checks passed; `WITNESS` reported a lock order of `vtnet(4)` only |
 | `--suite` on `LIVEPATCH-DEBUG` (`main`, amd64) | 704 checks passed; `WITNESS` reported lock orders of `vtnet(4)` and sysctl only |
 | `fuzz.vm` on all three | 2100 damaged modules each: none bad, nothing left allocated |
+
+### 2026-12-27: FreeBSD 15.2-RELEASE
+
+`kernel/` goes into `releng/15.2` as it is (26 files, no hunk refused;
+`tools/check-trees.sh`). The kernels were compiled with LLVM 21.1.8, the
+version that is in 15.2 (docs/CLOUD-TEST.md), so this was the first round
+with a compiler newer than 18, for the test patches and the fixes alike:
+nothing in the tool had to change for it.
+
+| Run (15.2-RELEASE) | Result |
+|---|---|
+| `--suite` on `LIVEPATCH-DEBUG14` (amd64) | 704 checks passed; no report of `WITNESS` |
+| `--suite` on `LIVEPATCH-GENERIC` (amd64) | 704 checks passed |
+| `--suite` on `LIVEPATCH-ARM64-DEBUG14` (arm64) | 686 checks passed; no report of `WITNESS` |
+| `fuzz.vm` on both debug kernels | 2100 damaged modules each: none bad, nothing left allocated |
+| the host's tests with clang 18 and with clang 21 | all pass |
+
+There is no fix in `releng/15.2` after the release yet. So the fixes came
+from `stable/15`: of the 248 commits under `sys/` since the day of the
+release's last one (2026-12-11), 162 change what a kernel does (not
+hwpmc(4), riscv, NFS over RDMA or comments), 16 of these need older
+commits that 15.2 does not have, and 146 were tried, each as one patch
+for a 15.2 kernel without debug options (`GENERIC`, `options LIVEPATCH`,
+the modules the fixes are for, amd64):
+
+| Fixes | |
+|---|---|
+| 128 | build as they are |
+| 2 | build as they are, and need `--per-thread` to be enabled: `syslogd` always sleeps in the function they change, `kqueue_scan()` |
+| 5 | change a table: the methods of `ixgbe`, `tmpfs` and `msdosfs`, and in two the states of a ring of `iflib`; not tried with a hook |
+| 1 | adds a per-CPU variable, which no patch can bring |
+| 2 | only add functions, for later commits |
+| 1 | takes back another one of the 146 |
+| 7 | have no code in this kernel: assertions, an option that `GENERIC` does not have, arm64, constants that nothing uses |
+
+**A variable without a function.** The two commits for AMD's erratum 1718
+put a variable and its sysctl into `pmap.c`, where no function changes,
+and use it in `machdep.c` and `mp_machdep.c`. The tool took nothing from a
+file without a changed function. It said that the variable is missing and
+built the patch, and the kernel did not load it: "symbol invlpgb_tlbsync2
+undefined". Where a file only adds a sysctl, it said nothing at all. Both
+go into the patch now (docs/DESIGN.md 2), and the two load.
+
+**Backups.** Where a hunk had moved, GNU's patch(1) left a `FILE.orig` in
+the source tree, and FreeBSD's leaves one for every file. `build` now has
+both make none.
+
+**A fix that needs another.** With the change to `deupdat()` of `msdosfs`
+alone, `mount -ur` of such a file system says "Invalid argument". That is
+the fix and not the patch: the function is now reached for the root
+directory, for which it returns an error, and a commit of the same day
+takes that error away. With both in one patch 50 remounts of 50 were good.
+Whoever takes single commits from a branch has to look for such pairs;
+the tool cannot tell.
+
+**An address that goes by itself.** Once in the run over all fixes, with one
+for `msdosfs` enabled, `ifconfig lo0 inet6 alias` succeeded and the address
+was not there: no answer to `ping6`, "Can't assign requested address" when
+it was to be removed, and "File exists" for every later attempt to add it.
+No patch did that; it is a race in FreeBSD, in 15.2, `stable/15` and `main`
+alike. `in6_alloc_ifa()` puts the new address into the list with a lifetime
+of zero, and `in6_update_ifa_internal()` sets the lifetime afterwards.
+`nd6_timer()`, once a second, takes away an address that it finds in
+between, and the route that is made next stays. The unpatched kernel did not
+show it in 1500 attempts; with a patch that only waits 1.2 seconds in that
+place the first attempt gave the same messages, and the route was there
+without an address.
+
+The runs (4 CPUs, in QEMU), with the work of the earlier rounds and
+`ext2fs`, `msdosfs`, `tarfs`, `unionfs`, UFS with a journal, `pf`, `ipfw`
+with NAT, a bridge, the RACK stack of TCP and IPv6 added to it:
+
+| Run (15.2 for amd64, without debug options) | Result |
+|---|---|
+| each fix alone | 130 good, two of them thread by thread |
+| fixes that do not change the same functions, together | 86 enabled at the same time under work; 40 refused with the name of a function that was patched already, and the two of `kqueue_scan()`; without the two for the erratum, which did not load yet |
+| one cumulative patch, 129 patches, 238 functions, 28 modules | replaced five patches in one switch; the modules of Linux unloaded and loaded again under it; disabled and unloaded |
+| the same thread by thread, 131 patches, 240 functions | the same; and once more alone, with `truss` and `gcore` before, with and after it. One thread to go, over at once |

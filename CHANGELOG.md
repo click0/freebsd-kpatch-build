@@ -98,7 +98,10 @@
   `nop` now and not five, it would have put a line into a function that
   has no such variable any more. `kernel/` knows both forms.
   `tools/check-trees.sh` checks every week that it still applies.
-  The test suite passes on a kernel of that day's `main`.
+  The test suite passes on a kernel of that day's `main`, and on
+  15.2-RELEASE for amd64 and arm64, compiled with the LLVM 21 of that
+  release; 130 fixes from `stable/15` were live patches of its kernel
+  (docs/UPSTREAM.md, 2026-12-27).
 - `build` takes a patch that changes a header read by assembly code.
   make rebuilds every `.S` file of the kernel after a change to a
   header that `genassym.c` reads, and the tool refused all such patches
@@ -184,6 +187,17 @@
   kernel; `kernel/` takes it back. For a kernel without that `build` says
   to set the fail point to `off` first. `tests/realkernel/sysctl.vm`;
   docs/DESIGN.md 2.
+- `build` takes along a global variable that a patch adds to a file for
+  another file to use, and a new sysctl, when no function of that file
+  changes. They were left out: the patch was built with a warning that the
+  variable is missing, and the kernel did not load it; a sysctl alone
+  was missing without a word. docs/DESIGN.md 2.
+- `build` leaves no `FILE.orig` in the source tree, and does not write
+  over one that is there. FreeBSD's `patch(1)` makes such a file of each
+  source it changes, GNU's of one in which a hunk has moved.
+- `tools/vmtest/run-cycle.sh` holds the lock of the source tree while it
+  builds the kernel, as `kpatch-build` does while a patch is in the
+  tree: a second cycle, for the other architecture, waits.
 - README.md, "What cannot be live-patched": how to make a fix fit that
   gives a table or a variable another value, with an example from
   FreeBSD 15.1. The error for such a patch names the place, and a patch

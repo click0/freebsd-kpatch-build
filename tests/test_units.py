@@ -798,6 +798,54 @@ class BuildPiecesTest(TmpCase):
         with open(c) as fh:
             self.assertEqual(fh.read(), "a\n")
 
+    @unittest.skipUnless(shutil.which("patch"), "needs patch")
+    def test_tree_without_backups(self):
+        """A patch whose hunk has moved: patch(1) would leave FILE.orig
+        in the tree, and write over the user's own."""
+        src = os.path.join(self.tmp, "src")
+        os.makedirs(src)
+        text = "new\n" + "".join("%d\n" % i for i in range(1, 31))
+        for name, to in (("a.c", text), ("b.c", text),
+                         ("b.c.orig", "of the user\n")):
+            with open(os.path.join(src, name), "w") as fh:
+                fh.write(to)
+        p = self.path("x.patch")
+        with open(p, "w") as fh:
+            for name in ("a.c", "b.c"):
+                fh.write("--- a/%s\n+++ b/%s\n@@ -9,5 +9,5 @@\n 9\n 10\n"
+                         "-11\n+eleven\n 12\n 13\n" % (name, name))
+
+        def tree():
+            res = {}
+            for name in os.listdir(src):
+                with open(os.path.join(src, name)) as fh:
+                    res[name] = fh.read()
+            return res
+
+        before = tree()
+        sp = build.SourcePatch(src, [p], 1)
+        sp.check()
+        self.assertEqual(tree(), before)
+        sp.apply()
+        there = text.replace("\n11\n", "\neleven\n")
+        self.assertEqual(tree(), dict(before, **{"a.c": there,
+                                                 "b.c": there}))
+        sp.revert()
+        self.assertEqual(tree(), before)
+
+    def test_backups_of_both_patches(self):
+        """GNU patch(1) and FreeBSD's do not know each other's option."""
+        for said, option in (
+                ("GNU patch 2.7.6\nCopyright (C) 2003",
+                 ["--no-backup-if-mismatch"]),
+                ("patch 2.0-12u11 FreeBSD", ["-V", "none"])):
+            with mock.patch.object(
+                    build.subprocess, "run",
+                    return_value=types.SimpleNamespace(stdout=said + "\n")):
+                self.assertEqual(build.no_backups(), option)
+        with mock.patch.object(build.subprocess, "run", side_effect=OSError):
+            build.no_backups()
+
     def test_make_n_lines(self):
         out = "\n".join([
             "cc -c -O2 'unbalanced.c",                  # not a shell line
@@ -2797,6 +2845,56 @@ os.execv(sys.executable, [sys.executable, %(fakemake)r] + sys.argv[1:])
             d = diff.diff_objects(diff.ObjInfo(o), diff.ObjInfo(p))
             self.assertIn("linker set 'set_sysctl_set' changed", d.errors[-1])
             self.assertEqual(d.new_sysctls, [])
+
+    def test_data_of_a_file_without_changed_functions(self):
+        # What a file adds for another one to use, and a sysctl, come with
+        # the patch though none of the file's own functions leads there.
+        # So the fix for AMD's erratum 1718 has a variable in pmap.c.
+        same = "int same(int);\nint same(int v) { return (v + 1); }\n"
+        pairs = []
+        for name, orig, patched in (
+                ("holds", same, same + "int more_state = 7;\n"
+                 "int more_unused = 8;\nstatic int more_own "
+                 "__attribute__((used)) = 9;\n"),
+                ("uses", same.replace("same", "other"),
+                 "extern int more_state;\n" + same.replace(
+                     "same", "other").replace("+ 1", "+ more_state")),
+                ("shows", self.SYSCTL + same.replace("same", "third"),
+                 self.SYSCTL + same.replace("same", "third") +
+                 "static int knob = 1;\n"
+                 "OID(new_oid, &parent, &knob, kernel_handler);\n"),
+                ("alone", same.replace("same", "fourth"),
+                 same.replace("same", "fourth") + "int more_alone = 1;\n")):
+            pairs.append((name + ".c",) +
+                         tuple(self.compile_pair(name, orig, patched)))
+        lacks = ("more_state", "more_unused", "more_alone")
+        with self.everything_found():
+            found = self.kimg.matches
+            with mock.patch.object(self.kimg, "matches", lambda n: [] if
+                                   n in lacks else found(n)):
+                diffs, exs = build.analyze(pairs, self.kimg, os.path.join(
+                    self.tmp, "nofuncs"))
+        self.assertEqual([e for r in diffs + exs for e in r.errors], [])
+        self.assertEqual([(ex.srcfile, ex.missing, ex.warnings,
+                           [f.name for f in ex.funcs]) for ex in exs],
+                         [("holds.c", [], [], []),
+                          ("uses.c", [], [], ["other"]),
+                          ("shows.c", [], [], [])])
+        out = os.path.join(self.tmp, "nofuncs.o")
+        tp.sh([tp.LD, "-r", "-o", out] + [ex.out_path for ex in exs])
+        new = elf.ElfFile(out)
+        self.addCleanup(new.close)
+        syms = {s.name: s for s in new.symbols}
+        self.assertTrue(syms["more_state"].defined)
+        self.assertEqual(new.section("set_sysctl_set").size, 8)
+        self.assertEqual({"more_unused", "more_own", "more_alone", "same"} &
+                         set(syms), set())
+        text = io.StringIO()
+        build.print_report(diffs, exs, text)
+        self.assertIn("  holds.c:\n    new data more_own\n", text.getvalue())
+        self.assertIn("  shows.c:\n    new data knob\n    sysctl   new_oid",
+                      text.getvalue())
+        self.assertNotIn("alone.c", text.getvalue())
 
     def test_new_sysctls_of_a_module(self):
         # The patch can be loaded without the module: a sysctl that leads

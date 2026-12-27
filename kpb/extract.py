@@ -942,6 +942,8 @@ class _Extractor:
             self.res.funcs.append(func)
         for name in self.d.new_funcs + sorted(self.d.parts):
             self.define_included_func(fsyms[name])
+        for name in self.d.wanted:
+            self.resolve(self.obj.objects[name])
         self.carry_sysctls()
         while True:
             while self.queue:
@@ -990,6 +992,17 @@ def shared_globals(units):
                 there.setdefault(sym.name, set()).add(
                     KERNEL if target is None else target.name)
     return {name: objs for name, objs in there.items() if len(objs) > 1}
+
+
+def wanted_data(units):
+    """Per unit the names of the global data that the patch adds to it and
+    that another object of the patch uses: its own functions need not, so
+    nothing else would lead there.  units: as for shared_globals()."""
+    used = {s.name for _target, _d, obj in units
+            for s in obj.elf.symbols if not s.defined and s.name}
+    return [[n for n in d.new_objects
+             if n in used and not obj.objects[n].local]
+            for _target, d, obj in units]
 
 
 def extract(tudiff, patched_obj, kimg, tu_id, out_path, target=None,

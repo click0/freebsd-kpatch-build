@@ -810,10 +810,11 @@ applies to FreeBSD's branches, and opens an issue.
   kernel's tree: two `SourcePatch`es, each build asked for itself (the
   kernel's about its own files, the module's make about the files of
   both), and `extract.settle_externals()` drops the warning about an
-  external that another object of the patch defines. `check_same_build()`
-  compiles the affected objects as the build did and compares them
-  with the module's (`same_code()`), because the tool cannot see the
-  arguments of that build. Without `foo.ko.full`
+  external that another object of the patch defines (new data too, whose
+  file has no changed function: `extract.wanted_data()`).
+  `check_same_build()` compiles the affected objects as the build did
+  and compares them with the module's (`same_code()`), because the tool
+  cannot see the arguments of that build. Without `foo.ko.full`
   `ModuleImage._files_from_objects()` fits the objects next to the
   module to its local symbols; what they cannot tell stays unknown
   and `find()` reports such a symbol as ambiguous: never guess there.
