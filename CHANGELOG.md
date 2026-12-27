@@ -76,6 +76,13 @@
   cannot be enabled, nor disabled, while a kernel thread runs in it. The
   fix of FreeBSD 14.5 for a record type of TLS 1.3 is one
   (`ktls_work_thread()`). README.md, "What cannot be live-patched".
+- On arm64 a cumulative patch can replace a patch for a module thread by
+  thread also when that one was built without `--per-thread`: `build`
+  gives every patch for a module the room for the way out of the
+  module's functions that one instruction can take. Before, the kernel
+  switched all threads at once then ("more than one instruction leads to
+  a replacement"), or not at all when the cumulative patch changes the
+  path of a system call. docs/DESIGN.md 4.13.
 - A patch for arm64 can be loaded by the boot loader of FreeBSD 14.5 and
   15.1 (`<name>_load="YES"` in `loader.conf`), which said "input/output
   error" and went on without it. docs/DESIGN.md 4.13.

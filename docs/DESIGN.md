@@ -259,8 +259,8 @@ by the test suite).
 A live patch is an ordinary `.ko` with a global symbol `kpatch_info` and
 four sections (a fifth for a patch that changes a module, a sixth for a
 cumulative patch that names the sets it replaces, a seventh for hooks
-for a module; a patch whose set is switched thread by thread also
-brings room for code, 4.9):
+for a module; a patch whose set is switched thread by thread, or that
+changes a module of arm64, also brings room for code, 4.9 and 4.13):
 
 | Record | Section | Contents |
 |---|---|---|
@@ -1773,10 +1773,15 @@ in a veneer is a thread in the code: the scan of 4.3 looks for it there.
 **Functions of modules** (4.8). A module is as far from the kernel's
 veneers as a patch is, but it is near the patch: the kernel loads one
 module next to the other (those seen in the logs of the VM lay within 7
-MB). So a patch built with `--per-thread` brings, behind the 48 bytes
-for a stub, 48 more for two veneers, one to the replacement and one to
-the stub (`LIVEPATCH_STUB_ROOM`; `kern.patch.veneers_patch` counts those
-in use), and the entry of a function of a module gets the one `b`, too.
+MB). So a patch for a module brings, behind the 48 bytes for a stub, 48
+more for two veneers, one to the replacement and one to the stub
+(`LIVEPATCH_STUB_ROOM`; `kern.patch.veneers_patch` counts those in use),
+and the entry of a function of a module gets the one `b`, too. It does
+so without `--per-thread` as well (`module.brings_stubs()`): the option
+says how the patch itself is switched, the room is what lets a later one
+replace it thread by thread. A patch for the kernel alone needs no room
+for that and brings it with the option only: with it each function takes
+a second one of the kernel's veneers.
 A module that the boot loader has put behind the kernel is in reach of
 the kernel's own veneers and gets those. A patch without that room, or
 one that is not within 128 MB of the module after all, has what the
@@ -1975,15 +1980,15 @@ while another replaces it only when both are of a few kinds (branches,
 A function that more than one instruction leads out of is not switched
 so, because a thread could stand between them for as long as the switch
 takes: a function of a module whose patch is out of reach of it, and one
-that a set without room for veneers has redirected, when a cumulative
-set with it replaces that. The kernel says so and switches all threads
+that a set without room for veneers has redirected (a patch for a module
+built without `--per-thread` by a tool from before 2026-12-26), when a
+cumulative set replaces that. The kernel says so and switches all threads
 at once. A cumulative set may change the length of a redirection in
 such a switch, one way or the other: the replaced set's bytes go back
 first (`livepatch_rv_master()`; `perthread-arm64.vm`). When all threads
 at once is no way either, because the set changes what the request
 itself runs in (4.3), the sets that it replaces have to be disabled
-first, or built with `--per-thread` in the first place, as for the
-fixes of FreeBSD 15.1 (docs/UPSTREAM.md, 2026-12-25).
+first.
 
 **No NMIs and no machine checks to hold back** (4.11): FreeBSD uses no
 NMI on arm64, and an SError stops the kernel. The counters of 4.11 do
@@ -2393,8 +2398,9 @@ open; the branch's form has neither.
   - `tests/realkernel/perthread-arm64.vm` (4.13): a set without room
     for veneers and one with it replace each other for the same
     function of a module, both ways, and the function has its own code
-    back after either; the veneers are counted, and go and come with
-    the module;
+    back after either; a set built without `--per-thread`, but with the
+    room, is replaced thread by thread; the veneers are counted, and go
+    and come with the module;
   - `tests/realkernel/nop.vm`, for `LIVEPATCH-NOP` (a kernel built
     with `-fpatchable-function-entry=5`; not part of the suite): a
     whole switch of a function nobody is in reads fewer stacks with

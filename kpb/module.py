@@ -249,6 +249,18 @@ def stub_room(machine):
                         if machine == elf.EM_AARCH64 else 0)
 
 
+def brings_stubs(extractions, machine, per_thread):
+    """Whether a patch gets room for stubs.  One that changes an arm64
+    module gets it without --per-thread, too: the veneers are in there,
+    and only with one does a single instruction lead out of a function of
+    a module.  A later patch can then replace it thread by thread.  For a
+    function of the kernel it would only take one more of the kernel's
+    veneers."""
+    return per_thread or (machine == elf.EM_AARCH64 and
+                          any(f.obj != KERNEL for x in extractions
+                              for f in x.funcs))
+
+
 def render_stubs(count):
     """Room for the stubs of count functions: executable bytes behind
     STUBS_SYMBOL, whose size tells the kernel how many there are."""
@@ -290,11 +302,12 @@ def render_no_modules():
 
 def render_meta_c(set_name, extractions, build_id, hooks=None, sources=None,
                   replace=False, replaces=(), obj_hooks=None,
-                  per_thread=False):
+                  per_thread=False, stubs=False):
     """replace: a cumulative patch; replaces: the sets it replaces, by
     name (none: every enabled set); obj_hooks: {module: {"coming":
     function, "going": function}}; per_thread: the set is switched
-    thread by thread."""
+    thread by thread; stubs: the patch has room for that (brings_stubs()),
+    as one with per_thread always has."""
     if not build_id or len(build_id) > BUILD_ID_MAX:
         raise ModuleError("kernel build-id missing or longer than %d bytes"
                           % BUILD_ID_MAX)
@@ -358,7 +371,7 @@ def render_meta_c(set_name, extractions, build_id, hooks=None, sources=None,
     out += ["\t{ %s, kpb_funcs, %d, %d, %s }," % (
         _cstr(set_name), len(funcs), (SET_REPLACE if replace else 0) |
         (SET_PERTHREAD if per_thread else 0), hook_args), "};", ""]
-    if per_thread:
+    if per_thread or stubs:
         out += render_stubs(len(funcs))
     relocs = reloc_order(extractions)
     if relocs:
