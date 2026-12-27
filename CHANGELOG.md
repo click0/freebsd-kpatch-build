@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- The port (`port/sysutils/kpatch-build`) follows release 0.4.0, and is
+  for arm64 (`aarch64`) too. `tools/vmtest/port-check.sh --arch arm64`
+  checks it in the arm64 VM.
+
 ## 0.4.0 (2026-12-27)
 
 The entries are in no order of time. `docs/releases/0.4.0.md` has the

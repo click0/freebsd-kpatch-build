@@ -171,7 +171,8 @@ is a FreeBSD port of the last release in
 ports tree: copy the directory to `/usr/ports/sysutils/kpatch-build`,
 then `make install clean` there. It installs the command `kpatch-build`,
 the tool under `share/kpatch-build`, `kernel/` next to it and the
-documentation. The port has not been submitted to the ports tree.
+documentation. The port is for amd64 and arm64 (`aarch64`), and has not
+been submitted to the ports tree.
 
 ## Usage
 
@@ -577,7 +578,7 @@ with the CPUs stopped, and then runs `perthread.vm`;
 `run-cycle.sh --suite` runs all of them in one run of the VM (one boot,
 and two more for `preload.vm`); they also
 pass on `LIVEPATCH-GENERIC` (`GENERIC` with `options LIVEPATCH`).
-`tests/fuzz/fuzz.vm` gives 1800 damaged copies of the test modules
+`tests/fuzz/fuzz.vm` gives 2100 damaged copies of the test modules
 to `kldload` on the debug kernel: none may panic it, stay loaded or leak,
 and those that must be refused are.
 
@@ -586,7 +587,8 @@ and those that must be refused are.
 the framework of the ports tree (`tests/port/stage.vm`), and `portlint`,
 `make package`, the package and `make install` there
 (`tests/port/package.vm`), with the Python that the port asks for. The
-VM has no network: the packages for it are fetched on the host.
+VM has no network: the packages for it are fetched on the host. `--arch
+arm64` does the same in the arm64 VM.
 
 ## Author and license
 

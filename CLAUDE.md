@@ -240,7 +240,8 @@ tools/vmtest/port-check.sh  the port: the release file against
                       distinfo, then make stage and check-plist in the
                       VM (tests/port/stage.vm) with the framework of a
                       ports tree, and portlint, make package, the
-                      package and make install (tests/port/package.vm)
+                      package and make install (tests/port/package.vm);
+                      --arch arm64: in the arm64 VM
 tools/vmtest/fetch-packages.py  packages of pkg.FreeBSD.org and what
                       they depend on, for a VM without a network,
                       checked against the sums of the catalogue
@@ -924,7 +925,8 @@ releases are refused there; starting a workflow is not). The workflow
 4. Then point the port at it, in a PR of its own:
    `sh tools/port-distinfo.sh X.Y.Z` (the release file must exist, so
    this cannot be part of step 1), and check it with
-   `tools/vmtest/port-check.sh` where the VM is set up. The port
+   `tools/vmtest/port-check.sh` (and `--arch arm64`) where the VMs are
+   set up. The port
    installs `kpb/*.py`, `kernel/` and the documents of `KPB_DOCS` in
    its Makefile: a release that adds a subdirectory to `kpb/` or
    renames one of those documents changes the port too.
