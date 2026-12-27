@@ -7,7 +7,8 @@ live-patching code loads.
 
 The idea and the kernel live-patching subsystem are the work of
 Federico Angelilli (FreeBSD Google Summer of Code 2026, review D59491).
-This tool is an independent companion project and is experimental; it
-supports amd64 only.  The package also carries an experimental
-reference implementation of the kernel side for the same module
-format, for testing; the author's subsystem is the primary target.
+This tool is an independent companion project and is experimental.
+The package also carries an experimental reference implementation of
+the kernel side for the same module format, for testing; the author's
+subsystem is the primary target.  That one is for amd64; with the
+reference implementation the tool also works on arm64.

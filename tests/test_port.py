@@ -90,11 +90,15 @@ class PortTest(unittest.TestCase):
         for text in (descr, read("files", "pkg-message.in")):
             self.assertIn("Federico Angelilli", text)
             self.assertIn("experimental", text)
-            self.assertIn("amd64 only", text)
+            # One architecture on the author's subsystem, two on kernel/.
+            self.assertRegex(text, r"\bamd64\b")
+            self.assertRegex(text, r"\barm64\b")
             for line in text.splitlines():
                 self.assertLessEqual(len(line.expandtabs(8)), 79, line)
-        self.assertIn("experimental\nreference implementation", descr)
-        self.assertIn("the author's subsystem is the primary target", descr)
+        self.assertEqual(self.vars["ONLY_FOR_ARCHS"], "aarch64 amd64")
+        said = " ".join(descr.split())
+        self.assertIn("experimental reference implementation", said)
+        self.assertIn("the author's subsystem is the primary target", said)
         self.assertLessEqual(len(self.vars["COMMENT"]), 70)
         self.assertNotRegex(self.vars["COMMENT"], r"^(A|An|The) |\.$")
         # The maintainer's address, which the owner gave for the port,
@@ -208,7 +212,7 @@ class PortTest(unittest.TestCase):
             check = fh.read()
         for name in ("ports.tar", "port.tar"):
             self.assertIn("/mnt/" + name, script)
-            self.assertIn('"$WORK/port-xfer/%s"' % name, check)
+            self.assertIn('"$XFER/%s"' % name, check)
         self.assertIn("${KPB_PORT_VERSION}", script)
         self.assertIn("KPB_PORT_VERSION=$VERSION", check)
         self.assertIn('"$KPB/tests/port/package.vm"', check)
@@ -224,7 +228,7 @@ class PortTest(unittest.TestCase):
         for name in re.findall(r"\$\{(KPB_\w+)\}", script):
             self.assertIn(name + "=", check)
         # What it installs is on the disk.
-        self.assertIn('"$WORK/port-xfer/pkgs"', check)
+        self.assertIn('"$XFER/pkgs"', check)
         names = re.search(r'fetch-packages\.py" --abi "\$ABI" "\$PKGS" '
                           r'\\\n +(.*)\)', check).group(1)
         self.assertEqual(names, 'pkg "${PY#lang/}" portlint')

@@ -1,7 +1,8 @@
 [
 { type: install
   message: <<EOM
-kpatch-build is experimental and works on amd64 only.
+kpatch-build is experimental.  It works on amd64, and on arm64 with the
+kernel side that comes with it.
 
 To build a live patch it needs the source tree the running kernel was
 built from and that kernel's build directory, e.g.

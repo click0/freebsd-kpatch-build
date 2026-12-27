@@ -1,6 +1,6 @@
 PORTNAME=	kpatch-build
 DISTVERSIONPREFIX=	v
-DISTVERSION=	0.3.0
+DISTVERSION=	0.4.0
 CATEGORIES=	sysutils
 
 MAINTAINER=	admin@support.od.ua
@@ -12,8 +12,8 @@ LICENSE_COMB=	multi
 LICENSE_FILE_BSD2CLAUSE=	${WRKSRC}/kernel/LICENSE
 LICENSE_FILE_BSD3CLAUSE=	${WRKSRC}/LICENSE
 
-ONLY_FOR_ARCHS=	amd64
-ONLY_FOR_ARCHS_REASON=	reads and writes amd64 kernels and modules only
+ONLY_FOR_ARCHS=	aarch64 amd64
+ONLY_FOR_ARCHS_REASON=	reads and writes kernels and modules of these only
 
 USES=		python:3.11+,run shebangfix
 USE_GITHUB=	yes

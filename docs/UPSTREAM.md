@@ -3346,3 +3346,24 @@ with NAT, a bridge, the RACK stack of TCP and IPv6 added to it:
 | fixes that do not change the same functions, together | 86 enabled at the same time under work; 40 refused with the name of a function that was patched already, and the two of `kqueue_scan()`; without the two for the erratum, which did not load yet |
 | one cumulative patch, 129 patches, 238 functions, 28 modules | replaced five patches in one switch; the modules of Linux unloaded and loaded again under it; disabled and unloaded |
 | the same thread by thread, 131 patches, 240 functions | the same; and once more alone, with `truss` and `gcore` before, with and after it. One thread to go, over at once |
+
+### 2026-12-27: release 0.4.0 and the port
+
+Release 0.4.0 is the code of `main` after the round on 15.2 with another
+version in it. Before it, both suites ran once more on that code, on the
+debug kernels of FreeBSD's `main` (sources of 2026-12-05):
+
+| Run | Result |
+|---|---|
+| amd64: `--suite` on `LIVEPATCH-DEBUG` | 704 checks, passed |
+| arm64: `--suite` on `LIVEPATCH-ARM64-DEBUG` | 686 checks, passed |
+
+`port/sysutils/kpatch-build` follows the release and is for arm64, too:
+the tool reads and writes kernels and modules of that machine since this
+release, with `kernel/` as the kernel side. `tools/vmtest/port-check.sh`
+has `--arch arm64` for it, with the packages of `FreeBSD:15:aarch64`.
+Both VMs (15.2-STABLE) passed the 50 checks: the release file is the one
+of `distinfo`, the port stages, `make check-plist` and `portlint -A` find
+nothing, the package is made, added, run on the VM's kernel and deleted,
+and `make install` and `make deinstall` work. Still not tested: a build
+in poudriere.
