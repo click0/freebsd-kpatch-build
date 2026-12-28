@@ -1667,10 +1667,10 @@ holds:
    instructions of a function, where it has no frame of its own.
 3. The call before `v` names its function (`call rel32`, and the bytes
    cannot be read as a call through a pointer as well), and that
-   function makes its frame before anything else: `push %rbp; mov
-   %rsp,%rbp` after `endbr64` and nops. Where an enabled patch has put
-   its jump there, the bytes it replaced and the code it leads to must
-   both start so.
+   function makes its frame, `push %rbp; mov %rsp,%rbp`, before it calls
+   (below). Where an enabled patch has put its jump there, the bytes it
+   replaced and the code it leads to must both do so in their first
+   bytes.
 
 The argument: had the call before `v` not returned, the function it
 called would have a frame, the frame would be a link of the chain, and
@@ -1681,6 +1681,29 @@ function of a stack (but see below), a stack without a chain (a thread
 that never ran), a program counter in a trap frame. So does a function with a probe of
 fbt or kinst at its entry, whose first byte is a breakpoint then.
 
+**Before it calls.** Most functions make their frame first. A compiler
+that shrink-wraps makes it later in some, on the way that needs it: a
+test and an early return come before it. `livepatch_framed()` follows
+every way from the first instruction and stops each where the frame is
+made or the function returns (or stops the kernel: `ud2`). When no way
+calls or jumps through a pointer before that, and one of them makes the
+frame, a call of the function that is under way has its frame, as if it
+had made it first; and a thread that was interrupted on the way there
+has the context saved on its stack, which item 2 looks for. Everything
+else is a doubt: a jump that leaves the function (what it leads to may
+call), a breakpoint, an instruction the stubs of 4.9 do not know, on
+amd64 one that moves the stack pointer or has `%rsp` or `%rbp` as an
+operand (the frame has to stand right below the return address and name
+the caller's), more than 256 instructions or 16 places jumped to. The
+first bytes are asked first; only when they do not say it, the symbols
+are asked how long the function is. Until 2026-12-28 only functions that
+make their frame before anything else counted: 11578 of the 12489
+functions of `LIVEPATCH-MINI` that call others (92.7%), and 12302 with
+the ways followed (98.5%). Of the rest 130 leave by a jump before they
+make a frame, 24 jump through a pointer (the table of a switch), and the
+others are assembly, use an instruction that is not known, or jump to
+more places than are followed.
+
 **The code that called** (`kern.patch.unwind=2`, the default). Items 2
 and 3 give up more often than they must. The words of a context that
 an interrupt saved stay on a stack like any others once it is over,
@@ -1690,8 +1713,8 @@ through a pointer names no function. A second test needs neither. The
 lower of the two links around `w` is the frame of a function that is
 running or waiting, and the word above that link is the return address
 of the call that entered it. When that address lies inside a function
-that makes its frame before anything else, the upper link is the frame
-of that function: it had its frame when it called, and what was called
+that makes its frame before it calls, the upper link is the frame of
+that function: it had its frame when it called, and what was called
 saved that very pointer. Every word between the two links is then that
 function's own storage, and no call from the code that is left is
 under way there. A context that is saved between two links and still
@@ -1727,7 +1750,7 @@ with, at which its return address lies, and that address as the
 program counter (`pcb_rsp`, `pcb_rip`; `livepatch_md_switch_ret()`
 takes the word only where the two agree, which they do not for a
 thread that has never run). When the address lies inside a function
-that makes its frame before anything else, the frame pointer that
+that makes its frame before it calls, the frame pointer that
 `cpu_switch()` saved is that function's frame, the words between the
 return address and that frame are the function's own storage, and its
 one call under way is the switch. A context that an interrupt saved
@@ -1739,10 +1762,14 @@ its CPU noted count as before.
 What is taken on trust: a function with a frame does not end in a jump
 to a function without one that calls further (a tail call to assembly
 that calls C; in the amd64 kernel the assembly that calls C is entered
-from interrupts and traps or, like `cpu_switch()`, called by name:
-read in the sources, not proved by a tool),
-and code without a frame does not leave in `%rbp` a value that reads
-as a higher frame of the same stack with a kernel address above it.
+from interrupts and traps or, like `cpu_switch()`, called by name: read
+in the sources, not proved by a tool); a function does not call any more
+once it has given its frame up (a script that followed every way through
+the 12296 functions of `LIVEPATCH-MINI` and the 16744 of
+`LIVEPATCH-ARM64` that count as such found no such call; it does not see
+what lies behind a jump through a pointer); and code without a frame
+does not leave in `%rbp` a value that reads as a higher frame of the
+same stack with a kernel address above it.
 
 `kern.patch.stale` counts the words that were found to be left over;
 `kern.patch.unwind=0` turns the test off and `1` leaves it to the
@@ -1921,16 +1948,19 @@ address in that record and nowhere else (the kernel is built with
 it has, the address is in `x30`: in the `pcb` of a thread that is
 switched out, in the trap frame of one that was interrupted. So a return
 address on the stack that is under way is the second word of a record of
-the chain, or was put there by assembly. The function that must "make
-its frame before anything else" is one that starts, behind a landing pad
-and room made on the stack, with `stp x29, x30`, and points `x29` at the
-pair with nothing but other registers saved in between
-(`livepatch_md_framed()`): 15720 of the 16966 functions of
-`LIVEPATCH-ARM64` that call others (92.7%). The rest test something
-first and make the frame later; for them, and for assembly, every word
-counts as before. A call that a patch or a module makes goes through the
-procedure linkage table of the shared object; the function it names is
-the one whose address the table's entry loads (`livepatch_md_plt()`).
+the chain, or was put there by assembly. The frame is made by an `stp
+x29, x30` to the stack and an instruction that points `x29` at the pair,
+with nothing between the two but other registers saved and, for a stack
+that is aligned further, an address worked out in a register. The ways
+to it are followed as on amd64 (`livepatch_framed()` asks
+`livepatch_md_step()` of the architecture about each instruction), and
+here `x29` and `x30` have to be the caller's until then: 16782 of the
+16968 functions of `LIVEPATCH-ARM64` that call others (98.9%); 15722
+(92.7%) make it before anything else but room on the stack. For the
+rest, and for assembly, every word counts as before. A call that a patch
+or a module makes goes through the procedure linkage table of the shared
+object; the function it names is the one whose address the table's entry
+loads (`livepatch_md_plt()`).
 
 The entry code of interrupts and traps makes no record. It leaves in
 `x29` the address behind the context it saves, where the words hold
@@ -2101,13 +2131,14 @@ open; the branch's form has neither.
   returned, in a slot the current frames do not overwrite, still counts
   where 4.12 cannot tell it: in the innermost frame of a stack; in the
   frame of code that 4.12 does not know for a function with a frame
-  (assembly, a module that no loaded patch changes) after a call
-  through a pointer or of a function without a frame, or next to a
-  trap frame there; and as a program counter in a trap frame left over
-  as a whole. It makes an attempt fail; the retries get past it unless
-  a sleeping thread keeps it. Before the filter of 4.3, a stale pointer into the
-  module's data on the stack of the idle `acpi_task_2` thread blocked
-  every disable (stress run, `UPSTREAM.md`).
+  (assembly, a function that jumps through a pointer or out of itself
+  before it makes its frame) after a call through a pointer or of a
+  function without a frame, or next to a trap frame there; and as a
+  program counter in a trap frame left over as a whole. It makes an
+  attempt fail; the retries get past it unless a sleeping thread keeps
+  it. Before the filter of 4.3, a stale pointer into the module's data
+  on the stack of the idle `acpi_task_2` thread blocked every disable
+  (stress run, `UPSTREAM.md`).
 - **Interrupts are off on every CPU during the scan.** The time grows
   with the number of threads.
 - **One module, one set in practice.** Disabling a set checks all of the
@@ -2234,8 +2265,10 @@ open; the branch's form has neither.
   variables (4.7) under random operations, with readers and frees on
   other CPUs in the middle of a step (`test_fuzz_shadow.py`), and
   `livepatch_stale()` (4.12) on random stacks against the three
-  arguments worked out on their own (`test_fuzz_stale.py`); each
-  also builds the code with known mistakes put in and must find them.
+  arguments worked out on their own (`test_fuzz_stale.py`), and
+  `livepatch_framed()` of both architectures on random functions whose
+  ways are known (`test_fuzz_frames.py`); each also builds the code with
+  known mistakes put in and must find them.
 - `tools/vmtest/run-cycle.sh --overlay`: applies `kernel/` to a stock
   tree, builds `LIVEPATCH-MINI`, a patch, and runs a script in QEMU:
   - `tests/realkernel/hostname.vm`: enable, observe, disable, unload;
@@ -2368,8 +2401,13 @@ open; the branch's form has neither.
     program's `%rbp` may be in the outermost frame of a thread, with a
     return address into the changed function above it: the chain ends
     there without a read outside the stack, the word counts as a
-    thread inside with `unwind` 1 and 2, and the set is enabled once
-    the sleeper is gone (before 2026-12-19 the scan read address 0);
+    thread inside with `unwind` 1 and 2, and the set is enabled once the
+    sleeper is gone (before 2026-12-19 the scan read address 0). Then
+    functions written by hand that test something before they make their
+    frame: the set is switched past a sleeper whose call was one of such
+    a function (`unwind` 1), and past one that sleeps below one after a
+    call through a pointer (`2`); while such a call is under way, it is
+    refused;
   - `tests/realkernel/objhooks.vm`: a patch for `kpbmod.ko` and
     `cc_dctcp.ko` with hooks for the first, which count their calls:
     none while that module is absent or the other one comes; `coming`
