@@ -27,6 +27,15 @@
   before), so fewer sleeping threads keep a switch waiting.
   `tests/realkernel/stale.vm`, `tests/fuzz/test_fuzz_frames.py`;
   docs/DESIGN.md 4.12.
+- A patch for a module knows the module's build by its code. Until now
+  the number and a checksum of the names and sizes of its functions told
+  it, and a build with another constant or with the fields of a structure
+  in another order passed for the same one. The checksum now goes on over
+  the code and its relocations; `kernel/` makes it when the module is
+  linked. The kernel and the tool have to be of the same version for
+  this: with one of them older, a patch that names a module is refused
+  (`built for another foo.ko`). `tests/realkernel/extmod.vm`,
+  `tests/fuzz/test_fuzz_modid.py`; docs/DESIGN.md 4.8.
 
 ## 0.4.0 (2026-12-27)
 

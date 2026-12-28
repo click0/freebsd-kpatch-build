@@ -111,7 +111,8 @@ tests/fuzz/           fuzz tests (README.md there): test_fuzz_*.py, one
                       on the host under ASan and UBSan
                       (test_fuzz_shadow.py, shadow-harness.c;
                       test_fuzz_stale.py, stale-harness.c;
-                      test_fuzz_frames.py, frames-harness.c); and the
+                      test_fuzz_frames.py, frames-harness.c;
+                      test_fuzz_modid.py, modid-harness.c); and the
                       VM run against kernel/: fuzz.vm, fuzzmod.py
                       (damaged copies of a module), fuzz-guest.sh
                       (loads them)
@@ -240,8 +241,8 @@ tools/vmtest/fetch-source.sh  the source of a port's module, by the
                       repository and commit of a SOURCE file (git
                       fetch of that commit only; nothing of it is kept
                       in this repository)
-tools/vmtest/relaxko.py  copies a module for the transfer disk without
-                      the GOT references of the host's clang 18
+tools/vmtest/relaxko.py  rewrites the GOT references of the host's
+                      clang 18 in a module, in place or in a copy
 tools/vmtest/port-check.sh  the port: the release file against
                       distinfo, then make stage and check-plist in the
                       VM (tests/port/stage.vm) with the framework of a
@@ -816,15 +817,18 @@ applies to FreeBSD's branches, and opens an issue.
   (`PATCH_RELOC` with the module as object; the module's build makes
   its globals local, and such a symbol is the last local one of its
   name), and the patch lists the module with the number of its function
-  symbols and a CRC-32 of their names and sizes (`livepatch_objs`,
-  `struct livepatch_md_obj`; `ModuleImage.func_id()` and
-  `livepatch_obj_id()` must agree). The module may come and go while
+  symbols and a CRC-32 of their names and sizes and of the module's
+  code (`livepatch_objs`, `struct livepatch_md_obj`;
+  `ModuleImage.func_id()` and `livepatch_obj_id()` must agree:
+  `tests/fuzz/test_fuzz_modid.py`). The kernel makes it when the module
+  is linked: later its code has jumps and probes in it. So `foo.ko` in
+  the build directory must be the file that is loaded, byte for byte. The module may come and go while
   the patch is loaded: its records are unbound (`old_addr` 0, every
   loop over functions skips them) until `livepatch_link_finish()` runs
   for the module, before the module's code; then the patch's
   relocations are applied again (`link_elf_obj_livepatch_relocate()`
-  in the diff for `link_elf_obj.c`: the one function the linker has
-  for this code, next to the four hooks) and the functions of enabled
+  in the diff for `link_elf_obj.c`: with `link_elf_obj_livepatch_crc()`
+  the two functions the linker has for this code, next to the four hooks) and the functions of enabled
   sets are redirected without a transition. Of a module and a patch of
   different builds the one loaded second is refused. The tool needs
   the module's build directory (`foo.ko`, `foo.ko.full`, the objects)
@@ -852,7 +856,8 @@ applies to FreeBSD's branches, and opens an issue.
   (not in a patch module: `extract.relax_gotpcrel` for the code of
   the patch, `extract.relax_file` after the module's make for what a
   hooks file brought). `run-cycle.sh`
-  puts copies without it on the transfer disk (`relaxko.py`).
+  rewrites the modules it has built before a patch is made for them
+  (`relaxko.py --in-place`).
 - STT_FILE scoping applies to local symbols only; globals ignore the file.
 - Everything the tool reads comes from outside. A damaged file must end
   in one of the tool's own errors (`ElfError`, `KernelError`,

@@ -320,7 +320,7 @@ mean either of two modules' is refused. A hook for a module
 ### 4.1 Linker hooks
 
 `kernel/patches/link_elf_obj.c.diff` adds four calls to the module
-linker, and one function that the live-patching code calls, all under
+linker, and two functions that the live-patching code calls, all under
 `#ifdef LIVEPATCH`:
 
 | Hook | When | Does |
@@ -330,6 +330,7 @@ linker, and one function that the live-patching code calls, all under
 | `livepatch_link_finish()` | after all relocations, before constructors and SYSINITs | checks that every new function and hook is the start of a function of the module (a function symbol with that address), builds the `jmp` for each function (range check); for any other module: binds the records of the loaded patches that name it, checks their new functions and hooks again (the relocations are applied again then, 4.8), and redirects what an enabled set patches, before the module's code runs (4.8) |
 | `livepatch_link_unload()` | start of `link_elf_unload_file()` | removes the sysctls and frees the state; for any other module: unbinds the records that name it |
 | `link_elf_obj_livepatch_relocate()` (called by this code) | when a module comes that a loaded patch names | applies once more the relocations of the patch against `SHN_FREEBSD_KPATCH` symbols, with the text made writable for it |
+| `link_elf_obj_livepatch_crc()` (called by this code) | in finish, for every module | goes on with the checksum that tells the module's build over its code (4.8) |
 
 On arm64 the modules are shared objects, and `link_elf.c` has the same
 hooks (`kernel/patches/link_elf.c.diff`, 4.13).
@@ -851,7 +852,18 @@ only `kernel`. What is different about a module:
   of `struct livepatch_md_obj` that ends with an entry without a name.
   Each entry holds the file name, the number of function symbols the
   module defines and a CRC-32 over their names and sizes in symbol table
-  order. The kernel side computes the same from the module and takes
+  order and then over the module's code. The code is that of the file:
+  for every executable section its relocations (place, type, addend and
+  the name of the symbol), then its bytes, with those that a relocation
+  fills in as 0. So a rebuild with another constant, another call or
+  another layout of a structure is another build, also where no function
+  has changed its size; data that only another value starts with is not
+  in the sum. An arm64 module is a linked file with no relocation in its
+  code: there it is all its relocations, then the bytes of the functions.
+  The kernel side computes the same when the module is linked, once,
+  before the jumps of a set or the probes of DTrace are in that code
+  (`livepatch_obj_id()`; `tests/fuzz/test_fuzz_modid.py` runs it on the
+  host next to the tool's `ModuleImage.func_id()`). It takes
   only the two together that fit: a patch is refused next to a loaded
   module of another build (`EFTYPE`: `built for another cc_dctcp.ko`),
   and a module of another build is refused next to a loaded patch
@@ -1790,7 +1802,7 @@ lists what is not there yet.
 
 **The linker.** An arm64 module is a shared object, which `link_elf.c`
 loads, so `kernel/patches/link_elf.c.diff` puts the four hooks and the
-function of 4.1 there, too. The kernel relocates such a module by the
+two functions of 4.1 there, too. The kernel relocates such a module by the
 addresses its relocations carry; the static data and functions of the
 kernel that a patch names by position are undefined symbols with
 `SHN_FREEBSD_KPATCH`, as on amd64.
@@ -2063,7 +2075,7 @@ of asking and writing.
 | disable checks old functions only | disable checks the module's code | A2 |
 | `scheduler_stopped = true` during the walk | process-lock check and retry | A4 |
 | `wbinvd` | `cpuid` | A5 |
-| fields in `struct linker_file`, code in `kern_linker.c` | four hooks and one function in `link_elf_obj.c`, events, a private list | smaller footprint in the base system, easier to review |
+| fields in `struct linker_file`, code in `kern_linker.c` | four hooks and two functions in `link_elf_obj.c`, events, a private list | smaller footprint in the base system, easier to review |
 | kthread at `SI_SUB_KLD` (boot panic B10) | no kernel thread | B10 |
 
 The per-task consistency model of the branch (each thread switches to the
@@ -2139,8 +2151,11 @@ open; the branch's form has neither.
   it. Before the filter of 4.3, a stale pointer into the module's data
   on the stack of the idle `acpi_task_2` thread blocked every disable
   (stress run, `UPSTREAM.md`).
-- **Interrupts are off on every CPU during the scan.** The time grows
-  with the number of threads.
+- **Interrupts are off on every CPU during the scan** of a switch with
+  all threads at once (4.2). The time grows with the number of threads.
+  A switch thread by thread (4.9) stops the CPUs only to look at the
+  threads that run on them, and reads the stacks of the others without
+  that.
 - **One module, one set in practice.** Disabling a set checks all of the
   module's code, so with several sets in one module, disabling one waits
   for threads in the others.
@@ -2165,9 +2180,10 @@ open; the branch's form has neither.
   livepatch runs four callbacks for each object, and its pre-patch one
   can keep a module from loading; here the four hooks belong to the
   set, and a module has the pair of 4.8, which run after the fact.
-- **The build of a module is told by the names and sizes of its
-  functions**, not by its code: a rebuild that changes neither passes
-  the check.
+- **The build of a module is told by its code, not by its data** (4.8): a
+  rebuild in which only the first value of a variable or a string differs
+  passes the check, unless something in it moves. The patch refers to
+  both by symbol.
 - **A module built on its own is not found, it is named** (`build
   --module-dir`, 4.8), with the arguments its make was given; the
   tool needs its build directory as that make left it (`foo.ko`, the

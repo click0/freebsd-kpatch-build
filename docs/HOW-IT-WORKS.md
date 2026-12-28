@@ -429,7 +429,7 @@ sequenceDiagram
 ```
 
 The patch names the module and what identifies its build (the number of
-its functions and a checksum of their names and sizes). Of a module and
+its functions and a checksum of their names, sizes and code). Of a module and
 a patch that do not fit, the one loaded second is refused. A patch can
 have two more callbacks for each module (`build --obj-coming`,
 `--obj-going`): they run when its functions in that module come into
