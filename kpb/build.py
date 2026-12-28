@@ -1602,9 +1602,8 @@ def print_report(diffs, extractions, fh=sys.stderr):
                   file=fh)
         for f in getattr(d, "layouts", ()):
             if f.allowed:
-                print("    layout   %s (%s; --layout-ok: no object with the "
-                      "old one gets to the new code)" % (f.name, f.text()),
-                      file=fh)
+                print("    layout   %s (%s; let pass by --layout-ok)" %
+                      (f.name, f.text()), file=fh)
         for n in d.new_sysctls:
             print("    sysctl   %s (new; there while the patch is loaded)" %
                   n, file=fh)

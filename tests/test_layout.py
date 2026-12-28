@@ -531,7 +531,8 @@ int boxes_size(struct boxes *b) { return (b->all[3].b_size); }
                                [":".join(["x.c"] + objs)])
             self.assertEqual(got, status, out.getvalue())
             self.assertIn("layout   struct box (24 bytes instead of 16; "
-                          "'b_free' is new at byte 16; --layout-ok:"
+                          "'b_free' is new at byte 16; let pass by "
+                          "--layout-ok)"
                           if extra else "ERROR: struct box has another "
                           "layout with the patch", out.getvalue())
 
