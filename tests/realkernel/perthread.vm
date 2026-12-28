@@ -155,7 +155,11 @@ daemon -f -p /tmp/call3.pid sysctl debug.kpbmod.call_hold=2
 @expect-rc 0
 sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.call_hold)" = 3 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n debug.kpbmod.call_hold'
 @expect (?m)^3\s*$
-sh -c 'procstat -kk $(cat /tmp/call2.pid); procstat -kk $(cat /tmp/call3.pid)'
+# The stack of a sleeper of the test module, which wakes ten times a second
+# and has none to show while it runs: asked again then.
+stack() { for i in 1 2 3 4 5 6 7 8 9 10; do ks=$(procstat -kk $1); case "$ks" in *running*) sleep 0.03;; *) break;; esac; done; echo "$ks"; }
+@expect-rc 0
+stack $(cat /tmp/call2.pid); stack $(cat /tmp/call3.pid)
 @expect kpbmod_call_wait\+0x[0-9a-f]+ kpbmod_call_frame\+0x9 kpbmod_call_hold\+0x
 @expect kpbmod_call_wait\+0x[0-9a-f]+ kpbmod_call_alone\+0x5\s
 sysctl kern.patch.pt_call.enable=1

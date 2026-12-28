@@ -3620,9 +3620,16 @@ in the VM, or not across a switch.
 mode read from another byte. It was down as good, too; of the other
 44 only this one was built again.
 
+One check of `stale.vm` failed in the first run on arm64, and not for
+anything new: `procstat -kk` was to show the stack of a sleeper, which
+wakes ten times a second, and said `<running>`. `stale.vm` and
+`perthread.vm` ask again now.
+
 The runs (in QEMU, sources of 2026-12-05):
 
 | Run | Result |
 |---|---|
 | amd64: `--suite` on `LIVEPATCH-DEBUG` (3 CPUs), every patch built with the new check | 792 checks, passed |
+| amd64: `stale.vm` and `perthread.vm` as they are now | 182 checks, passed |
+| arm64: `--suite` on `LIVEPATCH-ARM64-DEBUG`, with the corrected `stale.vm` | 752 checks, passed |
 | the host's tests | all pass |

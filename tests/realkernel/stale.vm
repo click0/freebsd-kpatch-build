@@ -41,15 +41,19 @@ kldload kpbmod && kldload /mnt/mod_stale.ko
 @expect-rc 0
 sysctl -n kern.patch.unwind kern.patch.transition_tries
 @expect (?s)^2\s+20\s*$
+# The stack of a sleeper of the test module, which wakes ten times a second
+# and has none to show while it runs: asked again then.
+stack() { for i in 1 2 3 4 5 6 7 8 9 10; do ks=$(procstat -kk $1); case "$ks" in *running*) sleep 0.03;; *) break;; esac; done; echo "$ks"; }
+@expect-rc 0
 
 # A sleeper that has called the old function and left it.
 daemon -f -p /tmp/stale.pid sysctl debug.kpbmod.stale=1
 @expect-rc 0
 sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.stale)" = 1 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n debug.kpbmod.stale debug.kpbmod.stale_last'
 @expect (?s)^1\s+4\s*$
-procstat -kk $(cat /tmp/stale.pid)
+stack $(cat /tmp/stale.pid)
 @expect kpbmod_stale_wait
-procstat -kk $(cat /tmp/stale.pid) | grep -c kpbmod_stale_work
+stack $(cat /tmp/stale.pid) | grep -c kpbmod_stale_work
 @expect (?m)^0\s*$
 
 # Read word by word, as before, its stack keeps the set out.
@@ -243,7 +247,7 @@ daemon -f -p /tmp/stale7.pid sysctl debug.kpbmod.stale=7
 @expect-rc 0
 sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.stale)" = 1 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n debug.kpbmod.stale debug.kpbmod.stale_last'
 @expect (?s)^1\s+22\s*$
-procstat -kk $(cat /tmp/stale7.pid)
+stack $(cat /tmp/stale7.pid)
 @expect kpbmod_stale_sleep\S* kpbmod_stale_over
 st0=$(sysctl -n kern.patch.stale); sysctl kern.patch.unwind=1 kern.patch.transition_tries=20
 @expect-rc 0
@@ -287,7 +291,7 @@ daemon -f -p /tmp/stale9.pid sysctl debug.kpbmod.stale=9
 @expect-rc 0
 sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.stale)" = 1 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n debug.kpbmod.stale'
 @expect (?m)^1\s*$
-procstat -kk $(cat /tmp/stale9.pid)
+stack $(cat /tmp/stale9.pid)
 @expect kpbmod_stale_late\S* kpbmod_stale_work
 sysctl kern.patch.unwind=2 kern.patch.transition_tries=2
 @expect-rc 0
