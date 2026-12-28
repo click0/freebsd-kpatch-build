@@ -176,7 +176,7 @@ class LayoutFuzzTest(fuzzlib.FuzzCase):
                 path = self.compile(cc, flags, text)
                 with open(path, "rb") as fh:
                     data = fh.read()
-                spans = []
+                spans, forms = [], []
                 for s in elf.ElfFile(path).sections:
                     if s.name in (".debug_info", ".debug_abbrev",
                                   ".debug_str_offsets"):
@@ -185,14 +185,25 @@ class LayoutFuzzTest(fuzzlib.FuzzCase):
                             4 if s.name == ".debug_info" else 2)
                     elif s.name.startswith((".debug_str", ".rela.debug_")):
                         spans.append((s.offset, s.size, 8))
+                    if s.name == ".debug_abbrev":
+                        forms = [(s.offset, s.size, 4)]
                 good = os.path.join(self.tmp, "good%d.o" % len(seeds))
                 shutil.copy(path, good)
-                seeds.append((data, spans, layout.Types(good)))
+                seeds.append((data, spans + forms, layout.Types(good)))
         path = os.path.join(self.tmp, "bad.o")
 
         def generate(rng):
             data, spans, good = rng.choice(seeds)
             bad = bytearray(data)
+            if rng.random() < 0.2:
+                # An attribute in another form of the same length: a size
+                # that is a string, a name that is a number.
+                off, size, _ent = spans[-1]             # .debug_abbrev
+                same = rng.choice((b"\x0e\x06\x13\x17\x1f", b"\x0b\x0c\x25"))
+                at = [i for i in range(off, off + size) if bad[i] in same]
+                for i in rng.sample(at, min(len(at), 3)):
+                    bad[i] = rng.choice(same)
+                return bytes(bad), good
             for _ in range(rng.choice((1, 1, 2, 4, 12))):
                 off, size, _ent = rng.choice(spans)
                 pos = off + rng.randrange(size)

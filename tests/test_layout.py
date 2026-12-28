@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -198,6 +199,7 @@ class LayoutTest(unittest.TestCase):
             what = self.one((old, new))
             self.assertEqual(len(what), 1, what)
             self.assertRegex(what[0], "^'sc_(other|done)' has another type$")
+            self.assertFalse(self.found[0].holes)
 
     def test_types_that_are_as_good(self):
         """Another name for the same bytes, and a pointer that says what it
@@ -316,6 +318,7 @@ int look(struct box *b) { return (other(b)%s); }
                                                      "b_a"))
         diffs, found = self.check([(blind, look), (same, more)])
         self.assertFalse(diffs[1].has_changes)
+        self.assertEqual(found[0].files, ["look.c"])
         self.assertEqual([f.what for f in found],
                          [["8 bytes instead of 4", "'b_new' is new at "
                                                    "byte 4"]])
@@ -327,6 +330,50 @@ int look(struct box *b) { return (other(b)%s); }
         # Nothing knows it: it is new.
         _diffs, found = self.check([(blind, look)])
         self.assertEqual(found, [])
+
+    def test_many_files_with_the_name(self):
+        """The search ends at the first that fits, after a few that do
+        not, and is not made again for the next file; a file that does not
+        have the name is not read."""
+        pairs = [(self.compile("old/look%d" % i, self.BLIND % ""),
+                  self.compile("new/look%d" % i, self.USER % (
+                      "int b_new; ", "look", "b_new"))) for i in (1, 2)]
+        for i in range(8):
+            o = self.compile("old/other%d" % i, "int none%d(void) { return "
+                             "(%d); }" % (i, i) if i < 2 else self.USER % (
+                                 "char b_c[%d]; " % (8 * i), "u", "b_a"))
+            pairs.append((o, o))
+        read = []
+
+        class Counted(layout.Types):
+            def __init__(self, path):
+                read.append(os.path.basename(path))
+                super().__init__(path)
+
+        with mock.patch.object(layout, "Types", Counted), \
+                mock.patch.object(layout, "KEEP", 2):
+            _diffs, found = self.check(pairs)
+        self.assertEqual([(f.name, f.files) for f in found],
+                         [("struct box", ["look1.c", "look2.c"])])
+        # The two of the first file, the search, the two of the second.
+        self.assertEqual(read, ["look1.o"] * 2 + ["look1.o", "look2.o"] +
+                         ["other%d.o" % i for i in range(2, 7)] +
+                         ["look2.o"] * 2)
+
+    def test_types_in_a_circle(self):
+        """A damaged file can say that a structure without a name has
+        itself inside, twice."""
+        types = layout.Types(self.compile("old", """
+struct a { struct { int x; int y; } u; int z; };
+int f(struct a *a) { return (a->u.x + a->z); }
+"""))
+        inner = [e for e in types.dw.entries.values()
+                 if e.tag == dwarf.TAG_STRUCT and e.name is None][0]
+        for m in inner.children:
+            m.attrs[dwarf.AT_TYPE] = inner.offset
+        inner.children *= 4
+        with self.assertRaisesRegex(dwarf.DwarfError, "without an end"):
+            types.layouts("struct a")
 
     def test_said_once_for_all_files(self):
         a = [self.compile("%d/a" % i, self.USER % (m, "a", r))

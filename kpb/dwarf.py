@@ -39,7 +39,6 @@ TAG_MORE = 0x18                 # DW_TAG_unspecified_parameters
 TAG_SUBRANGE = 0x21
 TAG_BASE = 0x24
 TAG_CONST = 0x26
-TAG_SUBPROGRAM = 0x2e
 TAG_VOLATILE = 0x35
 TAG_RESTRICT = 0x37
 TAG_ATOMIC = 0x47
@@ -63,9 +62,8 @@ WANTED = frozenset((AT_NAME, AT_BYTE_SIZE, AT_BIT_OFFSET, AT_BIT_SIZE,
                     AT_TYPE, AT_BIT_LOCATION, AT_STR_OFFSETS))
 READ_TAGS = frozenset((TAG_ARRAY, TAG_ENUM, TAG_MEMBER, TAG_POINTER,
                        TAG_STRUCT, TAG_TYPEDEF, TAG_UNION, TAG_SUBRANGE,
-                       TAG_BASE, TAG_CONST, TAG_SUBPROGRAM, TAG_VOLATILE,
-                       TAG_RESTRICT, TAG_ATOMIC, TAG_FUNCTION,
-                       TAG_PARAMETER, TAG_MORE))
+                       TAG_BASE, TAG_CONST, TAG_VOLATILE, TAG_RESTRICT,
+                       TAG_ATOMIC, TAG_FUNCTION, TAG_PARAMETER, TAG_MORE))
 # Of these a function that is defined has many, and only those of the type
 # of a function say something here.
 OF_FUNCTIONS = (TAG_PARAMETER, TAG_MORE)
@@ -111,13 +109,12 @@ class Entry:
     number, string or None}; a DW_AT_type is the offset of the entry it
     names."""
 
-    __slots__ = ("offset", "tag", "attrs", "parent", "children", "addr_size")
+    __slots__ = ("offset", "tag", "attrs", "children", "addr_size")
 
-    def __init__(self, offset, tag, attrs, parent, addr_size):
+    def __init__(self, offset, tag, attrs, addr_size):
         self.offset = offset
         self.tag = tag
         self.attrs = attrs
-        self.parent = parent        # an Entry or None
         self.children = []
         self.addr_size = addr_size
 
@@ -332,14 +329,12 @@ class Dwarf:
                     # The unit's own name may have come before this.
                     self.strings = got[AT_STR_OFFSETS]
                 if read:
-                    entry = Entry(off, tag, got, stack[-1], addr)
+                    entry = Entry(off, tag, got, addr)
                     entries[off] = entry
                     if stack[-1] is not None:
                         stack[-1].children.append(entry)
             if has_children:
-                # A type inside something that is not read, a lexical
-                # block for one, belongs to the function around it.
-                stack.append(entry if entry is not None else stack[-1])
+                stack.append(entry)
         if pos != end:
             raise DwarfError("%s: an entry goes past the end of its unit" %
                              self.obj.path)

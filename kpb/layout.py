@@ -28,6 +28,7 @@ from .dwarf import (AT_BIT_LOCATION, AT_BIT_OFFSET, AT_BIT_SIZE,
 DEPTH = 12              # of types inside types
 STEPS = 200000          # for one structure; more is a damaged file
 LOOK_AT = 5             # definitions of one name, in other objects
+KEEP = 8                # objects whose types are kept in memory
 SAID = 4                # differences that a message lists
 
 
@@ -291,10 +292,11 @@ def differences(old, new):
 def in_holes(old, new):
     """Whether all that is different are new members where none was: then
     the objects that are there have the bytes, with whatever is in them."""
-    names = {m.name for m in new.members}
-    places = {m.name: m.off for m in new.members}
+    now = {m.name: m for m in new.members}
     return old.size == new.size and all(
-        m.name in names and places[m.name] == m.off for m in old.members)
+        m.name in now and now[m.name].off == m.off and
+        now[m.name].size == m.size and same_type(m.type, now[m.name].type)
+        for m in old.members)
 
 
 def only_through(old, new, changed):
@@ -360,32 +362,47 @@ class Elsewhere:
     def __init__(self, paths):
         self.paths = paths
         self.packed = False     # are they compressed
-        self.types = {}         # path -> Types or None
+        self.types = {}         # path -> Types or None, of the last ones
+        self.found = {}         # name -> (its Layouts so far, paths left)
 
     def read(self, path):
         if path not in self.types:
+            if len(self.types) >= KEEP:
+                del self.types[next(iter(self.types))]
             try:
                 self.types[path] = Types(path)
             except (dwarf.DwarfError, elf.ElfError):
                 self.types[path] = None
         return self.types[path]
 
-    def __call__(self, name, news):
-        out = []
+    def may_have(self, path, name):
+        """Whether a file has the name at all: most do not, and looking for
+        it takes a hundredth of the time of reading the types."""
+        if self.packed:
+            return True
         word = plain(name).encode("utf-8", "replace") + b"\0"
-        for path in self.paths:
-            if path not in self.types and not self.packed:
-                with open(path, "rb") as fh:
-                    if word not in fh.read():
-                        continue
-            types = self.read(path)
-            for old in types.layouts(name) if types is not None else ():
+        if len(word) > 5:
+            word = b"\0" + word         # a shorter one may be in the entry
+        with open(path, "rb") as fh:
+            return word in fh.read()
+
+    def __call__(self, name, news):
+        """Definitions of the name: one in the layout of one of news, or
+        the first few of all."""
+        if name not in self.found:
+            self.found[name] = [], iter(self.paths)
+        olds, left = self.found[name]
+        while True:
+            for old in olds:
                 if any(not differences(old, n) for n in news):
                     return [old]
-                out.append(old)
-            if len(out) >= LOOK_AT:
-                break
-        return out
+            path = next(left, None) if len(olds) < LOOK_AT else None
+            if path is None:
+                return olds
+            if self.may_have(path, name):
+                types = self.read(path)
+                if types is not None:
+                    olds += types.layouts(name)
 
 
 def plain(name):
@@ -409,7 +426,6 @@ def check(diffs, allowed=()):
         try:
             old, new = Types(d.orig_path), Types(d.patched_path)
             others.packed = old.dw.packed
-            others.types[d.orig_path] = old
             got = compare(old, new, others)
         except dwarf.DwarfError as e:
             d.warnings.append("the debug information cannot be read (%s): "
