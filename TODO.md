@@ -458,6 +458,9 @@ not a plan to replace the author's subsystem.
       docs/UPSTREAM.md). They showed that a variable or a sysctl was left
       out when no function of its file changes (`extract.wanted_data()`;
       docs/DESIGN.md 2).
+- [x] The build of a module that a patch changes is told by its code,
+      too, not only by the names and sizes of its functions (2026-12-28;
+      `extmod.vm`, `tests/fuzz/test_fuzz_modid.py`; docs/DESIGN.md 4.8).
 - [ ] arm64, what is left: an arm64 machine that is not QEMU.
 
 ## Upstream items worth tracking

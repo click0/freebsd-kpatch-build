@@ -4582,7 +4582,7 @@ fbt_unload(void)
         self.tmp = tempfile.mkdtemp(prefix="kpb-apply.")
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.put("sys/kern/link_elf_obj.c",
-                 "/* link_elf_obj_livepatch_relocate() is here */\n")
+                 "/* link_elf_obj_livepatch_crc() is here */\n")
         self.put("sys/conf/files.amd64", "")
         self.put("sys/conf/files.arm64", "")
         self.put("sys/conf/files", "kern/subr_trap.c\t\tstandard\n")

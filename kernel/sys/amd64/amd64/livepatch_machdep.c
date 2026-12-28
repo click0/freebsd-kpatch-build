@@ -185,6 +185,12 @@ livepatch_md_relocate(linker_file_t lf)
 	return (link_elf_obj_livepatch_relocate(lf));
 }
 
+uint32_t
+livepatch_md_code_crc(linker_file_t lf, uint32_t crc)
+{
+	return (link_elf_obj_livepatch_crc(lf, crc));
+}
+
 /*
  * Kernel text is mapped read-only; with CR0.WP clear the CPU ignores that
  * for supervisor writes.  Interrupts are disabled here.  When the bytes fit

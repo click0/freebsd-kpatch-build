@@ -215,6 +215,8 @@ static TAILQ_HEAD(, livepatch_file) livepatch_files =
 struct livepatch_mod {
 	TAILQ_ENTRY(livepatch_mod) link;
 	linker_file_t	lf;
+	uint32_t	funcs;		/* its build: livepatch_obj_id() */
+	uint32_t	id;
 };
 
 static TAILQ_HEAD(, livepatch_mod) livepatch_mods =
@@ -504,13 +506,21 @@ livepatch_sym(linker_file_t t, const char *name, int sympos, bool usepos,
 	return (0);
 }
 
+uint32_t
+livepatch_crc(const void *buf, size_t size, uint32_t crc)
+{
+	return (crc32_raw(buf, size, crc));
+}
+
 /*
- * What tells one build of a module from another, as far as the kernel
- * can see it: the function symbols it defines, by name and size, in
- * symbol table order (struct livepatch_md_obj).
+ * What tells one build of a module from another (struct
+ * livepatch_md_obj): the function symbols it defines, by name and size,
+ * and its code.  Asked when the module is linked and nothing but its
+ * relocations has been written there: later the jumps of the sets and the
+ * probes of DTrace are in it.
  */
 static void
-livepatch_obj_id(linker_file_t t, uint32_t *funcs, uint32_t *id)
+livepatch_obj_id(struct livepatch_mod *m)
 {
 	const Elf_Sym *symtab, *s;
 	const char *name;
@@ -519,9 +529,9 @@ livepatch_obj_id(linker_file_t t, uint32_t *funcs, uint32_t *id)
 	uint32_t crc;
 	long nsyms, nstr, i;
 
-	nsyms = LINKER_SYMTAB_GET(t, &symtab);
-	nstr = LINKER_STRTAB_GET(t, &strtab);
-	*funcs = 0;
+	nsyms = LINKER_SYMTAB_GET(m->lf, &symtab);
+	nstr = LINKER_STRTAB_GET(m->lf, &strtab);
+	m->funcs = 0;
 	crc = ~0U;
 	for (i = 0; i < nsyms && nstr > 0; i++) {
 		s = &symtab[i];
@@ -529,13 +539,25 @@ livepatch_obj_id(linker_file_t t, uint32_t *funcs, uint32_t *id)
 		    !livepatch_sym_defined(s) || s->st_name >= (u_long)nstr)
 			continue;
 		name = strtab + s->st_name;
-		crc = crc32_raw(name, strnlen(name, nstr - s->st_name) + 1,
+		crc = livepatch_crc(name, strnlen(name, nstr - s->st_name) + 1,
 		    crc);
 		size = htole64(s->st_size);
-		crc = crc32_raw(&size, sizeof(size), crc);
-		(*funcs)++;
+		crc = livepatch_crc(&size, sizeof(size), crc);
+		m->funcs++;
 	}
-	*id = crc ^ ~0U;
+	m->id = livepatch_md_code_crc(m->lf, crc) ^ ~0U;
+}
+
+static struct livepatch_mod *
+livepatch_mod_find(linker_file_t lf)
+{
+	struct livepatch_mod *m;
+
+	TAILQ_FOREACH(m, &livepatch_mods, link) {
+		if (m->lf == lf)
+			break;
+	}
+	return (m);
 }
 
 /*
@@ -557,19 +579,16 @@ livepatch_loaded(const char *name)
 	return (NULL);
 }
 
-/* Is tlf the build of t that the patch lf was made for? */
+/* Is m the build of t that the patch lf was made for? */
 static bool
 livepatch_obj_same(linker_file_t lf, const struct livepatch_target *t,
-    linker_file_t tlf)
+    const struct livepatch_mod *m)
 {
-	uint32_t funcs, id;
-
-	livepatch_obj_id(tlf, &funcs, &id);
-	if (funcs == t->funcs && id == t->id)
+	if (m->funcs == t->funcs && m->id == t->id)
 		return (true);
 	printf("livepatch: %s: built for another %s (%u functions, id %08x; "
 	    "this one: %u, %08x)\n", lf->filename, t->name, t->funcs, t->id,
-	    funcs, id);
+	    m->funcs, m->id);
 	return (false);
 }
 
@@ -672,6 +691,7 @@ livepatch_read_objs(struct livepatch_file *f)
 {
 	const struct livepatch_md_obj *mo;
 	struct livepatch_target *t;
+	struct livepatch_mod *m;
 	c_linker_sym_t sym;
 	linker_symval_t val;
 	linker_file_t lf, tlf;
@@ -718,7 +738,8 @@ livepatch_read_objs(struct livepatch_file *f)
 			    "be patched\n", lf->filename, t->name);
 			return (EINVAL);
 		}
-		if (!livepatch_obj_same(lf, t, tlf))
+		m = livepatch_mod_find(tlf);
+		if (m == NULL || !livepatch_obj_same(lf, t, m))
 			return (EFTYPE);
 		t->lf = tlf;
 	}
@@ -1945,16 +1966,18 @@ livepatch_pointers_ok(struct livepatch_file *f, bool bound)
  * a patch was made for is not loaded.
  */
 static int
-livepatch_coming(linker_file_t lf)
+livepatch_coming(const struct livepatch_mod *m)
 {
 	struct livepatch_file *f;
 	struct livepatch_target *t;
+	linker_file_t lf;
 	const char *what;
 	size_t i, n;
 	int error;
 	bool again;
 
 	sx_assert(&livepatch_lock, SA_XLOCKED);
+	lf = m->lf;
 	TAILQ_FOREACH(f, &livepatch_files, link) {
 		t = NULL;
 		for (i = 0; i < f->ntargets; i++) {
@@ -1974,7 +1997,7 @@ livepatch_coming(linker_file_t lf)
 			    f->lf->filename);
 			return (EBUSY);
 		}
-		if (!livepatch_obj_same(f->lf, t, lf))
+		if (!livepatch_obj_same(f->lf, t, m))
 			error = EFTYPE;
 		else
 			error = livepatch_bind(f, t, lf);
@@ -2071,7 +2094,7 @@ int
 livepatch_link_finish(linker_file_t lf)
 {
 	struct livepatch_file *f;
-	struct livepatch_mod *m, *known;
+	struct livepatch_mod *m;
 	struct livepatch_set *s;
 	struct livepatch_func *fn;
 	size_t i, j;
@@ -2080,6 +2103,7 @@ livepatch_link_finish(linker_file_t lf)
 	error = 0;
 	m = malloc(sizeof(*m), M_LIVEPATCH_MOD, M_WAITOK | M_ZERO);
 	m->lf = lf;
+	livepatch_obj_id(m);
 	sx_xlock(&livepatch_lock);
 	f = livepatch_file_find(lf);
 	if (f != NULL)
@@ -2106,13 +2130,9 @@ livepatch_link_finish(linker_file_t lf)
 		f->linked = true;
 	}
 	if (f == NULL)
-		error = livepatch_coming(lf);
+		error = livepatch_coming(m);
 	/* Its code is complete from here on, and its symbols can be read. */
-	TAILQ_FOREACH(known, &livepatch_mods, link) {
-		if (known->lf == lf)
-			break;
-	}
-	if (error == 0 && known == NULL) {
+	if (error == 0 && livepatch_mod_find(lf) == NULL) {
 		TAILQ_INSERT_TAIL(&livepatch_mods, m, link);
 		m = NULL;
 	}
@@ -4861,10 +4881,7 @@ livepatch_link_unload(linker_file_t lf)
 	text_deferred_forget((uintptr_t)lf->address,
 	    (uintptr_t)lf->address + lf->size);
 	sx_xlock(&livepatch_lock);
-	TAILQ_FOREACH(m, &livepatch_mods, link) {
-		if (m->lf == lf)
-			break;
-	}
+	m = livepatch_mod_find(lf);
 	if (m != NULL)
 		TAILQ_REMOVE(&livepatch_mods, m, link);
 	f = livepatch_file_find(lf);

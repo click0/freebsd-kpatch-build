@@ -435,6 +435,12 @@ livepatch_md_relocate(linker_file_t lf)
 	return (link_elf_livepatch_relocate(lf));
 }
 
+uint32_t
+livepatch_md_code_crc(linker_file_t lf, uint32_t crc)
+{
+	return (link_elf_livepatch_crc(lf, crc));
+}
+
 /*
  * Kernel text is mapped read-only: it is written through the direct map,
  * as DTrace and the debugger do.  Each instruction is one store.

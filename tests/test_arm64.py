@@ -22,7 +22,6 @@ import sys
 import tempfile
 import types
 import unittest
-import zlib
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -651,13 +650,13 @@ class Arm64ModuleTest(unittest.TestCase):
                 self.assertEqual((pos, m.file_of(sym)), (1, "mod_util.c"))
             self.assertEqual(m.find("mod_scale", want_local=False)[0], 1)
             self.assertEqual(m.find("mod_run", want_local=False)[0], 0)
-            n, crc = 0, 0
-            for sym in e.symbols:
-                if sym.type == elf.STT_FUNC and sym.defined:
-                    crc = zlib.crc32(sym.name.encode() + b"\0" +
-                                     struct.pack("<Q", sym.size), crc)
-                    n += 1
-            self.assertEqual(m.func_id(), (n, crc))
+            # The build is told by the code, too, which is the same file's
+            # (tests/fuzz/test_fuzz_modid.py).
+            self.assertEqual(m.func_id()[0], len(
+                [s for s in e.symbols if s.type == elf.STT_FUNC and
+                 s.defined]))
+            self.assertEqual(m.func_id(),
+                             kernel.ModuleImage(self.ko).func_id())
         self.assertIsNone(kernel.ModuleImage(
             self.copy("few", "demo.ko", *objs[1:]))._files)
 

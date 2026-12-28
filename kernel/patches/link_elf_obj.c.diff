@@ -3,11 +3,11 @@
 # Applied by kernel/apply.sh to sys/kern/link_elf_obj.c of a FreeBSD
 # source tree (made against main, 2026).  Calls the live-patching code
 # after a module's local relocations, for SHN_FREEBSD_KPATCH symbols, after
-# all relocations and at unload, and adds one function for that code,
-# which applies the relocations against those symbols once more (a module
-# they point into was loaded after the patch).  Everything is under
-# #ifdef LIVEPATCH except that a SHN_FREEBSD_KPATCH symbol never resolves
-# to its index.
+# all relocations and at unload, and adds two functions for that code:
+# one applies the relocations against those symbols once more (a module
+# they point into was loaded after the patch), the other makes a checksum
+# of a module's code.  Everything is under #ifdef LIVEPATCH except that a
+# SHN_FREEBSD_KPATCH symbol never resolves to its index.
 #
 # License: the changed file is BSD-2-Clause (Doug Rabson et al.); these
 # changes are contributed under the same terms, as the FreeBSD license
@@ -94,7 +94,7 @@ index 511a44006..e715acc3d 100644
  	link_elf_invoke_dtors(file);
  
  	/* Notify MD code that a module is being unloaded. */
-@@ -1483,6 +1513,68 @@
+@@ -1483,6 +1513,121 @@
  	return (error);
  }
  
@@ -158,12 +158,65 @@ index 511a44006..e715acc3d 100644
 +	link_elf_protect(ef);
 +	return (error);
 +}
++
++/*
++ * Go on with the CRC of a module over its code, as its file has it
++ * (struct livepatch_md_obj): the relocations of each executable section,
++ * and the section without what they have filled in.
++ */
++uint32_t
++link_elf_obj_livepatch_crc(linker_file_t lf, uint32_t crc)
++{
++	elf_file_t ef = (elf_file_t)lf;
++	const Elf_Rela *rela;
++	const Elf_Sym *sym;
++	const char *name;
++	uint8_t *code;
++	uint64_t val[3];
++	size_t size, len;
++	long k;
++	int i, j;
++
++	for (i = 0; i < ef->nprogtab; i++) {
++		size = ef->progtab[i].size;
++		if ((ef->progtab[i].flags & SHF_EXECINSTR) == 0 || size == 0)
++			continue;
++		code = malloc(size, M_LINKER, M_WAITOK);
++		memcpy(code, ef->progtab[i].addr, size);
++		for (j = 0; j < ef->nrelatab; j++) {
++			if (ef->relatab[j].sec != ef->progtab[i].sec)
++				continue;
++			for (k = 0; k < ef->relatab[j].nrela; k++) {
++				rela = &ef->relatab[j].rela[k];
++				val[0] = rela->r_offset;
++				val[1] = ELF_R_TYPE(rela->r_info);
++				val[2] = rela->r_addend;
++				crc = livepatch_crc(val, sizeof(val), crc);
++				name = "";
++				if (ELF_R_SYM(rela->r_info) < ef->ddbsymcnt) {
++					sym = &ef->ddbsymtab[
++					    ELF_R_SYM(rela->r_info)];
++					if (sym->st_name < ef->ddbstrcnt)
++						name = ef->ddbstrtab +
++						    sym->st_name;
++				}
++				crc = livepatch_crc(name, strlen(name) + 1, crc);
++				len = val[1] == R_X86_64_64 ? 8 : 4;
++				if (val[0] < size && size - val[0] >= len)
++					memset(code + val[0], 0, len);
++			}
++		}
++		crc = livepatch_crc(code, size, crc);
++		free(code, M_LINKER);
++	}
++	return (crc);
++}
 +#endif
 +
  static int
  link_elf_lookup_symbol1(linker_file_t lf, const char *name, c_linker_sym_t *sym,
      bool see_local)
-@@ -1494,7 +1586,9 @@
+@@ -1494,7 +1639,9 @@
  
  	for (i = 0, symp = ef->ddbsymtab; i < ef->ddbsymcnt; i++, symp++) {
  		strp = ef->ddbstrtab + symp->st_name;
@@ -174,7 +227,7 @@ index 511a44006..e715acc3d 100644
  			if (see_local ||
  			    ELF_ST_BIND(symp->st_info) == STB_GLOBAL) {
  				*sym = (c_linker_sym_t) symp;
-@@ -1746,6 +1840,19 @@
+@@ -1746,6 +1893,19 @@
  
  	sym = ef->ddbsymtab + symidx;
  

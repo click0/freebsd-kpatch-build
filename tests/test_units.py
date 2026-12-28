@@ -1642,8 +1642,11 @@ os.execv(sys.executable, [sys.executable, %(fakemake)r] + sys.argv[1:])
                 fakemake=os.path.join(HERE, "stubs", "fakemake.py")))
         before = self.tree_state()
 
-        def ignoring():
-            signal.signal(ignore, signal.SIG_IGN)
+        def signals():
+            # These tests may run under nohup(1) themselves.
+            for s in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+                signal.signal(s, signal.SIG_IGN if s == ignore else
+                              signal.SIG_DFL)
         p = subprocess.Popen(
             [sys.executable, os.path.join(ROOT, "kpatch-build"), "build",
              "-s", self.srcdir, "-d", self.objdir, "-O",
@@ -1651,7 +1654,7 @@ os.execv(sys.executable, [sys.executable, %(fakemake)r] + sys.argv[1:])
              "--make", "%s %s" % (sys.executable, slow), self.patch],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             universal_newlines=True, start_new_session=True,
-            preexec_fn=ignoring if ignore is not None else None)
+            preexec_fn=signals)
         try:
             for _ in range(1200):
                 if os.path.exists(ready) or p.poll() is not None:

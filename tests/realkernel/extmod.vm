@@ -73,6 +73,31 @@ sysctl -n debug.kpbext.b
 kldunload ext_fix && kldunload kpbext
 @expect-rc 0
 
+# Another build of the module (extmod/other.mk): functions of the same
+# names and sizes, a structure with two fields in another order.  The new
+# code would read the wrong one.  The patch is not loaded next to it, and
+# it is not loaded next to the patch.
+cp /boot/kernel.kpatch/kpbext_other.ko /tmp/kpbext.ko
+@expect-rc 0
+kldload /tmp/kpbext.ko
+@expect-rc 0
+sysctl -n debug.kpbext.b
+@expect (?m)^52\s*$
+kldload /mnt/ext_fix.ko
+@expect-rc 1
+dmesg | grep 'livepatch:' | tail -1
+@expect livepatch: ext_fix\.ko: built for another kpbext\.ko \((\d+) functions, id [0-9a-f]{8}; this one: \1, [0-9a-f]{8}\)
+kldunload kpbext
+@expect-rc 0
+kldload /mnt/ext_fix.ko
+@expect-rc 0
+kldload /tmp/kpbext.ko
+@expect-rc 1
+dmesg | grep 'livepatch:' | tail -1
+@expect livepatch: kpbext\.ko does not fit the loaded patch ext_fix\.ko and is not loaded; unload the patch first
+kldunload ext_fix && rm /tmp/kpbext.ko
+@expect-rc 0
+
 # The patch before its module.
 kldload /mnt/ext_fix.ko
 @expect-rc 0

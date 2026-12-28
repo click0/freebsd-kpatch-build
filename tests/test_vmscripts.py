@@ -1633,6 +1633,41 @@ class RelaxModuleTest(unittest.TestCase):
         self.assertEqual(len(a), len(b))
         self.assertEqual(sum(x != y for x, y in zip(a, b)), 5)
 
+    def test_in_place(self):
+        # A patch names the build of its module by the code, so the file
+        # that the tool reads is the one that is loaded.
+        from kpb.kernel import ModuleImage
+        ko, plain = self.build(self.ASM), os.path.join(self.tmp, "plain.ko")
+        src = os.path.join(self.tmp, "m.s")
+        with open(src, "w") as fh:
+            fh.write("\t.text\nf:\n\tretq\n")
+        subprocess.check_call(["clang", "--target=x86_64-unknown-freebsd14.0",
+                               "-c", src, "-o", plain])
+        out = os.path.join(self.tmp, "out.ko")
+        self.assertEqual(relaxko.main([ko, out]), 0)
+        self.assertNotEqual(ModuleImage(ko).func_id(),
+                            ModuleImage(out).func_id())
+        os.chmod(ko, 0o444)
+        for f in (ko, plain):
+            os.utime(f, ns=(10 ** 18, 10 ** 18 + 7))
+        inode = os.stat(plain).st_ino
+        self.assertEqual(relaxko.main(["--in-place", ko, plain]), 0)
+        with open(ko, "rb") as a, open(out, "rb") as b:
+            self.assertEqual(a.read(), b.read())
+        for f in (ko, plain):
+            self.assertEqual(os.stat(f).st_mtime_ns, 10 ** 18 + 7)
+        self.assertEqual(os.stat(ko).st_mode & 0o777, 0o444)
+        # What needs nothing is left alone; so is all of it now.
+        self.assertEqual(os.stat(plain).st_ino, inode)
+        inode = os.stat(ko).st_ino
+        self.assertEqual(relaxko.main(["--in-place", ko]), 0)
+        self.assertEqual(os.stat(ko).st_ino, inode)
+        self.assertEqual(sorted(f for f in os.listdir(self.tmp)
+                                if f.endswith(".relaxed")), [])
+        with open(plain, "w") as fh:
+            fh.write("not a module\n")
+        self.assertEqual(relaxko.main(["--in-place", plain, ko]), 1)
+
     def test_other_modules_are_copied(self):
         ko = self.build("\t.text\n\t.globl\tf\nf:\n\tcallq\thelper\n"
                         "\tretq\n")

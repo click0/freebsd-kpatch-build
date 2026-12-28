@@ -67,13 +67,13 @@ it is not part of FreeBSD, and `run-cycle.sh` copies its directory to
 -e dctcp_shift_load=YES`), so the suite boots the kernel under test
 three times. `run-cycle.sh` leaves `NO_MODULES=yes` out for a config
 with such a line and puts the modules on the transfer disk, `boot.vm`
-copies them next to the kernel under test. The copies go through
+copies them next to the kernel under test. Before that they go through
 `tools/vmtest/relaxko.py`: the host's clang 18 (not clang 21) reads
 `__stack_chk_guard` through the GOT (`R_X86_64_REX_GOTPCRELX`), which
 the kernel's module loader refuses ("unexpected relocation type 42");
 the script rewrites those references as direct ones, as the tool does
-in a patch module. Symbols and sizes stay, so a patch built against
-the module in the build directory fits the copy.
+in a patch module. It does so in the build directory, before the patches
+are built: a patch knows its module by the code, too.
 
 `fuzz.vm` gives 300 damaged copies of each test module to `kldload`
 (seven modules; the copies of the three that patch a module are tried
