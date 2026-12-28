@@ -620,6 +620,7 @@ class _Extractor:
             self.fill(sec, at, new[p.off:p.off + p.size])
             for off, r in sorted(news.items()):
                 if p.off <= off < p.off + p.size:
+                    self.warn_method(change, off, r)
                     self.fill(sec, at + off - p.off, bytes(data.POINTER))
                     self.giving = True
                     wsym, addend = self.target_of(r, True)
@@ -632,6 +633,19 @@ class _Extractor:
                 data.POINTER in change.pointers))
         if change.vop:
             self.carry_heirs(change, there)
+
+    def warn_method(self, change, off, rela):
+        """kobj(9) remembers for each class where it found a method: the
+        address of its entry, so another function in that is seen at
+        once.  An entry for another method is not, where the class has
+        been asked for that method before and had none."""
+        name = self.obj.elf.symbols[rela.sym].name
+        if off % (2 * data.POINTER) == 0 and name.endswith("_desc"):
+            self.res.warnings.append(
+                "'%s' gets an entry for the method %s: a driver whose "
+                "class has been asked for it before goes on with the "
+                "default, which kobj(9) remembers" % (
+                    change.name, name[:-len("_desc")]))
 
     def carry_heirs(self, change, there):
         """The records of the tables that take one of the operations

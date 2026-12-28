@@ -112,6 +112,12 @@ int zero;
 extern unsigned char bytes[];
 unsigned char bytes[5] = { 1, 2, 3, 4, 5 };
 static const char *const states[] = { "idle", "busy" };
+struct method { const void *desc; int (*func)(int); };
+extern const int dev_probe_desc, dev_attach_desc, dev_detach_desc;
+const int dev_probe_desc = 1, dev_attach_desc = 2, dev_detach_desc = 3;
+extern struct method methods[];
+struct method methods[] = {
+	{ &dev_probe_desc, plain }, { &dev_attach_desc, plain }, { 0, 0 } };
 static const int sizes[] = { 1, 2, 3, 4, 5, 6, 7, 8 };
 static int (*const calls[])(int) = { plain, twice };
 static const int *const held = sizes;
@@ -319,6 +325,23 @@ class DataTest(unittest.TestCase):
         pm = self.finish(ex)
         self.assertEqual([(r["sym"], r["off"], r["flags"]) for r in pm.data],
                          [("shut_ops", 32, 7)])
+
+    def test_methods_of_a_driver(self):
+        # Another function in an entry: kobj(9) keeps the entry's address.
+        d, ex = self.analyze("kern_table.c", TABLE.replace(
+            "&dev_attach_desc, plain", "&dev_attach_desc, twice"),
+            ["methods"])
+        self.assertEqual((d.errors, ex.errors, ex.warnings), ([], [], []))
+        self.assertEqual([(r.name, r.off) for r in ex.data],
+                         [("methods", 24)])
+        # An entry for another method: a class may remember it had none.
+        d, ex = self.analyze("kern_table.c", TABLE.replace(
+            "&dev_attach_desc, plain", "&dev_detach_desc, plain"),
+            ["methods"])
+        self.assertEqual((d.errors, ex.errors), ([], []))
+        self.assertEqual([w.split(":")[0] for w in ex.warnings], [
+            "'methods' gets an entry for the method dev_detach"])
+        self.finish(ex)
 
     def test_two_operations(self):
         d, ex = self.analyze("kern_vfs.c", self.vfs(

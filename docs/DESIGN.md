@@ -2141,6 +2141,13 @@ that of the table it takes from. (FFS has its operations from
 involved. A module that the build does not know and that inherits the
 operation keeps the old one.
 
+**Tables of driver methods.** `kobj(9)` remembers for each class of
+drivers where it has found a method: the address of the entry in the
+table. Another function in an entry is therefore seen by the next call.
+An entry that becomes one for another method is not, where the class has
+been asked for that method before and had none: it goes on with the
+default. The tool warns of such an entry.
+
 **Leaving the patch.** The new value of a method table leads into the
 patch module. After the set is disabled the kernel has no such pointer,
 but a thread may have read it before and be on its way there. A disable
