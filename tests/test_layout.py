@@ -142,7 +142,9 @@ class LayoutTest(unittest.TestCase):
                       "bytes instead of 144; 'sc_more' is new at byte 144, "
                       "and so has what holds it (struct holder, struct "
                       "outer).", self.errors[0])
-        self.assertIn("--layout-ok softc if", self.errors[0])
+        self.assertIn("--layout-ok softc if none of them gets to the new "
+                      "code", self.errors[0])
+        self.assertFalse(f.holes)
 
     def test_holder_with_a_change_of_its_own(self):
         got = self.findings(
@@ -155,6 +157,9 @@ class LayoutTest(unittest.TestCase):
         what = self.one(("\t/* four bytes of nothing */\n",
                          "\tint sc_hole;\n"))
         self.assertEqual(what, ["'sc_hole' is new at byte 20"])
+        self.assertTrue(self.found[0].holes)
+        self.assertIn("it is what their memory held, zero where that was "
+                      "cleared", self.errors[0])
 
     def test_member_in_the_middle(self):
         what = self.one(("\tint sc_flags;\n", "\tlong sc_new;\n"

@@ -201,8 +201,11 @@ is, one of the inner ones is). A structure that the original of a changed
 file knows by name only is looked up in the other objects of the build.
 `--layout-ok NAME` lets a patch pass whose author knows that no object of
 the other layout gets to the code, when enabled and when disabled again:
-a structure that lives on the stack of the changed functions, or one
-that is new. For a fix that needs a member in existing objects there are
+a structure that lives on the stack of the changed functions, for one. It
+is also for a new member in a hole when the new code can do with what
+was there: `struct bstp_port` gets a flag from `5b3379087` of
+`stable/15`, and the bridge has its memory cleared, so the flag is not
+set in any port that is there. For a fix that needs a member in existing objects there are
 the shadow variables (4.7).
 
 New data otherwise comes with the code that refers to it. A file can add

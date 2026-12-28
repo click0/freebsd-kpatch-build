@@ -103,7 +103,8 @@ def add_layout_arg(p):
                         "layout, a member more for one, and of which no "
                         "object that is there when the patch is enabled or "
                         "disabled gets to code that expects the other "
-                        "layout (repeatable): only you can know that")
+                        "layout, or that code can do with it (repeatable): "
+                        "only you can know that")
 
 
 def add_patch_args(p):

@@ -288,6 +288,15 @@ def differences(old, new):
     return out
 
 
+def in_holes(old, new):
+    """Whether all that is different are new members where none was: then
+    the objects that are there have the bytes, with whatever is in them."""
+    names = {m.name for m in new.members}
+    places = {m.name: m.off for m in new.members}
+    return old.size == new.size and all(
+        m.name in names and places[m.name] == m.off for m in old.members)
+
+
 def only_through(old, new, changed):
     """The changed structures that two layouts of one name differ by, when
     they have the same members otherwise."""
@@ -301,11 +310,12 @@ def only_through(old, new, changed):
 class Finding:
     """One structure with another layout: name; what, phrases;
     files, the sources in whose code it is; holders, the names of those that
-    have it inside."""
+    have it inside; holes, whether it is about in_holes() only."""
 
-    def __init__(self, name, what):
+    def __init__(self, name, what, holes=False):
         self.name = name
         self.what = what
+        self.holes = holes
         self.files = []
         self.holders = set()
         self.allowed = False
@@ -412,10 +422,11 @@ def check(diffs, allowed=()):
         target = getattr(d, "target", None)
         through = {n: only_through(o, w, set(got) - {n})
                    for n, (o, w, _what) in got.items()}
-        for name, (_o, _w, what) in got.items():
+        for name, (o, w, what) in got.items():
             if through[name]:
                 continue
-            f = found.setdefault((target, name), Finding(name, what))
+            f = found.setdefault((target, name),
+                                 Finding(name, what, in_holes(o, w)))
             f.files.append(d.srcfile)
             f.holders |= holders(name, through)
             f.allowed = plain(name) in allowed
@@ -449,11 +460,17 @@ def named(names, most=3):
 
 
 def problem(f):
-    return ("%s has another layout with the patch: %s%s.  The objects that "
-            "are there when the patch is enabled keep the old one (code of "
-            "%s uses it); --layout-ok %s if none of them gets to the new "
-            "code" % (
-                f.name, f.text(),
-                "" if not f.holders else ", and so has what holds it (%s)" %
-                named(sorted(f.holders)),
-                named(f.files), plain(f.name)))
+    text = "%s has another layout with the patch: %s%s.  " % (
+        f.name, f.text(),
+        "" if not f.holders else ", and so has what holds it (%s)" %
+        named(sorted(f.holders)))
+    if f.holes:
+        text += ("Nothing was there, so in the objects that are there when "
+                 "the patch is enabled it is what their memory held, zero "
+                 "where that was cleared (code of %s uses the structure); "
+                 "--layout-ok %s if the new code can do with that")
+    else:
+        text += ("The objects that are there when the patch is enabled keep "
+                 "the old one (code of %s uses it); --layout-ok %s if none "
+                 "of them gets to the new code")
+    return text % (named(f.files), plain(f.name))
