@@ -747,7 +747,7 @@ class TestModuleTest(unittest.TestCase):
         for fn in ("kpbmod_stale_leaf", "kpbmod_stale_work",
                    "kpbmod_stale_wait"):
             self.assertRegex(text, r"(?m)^static __noinline int\n%s\(" % fn)
-        self.assertEqual(text.count("KPBMOD_KEEP("), 5)    # and its define
+        self.assertEqual(text.count("KPBMOD_KEEP("), 6)    # and its define
         self.assertRegex(text, r"char buf\[KPBMOD_STALE_BUF\];")
         self.assertEqual(len(re.findall(r"\bbuf\[", text)), 3)
         # What was on the stack before is cleared, deeper than the
@@ -779,6 +779,16 @@ class TestModuleTest(unittest.TestCase):
         self.assertIn("static int (*volatile kpbmod_stale_fn)(int) = "
                       "kpbmod_stale_leaf;", text)
         self.assertIn("\t\treturn (kpbmod_stale_fn(v) + v + pad[0]);\n", text)
+        # Two functions that test something before they make a frame, by
+        # hand: a compiler may lay them out otherwise.  The way out is
+        # behind the first bytes that livepatch_entry_framed() reads.
+        self.assertEqual((sizes["LATE"], sizes["LIVE"]), ("16", "32"))
+        for fn in ("late", "over"):
+            for test, frame in (("cbz\tw0, 1f", "stp\tx29, x30, [sp, #-16]!"),
+                                ("je\t1f", "pushq\t%rbp")):
+                self.assertRegex(text, r'"kpbmod_stale_%s:\\n"\n(?:"\t(?:mov|test)'
+                                 r'l\t%%edi,%%e[ad][xi]\\n"\n)*"\t%s\\n"\n"\t%s\\n"'
+                                 % (fn, re.escape(test), re.escape(frame)))
         # The call whose return address stays is not the last thing the
         # function does (a jump would leave none).
         self.assertIn("return (kpbmod_stale_leaf(v) + v + pad[0]);", text)
@@ -799,14 +809,15 @@ class TestModuleTest(unittest.TestCase):
         # Then the three the frames alone cannot tell: refused with
         # them, switched with the symbols of the calling code as well;
         # and one refused both ways.
-        self.assertEqual(text.count("kern.patch.unwind=1"), 6)
-        self.assertEqual(text.count("kern.patch.unwind=2"), 5)
+        self.assertEqual(text.count("kern.patch.unwind=1"), 8)
+        self.assertEqual(text.count("kern.patch.unwind=2"), 7)
         lines = text.split("\n")
         modes = [i for i, line in enumerate(lines)
                  if "debug.kpbmod.stale_mode=" in line]
-        self.assertEqual([lines[i].split("stale_mode=")[1][0] for i in modes],
-                         ["2", "1", "0", "5", "0", "8", "0"])
-        # The last of them is about a function of the kernel, with no
+        self.assertEqual([lines[i].split("stale_mode=")[1] for i in modes],
+                         ["2", "1", "0", "5", "0", "8", "0", "16", "18", "32",
+                          "0"])
+        # The fourth of them is about a function of the kernel, with no
         # patch for the test module loaded.
         self.assertEqual(sizes["KERN"], "4")
         self.assertIn("\treturn (priv_check(curthread, PRIV_MSGBUF) + 3 * v "
@@ -818,7 +829,7 @@ class TestModuleTest(unittest.TestCase):
             self.assertIn("--- a/sys/kern/kern_priv.c\n", f.read())
         for a, b in zip(modes, modes[1:]):
             part = lines[a:b]
-            if "stale_mode=0" in lines[a] or "stale_mode=8" in lines[a]:
+            if lines[a].split("stale_mode=")[1] in ("0", "8", "16", "32"):
                 continue
             name = "priv_note" if "stale_mode=5" in lines[a] else "mod_stale"
             alone = part.index("sysctl kern.patch.unwind=1 "
@@ -843,6 +854,16 @@ class TestModuleTest(unittest.TestCase):
                           "kpbmod_stale.c"))
         self.assertIn('"\tmovq\t$-8,%rbp\\n"\n"\tcallq\t*%rdi\\n"\n',
                       self.read("kpbmod_stale.c"))
+        # A call of a function that tests first: told by the frames alone
+        # when it is over, and refused when it is under way.
+        for mode, unwind, want in (("16", "1", 0), ("32", "2", 1)):
+            at = [i for i, x in enumerate(items) if isinstance(x[1], str) and
+                  x[1].endswith("stale_mode=" + mode)][0]
+            part = [cmd for _, cmd in items[at:]]
+            on = part.index("sysctl kern.patch.mod_stale.enable=1")
+            self.assertIn("kern.patch.unwind=%s " % unwind, "\n".join(
+                x for x in part[:on] if isinstance(x, str)))
+            self.assertEqual(part[on + 1], "@expect-rc %d" % want)
         # The default is the second: the sysctl of the kernel side.
         with open(os.path.join(ROOT, "kernel", "sys", "kern",
                                "kern_livepatch.c")) as f:

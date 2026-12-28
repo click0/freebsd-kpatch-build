@@ -1,12 +1,20 @@
 --- a/sys/modules/kpbmod/kpbmod_stale.c
 +++ b/sys/modules/kpbmod/kpbmod_stale.c
-@@ -107,8 +107,9 @@
- 	pad[0] = 1;
+@@ -198,12 +198,15 @@
  	KPBMOD_KEEP(pad);
- 	if ((atomic_load_int(&kpbmod_stale_mode) & KPBMOD_STALE_PTR) != 0)
+ 	mode = atomic_load_int(&kpbmod_stale_mode);
+ 	if ((mode & KPBMOD_STALE_LIVE) != 0)
+-		return (kpbmod_stale_late(v, kpbmod_stale_stay) + v + pad[0]);
++		return (kpbmod_stale_late(v, kpbmod_stale_stay) + v + pad[0] +
++		    1000);
+ 	if ((mode & KPBMOD_STALE_PTR) != 0)
 -		return (kpbmod_stale_fn(v) + v + pad[0]);
--	return (kpbmod_stale_leaf(v) + v + pad[0]);
 +		return (kpbmod_stale_fn(v) + v + pad[0] + 1000);
+ 	if ((mode & KPBMOD_STALE_LATE) != 0)
+-		return (kpbmod_stale_late(v, kpbmod_stale_leaf) + v + pad[0]);
+-	return (kpbmod_stale_leaf(v) + v + pad[0]);
++		return (kpbmod_stale_late(v, kpbmod_stale_leaf) + v + pad[0] +
++		    1000);
 +	/* kpatch-build test: the new code adds 1000. */
 +	return (kpbmod_stale_leaf(v) + v + pad[0] + 1000);
  }
