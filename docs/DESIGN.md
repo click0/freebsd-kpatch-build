@@ -1081,13 +1081,13 @@ livepatch, in the form that fits here:
   the 16-bit operations and the jumps, 16972, 98.9%, before the long
   nops and the instructions without operands, 17017 before the tests
   of a bit, and 17025, 99.2%, before calls, returns and jumps without
-  a condition; 2026-12-28); in `LIVEPATCH-GENERIC` it is 39632 of
-  39661. In the modules of a GENERIC kernel of 15.1 it is 93%, 10460
-  of 11266: the others are routines for SSE and AVX, whose registers a
-  stub has no business with. In the kernel the others start with what
-  only the kernel's own low code does (moves of control and debug
-  registers, `fxsave`, `wbinvd`, `sti`, `pushf`), which is left alone
-  on purpose: where the interrupt flag or a control register changes,
+  a condition; 2026-12-28), and 39632 of the 39661 in
+  `LIVEPATCH-GENERIC`. In the modules of a GENERIC kernel of 15.1 it is
+  93%, 10460 of 11266: the others are routines for SSE and AVX, whose
+  registers a stub has no business with. In the kernel the others start
+  with what only the kernel's own low code does (moves of control and
+  debug registers, `fxsave`, `wbinvd`, `sti`, `pushf`), which is left
+  alone on purpose: where the interrupt flag or a control register changes,
   a thread must not be found in a stub in between. (Eight more, with
   `sbb`, `bt`, `bsr`, a rotation, `cdqe` or a locked `or` of a byte,
   were left out for as long as nobody wanted to change one of them;
