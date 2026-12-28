@@ -3431,3 +3431,33 @@ The runs (4 CPUs but for the control, in QEMU, sources of 2026-12-05):
 | amd64: `--suite` on `LIVEPATCH-DEBUG` | 739 checks, passed |
 | amd64: `nop.vm` on `LIVEPATCH-NOP` | 146 checks, passed |
 | arm64: `--suite` on `LIVEPATCH-ARM64-DEBUG` | 699 checks, passed |
+
+### 2026-12-28: a module's build is told by its code
+
+Upstream not looked at; the code is `kernel/` and the tool. A patch for
+a module lists the number of the module's functions and a checksum of
+their names and sizes, and of a patch and a module that do not fit the
+one loaded second is refused (docs/DESIGN.md 4.8). A build with another
+constant, or with two fields of a structure in another order, passed for
+the same one, because no function changes its size there. The checksum now
+goes on over the code: the bytes of the functions without the fields that
+a relocation fills in, and what the relocations name. The kernel makes it
+when the module is linked, before its own jumps and DTrace's probes are in
+that code; the tool makes the same from the file.
+`tests/fuzz/test_fuzz_modid.py` runs the kernel's function on the host
+over the modules of both architectures and over damaged ones, and
+compares.
+
+`extmod.vm` has the case: `kpbext.ko` built once more with two fields of
+a structure changed for one another. Its functions have the names and the
+sizes of the first, and the patch would read the wrong field.
+
+The runs (in QEMU, sources of 2026-12-05):
+
+| Run | Result |
+|---|---|
+| amd64: `extmod.vm` with a kernel and a tool that leave the code out | failed: the patch was loaded next to the other build, as it must |
+| amd64: `--suite` on `LIVEPATCH-DEBUG` (3 CPUs) | 742 checks, passed |
+| amd64: `nop.vm` on `LIVEPATCH-NOP` (2 CPUs) | 146 checks, passed |
+| amd64: `fuzz.vm` on `LIVEPATCH-DEBUG` | 2100 damaged modules: none bad, nothing left allocated |
+| arm64: `--suite` on `LIVEPATCH-ARM64-DEBUG` | 702 checks, passed |
