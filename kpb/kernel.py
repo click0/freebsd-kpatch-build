@@ -376,6 +376,7 @@ class ModuleImage:
         self._globals = None
         self._probes = None
         self._id = None
+        self._dynrelas = None
         self._files = self._file_names()
 
     @staticmethod
@@ -491,6 +492,14 @@ class ModuleImage:
         return self._globals
 
     # -- identity ------------------------------------------------------------
+
+    def relas_near(self, sym):
+        """The relocations that a pointer in the object sym can have."""
+        if not self.linked:
+            return self.elf.relas_for(sym.shndx)
+        if self._dynrelas is None:
+            self._dynrelas = self.elf.dyn_relas()
+        return self._dynrelas
 
     def func_id(self):
         """(count, CRC-32) of the function symbols the module defines:
@@ -738,6 +747,15 @@ class OtherModules:
             except (elf.ElfError, KernelError):
                 self._images[path] = None
         return self._images[path]
+
+    def mentioning(self, name, home):
+        """The ModuleImages of the modules other than home that have
+        the name in them."""
+        here = home and os.path.realpath(home.path)
+        found = [self._image(path, name) for path in self.paths()
+                 if path != here]
+        return [image for image in found if image is not None and
+                any(s.name == name for s in image.elf.symbols)]
 
     @staticmethod
     def _gives(image, name):

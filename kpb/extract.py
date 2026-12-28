@@ -32,7 +32,7 @@ Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 import re
 import struct
 
-from . import a64, elf
+from . import a64, data, elf
 from .diff import (DiffError, POSSIBLE_BIASES, SDT_TRACEPOINT_PLACE,
                    SDT_TRACEPOINT_SET, SDT_TRACEPOINT_SIZE, SYSCTL_SET)
 from .kernel import KernelError
@@ -48,6 +48,8 @@ MAX_ALIGN = 1 << 21         # more than any section of a kernel asks for
 # The records of the tracepoints whose probe is one of the module that the
 # patch changes (LIVEPATCH_SITES_SET of kernel/, with the linker's prefix).
 LIVEPATCH_SITES_SET = "set_livepatch_sites"
+# The old and new values of the static data that the kernel shall change.
+VALUES_SECTION = ".kpatch.values"
 
 
 class PatchedFunc:
@@ -80,6 +82,7 @@ class Extraction:
         self.others = []     # those of other modules it refers to
         self.funcs = []      # PatchedFunc
         self.relocs = []     # LocalReloc
+        self.data = []       # data.Record
         self.copied = []     # unchanged locals copied into the patch
         self.relaxed = 0     # GOT references rewritten as direct ones
         self.probe_sites = 0  # DTrace SDT tracepoint records carried
@@ -246,6 +249,8 @@ class _Extractor:
         self.tpdone = {}      # (section, record) -> None, or why left out
         self.sysctls = {}     # patched section index -> new sysctl in it
         self.here = None      # the section whose relocations are read
+        self.values = None    # the writer section of the values of data
+        self.giving = False   # a pointer that the kernel takes back is read
 
     # -- sections ------------------------------------------------------------
 
@@ -564,6 +569,133 @@ class _Extractor:
             "duplicating it would split its state" % (sym.name, why))
         return self.undef(self.made_name(self.prefix, sym.name))
 
+    # -- static data the kernel shall change ---------------------------------
+
+    def carry_data(self):
+        """The records of the static data that the patch changes, with
+        the values before and after."""
+        for change in self.d.data:
+            try:
+                self.carry_change(change)
+            except (KernelError, data.DataError) as e:
+                self.res.errors.append(
+                    "the static data '%s' cannot be changed: %s" % (
+                        change.name, e))
+
+    def carry_change(self, change):
+        psym = self.obj.objects[change.new_name]
+        pos, there = self.t.find(change.name, self.obj.srcfile,
+                                 want_local=self.was_local(psym))
+        if there.type != elf.STT_OBJECT or there.size != psym.size:
+            raise data.DataError(
+                "in the %s it has %d bytes, and %d in the original "
+                "sources" % ("kernel" if self.t is self.k else "module",
+                             there.size, psym.size))
+        new = data.contents(self.obj, psym)
+        news = data.pointers(self.obj, psym)
+        for p in change.places:
+            old = data.image_bytes(self.t, there, p.off, p.size)
+            names = []
+            for what in ("old", "new"):
+                names.append(self.made_name("__kpb_%s_%d_" % (
+                    what, self.tu), "%s_%d" % (change.name, p.off)))
+            sec, at = self.value(names[0], p.size)
+            for off in range(p.off, p.off + p.size, data.POINTER):
+                if off not in change.pointers:
+                    n = min(data.POINTER, p.off + p.size - off)
+                    mine = old[off - p.off:off - p.off + n]
+                    if mine != change.old[off:off + n]:
+                        raise data.DataError(
+                            "at %d it has not what the original sources "
+                            "put there" % off)
+                    self.fill(sec, at + off - p.off, mine)
+                    continue
+                to = data.old_pointer(self.t, there, off)
+                if to is None:
+                    raise data.DataError("no pointer at %d, where the "
+                                         "original sources have one" % off)
+                self.w.add_rela(sec, at + off - p.off,
+                                self.old_symbol(to[0]), self.pointer, to[1])
+            sec, at = self.value(names[1], p.size)
+            self.fill(sec, at, new[p.off:p.off + p.size])
+            for off, r in sorted(news.items()):
+                if p.off <= off < p.off + p.size:
+                    self.fill(sec, at + off - p.off, bytes(data.POINTER))
+                    self.giving = True
+                    wsym, addend = self.target_of(r, True)
+                    self.giving = False
+                    self.w.add_rela(sec, at + off - p.off, wsym,
+                                    self.pointer, addend)
+            self.res.data.append(data.Record(
+                change.name, pos, self.objname, p.off, p.size, names[0],
+                names[1], change.vop, bypass=change.vop and
+                data.POINTER in change.pointers))
+        if change.vop:
+            self.carry_heirs(change, there)
+
+    def carry_heirs(self, change, there):
+        """The records of the tables that take one of the operations
+        from the changed one."""
+        home = None if self.t is self.k else self.t
+        modules = self.others.mentioning if self.others is not None else \
+            lambda name, home: []
+        for image, sym, offs in data.heirs(
+                there, home, self.k, modules, [p.off for p in change.places]):
+            pos = (image or self.k).matches(sym.name).index(sym)
+            objname = KERNEL if image is None else image.name
+            if image is not None and image is not self.t and \
+                    image not in self.res.others:
+                self.res.others.append(image)
+            for off in offs:
+                name = self.made_name("__kpb_none_%d_" % self.tu,
+                                      "%s_%d" % (sym.name, off))
+                self.value(name, data.POINTER)
+                self.res.data.append(data.Record(
+                    sym.name, pos, objname, off, data.POINTER, name, name,
+                    True, change.name))
+
+    def value(self, name, size):
+        """(section, offset) of size zero bytes with a global name, for
+        the records."""
+        if self.values is None:
+            self.values = self.w.add_section(
+                VALUES_SECTION, elf.SHT_PROGBITS,
+                elf.SHF_ALLOC | elf.SHF_WRITE, b"", data.POINTER)
+        sec = self.values
+        at = len(sec.data)
+        sec.data = bytes(sec.data) + bytes(-(-size // data.POINTER) *
+                                           data.POINTER)
+        sec.size = len(sec.data)
+        self.w.add_symbol(name, at, size, elf.STB_GLOBAL, elf.STT_OBJECT, sec)
+        return sec, at
+
+    @staticmethod
+    def fill(sec, at, what):
+        sec.data = sec.data[:at] + what + sec.data[at + len(what):]
+
+    def old_symbol(self, to):
+        """Writer symbol for what a pointer in the kernel or the module
+        leads to (data.old_pointer())."""
+        if isinstance(to, str):
+            if self.k.matches(to):
+                return self.undef(to)
+            other = self.others and self.others.provider(self.t, to, self.k)
+            if not other:
+                raise data.DataError("it leads to '%s', which is not in the "
+                                     "kernel" % to)
+            return self.module_global(to, other)
+        there = self.t.matches(to.name)
+        if self.t is self.k and len(there) == 1 and not to.local:
+            return self.undef(to.name)
+        key = ("image", to.index)
+        if key not in self.symmap:
+            lname = self.made_name(self.prefix, to.name)
+            self.symmap[key] = self.undef(lname)
+            self.res.relocs.append(LocalReloc(
+                lname, to.name, there.index(to), self.obj.srcfile,
+                self.objname))
+        return self.symmap[key]
+
     # -- relocations ---------------------------------------------------------
 
     def func_at(self, sym, start, address):
@@ -577,7 +709,7 @@ class _Extractor:
             return self.original_func(sym)
         wsym = self.resolve(sym)
         if ("def", sym.index) in self.symmap and \
-                self.here not in self.sysctls and \
+                self.here not in self.sysctls and not self.giving and \
                 sym.name not in self.d.changed + self.res.addressed:
             self.res.addressed.append(sym.name)
         return wsym
@@ -945,6 +1077,7 @@ class _Extractor:
         for name in self.d.wanted:
             self.resolve(self.obj.objects[name])
         self.carry_sysctls()
+        self.carry_data()
         while True:
             while self.queue:
                 self.process(self.queue.pop(0))

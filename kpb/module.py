@@ -66,6 +66,13 @@ MAX_REPLACES = 64
 OBJHOOKS_SYMBOL = "livepatch_objhooks"
 MAX_OBJHOOKS = 64
 OBJHOOK_NAMES = ("coming", "going")
+# kernel/ only: static data that a set changes (struct livepatch_md_data;
+# the list ends with an entry without a set).
+DATA_SYMBOL = "livepatch_data"
+DATA_VOP = 0x2                        # a table of vnode operations
+DATA_BYPASS = 0x4                     # with a vop_bypass of its own
+MAX_DATA = 1024
+MAX_DATUM = 65536
 SHN_FREEBSD_KPATCH = 0xFF21           # SHN_LOOS + 1
 # kernel/ only: the modules a patch changes, with what identifies their
 # build (struct livepatch_md_obj; the list ends with an entry without a
@@ -92,6 +99,8 @@ LAYOUT = {
     "obj": (16, {"name": 0, "funcs": 8, "id": 12}),
     "replace": (16, {"set": 0, "old": 8}),
     "objhook": (32, {"set": 0, "obj": 8, "coming": 16, "going": 24}),
+    "data": (64, {"set": 0, "sym": 8, "obj": 16, "sympos": 24, "flags": 28,
+                  "off": 32, "size": 40, "old_val": 48, "new_val": 56}),
 }
 RELOCS_LIST = "kpb_relocs.txt"
 
@@ -149,6 +158,18 @@ struct kpb_objhook {			/* struct livepatch_md_objhook (kernel/) */
 	void		(*going)(void);
 };
 
+struct kpb_data {			/* struct livepatch_md_data (kernel/) */
+	const char	*set;
+	const char	*sym;
+	const char	*obj;
+	int		sympos;
+	int		flags;
+	unsigned long	off;
+	unsigned long	size;
+	const void	*old_val;
+	const void	*new_val;
+};
+
 struct kpb_info {			/* struct kpatch_metadata */
 	int		version;
 	unsigned long	build_id_len;
@@ -162,7 +183,7 @@ struct kpb_info {			/* struct kpatch_metadata */
 
 _TYPES = {"info": "kpb_info", "set": "kpb_set", "func": "kpb_func",
           "reloc": "kpb_reloc", "obj": "kpb_obj", "replace": "kpb_replace",
-          "objhook": "kpb_objhook"}
+          "objhook": "kpb_objhook", "data": "kpb_data"}
 
 
 def _asserts():
@@ -180,6 +201,11 @@ def _asserts():
 def reloc_order(extractions):
     """Relocation records in .kpatch.relocs order."""
     return [r for ex in extractions for r in ex.relocs]
+
+
+def data_order(extractions):
+    """The records of static data in the order of the kernel's list."""
+    return [r for ex in extractions for r in getattr(ex, "data", ())]
 
 
 def changed_modules(extractions):
@@ -319,8 +345,9 @@ def render_meta_c(set_name, extractions, build_id, hooks=None, sources=None,
         raise ModuleError("the patch is for %d modules; the kernel side "
                           "takes %d" % (len(targets), MAX_OBJS))
     known = {KERNEL} | {t[0] for t in targets}
+    data = data_order(extractions)
     for ex in extractions:
-        for rec in list(ex.funcs) + list(ex.relocs):
+        for rec in list(ex.funcs) + list(ex.relocs) + data:
             if rec.obj not in known:
                 raise ModuleError("no module image for %r" % rec.obj)
     hooks = hooks or {}
@@ -351,25 +378,27 @@ def render_meta_c(set_name, extractions, build_id, hooks=None, sources=None,
                 declared.add(fn)
                 out.append("void %s(void);" % fn)
     funcs = [f for ex in extractions for f in ex.funcs]
-    if not funcs:
+    if not funcs and not data:
         raise ModuleError("no functions to patch")
-    for f in funcs:
-        out.append("extern char %s[];" % f.new_name)
-    out += ["", "static struct kpb_func kpb_funcs[] %s = {" %
-            (sec % ".kpatch.funcs")]
-    for f in funcs:
-        out.append("\t{ %s, %s, %s, %d, %d }," %
-                   (f.new_name, _cstr(f.name),
-                    _cstr(f.obj), f.sympos,
-                    PATCH_USING_SYMPOS))
-    out += ["};", ""]
+    if funcs:
+        for f in funcs:
+            out.append("extern char %s[];" % f.new_name)
+        out += ["", "static struct kpb_func kpb_funcs[] %s = {" %
+                (sec % ".kpatch.funcs")]
+        for f in funcs:
+            out.append("\t{ %s, %s, %s, %d, %d }," %
+                       (f.new_name, _cstr(f.name),
+                        _cstr(f.obj), f.sympos,
+                        PATCH_USING_SYMPOS))
+        out += ["};", ""]
     out.append("static struct kpb_set kpb_sets[] %s = {" %
                (sec % ".kpatch.sets"))
     hook_args = ", ".join(hooks.get(h) or "0" for h in
                           ("pre_patch", "post_patch", "pre_unpatch",
                            "post_unpatch"))
-    out += ["\t{ %s, kpb_funcs, %d, %d, %s }," % (
-        _cstr(set_name), len(funcs), (SET_REPLACE if replace else 0) |
+    out += ["\t{ %s, %s, %d, %d, %s }," % (
+        _cstr(set_name), "kpb_funcs" if funcs else "0", len(funcs),
+        (SET_REPLACE if replace else 0) |
         (SET_PERTHREAD if per_thread else 0), hook_args), "};", ""]
     if per_thread or stubs:
         out += render_stubs(len(funcs))
@@ -402,6 +431,19 @@ def render_meta_c(set_name, extractions, build_id, hooks=None, sources=None,
             out.append("\t{ %s, %s, %s, %s }," % (
                 _cstr(set_name), _cstr(obj), coming or "0", going or "0"))
         out += ["\t{ 0, 0, 0, 0 },", "};", ""]
+    if data:
+        for name in sorted({n for r in data for n in (r.old_sym,
+                                                      r.new_sym)}):
+            out.append("extern const char %s[];" % name)
+        out += ["", "struct kpb_data %s[] %s = {" %
+                (DATA_SYMBOL, sec % ".kpatch.data")]
+        for r in data:
+            out.append("\t{ %s, %s, %s, %d, %d, %d, %d, %s, %s }," % (
+                _cstr(set_name), _cstr(r.name), _cstr(r.obj), r.sympos,
+                PATCH_USING_SYMPOS | (DATA_VOP if r.vop else 0) |
+                (DATA_BYPASS if r.bypass else 0), r.off,
+                r.size, r.old_sym, r.new_sym))
+        out += ["\t{ 0, 0, 0, 0, 0, 0, 0, 0, 0 },", "};", ""]
     out += render_no_modules()
     bid = ", ".join("0x%02x" % b for b in build_id)
     out += ["struct kpb_info %s %s = {" % (METADATA_SYMBOL,
@@ -421,16 +463,17 @@ def render_relocs_list(extractions):
 
 def render_makefile(set_name, objs, srcdir, finalize_cmd, extra_srcs=(),
                     targets=False, replaces=False, obj_hooks=False,
-                    stubs=False):
+                    stubs=False, data=False):
     """targets: the patch changes modules, and the kernel side has to
-    find their list by its name too; replaces, obj_hooks, stubs: the
-    same for the list of sets it replaces, for the hooks for modules and
-    for the room for stubs."""
+    find their list by its name too; replaces, obj_hooks, stubs, data:
+    the same for the list of sets it replaces, for the hooks for modules,
+    for the room for stubs and for the static data it changes."""
     srcs = ["kpb_meta.c"] + [os.path.basename(s) for s in extra_srcs]
     export = [METADATA_SYMBOL] + ([OBJS_SYMBOL] if targets else []) + \
         ([REPLACES_SYMBOL] if replaces else []) + \
         ([OBJHOOKS_SYMBOL] if obj_hooks else []) + \
-        ([STUBS_SYMBOL] if stubs else [])
+        ([STUBS_SYMBOL] if stubs else []) + \
+        ([DATA_SYMBOL] if data else [])
     return "\n".join([
         "# Generated by kpatch-build %s; do not edit." % __version__,
         "KMOD=\t%s" % set_name,
@@ -592,6 +635,7 @@ class PatchModule:
         self.objs = self._objs()
         self.replaces = self._replaces()
         self.objhooks = self._objhooks()
+        self.data = self._data()
         self.stubs = self._stubs()
 
     def _stubs(self):
@@ -679,6 +723,41 @@ class PatchModule:
             res.append(rec)
         raise ModuleError("%s: more than %d entries in '%s'" %
                           (self.path, MAX_OBJHOOKS, OBJHOOKS_SYMBOL))
+
+    def _data(self):
+        """[{set, sym, obj, sympos, flags, off, size}]: the static data
+        that sets of the patch change."""
+        at = self._list(DATA_SYMBOL)
+        if at is None:
+            return []
+        sec, base = at
+        size, f = LAYOUT["data"]
+        res = []
+        for i in range(MAX_DATA + 1):
+            o = base + i * size
+            if o + size > len(sec.data):
+                raise ModuleError("%s: '%s' has no end" %
+                                  (self.path, DATA_SYMBOL))
+            name = self._str(sec, o + f["set"])
+            if name is None:
+                return res
+            self.spans.append(("data", sec, o))
+            sympos, flags = sec.unpack(_I32X2, o + f["sympos"])
+            off, = sec.unpack(_U64, o + f["off"])
+            n, = sec.unpack(_U64, o + f["size"])
+            for which in ("old_val", "new_val"):
+                vsec, voff = self._ptr(sec, o + f[which])
+                if voff + n > vsec.size:
+                    raise ModuleError("%s: the values of '%s' record %d do "
+                                      "not fit in section %s" % (
+                                          self.path, DATA_SYMBOL, i,
+                                          vsec.name))
+            res.append({"set": name, "sym": self._str(sec, o + f["sym"]),
+                        "obj": self._str(sec, o + f["obj"]),
+                        "sympos": sympos, "flags": flags, "off": off,
+                        "size": n})
+        raise ModuleError("%s: more than %d entries in '%s'" %
+                          (self.path, MAX_DATA, DATA_SYMBOL))
 
     def _objs(self):
         """[{name, funcs, id}]: the modules the patch changes."""

@@ -1860,6 +1860,39 @@ os.execv(sys.executable, [sys.executable, %(fakemake)r] + sys.argv[1:])
         with open(bad) as fh:
             self.assertEqual(fh.read(), old)
 
+    def test_changed_data(self):
+        bad = os.path.join(self.srcdir, "sys", "kern", "kern_bad.c")
+        with open(bad) as fh:
+            old = fh.read()
+        p = self.write_patch("limit.patch", "sys/kern/kern_bad.c", old,
+                             old.replace("bad_limit = 10", "bad_limit = 20"))
+        with mock.patch.object(KernelImage, "live_patch_side", "livepatch"):
+            with self.assertRaisesRegex(
+                    build.BuildError, r"1 problem\(s\) found"):
+                self.build(patches=[p])
+            with self.assertRaisesRegex(build.BuildError, "older version"):
+                self.build(patches=[p], change_data=["bad_limit"])
+            with mock.patch.object(build, "_HAS_DATA", "demo_handler"):
+                with self.assertRaisesRegex(build.BuildError,
+                                            "--change-data nothing: "):
+                    self.build(patches=[p],
+                               change_data=["bad_limit", "nothing"])
+                with self.assertRaisesRegex(build.BuildError,
+                                            "no function"):
+                    self.build(patches=[p], change_data=["bad_limit"],
+                               per_thread=True)
+                ko, _err = self.build(patches=[p], change_data=["bad_limit"])
+        pm = module.PatchModule(ko)
+        self.assertEqual([s["funcs"] for s in pm.sets], [[]])
+        self.assertEqual([(r["set"], r["sym"], r["obj"], r["off"], r["size"])
+                          for r in pm.data],
+                         [("fix_demo", "bad_limit", "kernel", 0, 4)])
+        with open(os.path.join(self.tmp, "w%d" % self.count, "work",
+                               "report.json")) as fh:
+            report = json.load(fh)
+        self.assertEqual([d["name"] for d in report["static_data"]],
+                         ["bad_limit"])
+
     def test_file_outside_the_kernel(self):
         extra = os.path.join(self.srcdir, "sys", "kern", "kern_unused.c")
         with open(extra, "w") as fh:
