@@ -250,18 +250,18 @@ not a plan to replace the author's subsystem.
       kernel's own low code, which change the interrupt flag or a
       control register, and they are left alone on purpose.
       (Since 2026-12-28 a stub also makes a `call` that stands there, by
-      a push and a jump, returns and jumps without a condition:
-      99.9% of the functions, docs/DESIGN.md 4.9; `kpbmod_call.c`,
+      a push and a jump, returns and jumps without a condition: 99.9% of
+      the functions, docs/DESIGN.md 4.9; `kpbmod_call.c`,
       `perthread.vm`. Memory addressed by registers, by `%gs` and by
-      `%rip` is taken since 2026-12-15, and so are a test with an immediate, 16-bit
-      operations, a `lock` prefix and a jump on a condition; since
-      2026-12-16 also first instructions of sixteen bytes, as a
-      function that starts with a loop has them, long nops, a `push`
-      of an immediate, `bswap`, `pause`, `rdtsc` and the fences: 99.2%
-      of the functions instead of 76%.) More than one switch at a time
-      is not planned: a limit kept by the owner's decision
-      (2026-12-17; one bit of a thread says which side it is on, and
-      Linux has one transition at a time too).
+      `%rip` is taken since 2026-12-15, and so are a test with an
+      immediate, 16-bit operations, a `lock` prefix and a jump on a
+      condition; since 2026-12-16 also first instructions of sixteen
+      bytes, as a function that starts with a loop has them, long nops,
+      a `push` of an immediate, `bswap`, `pause`, `rdtsc` and the
+      fences: 99.2% of the functions instead of 76%.) More than one
+      switch at a time is not planned: a limit kept by the owner's
+      decision (2026-12-17; one bit of a thread says which side it is
+      on, and Linux has one transition at a time too).
       (The check that no jump of a function aims into the
       instructions the stub runs is the kernel's too since
       2026-12-15: `livepatch_md_entry_jumps()`.)

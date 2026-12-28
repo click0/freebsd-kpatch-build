@@ -98,8 +98,9 @@ kldunload pt_forms && kldunload kpbmod
 # Functions whose call lies under the jump at their entry: behind the
 # frame, as most of the functions have it that no stub could run before,
 # and first of all; and two that a stub leaves by a return and by a jump
-# (kpbmod_call.c).  Two threads sleep in what the old functions called.  The jumps are written over the calls, and only the
-# bytes the functions had say that the two are still inside.
+# (kpbmod_call.c).  Two threads sleep in what the old functions called.
+# The jumps are written over the calls, and only the bytes the functions
+# had say that the two are still inside.
 kldload kpbmod && kldload /mnt/pt_call.ko
 @expect-rc 0
 sysctl -n kern.patch.pt_call.per_thread debug.kpbmod.call
