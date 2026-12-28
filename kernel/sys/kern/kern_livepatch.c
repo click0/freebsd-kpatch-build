@@ -280,6 +280,12 @@ struct livepatch_range {
 	uintptr_t	hi;
 	const char	*name;
 	bool		module;		/* the code of a module being left */
+	/*
+	 * The first bytes of a function as it has them, from lo on, while
+	 * its entry leads to a stub.
+	 */
+	const uint8_t	*own;
+	size_t		nown;
 };
 
 struct livepatch_tr;
@@ -2116,6 +2122,26 @@ livepatch_link_finish(linker_file_t lf)
 }
 
 /*
+ * Is v, in the range, a return address: does a call stand before it?  One
+ * of the first instructions of a function may be a call, which the jump at
+ * the entry has written over while the function is switched thread by
+ * thread.  A thread that made it before returns behind the jump, and so
+ * does one that a stub made it for (livepatch_md_stub()): the bytes that
+ * the function has of its own tell.
+ */
+static bool
+livepatch_retaddr(const struct livepatch_range *r, uintptr_t v)
+{
+	uintptr_t own;
+
+	if (livepatch_md_retaddr(v, r->lo))
+		return (true);
+	own = (uintptr_t)r->own;
+	return (v - r->lo <= r->nown &&
+	    livepatch_md_retaddr(own + (v - r->lo), own));
+}
+
+/*
  * Transitions.
  *
  * Does the word at w, on a stack ending at top, place its thread in one of
@@ -2151,7 +2177,7 @@ livepatch_hit(const struct livepatch_rv *rv, const uintptr_t *w, uintptr_t top,
 			return (r);
 		}
 		/* A call at the end of the range returns to hi. */
-		if (v > r->lo && livepatch_md_retaddr(v, r->lo)) {
+		if (v > r->lo && livepatch_retaddr(r, v)) {
 			*ret = true;
 			return (r);
 		}
@@ -2262,16 +2288,24 @@ static bool	livepatch_on_cpu(const struct livepatch_rv *rv,
 		    const struct thread *td);
 
 /*
- * The function that the call before v calls, in the code from lo on, or 0.
- * A module that is a shared object (arm64) calls functions of other files
+ * The function that the call before v calls, in the range, or 0.  A call
+ * among the first instructions of a function is read where its own bytes
+ * are kept, and its distance counts from its place in the function.  A
+ * module that is a shared object (arm64) calls functions of other files
  * through its procedure linkage table.
  */
 static uintptr_t
-livepatch_call_target(uintptr_t v, uintptr_t lo)
+livepatch_call_target(const struct livepatch_range *r, uintptr_t v)
 {
-	uintptr_t slot, t;
+	uintptr_t own, slot, t;
 
-	t = livepatch_md_call_target(v, lo);
+	if (v - r->lo <= r->nown) {
+		own = (uintptr_t)r->own;
+		t = livepatch_md_call_target(own + (v - r->lo), own);
+		if (t != 0)
+			t += r->lo - own;
+	} else
+		t = livepatch_md_call_target(v, r->lo);
 	if (t == 0 || !livepatch_code_ok(t, LIVEPATCH_PLT_LEN))
 		return (t);
 	slot = livepatch_md_plt(t);
@@ -2462,7 +2496,7 @@ livepatch_stale(const struct livepatch_range *r, uintptr_t w, uintptr_t v,
 		}
 	}
 	if (!trap) {
-		t = livepatch_call_target(v, r->lo);
+		t = livepatch_call_target(r, v);
 		if (t != 0 && livepatch_entry_framed(t))
 			return (true);
 	}
@@ -3118,6 +3152,26 @@ livepatch_range_func(struct livepatch_range *ranges, size_t *n,
 }
 
 /*
+ * The same for a function whose entry leads to a stub meanwhile: what it
+ * starts with, own, is not at its entry then.
+ */
+static void
+livepatch_range_own(struct livepatch_range *ranges, size_t *n,
+    uintptr_t addr, size_t size, const char *name, const uint8_t *own,
+    size_t nown)
+{
+	size_t head, k;
+
+	k = *n;
+	livepatch_range_func(ranges, n, addr, size, name);
+	head = livepatch_md_head(addr);
+	if (*n == k || head >= nown)
+		return;
+	ranges[k].own = own + head;
+	ranges[k].nown = nown - head;
+}
+
+/*
  * The redirections of a set that a transition leaves, where they are more
  * than one instruction: a thread stopped behind the first of them would go
  * on in the middle of what is written there.
@@ -3490,11 +3544,11 @@ livepatch_tr_new(struct livepatch_set *s, bool enable)
 	for (i = 0; i < tr->nsites; i++) {
 		st = &tr->sites[i];
 		if (st->from == NULL)
-			livepatch_range_func(tr->old, &tr->nold, st->addr,
-			    st->size, st->name);
+			livepatch_range_own(tr->old, &tr->nold, st->addr,
+			    st->size, st->name, st->own, st->nown);
 		if (st->to == NULL)
-			livepatch_range_func(tr->new, &tr->nnew, st->addr,
-			    st->size, st->name);
+			livepatch_range_own(tr->new, &tr->nnew, st->addr,
+			    st->size, st->name, st->own, st->nown);
 	}
 	livepatch_range_module(enable ? tr->new : tr->old, enable ? &tr->nnew :
 	    &tr->nold, s->file);

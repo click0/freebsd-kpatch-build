@@ -129,11 +129,11 @@ livepatch_md_retaddr(uintptr_t v, uintptr_t lo)
 }
 
 static uintptr_t
-livepatch_call_target(uintptr_t v, uintptr_t lo)
+livepatch_call_target(const struct livepatch_range *r, uintptr_t v)
 {
 	int f, k;
 
-	if ((k = call_at(v)) < 0 || v - CALL_LEN < lo)
+	if ((k = call_at(v)) < 0 || v - CALL_LEN < r->lo)
 		return (0);
 	f = (int)((v - KERNBASE) / FSIZE);
 	return (target[f][k] < 0 ? 0 : KERNBASE + target[f][k] * FSIZE);

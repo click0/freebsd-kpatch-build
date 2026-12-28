@@ -572,10 +572,21 @@ class ReaderCornersTest(TmpCase):
         self.assertEqual(x86.entry_len(h("4883ec184889f8c3")), 7)
         # A global variable, addressed by %rip: the stub corrects it.
         self.assertEqual(x86.entry_len(h("488b0500000000c3")), 7)
-        for code in ("", "55", "554889e5", "554889e5c3", "e800000000c3",
+        for code in ("", "55", "554889e5", "554889e5c3", "e800000000",
                      "b801000000", "f737909090c3", "ff17909090c3",
                      "f0ffc0909090c3", "66488b07909090"):
             self.assertEqual(x86.entry_len(h(code)), 0, code)
+        # A call by name, always the last of them: the stub pushes the
+        # address behind it and jumps.  Not through a pointer.
+        for code, n in (("e800000000c3", 5), ("554889e5e8000000005dc3", 9),
+                        ("50e80000000058c3", 6), ("554889e5e80000", 0),
+                        ("554889e5ffd05dc3", 0), ("66e800000000c3", 0)):
+            self.assertEqual(x86.entry_len(h(code)), n, code)
+        self.assertIsNone(x86.per_thread_problem(
+            h("554889e5e80000000085c075fc5dc3")))
+        self.assertRegex(x86.per_thread_problem(
+            h("554889e5e80000000085c075f75dc3")),
+            r"a jump at \+0xb aims at \+0x4, one of its first 9 bytes")
         # A test of a byte, 16 bits, a lock, a shift.
         for code, n in (("f6050000000001c3", 7), ("f6470401905d", 5),
                         ("66c7070100c3", 5), ("6689c8909090", 5),

@@ -679,7 +679,8 @@ const char *livepatch_md_entry_jumps(const uint8_t *text, size_t size,
  * function at resume.  An instruction among them that addresses memory by
  * the program counter gets the displacement that reaches the same place
  * from the stub, and a jump on a condition a distance of 32 bits to where
- * it aimed.  On arm64 the stub is reached through a veneer, like a
+ * it aimed; a call leaves the return address that it leaves in the
+ * function (livepatch_retaddr() in kern_livepatch.c).  On arm64 the stub is reached through a veneer, like a
  * replacement, and what that took back of the entry is done again before
  * them; an address relative to the program counter is loaded there, and a
  * test that branches chooses between two addresses.  0, or ERANGE for a

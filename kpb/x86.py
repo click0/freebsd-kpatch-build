@@ -439,13 +439,21 @@ def _movable_pad(code, pos, n):
 
 def _movable(code, pos, end):
     """movable(), and the bytes of the distance the instruction ends
-    with when it is a jump on a condition (1 or 4), else 0."""
+    with when it is a jump (1 or 4), else 0."""
     n = end - pos
     i = _movable_pad(code, pos, n)
     if i:
         return i, 0
     if n >= 2 and code[pos] == 0xF3 and code[pos + 1] == 0x90:  # pause
         return 2, 0
+    if code[pos:pos + 1] == b"\xe8":                # call rel32
+        return (5 if n >= 5 else 0), 0
+    if code[pos:pos + 1] == b"\xeb":                # jmp rel8
+        return (2 if n >= 2 else 0), 1
+    if code[pos:pos + 1] == b"\xe9":                # jmp rel32
+        return (5 if n >= 5 else 0), 4
+    if code[pos:pos + 1] == b"\xc3":                # ret
+        return 1, 0
     gs = o16 = lock = False
     while i < n:
         b = code[pos + i]
@@ -558,11 +566,12 @@ def movable(code, pos, end):
     cmovcc; all of these on 16 bits too (one 66), and those that write
     memory with a lock prefix; memory addressed by
     registers, at a fixed offset in %gs or by %rip (the stub corrects
-    that displacement); a jump on a condition with a distance of 8 or 32
-    bits (the stub's copy of it aims at the same place); nop in its forms
-    of one to ten bytes (90 and 0f 1f /0, after up to two 66), which
-    -fpatchable-function-entry puts first.  No call: it would leave a
-    return address into the stub, or one that no call stands before."""
+    that displacement); a jump, on a condition or not, with a distance of
+    8 or 32 bits (the stub's copy of it aims at the same place); nop in
+    its forms of one to ten bytes (90 and 0f 1f /0, after up to two 66),
+    which -fpatchable-function-entry puts first; ret; and call rel32, of
+    which the stub makes a push of the address behind it in the function
+    and a jump.  No call and no jump through a pointer."""
     return _movable(code, pos, end)[0]
 
 
@@ -570,9 +579,11 @@ def entry_len(code, start=0, end=None):
     """How many bytes at the start of the function code[start:end] a stub
     runs in its place (livepatch_md_entry() of kernel/): whole movable
     instructions that cover the jump.  0 when it does not start so, when
-    one of them is a jump into the others after the first, or when the
-    stub has no room for them (it gives a short jump a 32-bit
-    distance)."""
+    one of them is a jump into the others after the first, when a return
+    or a jump without a condition is not the last of them (what stands
+    behind it is reached from elsewhere, perhaps by the table of a switch,
+    where no search for jumps finds it), or when the stub has no room for
+    them (it gives a short jump a 32-bit distance)."""
     end = len(code) if end is None else end
     lim = min(end, start + ENTRY_MAX)
     pos = start
@@ -582,11 +593,14 @@ def entry_len(code, start=0, end=None):
         n, rel = _movable(code, pos, lim)
         if n == 0:
             return 0
+        leaves = code[pos] in (0xC3, 0xE9, 0xEB)
         pos += n
+        if leaves and pos - start < JMP_LEN:
+            return 0
         if rel:
             jumps.append(pos - start + int.from_bytes(
                 code[pos - rel:pos], "little", signed=True))
-            room -= JCC_LEN - n
+            room -= (JMP_LEN if leaves else JCC_LEN) - n
     n = pos - start
     if pos >= end or n > room:
         return 0

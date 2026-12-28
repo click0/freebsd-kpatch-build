@@ -69,10 +69,13 @@
 
 #define	LIVEPATCH_JMP		0xe9
 #define	LIVEPATCH_JMP_LEN	5
+#define	LIVEPATCH_JMP8		0xeb	/* jmp rel8 */
+#define	LIVEPATCH_RET		0xc3
 #define	LIVEPATCH_INT3		0xcc
 #define	LIVEPATCH_CALL		0xe8	/* call rel32 */
 #define	LIVEPATCH_CALL_LEN	5
 #define	LIVEPATCH_GRP5		0xff	/* call *r/m is ff /2 */
+#define	LIVEPATCH_PUSH		0x68	/* push $imm32 */
 #define	LIVEPATCH_JCC_LEN	6	/* 0f 8x rel32 */
 #define	LIVEPATCH_JNZ		0x85
 #define	LIVEPATCH_JZ		0x84
@@ -791,8 +794,8 @@ livepatch_md_modrm(const uint8_t *p, size_t n, size_t *pcrel)
 /*
  * Length of the instruction at p (n bytes are readable) if it is one a
  * stub may run in a function's place, else 0.  Only what compilers start
- * a function with, in forms that do not change the program counter, or
- * only by a jump on a condition, and use it at most to address memory:
+ * a function with, in forms that change the program counter only to jump,
+ * call or return, and else use it at most to address memory:
  * endbr64; push and pop of a register, push of memory; mov of an
  * immediate to a register; mov, movzx, movsx, movsxd, lea, xchg, add, adc,
  * sub, sbb, and, or, xor, cmp, test and imul between registers or a
@@ -804,21 +807,26 @@ livepatch_md_modrm(const uint8_t *p, size_t n, size_t *pcrel)
  * all of these on 16 bits too (one 66), and those that write memory with a
  * lock prefix; memory addressed by
  * registers, at a fixed offset in %gs (mov %gs:0, %rax, the running
- * thread) or by %rip (a global variable); a jump on a condition with a
- * distance of 8 or 32 bits; and nop in its forms of one to ten bytes (90
- * and 0f 1f /0, after up to two 66), which -fpatchable-function-entry
- * puts first.
+ * thread) or by %rip (a global variable); a jump, on a condition or not,
+ * with a distance of 8 or 32 bits; nop in its forms of one to ten bytes
+ * (90 and 0f 1f /0, after up to two 66), which -fpatchable-function-entry
+ * puts first; ret, which leaves the function from a stub as well as from
+ * its own code; and a call of a function by its name (call rel32), which
+ * is the last of them, because it reaches past the jump.
  *
- * No call: from a stub it would leave a return address into the stub,
- * and made of a push and a jump one that no call stands before, which
- * the reading of a stack does not take for a return address.  Nothing
- * that can trap but by the memory it addresses (no div).
+ * The stub does not call: that would leave a return address into the
+ * stub on the stack.  It pushes the address behind the call in the
+ * function and jumps, and the function that is called returns there.  The
+ * call itself is not there any more, so the reading of a stack looks for
+ * it in the bytes the function had (livepatch_retaddr()).  No call and no
+ * jump through a pointer.  Nothing that can trap but by the memory it
+ * addresses (no div).
  *
  * *pcrel is the offset in the instruction of a displacement relative to
  * the program counter, which a copy elsewhere must have corrected
  * (livepatch_md_stub()), else 0.  A nop has none: it addresses nothing.
- * *jcc is the size of the distance a jump on a condition ends with (1 or
- * 4), else 0: the copy needs one that reaches the same place.
+ * *jcc is the size of the distance a jump ends with (1 or 4), else 0: the
+ * copy needs one that reaches the same place.
  */
 static size_t
 livepatch_md_movable(const uint8_t *p, size_t n, size_t *pcrel, size_t *jcc)
@@ -834,6 +842,20 @@ livepatch_md_movable(const uint8_t *p, size_t n, size_t *pcrel, size_t *jcc)
 		return (i);
 	if (n >= 2 && p[0] == 0xf3 && p[1] == 0x90)	/* pause */
 		return (2);
+	if (n >= 1 && p[0] == LIVEPATCH_CALL) {		/* call rel32 */
+		*pcrel = 1;
+		return (n >= LIVEPATCH_CALL_LEN ? LIVEPATCH_CALL_LEN : 0);
+	}
+	if (n >= 1 && p[0] == LIVEPATCH_JMP8) {		/* jmp rel8 */
+		*jcc = 1;
+		return (n >= 2 ? 2 : 0);
+	}
+	if (n >= 1 && p[0] == LIVEPATCH_JMP) {		/* jmp rel32 */
+		*jcc = 4;
+		return (n >= LIVEPATCH_JMP_LEN ? LIVEPATCH_JMP_LEN : 0);
+	}
+	if (n >= 1 && p[0] == LIVEPATCH_RET)
+		return (1);
 	gs = o16 = lock = false;
 	for (; i < n; i++) {
 		if (p[i] == 0x65 && !gs)
@@ -1019,6 +1041,18 @@ livepatch_md_movable(const uint8_t *p, size_t n, size_t *pcrel, size_t *jcc)
 	return (i + k + imm);
 }
 
+/*
+ * Length of the stub's copy of a jump that starts with this byte: one
+ * without a condition or one with.
+ */
+static size_t
+livepatch_md_jump_len(uint8_t op)
+{
+
+	return (op == LIVEPATCH_JMP || op == LIVEPATCH_JMP8 ?
+	    LIVEPATCH_JMP_LEN : LIVEPATCH_JCC_LEN);
+}
+
 size_t
 livepatch_md_entry(const uint8_t *text, size_t size)
 {
@@ -1032,10 +1066,18 @@ livepatch_md_entry(const uint8_t *text, size_t size)
 		len = livepatch_md_movable(text + pos, n - pos, &pcrel, &jcc);
 		if (len == 0)
 			return (0);
+		/*
+		 * What stands behind a return or a jump without a condition
+		 * is reached from elsewhere, perhaps by the table of a
+		 * switch, which livepatch_md_entry_jumps() does not see.
+		 */
+		if (pos + len < LIVEPATCH_JMP_LEN && (text[pos] ==
+		    LIVEPATCH_RET || text[pos] == LIVEPATCH_JMP8))
+			return (0);
 		if (jcc == 0)
 			continue;
 		/* The stub's copy has a distance of 32 bits. */
-		room -= LIVEPATCH_JCC_LEN - len;
+		room -= livepatch_md_jump_len(text[pos]) - len;
 		to[njumps++] = (int64_t)(pos + len) + (jcc == 1 ?
 		    (int8_t)text[pos + len - 1] :
 		    (int32_t)le32dec(text + pos + len - 4));
@@ -1304,7 +1346,7 @@ livepatch_md_entry_jumps(const uint8_t *text, size_t size, size_t len)
 	size_t k, pos, rel;
 	int64_t to;
 
-	/* The first instructions are known to be no jumps. */
+	/* Jumps among the first instructions: livepatch_md_entry(). */
 	for (pos = len; pos < size; pos += k) {
 		k = livepatch_md_insn(text + pos, size - pos, &rel);
 		if (k == 0)
@@ -1383,7 +1425,7 @@ livepatch_md_stub(uint8_t *code, uintptr_t at, uintptr_t on, uintptr_t off,
     const uint8_t *entry, size_t len, uintptr_t resume)
 {
 	int64_t disp;
-	uintptr_t start;
+	uintptr_t back, start;
 	size_t jcc, k, n, pcrel, pos;
 	bool own;
 
@@ -1420,9 +1462,12 @@ livepatch_md_stub(uint8_t *code, uintptr_t at, uintptr_t on, uintptr_t off,
 		/*
 		 * The function's first instructions.  One that addresses
 		 * memory by the program counter does so from here now: its
-		 * displacement takes up the way back.  A jump on a
-		 * condition gets the distance from here to where it aimed,
-		 * in 32 bits whatever it had.
+		 * displacement takes up the way back.  A jump gets the
+		 * distance from here to where it aimed, in 32 bits
+		 * whatever it had.  A call is made of a push of the
+		 * address behind it in the function, where it leads back,
+		 * and a jump: as many bytes as the call itself and the
+		 * jump back, which it needs no more.
 		 */
 		start = resume - len;
 		for (pos = 0; pos < len; pos += k) {
@@ -1431,15 +1476,20 @@ livepatch_md_stub(uint8_t *code, uintptr_t at, uintptr_t on, uintptr_t off,
 			if (k == 0)
 				return (EINVAL);
 			if (jcc != 0) {
-				if (n + LIVEPATCH_JCC_LEN + LIVEPATCH_JMP_LEN >
-				    LIVEPATCH_STUB_SIZE)
+				if (n + livepatch_md_jump_len(entry[pos]) +
+				    LIVEPATCH_JMP_LEN > LIVEPATCH_STUB_SIZE)
 					return (EINVAL);
 				disp = (int64_t)(pos + k) + (jcc == 1 ?
 				    (int8_t)entry[pos + k - 1] :
 				    (int32_t)le32dec(entry + pos + k - 4));
-				code[n++] = 0x0f;
-				code[n++] = jcc == 1 ?
-				    entry[pos] + 0x10 : entry[pos + 1];
+				if (livepatch_md_jump_len(entry[pos]) ==
+				    LIVEPATCH_JMP_LEN)
+					code[n++] = LIVEPATCH_JMP;
+				else {
+					code[n++] = 0x0f;
+					code[n++] = jcc == 1 ?
+					    entry[pos] + 0x10 : entry[pos + 1];
+				}
 				n += 4;
 				if (!livepatch_md_rel32(code + n - 4, at + n,
 				    start + disp))
@@ -1448,6 +1498,20 @@ livepatch_md_stub(uint8_t *code, uintptr_t at, uintptr_t on, uintptr_t off,
 			}
 			if (n + k + LIVEPATCH_JMP_LEN > LIVEPATCH_STUB_SIZE)
 				return (EINVAL);
+			if (entry[pos] == LIVEPATCH_CALL) {
+				back = start + pos + k;
+				disp = (int32_t)le32dec(entry + pos + pcrel);
+				/* The push extends the sign of 32 bits. */
+				if ((uintptr_t)(intptr_t)(int32_t)back != back)
+					return (ERANGE);
+				code[n++] = LIVEPATCH_PUSH;
+				le32enc(code + n, (uint32_t)back);
+				n += 4;
+				code[n++] = LIVEPATCH_JMP;
+				n += 4;
+				return (livepatch_md_rel32(code + n - 4,
+				    at + n, back + disp) ? 0 : ERANGE);
+			}
 			memcpy(code + n, entry + pos, k);
 			if (pcrel != 0) {
 				disp = (int32_t)le32dec(entry + pos + pcrel);
