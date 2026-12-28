@@ -15,6 +15,7 @@ Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 import contextlib
 import io
 import os
+import re
 import shutil
 import struct
 import sys
@@ -130,6 +131,37 @@ int size_of(int i) { return (sizes[i & 7]); }
 int call(int i, int v) { return (calls[i & 1](v)); }
 int unrelated(int v) { return (v ^ limit ^ zero); }
 """
+# Variables of which every CPU, or every network stack, has a copy: what
+# DPCPU_DEFINE() and VNET_DEFINE() make, and how DPCPU_PTR() finds them.
+VARS = """
+#define SET(s) __attribute__((__section__(s), __used__))
+#ifdef __PIC__          /* as sys/pcpu.h for a module of arm64 */
+#define STATIC_SET
+#pragma clang diagnostic ignored "-Wmissing-variable-declarations"
+#else
+#define STATIC_SET static
+#endif
+#define AT(b, n) (*(__typeof(n) *)((b) + (unsigned long)&n))
+extern char pcpu_entry_modspace[], vnet_entry_modspace[];
+char pcpu_entry_modspace[2048] SET("set_pcpu") = "";
+char vnet_entry_modspace[32768] SET("set_vnet") = "";
+STATIC_SET int pcpu_entry_old SET("set_pcpu") = 3;
+extern long pcpu_entry_shown;
+long pcpu_entry_shown SET("set_pcpu") = 4;
+STATIC_SET int vnet_entry_old SET("set_vnet") = 5;
+/* NEW DATA */
+long count(char *, char *), other(char *);
+long count(char *p, char *v)
+{
+	return (AT(p, pcpu_entry_old) + AT(p, pcpu_entry_shown) +
+	    AT(v, vnet_entry_old));
+}
+"""
+VARS_USER = """
+long other(char *), last(void);
+long other(char *p) { return ((long)p * 3); }
+long last(void) { return (8); }
+"""
 SHARED = "int shared_get(int);\nint shared_get(int v) { return (v - 1); }\n"
 MODULE = HEAD + """
 struct vop_vector mod_ops = { .vop_default = &base_ops };
@@ -154,7 +186,8 @@ class DataTest(unittest.TestCase):
         cls.tmp = tempfile.mkdtemp(prefix="kpb-data.")
         cls.sources = {"start.c": START, "kern_vfs.c": VFS,
                        "kern_users.c": USERS, "kern_table.c": TABLE,
-                       "kern_shared.c": SHARED}
+                       "kern_shared.c": SHARED, "kern_vars.c": VARS,
+                       "kern_vars_user.c": VARS_USER}
         objs = [cls.compile("k", f, t, cls.flags)
                 for f, t in cls.sources.items()]
         cls.kernel = os.path.join(cls.tmp, "kernel.full")
@@ -165,9 +198,12 @@ class DataTest(unittest.TestCase):
         cls.kimg = KernelImage(cls.kernel)
         cls.sources["mod_vfs.c"] = MODULE
         cls.sources["mod_table.c"] = TABLE
+        cls.sources["mod_vars.c"] = re.sub(
+            r"(?m)^(extern )?char .*modspace.*\n", "", VARS)
         cls.mods = os.path.join(cls.tmp, "modules")
         cls.fs = cls.link("fs.ko", "mod_vfs.c")
         cls.tab = cls.link("tab.ko", "mod_table.c")
+        cls.vars = cls.link("vars.ko", "mod_vars.c")
 
     @classmethod
     def tearDownClass(cls):
@@ -211,21 +247,32 @@ class DataTest(unittest.TestCase):
             chosen=chosen)
         return diffs[0], (exs or [None])[0]
 
-    def finish(self, ex, **kw):
-        """The patch module of an Extraction, linked and read back."""
+    def finish(self, *exs, **kw):
+        """The patch module of the Extractions, linked and read back."""
         mo = self.compile(os.path.basename(self.kmod), "kpb_meta.c",
-                          module.render_meta_c("demo", [ex],
+                          module.render_meta_c("demo", exs,
                                                self.kimg.build_id, **kw),
                           self.mflags)
         ko = os.path.join(self.kmod, "demo.ko")
         kld = ko[:-3] + ".kld"
-        tp.sh([tp.LD, "-r", "-o", kld if self.ARM64 else ko, mo, ex.out_path])
+        out = kld if self.ARM64 else ko
+        tp.sh([tp.LD, "-r", "-o", out, mo] + [ex.out_path for ex in exs])
+        # As the build of a module does with what is not in EXPORT_SYMS.
+        tp.sh(["llvm-objcopy"] + ["--localize-symbol=" + s.name
+                                  for s in elf.ElfFile(out).symbols
+                                  if s.defined and not s.local and
+                                  s.name not in (module.METADATA_SYMBOL,
+                                                 module.OBJS_SYMBOL,
+                                                 module.STUBS_SYMBOL,
+                                                 module.DATA_SYMBOL)] +
+              [out])
         if self.ARM64:
-            tp.sh([tp.LD, "-m", "aarch64elf", "-shared", "-z", "notext", "-z",
+            tp.sh([tp.LD, "-m", "aarch64elf", "-shared", "--no-relax", "-z",
+                   "notext", "-z",
                    "norelro", "--build-id=sha1", "--hash-style=sysv", "-o",
                    ko, kld])
-        module.finalize(ko, [r.local_name for r in ex.relocs])
-        build.check_module(ko, "demo", [ex], self.kimg)
+        module.finalize(ko, [r.local_name for ex in exs for r in ex.relocs])
+        build.check_module(ko, "demo", exs, self.kimg)
         return module.PatchModule(ko)
 
     def value(self, ex, name, target=None):
@@ -623,6 +670,178 @@ class DataTest(unittest.TestCase):
                 "--change-data", "limit", pair]), 0)
         with open(os.path.join(d, "Makefile")) as fh:
             self.assertIn("kpatch_info livepatch_data", fh.read())
+
+
+    # -- new variables with copies ---------------------------------------------
+
+    NEW_VARS = (
+        ("/* NEW DATA */", """
+STATIC_SET char pcpu_entry_pad SET("set_pcpu") = 1;
+STATIC_SET long pcpu_entry_new SET("set_pcpu") = 7;
+STATIC_SET long vnet_entry_new[600] SET("set_vnet") = { 8, 9 };
+extern int *vnet_pointer;
+int *vnet_pointer = (int *)&vnet_entry_new[1];
+"""),
+        ("return (AT(p, pcpu_entry_old)",
+         "AT(p, pcpu_entry_new) += AT(p, pcpu_entry_pad);\n\t"
+         "AT(v, vnet_entry_new[520]) += *vnet_pointer;\n\t"
+         "return (AT(p, pcpu_entry_old)"))
+    # Where the kernel puts them, no more aligned than it does.
+    MOVED = {"set_pcpu": 0xffff000000abc128, "set_vnet": 0xffff000000bcd7f0}
+
+    def new_vars(self, name):
+        text = self.sources[name]
+        for a, b in self.NEW_VARS:
+            self.assertEqual(text.count(a), 1, a)
+            text = text.replace(a, b)
+        return text
+
+    def contents(self, pm, name):
+        sec, = [s for s in pm.elf.sections if s.name == name]
+        return bytes(sec.data)
+
+    def test_new_variables(self):
+        for name, target in (("kern_vars.c", None),
+                             ("mod_vars.c", ModuleImage(self.vars))):
+            d, ex = self.analyze(name, self.new_vars(name), target=target)
+            self.assertEqual((d.errors, ex.errors), ([], []))
+            self.assertEqual(ex.warnings, [])
+            self.assertEqual(d.copies, {
+                "pcpu_entry_pad": "set_pcpu", "pcpu_entry_new": "set_pcpu",
+                "vnet_entry_new": "set_vnet"})
+            self.assertEqual(sorted((v.name, v.set, v.size)
+                                    for v in ex.variables), [
+                ("pcpu_entry_new", "set_pcpu", 8),
+                ("pcpu_entry_pad", "set_pcpu", 1),
+                ("vnet_entry_new", "set_vnet", 4800)])
+            self.assertEqual(d.as_dict()["new_variables_with_copies"],
+                             d.copies)
+            build.check_variables(self.kimg, [ex])
+            out = io.StringIO()
+            build.print_report([d], [ex], out)
+            self.assertIn("new data vnet_entry_new (every network stack has "
+                          "its own)\n", out.getvalue())
+            pm = self.finish(ex, stubs=self.ARM64 and target is not None)
+            # The new ones with their first values, and nothing else.
+            pcpu = self.contents(pm, "set_pcpu")
+            self.assertEqual(len(pcpu), 16)
+            self.assertEqual(sorted((pcpu[:8], pcpu[8:])), sorted(
+                (struct.pack("<Q", 7), struct.pack("<Q", 1))))
+            self.assertEqual(self.contents(pm, "set_vnet"), struct.pack(
+                "<2Q", 8, 9) + bytes(4784))
+            # The others are the kernel's, or the module's.
+            obj = "kernel" if target is None else "vars.ko"
+            there = {r["sym"] for r in pm.relocs if r["obj"] == obj}
+            self.assertLessEqual({"pcpu_entry_old", "vnet_entry_old"}, there)
+            if self.ARM64:
+                self.reached(ex, target, pcpu.index(b"\7"))
+
+    def reached(self, ex, target, new):
+        ld = ta.Loaded(os.path.join(self.kmod, "demo.ko"), self.kimg, target,
+                       self.MOVED)
+        data, _calls = ld.reached(ex.funcs[0].new_name)
+        image = target or self.kimg
+        pcpu, vnet = self.MOVED["set_pcpu"], self.MOVED["set_vnet"]
+        want = [image.matches(n)[0].value for n in (
+            "pcpu_entry_old", "vnet_entry_old", "pcpu_entry_shown")]
+        # Each may be reached by the address or with the offset in it.
+        self.assertIn(pcpu + new, data)
+        self.assertIn(pcpu + 8 - new, data)
+        self.assertTrue({vnet, vnet + 520 * 8} & set(data), data)
+        self.assertLessEqual(set(want), set(data))
+        ptr = [a for a, v in ld.mem.items() if v == vnet + 8]
+        self.assertEqual(len(ptr), 1)       # vnet_pointer
+
+    def test_new_variables_of_another_file(self):
+        """What one file of the patch adds and another uses: a variable
+        with copies, one without, and a function."""
+        new = {"kern_vars.c": VARS.replace("/* NEW DATA */", """
+long pcpu_entry_far SET("set_pcpu") = 7;
+long plain_far = 9;
+long far(void);
+long far(void) { return (plain_far); }
+"""),
+               "kern_vars_user.c": VARS_USER.replace(
+                   "long other(char *), last(void);", """
+long other(char *), last(void), far(void);
+extern long pcpu_entry_far, plain_far;
+extern long (*volatile keep_far)(void);
+long (*volatile keep_far)(void);
+""").replace("((long)p * 3)", "((*(long *)(p + (unsigned long)"
+             "&pcpu_entry_far))++ + ++plain_far)").replace(
+                 "return (8)", "keep_far = far; return (8)")}
+        units = []
+        self.kmod = os.path.join(self.tmp, "far_kmod")
+        for name, text in sorted(new.items()):
+            units.append((name, self.compile(
+                "far_o", name, self.sources[name], self.flags + tp.SPLIT),
+                self.compile("far_p", name, text, self.flags + tp.SPLIT),
+                None))
+        diffs, exs = build.analyze(units, self.kimg, self.kmod)
+        self.assertEqual([d.errors for d in diffs], [[], []])
+        self.assertEqual([(ex.errors, ex.warnings) for ex in exs],
+                         [([], [])] * 2)
+        pm = self.finish(*exs)
+        self.assertEqual(self.contents(pm, "set_pcpu"), struct.pack("<Q", 7))
+        if not self.ARM64:
+            return
+        ld = ta.Loaded(os.path.join(self.kmod, "demo.ko"), self.kimg,
+                       moved=self.MOVED)
+        funcs = {f.name: f.new_name for ex in exs for f in ex.funcs}
+        data, _calls = ld.reached(funcs["other"])
+        self.assertIn(self.MOVED["set_pcpu"], data)
+        there = {s.name: ta.MODBASE + s.value for s in ld.elf.symbols}
+        self.assertIn(there["plain_far"], data)
+        data, _calls = ld.reached(funcs["last"])
+        self.assertIn(there["far"], data)
+
+    def test_variables_the_kernel_cannot_place(self):
+        base = "static long %s SET(\"%s\")%s;"
+        use = ("return (AT(p, pcpu_entry_old)",
+               "return (AT(p, new_one[0]) + AT(p, pcpu_entry_old)")
+        for decl, said in (
+                (base % ("new_one[257]", "set_pcpu", " = { 1 }"),
+                 "the new per-CPU variables have 2056 bytes; the kernel has "
+                 "2048 for those of all modules"),
+                (base % ("new_one[4097]", "set_vnet", " = { 1 }"),
+                 "the new VNET variables have 32784 bytes; the kernel has "
+                 "32768")):
+            d, ex = self.analyze("kern_vars.c", VARS.replace(
+                "/* NEW DATA */", decl).replace(*use))
+            self.assertEqual((d.errors, ex.errors), ([], []))
+            with self.assertRaisesRegex(build.BuildError, said):
+                build.check_limits(self.kimg, [ex])
+            with self.assertRaisesRegex(build.BuildError, "the kernel has no "
+                                        "room for .* variables of a module"):
+                build.check_limits(mock.Mock(
+                    live_patch_side="kpatch", matches=lambda n: []), [ex])
+        # The copies are made before the linker relocates the first values.
+        d, ex = self.analyze("kern_vars.c", VARS.replace(
+            "/* NEW DATA */", "static long here; static long *new_one[1] "
+            "SET(\"set_pcpu\") = { &here };").replace(
+                use[0], use[1].replace("AT(p, new_one[0])",
+                                       "*AT(p, new_one[0])")))
+        self.assertEqual(len(ex.errors), 1)
+        self.assertIn("the first value of 'new_one' holds a pointer",
+                      ex.errors[0])
+        d, ex = self.analyze("kern_vars.c", VARS.replace(
+            "/* NEW DATA */", base % (
+                "new_one[8]", "set_pcpu", " __attribute__((__aligned__(64)))"
+                " = { 1 }")).replace(*use))
+        self.assertEqual(ex.errors, [])
+        self.assertIn("'new_one' may want an alignment of 64; the kernel "
+                      "aligns such variables of a module to 8", ex.warnings)
+
+    def test_variables_taken_away_or_changed(self):
+        d, ex = self.analyze("kern_vars.c", VARS.replace(
+            'STATIC_SET int pcpu_entry_old SET("set_pcpu") = 3;\n', "").replace(
+                "AT(p, pcpu_entry_old) + ", ""))
+        self.assertEqual((d.errors, ex.errors), ([], []))
+        self.assertEqual((d.changed, ex.variables), (["count"], []))
+        for a, b, said in (("= 3", "= 4", "every CPU has its own copy"),
+                           ("= 5", "= 6", "every network stack has its own")):
+            d, _ex = self.analyze("kern_vars.c", VARS.replace(a, b))
+            self.assertIn(said, d.errors[0])
 
 
 class DataArm64Test(DataTest):
