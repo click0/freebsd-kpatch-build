@@ -1846,17 +1846,17 @@ br   x16           (or ret x16)
 
 That takes 16 bytes, 20 with a `bti c` and 24 with a `paciasp`
 (`livepatch_md_need()`, `a64.entry_len()`); a shorter function of a
-module is refused, with the room as well, because where the module will
-be is not known when the patch is loaded or built. Of the functions of
-`LIVEPATCH-ARM64` itself, taken for a module's, that would be 54 of
-23144. The module is a shared object, whose symbol table has the marks
-of the assembler between code and data (`$x`, `$d`; the tool leaves them
-out) and whose pointers to its own data are relocations of addresses,
-not of symbols (`ModuleImage`, `kpb/kernel.py`). `link_elf.c` leaves the
-symbols of a module's per-CPU and VNET variables where the file has
-them, although the variables are elsewhere, and corrects the address
-when it relocates; the hook in `elf_lookup()` does the same for a
-reference by position.
+module is refused, with the room as well, because where the module
+will be is not known when the patch is loaded or built. Of the
+functions of `LIVEPATCH-ARM64` itself, taken for a module's, that
+would be 54 of 23144. The module is a shared object, whose symbol
+table has the marks of the assembler between code and data (`$x`,
+`$d`; the tool leaves them out) and whose pointers to its own data are
+relocations of addresses, not of symbols (`ModuleImage`,
+`kpb/kernel.py`). `link_elf.c` leaves the symbols of a module's
+per-CPU and VNET variables where the file has them, although the
+variables are elsewhere, and corrects the address when it relocates;
+the hook in `elf_lookup()` does the same for a reference by position.
 
 A patch is such a shared object, too, and the boot loader of FreeBSD 14.5,
 15.1 and before takes one without a set of module metadata for a damaged
