@@ -140,8 +140,10 @@ livepatch_call_target(const struct livepatch_range *r, uintptr_t v)
 }
 
 static uintptr_t
-livepatch_func_of(uintptr_t a)
+livepatch_func_of(uintptr_t a, size_t *size)
 {
+	if (size != NULL)
+		*size = FSIZE;
 	if (a < KERNBASE || a >= CODE_END)
 		return (0);
 	return (KERNBASE + (a - KERNBASE) / FSIZE * FSIZE);
@@ -326,7 +328,7 @@ reason(int unwind)
 			return (NONE);
 		ret = swret;
 		if (call_at(ret) < 0 || !framed_at(ret - 1) ||
-		    livepatch_func_of(ret - 1) > ret - CALL_LEN)
+		    livepatch_func_of(ret - 1, NULL) > ret - CALL_LEN)
 			return (NONE);
 		return (THIRD);
 	}

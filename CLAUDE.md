@@ -110,7 +110,8 @@ tests/fuzz/           fuzz tests (README.md there): test_fuzz_*.py, one
                       per reader, with fuzzlib.py; C code of kernel/
                       on the host under ASan and UBSan
                       (test_fuzz_shadow.py, shadow-harness.c;
-                      test_fuzz_stale.py, stale-harness.c); and the
+                      test_fuzz_stale.py, stale-harness.c;
+                      test_fuzz_frames.py, frames-harness.c); and the
                       VM run against kernel/: fuzz.vm, fuzzmod.py
                       (damaged copies of a module), fuzz-guest.sh
                       (loads them)
@@ -440,7 +441,7 @@ applies to FreeBSD's branches, and opens an issue.
   (`livepatch_md_long()`, `livepatch_range_jumps()`). Which entries can
   be patched is decided twice, by `livepatch_md_check()` there and
   `a64.entry_problem()`: change the two together. A return address left
-  over is told by the frame records (`livepatch_md_framed()`; the chain
+  over is told by the frame records (`livepatch_md_step()`; the chain
   ends at a context that an interrupt saved), and
   `tests/fuzz/test_fuzz_stale.py` runs `livepatch_stale()` with the
   machine code of both architectures. In a switch thread by thread a
@@ -681,18 +682,24 @@ applies to FreeBSD's branches, and opens an issue.
   call long over left it (docs/DESIGN.md 4.12): the frame pointers
   reach past the word, it is not the return address of a frame, no
   trap frame lies between the two frames around it, and the call
-  before it names a function that starts with `push %rbp; mov
-  %rsp,%rbp` (`livepatch_md_call_target()`, `livepatch_md_framed()`;
-  the host harness of `tests/test_kernel_side.py` tests both); or,
+  before it names a function that makes its frame before it calls
+  (`livepatch_md_call_target()`; `livepatch_framed()` follows every way
+  from the function's start, and `livepatch_md_step()` of each
+  architecture says what an instruction does: a call, a jump through a
+  pointer or out of the function, a breakpoint and what is not known
+  are doubts; `tests/fuzz/test_fuzz_frames.py` compares it with random
+  functions whose ways are known, the host harness of
+  `tests/test_kernel_side.py` with known ones); or,
   whatever lies between the two frames and whatever the call before
   the word is, the function of the lower frame was called from inside
-  a function that makes its frame first (`livepatch_func_of()`: the
+  a function that makes its frame before it calls
+  (`livepatch_func_of()`: the
   symbols of the kernel and of every loaded module, which the link
   hooks keep in `livepatch_mods`, with a malloc type of its own so
   that `vmstat -m` still shows what the patches hold;
   `kern.patch.unwind=2`, the default); or, below the innermost frame
   of a thread that is switched out, the function that its call of
-  `cpu_switch()` returns to makes its frame first
+  `cpu_switch()` returns to makes its frame before it calls
   (`livepatch_md_switch_ret()`: the saved stack pointer and program
   counter must agree). `test_left_over_return_addresses` runs
   `livepatch_stale()` on a made-up stack on the host, and

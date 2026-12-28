@@ -1623,18 +1623,88 @@ livepatch_md_plt(uintptr_t at __unused)
 }
 
 /*
- * Whether a function that starts with the n bytes at p makes its frame
- * before anything else: push %rbp; mov %rsp,%rbp.
+ * Whether an instruction that livepatch_md_movable() knows, and that is no
+ * call, return or jump, pushes, pops, or has %rsp or %rbp as an operand
+ * in a register (memory they address is none).
  */
-bool
-livepatch_md_framed(const uint8_t *p, size_t n)
+static bool
+livepatch_md_stack_reg(const uint8_t *p)
 {
-	size_t i, k;
+	uint8_t m, op, rex;
+	bool group;
 
-	for (i = 0; (k = livepatch_md_pad(p + i, n - i)) != 0; i += k)
-		;
-	return (n - i >= 4 && p[i] == 0x55 && p[i + 1] == 0x48 &&
-	    p[i + 2] == 0x89 && p[i + 3] == 0xe5);
+	while (*p == 0x65 || *p == 0x66 || *p == 0xf0)
+		p++;
+	rex = 0;
+	if ((*p & 0xf0) == 0x40)
+		rex = *p++;
+	op = *p++;
+	if ((op & 0xf0) == 0x50 || op == 0x68 || op == 0x6a)
+		return (true);				/* push, pop */
+	if ((op & 0xf0) == 0xb0 || (op == 0x0f && (*p & 0xf8) == 0xc8)) {
+		/* mov of an immediate, bswap: the register in the opcode. */
+		m = op == 0x0f ? *p : op;
+		return ((rex & 1) == 0 && ((m & 7) == 4 || (m & 7) == 5));
+	}
+	if (op == 0x98 || op == 0x99 || op == 0xa8 || op == 0xa9 ||
+	    (op < 0x40 && (op & 0x06) == 0x04))
+		return (false);				/* on %rax */
+	if (op == 0x0f) {
+		op = *p++;
+		if (op == 0x31 || op == 0x01 || op == 0xae)
+			return (false);			/* no operands */
+		group = op == 0xba;
+	} else
+		group = (op >= 0x80 && op <= 0x83) || op >= 0xc0;
+	m = *p;
+	if (!group && (rex & 4) == 0 &&
+	    ((m & 0x38) == 0x20 || (m & 0x38) == 0x28))
+		return (true);
+	/* The third bits of a group tell the operation; /6 of ff pushes. */
+	if (group && op == 0xff && (m & 0x38) == 0x30)
+		return (true);
+	return ((m >> 6) == 3 && (rex & 1) == 0 &&
+	    ((m & 7) == 4 || (m & 7) == 5));
+}
+
+/*
+ * The frame is made by push %rbp; mov %rsp,%rbp.  It has to stand right
+ * below the return address, so nothing may push before it.  Of the
+ * others those a stub may run are known, the ones compilers start a
+ * function with; ud2 is where one stops that does not go on.
+ */
+enum livepatch_step
+livepatch_md_step(const uint8_t *p, size_t n, size_t at, size_t *len,
+    size_t *to)
+{
+	size_t jump, pcrel;
+	int32_t dist;
+
+	if (at >= n)
+		return (LIVEPATCH_STEP_DOUBT);
+	p += at;
+	n -= at;
+	if (n >= 4 && p[0] == 0x55 && p[1] == 0x48 && p[2] == 0x89 &&
+	    p[3] == 0xe5)
+		return (LIVEPATCH_STEP_FRAME);
+	if (p[0] == LIVEPATCH_RET ||
+	    (n >= 2 && p[0] == 0x0f && p[1] == 0x0b))
+		return (LIVEPATCH_STEP_END);
+	*len = livepatch_md_movable(p, n, &pcrel, &jump);
+	if (*len == 0 || p[0] == LIVEPATCH_CALL)
+		return (LIVEPATCH_STEP_DOUBT);
+	if (jump == 0)
+		return (livepatch_md_pad(p, n) == 0 &&
+		    livepatch_md_stack_reg(p) ? LIVEPATCH_STEP_DOUBT :
+		    LIVEPATCH_STEP_ON);
+	if (jump == 1)
+		dist = (int8_t)p[*len - 1];
+	else
+		memcpy(&dist, p + *len - sizeof(dist), sizeof(dist));
+	/* A distance that leads out wraps to no offset of the function. */
+	*to = at + *len + (size_t)(intptr_t)dist;
+	return (p[0] == LIVEPATCH_JMP8 || p[0] == LIVEPATCH_JMP ?
+	    LIVEPATCH_STEP_JUMP : LIVEPATCH_STEP_COND);
 }
 
 /*

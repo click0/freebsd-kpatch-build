@@ -2318,51 +2318,14 @@ livepatch_call_target(const struct livepatch_range *r, uintptr_t v)
 }
 
 /*
- * Whether the function at t makes its frame before anything else.  Where
- * an enabled patch has put its jump, what the jump replaced and the code
- * it leads to must both do so.
+ * The function of lf that holds the address a: where it starts, and its
+ * size.  From the symbol table of the file, which has the static functions
+ * too when the boot loader or the linker kept it; a symbol without a size,
+ * as the entry code of interrupts has them, holds nothing.
  */
 static bool
-livepatch_entry_framed(uintptr_t t)
-{
-	struct livepatch_file *f;
-	struct livepatch_func *fn;
-	uint8_t entry[LIVEPATCH_FRAME_MAX];
-	size_t i, j;
-
-	if (!livepatch_code_ok(t, sizeof(entry)))
-		return (false);
-	memcpy(entry, (const void *)t, sizeof(entry));
-	if (livepatch_md_framed(entry, sizeof(entry)))
-		return (true);
-	TAILQ_FOREACH(f, &livepatch_files, link) {
-		for (i = 0; i < f->nsets; i++) {
-			for (j = 0; j < f->sets[i].nfuncs; j++) {
-				fn = &f->sets[i].funcs[j];
-				if (fn->old_addr != t || fn->len == 0 ||
-				    memcmp(entry, fn->insn, fn->len) != 0)
-					continue;
-				memcpy(entry, fn->saved, fn->len);
-				return (livepatch_md_framed(entry,
-				    sizeof(entry)) &&
-				    livepatch_code_ok(fn->new_addr,
-				    sizeof(entry)) && livepatch_md_framed(
-				    (const uint8_t *)fn->new_addr,
-				    sizeof(entry)));
-			}
-		}
-	}
-	return (false);
-}
-
-/*
- * The function of lf that holds the address a: where it starts.  From the
- * symbol table of the file, which has the static functions too when the
- * boot loader or the linker kept it; a symbol without a size, as the
- * entry code of interrupts has them, holds nothing.
- */
-static bool
-livepatch_file_func(linker_file_t lf, uintptr_t a, uintptr_t *start)
+livepatch_file_func(linker_file_t lf, uintptr_t a, uintptr_t *start,
+    size_t *size)
 {
 	const Elf_Sym *symtab, *es;
 	uintptr_t base, at;
@@ -2383,6 +2346,7 @@ livepatch_file_func(linker_file_t lf, uintptr_t a, uintptr_t *start)
 		at = base + es->st_value;
 		if (a >= at && a - at < es->st_size) {
 			*start = at;
+			*size = es->st_size;
 			return (true);
 		}
 	}
@@ -2394,11 +2358,12 @@ livepatch_file_func(linker_file_t lf, uintptr_t a, uintptr_t *start)
  * among them.  0 for an address of anything else.
  */
 static uintptr_t
-livepatch_func_of(uintptr_t a)
+livepatch_func_of(uintptr_t a, size_t *size)
 {
 	struct livepatch_mod *m;
 	linker_file_t lf;
 	uintptr_t start;
+	size_t len;
 
 	lf = NULL;
 	if (livepatch_md_text(a, 1))
@@ -2411,9 +2376,104 @@ livepatch_func_of(uintptr_t a)
 			}
 		}
 	}
-	if (lf == NULL || !livepatch_file_func(lf, a, &start))
+	if (lf == NULL || !livepatch_file_func(lf, a, &start, &len))
 		return (0);
+	if (size != NULL)
+		*size = len;
 	return (start);
+}
+
+/*
+ * Whether a function whose code is the n bytes at p makes its frame before
+ * it calls: on every way from its start no call and no jump through a
+ * pointer comes before the frame is made or the function returns.  A
+ * compiler that makes the frame only where it is needed lays a test and
+ * an early return before it.  A jump that leaves the n bytes is a doubt
+ * as well: what it leads to may call.  The ways are followed for so many
+ * instructions and to so many places; most functions make their frame
+ * first, and few of the others need more.
+ */
+#define	LIVEPATCH_FRAME_STEPS	256
+#define	LIVEPATCH_FRAME_PLACES	16
+
+static bool
+livepatch_framed(const uint8_t *p, size_t n)
+{
+	size_t at, i, k, len, nplaces, place[LIVEPATCH_FRAME_PLACES], to;
+	enum livepatch_step step;
+	int steps;
+	bool framed;
+
+	framed = false;
+	steps = 0;
+	place[0] = 0;
+	nplaces = 1;
+	for (k = 0; k < nplaces; k++) {
+		at = place[k];
+		do {
+			if (++steps > LIVEPATCH_FRAME_STEPS)
+				return (false);
+			len = to = 0;
+			step = livepatch_md_step(p, n, at, &len, &to);
+			if (step == LIVEPATCH_STEP_DOUBT)
+				return (false);
+			if (step == LIVEPATCH_STEP_FRAME)
+				framed = true;
+			if (step == LIVEPATCH_STEP_JUMP ||
+			    step == LIVEPATCH_STEP_COND) {
+				for (i = 0; i < nplaces && place[i] != to; i++)
+					;
+				if (i == LIVEPATCH_FRAME_PLACES || to >= n)
+					return (false);
+				place[i] = to;
+				nplaces = MAX(nplaces, i + 1);
+			}
+			at += len;
+		} while (step == LIVEPATCH_STEP_ON ||
+		    step == LIVEPATCH_STEP_COND);
+	}
+	return (framed);
+}
+
+/*
+ * Whether the function at t makes its frame before it calls: seen in its
+ * first bytes, or else in all of it, as long as the symbols say it is.
+ * Where an enabled patch has put its jump, what the jump replaced and the
+ * code it leads to must both do so in their first bytes.
+ */
+static bool
+livepatch_entry_framed(uintptr_t t)
+{
+	struct livepatch_file *f;
+	struct livepatch_func *fn;
+	uint8_t entry[LIVEPATCH_FRAME_MAX];
+	size_t i, j, size;
+
+	if (!livepatch_code_ok(t, sizeof(entry)))
+		return (false);
+	memcpy(entry, (const void *)t, sizeof(entry));
+	if (livepatch_framed(entry, sizeof(entry)))
+		return (true);
+	TAILQ_FOREACH(f, &livepatch_files, link) {
+		for (i = 0; i < f->nsets; i++) {
+			for (j = 0; j < f->sets[i].nfuncs; j++) {
+				fn = &f->sets[i].funcs[j];
+				if (fn->old_addr != t || fn->len == 0 ||
+				    memcmp(entry, fn->insn, fn->len) != 0)
+					continue;
+				memcpy(entry, fn->saved, fn->len);
+				return (livepatch_framed(entry,
+				    sizeof(entry)) &&
+				    livepatch_code_ok(fn->new_addr,
+				    sizeof(entry)) && livepatch_framed(
+				    (const uint8_t *)fn->new_addr,
+				    sizeof(entry)));
+			}
+		}
+	}
+	return (livepatch_func_of(t, &size) == t &&
+	    livepatch_code_ok(t, size) &&
+	    livepatch_framed((const uint8_t *)t, size));
 }
 
 /*
@@ -2430,13 +2490,13 @@ livepatch_func_of(uintptr_t a)
  * fp, by the third:
  *
  * - The call before v names its function, and that function makes its
- *   frame before anything else; and no context that an interrupt or a
- *   trap has saved lies between the two frames around w (what was
- *   interrupted may be the first or the last instructions of a function,
- *   which has no frame there).  Were the call not over, the frame would
- *   be in the chain.
+ *   frame before it calls (livepatch_framed()); and no context that an
+ *   interrupt or a trap has saved lies between the two frames around w
+ *   (what was interrupted may be the first or the last instructions of a
+ *   function, which has no frame there).  Were the call not over, the
+ *   frame would be in the chain.
  * - The function of the frame below w was called from inside a function
- *   that makes its frame before anything else (kern.patch.unwind=2).
+ *   that makes its frame before it calls (kern.patch.unwind=2).
  *   Then the frame above w is that function's, and w is in its own
  *   storage: no call of it is under way there.  A context saved between
  *   the two frames would have had its handler called by entry code, which
@@ -2444,8 +2504,8 @@ livepatch_func_of(uintptr_t a)
  * - The same below the innermost frame of a thread that is switched out
  *   (kern.patch.unwind=2), where the call of the switch is the link
  *   below: it returns to swret and has no frame of its own.  When the
- *   function there made its frame before anything else, fp is that
- *   frame, and the words from own, where that function's part of the
+ *   function there made its frame before it called, fp is that frame,
+ *   and the words from own, where that function's part of the
  *   stack starts, to fp are its storage, whose one call under way is
  *   the switch.  A context that an interrupt saved lies above the frames
  *   of its handler, so above fp.
@@ -2454,9 +2514,9 @@ livepatch_func_of(uintptr_t a)
  * function without a frame (assembly: it may call on, and what it calls
  * is all the chain shows) when the code that called the frame below is
  * not known to be such a function, the innermost function of a thread
- * on a CPU, a stack without a chain.  The one thing taken on trust is
- * that a function with a frame does not end in a jump to one without
- * that calls on.
+ * on a CPU, a stack without a chain.  Two things are taken on trust: that
+ * a function with a frame does not end in a jump to one without that calls
+ * on, and that it does not call any more once it has given its frame up.
  *
  * On arm64 a frame is a record of two words that may lie anywhere in the
  * storage of its function, so what lies between two links belongs to the
@@ -2475,7 +2535,7 @@ livepatch_stale(const struct livepatch_range *r, uintptr_t w, uintptr_t v,
 	if (w < fp) {
 		if (livepatch_unwind < 2 || swret == 0 || w < own)
 			return (false);
-		t = livepatch_func_of(swret - 1);
+		t = livepatch_func_of(swret - 1, NULL);
 		return (t != 0 && livepatch_md_retaddr(swret, t) &&
 		    livepatch_entry_framed(t));
 	}
@@ -2512,7 +2572,7 @@ livepatch_stale(const struct livepatch_range *r, uintptr_t w, uintptr_t v,
 	if (livepatch_unwind < 2)
 		return (false);
 	t = livepatch_func_of(LIVEPATCH_ADDR(*(const uintptr_t *)(below +
-	    sizeof(uintptr_t))) - 1);
+	    sizeof(uintptr_t))) - 1, NULL);
 	return (t != 0 && livepatch_entry_framed(t));
 }
 

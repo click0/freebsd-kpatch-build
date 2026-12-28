@@ -3397,3 +3397,37 @@ The runs (4 CPUs, in QEMU, sources of 2026-12-05):
 | amd64: `perthread.vm` on `LIVEPATCH-DEBUG` without the question | failed at the count of the threads, as it must |
 | amd64: `--suite` on `LIVEPATCH-DEBUG` | 726 checks, passed |
 | arm64 (the scan is shared): `--suite` on `LIVEPATCH-ARM64-DEBUG` | 686 checks, passed |
+
+### 2026-12-28: functions that test something before they make their frame
+
+Upstream not looked at in this round either; the code is `kernel/`. A
+return address that a call long over left on a stack is told from a live
+one by a function that has a frame while it calls (docs/DESIGN.md 4.12).
+Until now only a function that makes its frame before anything else
+counted, 92.7% of those that call others in both kernels. Compilers also
+lay a test and an early return before the frame. `livepatch_framed()` now
+follows every way from the start of a function and wants the frame
+before any call, jump through a pointer or jump out of the function:
+
+| Kernel | Functions that call others | Frame first | Frame before they call |
+|---|---|---|---|
+| amd64 `LIVEPATCH-MINI` | 12489 | 11578 (92.7%) | 12302 (98.5%) |
+| arm64 `LIVEPATCH-ARM64` | 16968 | 15722 (92.7%) | 16782 (98.9%) |
+
+What is left are functions that leave by a jump before they make a frame
+(130 and 153), the tables of switches (24 and 12) and assembly.
+
+A script followed every way through the functions that count, to their
+ends: no call comes where the frame is not there or is given up again (a
+jump through a pointer, in some 780 functions of each kernel, was not
+followed). `tests/fuzz/test_fuzz_frames.py` runs the kernel's code on
+random functions whose ways are known, with gcc and with clang.
+
+The runs (4 CPUs but for the control, in QEMU, sources of 2026-12-05):
+
+| Run | Result |
+|---|---|
+| amd64: the new `stale.vm` on a `LIVEPATCH-DEBUG` that looks at the first bytes only | failed at the first new sleeper, refused as busy, as it must |
+| amd64: `--suite` on `LIVEPATCH-DEBUG` | 739 checks, passed |
+| amd64: `nop.vm` on `LIVEPATCH-NOP` | 146 checks, passed |
+| arm64: `--suite` on `LIVEPATCH-ARM64-DEBUG` | 699 checks, passed |

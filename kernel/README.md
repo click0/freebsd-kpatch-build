@@ -330,11 +330,11 @@ kern.patch.stale: 2
 After a call through a pointer, or next to what an interrupt long over
 left on the stack, the frames alone tell nothing; there the code that
 called the function the thread is in decides, when it is a function of
-the kernel, of a patch or of a module a patch changes. What neither
-can tell still counts (the innermost frame, a word in the frame of
-assembly code or of another module). `kern.patch.unwind=1` leaves the
-symbols out, `kern.patch.unwind=0` reads the stacks as before, word by
-word, if this is ever in doubt. See `../docs/DESIGN.md`, 4.12.
+the kernel or of a loaded module that makes its frame before it calls.
+What neither can tell still counts (a word in the frame of assembly
+code, for one). `kern.patch.unwind=1` leaves the symbols out,
+`kern.patch.unwind=0` reads the stacks as before, word by word, if this
+is ever in doubt. See `../docs/DESIGN.md`, 4.12.
 
 ### Shadow variables
 

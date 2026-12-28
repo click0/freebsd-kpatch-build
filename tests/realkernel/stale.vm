@@ -19,7 +19,10 @@
 #	debug.kpbmod.stale_mode	1: a saved context in the buffer;
 #				2: the call through a pointer;
 #				4: a function of the kernel instead;
-#				8: under a frame pointer of -8
+#				8: under a frame pointer of -8;
+#				16: functions that test something before
+#				they make their frame;
+#				32: asleep in kpbmod_stale_work() itself
 #
 # busy.vm is the other half: there the sleeper is in the function, and
 # every switch must be refused, with the frame pointers followed as well.
@@ -225,6 +228,78 @@ sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.stale)" = 0 ] || [ $n = 100 ]; do 
 # Without the sleeper the set goes on and off.
 sysctl kern.patch.mod_stale.enable=1 && sysctl kern.patch.mod_stale.enable=0
 @expect-rc 0
+kldunload mod_stale && sysctl debug.kpbmod.stale_mode=0
+@expect-rc 0
+
+# Functions that test something before they make their frame, as a
+# compiler lays them out that makes the frame only on the way that needs
+# it (the test module's are written by hand).  kpbmod_stale_work() has
+# called one: the call before the address names it, and on no way through
+# it a call comes before the frame, so the frames tell of it as they do
+# of a function that makes its frame first.
+kldload /mnt/mod_stale.ko && sysctl debug.kpbmod.stale_mode=16
+@expect-rc 0
+daemon -f -p /tmp/stale7.pid sysctl debug.kpbmod.stale=7
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.stale)" = 1 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n debug.kpbmod.stale debug.kpbmod.stale_last'
+@expect (?s)^1\s+22\s*$
+procstat -kk $(cat /tmp/stale7.pid)
+@expect kpbmod_stale_sleep\S* kpbmod_stale_over
+st0=$(sysctl -n kern.patch.stale); sysctl kern.patch.unwind=1 kern.patch.transition_tries=20
+@expect-rc 0
+sysctl kern.patch.mod_stale.enable=1
+@expect-rc 0
+echo "stale=$(( $(sysctl -n kern.patch.stale) - st0 ))"
+@expect stale=[1-9]\d*\b
+sysctl kern.patch.mod_stale.enable=0 && sysctl debug.kpbmod.stale=0
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.stale)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n debug.kpbmod.stale'
+@expect (?m)^0\s*$
+# The same of the calling code: the call was made through a pointer, and
+# the function whose buffer lies over it, from which the sleeper's was
+# called, is the other of the two.
+sysctl debug.kpbmod.stale_mode=18
+@expect-rc 0
+daemon -f -p /tmp/stale8.pid sysctl debug.kpbmod.stale=8
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.stale)" = 1 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n debug.kpbmod.stale debug.kpbmod.stale_last'
+@expect (?s)^1\s+25\s*$
+sysctl kern.patch.unwind=1 kern.patch.transition_tries=2
+@expect-rc 0
+sysctl kern.patch.mod_stale.enable=1
+@expect-rc 1
+@expect Device busy
+st0=$(sysctl -n kern.patch.stale); sysctl kern.patch.unwind=2 kern.patch.transition_tries=20
+@expect-rc 0
+sysctl kern.patch.mod_stale.enable=1
+@expect-rc 0
+echo "stale=$(( $(sysctl -n kern.patch.stale) - st0 ))"
+@expect stale=[1-9]\d*\b
+sysctl kern.patch.mod_stale.enable=0 && sysctl debug.kpbmod.stale=0
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.stale)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n debug.kpbmod.stale'
+@expect (?m)^0\s*$
+# And a call of such a function that is under way: the sleeper is in it,
+# its frame is in the chain, and the switch is refused.
+sysctl debug.kpbmod.stale_mode=32
+@expect-rc 0
+daemon -f -p /tmp/stale9.pid sysctl debug.kpbmod.stale=9
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.stale)" = 1 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n debug.kpbmod.stale'
+@expect (?m)^1\s*$
+procstat -kk $(cat /tmp/stale9.pid)
+@expect kpbmod_stale_late\S* kpbmod_stale_work
+sysctl kern.patch.unwind=2 kern.patch.transition_tries=2
+@expect-rc 0
+sysctl kern.patch.mod_stale.enable=1
+@expect-rc 1
+@expect Device busy
+dmesg | grep 'try again later' | tail -1
+@expect livepatch: mod_stale: thread \d+ \(pid \d+, sysctl\) is in kpbmod_stale_work \(0x[0-9a-f]+\); try again later
+sysctl kern.patch.transition_tries=20 debug.kpbmod.stale=0
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.stale_last)" = 28 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n debug.kpbmod.stale debug.kpbmod.stale_last'
+@expect (?s)^0\s+28\s*$
 kldunload mod_stale && sysctl debug.kpbmod.stale_mode=0
 @expect-rc 0
 # How often an interrupt had written where a sleeper was to sleep, and

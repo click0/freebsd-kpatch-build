@@ -22,9 +22,8 @@
  * kpbmod_stale_kern() instead, and that priv_check_cred() of the kernel:
  * the address left over is one of the kernel then, and this module is
  * one that the patch for it does not change.  With 8 it sleeps under a
- * frame pointer of -8, as a program's %rbp may be (kpbmod_stale_badfp()).
- *
- * A file of its own, like kpbmod_nmi.c.
+ * frame pointer of -8, as a program's %rbp may be (kpbmod_stale_badfp());
+ * 16, 32: kpbmod_stale_late().
  *
  * Author: Vladyslav V. Prodan
  * Contact: github.com/click0
@@ -58,6 +57,8 @@
 #define	KPBMOD_STALE_PTR	2	/* stale_mode: a call by pointer */
 #define	KPBMOD_STALE_KERN	4	/* stale_mode: of the kernel's code */
 #define	KPBMOD_STALE_FP		8	/* stale_mode: a program's %rbp */
+#define	KPBMOD_STALE_LATE	16	/* stale_mode: a test, then a frame */
+#define	KPBMOD_STALE_LIVE	32	/* stale_mode: asleep in _work() */
 #define	KPBMOD_STALE_AGAIN	(-64)	/* from _wait(): make the sleeper again */
 #define	KPBMOD_STALE_TRIES	100
 /* The compiler keeps a buffer as large as it is declared, and unwritten. */
@@ -77,7 +78,8 @@ SYSCTL_INT(_debug_kpbmod, OID_AUTO, stale_mode, CTLFLAG_RW,
     &kpbmod_stale_mode, 0,
     "the next sleeper: 1 with a saved context in its buffer, 2 after a "
     "call through a pointer, 4 of a function of the kernel, 8 under a "
-    "frame with a frame pointer of -8");
+    "frame with a frame pointer of -8, 16 of functions that test something "
+    "before they make a frame, 32 a sleeper that has not left");
 SYSCTL_INT(_debug_kpbmod, OID_AUTO, stale_last, CTLFLAG_RD,
     &kpbmod_stale_last, 0, "what kpbmod_stale_work() returned last");
 static int kpbmod_stale_again;
@@ -97,17 +99,114 @@ kpbmod_stale_leaf(int v)
 	return (2 * v);
 }
 
+/*
+ * Functions as a compiler writes them that makes the frame only on the
+ * way that needs it, written by hand so that it is there: the first
+ * instruction tests v, and the frame comes behind the way out for 0,
+ * which lies further on than the first bytes the kernel side looks at.
+ * kpbmod_stale_late() calls fn(v).  kpbmod_stale_over() has the buffer of
+ * kpbmod_stale_wait() below its frame and calls kpbmod_stale_sleep() with
+ * it.  With a mode of 16 kpbmod_stale_work() calls the leaf through the
+ * first, and the sleeper sleeps under the second.  With 32 the sleeper
+ * is still in kpbmod_stale_work(), asleep under the first: the address
+ * there is one of a call that is under way.
+ */
+int	kpbmod_stale_late(int v, int (*fn)(int));
+int	kpbmod_stale_over(int v);
+static int kpbmod_stale_sleep(char *buf) __used __noinline;
+#define	KPBMOD_STALE_STR1(n)	#n
+#define	KPBMOD_STALE_STR(n)	KPBMOD_STALE_STR1(n)
+#ifdef __aarch64__
+__asm__(
+"	.section	.text.kpbmod_stale_late,\"ax\",%progbits\n"
+"	.globl	kpbmod_stale_late\n"
+"	.type	kpbmod_stale_late,%function\n"
+"	.p2align 2\n"
+"kpbmod_stale_late:\n"
+"	cbz	w0, 1f\n"
+"	stp	x29, x30, [sp, #-16]!\n"
+"	mov	x29, sp\n"
+"	.rept	8\n"
+"	nop\n"
+"	.endr\n"
+"	blr	x1\n"
+"	ldp	x29, x30, [sp], #16\n"
+"1:	ret\n"
+"	.size	kpbmod_stale_late,.-kpbmod_stale_late\n"
+"	.section	.text.kpbmod_stale_over,\"ax\",%progbits\n"
+"	.globl	kpbmod_stale_over\n"
+"	.type	kpbmod_stale_over,%function\n"
+"	.p2align 2\n"
+"kpbmod_stale_over:\n"
+"	cbz	w0, 1f\n"
+"	stp	x29, x30, [sp, #-16]!\n"
+"	mov	x29, sp\n"
+"	.rept	8\n"
+"	nop\n"
+"	.endr\n"
+"	sub	sp, sp, #" KPBMOD_STALE_STR(KPBMOD_STALE_BUF) "\n"
+"	mov	x0, sp\n"
+"	bl	kpbmod_stale_sleep\n"
+"	mov	sp, x29\n"
+"	ldp	x29, x30, [sp], #16\n"
+"1:	ret\n"
+"	.size	kpbmod_stale_over,.-kpbmod_stale_over\n"
+"	.text\n");
+#else
+__asm__(
+"	.section	.text.kpbmod_stale_late,\"ax\",%progbits\n"
+"	.globl	kpbmod_stale_late\n"
+"	.type	kpbmod_stale_late,@function\n"
+"	.p2align 4\n"
+"kpbmod_stale_late:\n"
+"	movl	%edi,%eax\n"
+"	testl	%edi,%edi\n"
+"	je	1f\n"
+"	pushq	%rbp\n"
+"	movq	%rsp,%rbp\n"
+"	subq	$16,%rsp\n"
+"	callq	*%rsi\n"
+"	leave\n"
+"1:	retq\n"
+"	.size	kpbmod_stale_late,.-kpbmod_stale_late\n"
+"	.section	.text.kpbmod_stale_over,\"ax\",%progbits\n"
+"	.globl	kpbmod_stale_over\n"
+"	.type	kpbmod_stale_over,@function\n"
+"	.p2align 4\n"
+"kpbmod_stale_over:\n"
+"	movl	%edi,%eax\n"
+"	testl	%edi,%edi\n"
+"	je	1f\n"
+"	pushq	%rbp\n"
+"	movq	%rsp,%rbp\n"
+"	subq	$" KPBMOD_STALE_STR(KPBMOD_STALE_BUF) ",%rsp\n"
+"	movq	%rsp,%rdi\n"
+"	callq	kpbmod_stale_sleep\n"
+"	leave\n"
+"1:	retq\n"
+"	.size	kpbmod_stale_over,.-kpbmod_stale_over\n"
+"	.text\n");
+#endif
+
 static int (*volatile kpbmod_stale_fn)(int) = kpbmod_stale_leaf;
+/* In the place of the leaf: a sleeper that comes back with its answer. */
+static int kpbmod_stale_stay(int v);
 
 static __noinline int
 kpbmod_stale_work(int v)
 {
 	char pad[KPBMOD_STALE_PAD];
+	int mode;
 
 	pad[0] = 1;
 	KPBMOD_KEEP(pad);
-	if ((atomic_load_int(&kpbmod_stale_mode) & KPBMOD_STALE_PTR) != 0)
+	mode = atomic_load_int(&kpbmod_stale_mode);
+	if ((mode & KPBMOD_STALE_LIVE) != 0)
+		return (kpbmod_stale_late(v, kpbmod_stale_stay) + v + pad[0]);
+	if ((mode & KPBMOD_STALE_PTR) != 0)
 		return (kpbmod_stale_fn(v) + v + pad[0]);
+	if ((mode & KPBMOD_STALE_LATE) != 0)
+		return (kpbmod_stale_late(v, kpbmod_stale_leaf) + v + pad[0]);
 	return (kpbmod_stale_leaf(v) + v + pad[0]);
 }
 
@@ -156,10 +255,10 @@ kpbmod_stale_intact(const char *buf)
 	return (true);
 }
 
-static __noinline int
-kpbmod_stale_wait(void)
+/* The sleep of a function whose buffer this is. */
+static int
+kpbmod_stale_sleep(char *buf)
 {
-	char buf[KPBMOD_STALE_BUF];
 	uintptr_t *saved;
 	int error, gen;
 
@@ -198,6 +297,27 @@ kpbmod_stale_wait(void)
 	}
 	atomic_subtract_int(&kpbmod_stale_n, 1);
 	return (error);
+}
+
+static __noinline int
+kpbmod_stale_wait(void)
+{
+	char buf[KPBMOD_STALE_BUF];
+
+	KPBMOD_KEEP(buf);
+	return (kpbmod_stale_sleep(buf));
+}
+
+/* Its own buffer lies below every frame of interest. */
+static int
+kpbmod_stale_stay(int v)
+{
+	char low[KPBMOD_STALE_PAD];
+
+	kpbmod_stale_ret = 0;		/* nothing left over to look at */
+	kpbmod_stale_low = 0;
+	(void)kpbmod_stale_sleep(low);
+	return (2 * v);
 }
 
 /*
@@ -288,7 +408,14 @@ kpbmod_stale(SYSCTL_HANDLER_ARGS)
 		    KPBMOD_STALE_FP) != 0)
 			return (kpbmod_stale_badfp(kpbmod_stale_wait,
 			    kpbmod_stale_ret));
-		error = kpbmod_stale_wait();
+		if ((atomic_load_int(&kpbmod_stale_mode) &
+		    KPBMOD_STALE_LIVE) != 0)
+			return (0);
+		if ((atomic_load_int(&kpbmod_stale_mode) &
+		    KPBMOD_STALE_LATE) != 0)
+			error = kpbmod_stale_over(v);
+		else
+			error = kpbmod_stale_wait();
 		if (error != KPBMOD_STALE_AGAIN)
 			return (error);
 		atomic_add_int(&kpbmod_stale_again, 1);

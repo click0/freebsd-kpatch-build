@@ -19,6 +19,14 @@
   because the jump at the entry has overwritten it.
   `tests/realkernel/kpbmod/kpbmod_call.c`, `perthread.vm`;
   docs/DESIGN.md 4.9.
+- `kernel/` tells a return address that a call long over has left on a
+  stack in more cases: also where the function that was called, or the
+  one that called the sleeper's, tests something and may return before
+  it makes its frame. Of the functions that call others 98.5% are known
+  for functions with a frame on amd64 and 98.9% on arm64 (92.7% on both
+  before), so fewer sleeping threads keep a switch waiting.
+  `tests/realkernel/stale.vm`, `tests/fuzz/test_fuzz_frames.py`;
+  docs/DESIGN.md 4.12.
 
 ## 0.4.0 (2026-12-27)
 
