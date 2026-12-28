@@ -165,7 +165,8 @@ variable from a pointer next to it, as it does for the kernel's data
   for each CPU and eight pages for each stack (`pcpu_entry_modspace`,
   `vnet_entry_modspace`). The tool refuses a patch that needs more
   (`build.check_variables()`); when other modules have taken the room,
-  `kldload` fails with `ENOSPC`, and the kernel names the size;
+  `kldload` fails, and the kernel's message names the size ("pcpu module
+  space is out of space");
 - there is no constructor. `VNET_SYSINIT()` is a linker set that stays
   refused, so a variable that needs more than a first value gets it from
   a hook of the patch, or from the code that uses it first.
