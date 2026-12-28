@@ -49,6 +49,12 @@
   docs/DESIGN.md 4.14.
 - A changed constant that only functions of its file read comes along
   with the patch, together with those functions; it may change its size.
+- A patch may add variables of `DPCPU_DEFINE()` and `VNET_DEFINE()`:
+  every CPU, or every network stack, gets its own when the patch is
+  loaded. Until now any change to these sets was refused, also in a file
+  that only took such a variable away. A pointer in the first value is
+  refused, and so are more bytes than the kernel has room for.
+  `tests/realkernel/vars.vm`; docs/DESIGN.md section 2.
 
 ## 0.4.0 (2026-12-27)
 

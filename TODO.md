@@ -467,6 +467,8 @@ not a plan to replace the author's subsystem.
       functions of its file read comes with the patch without an option
       (2026-12-28; `data.vm`, `tests/fuzz/test_fuzz_data.py`,
       docs/DESIGN.md 4.14).
+- [x] New per-CPU and per-vnet variables (`DPCPU_DEFINE`, `VNET_DEFINE`)
+      in a patch (2026-12-28; `vars.vm`; docs/DESIGN.md 2).
 - [ ] arm64, what is left: an arm64 machine that is not QEMU.
 
 ## Upstream items worth tracking

@@ -1267,9 +1267,31 @@ def check_chosen(diffs, chosen):
                              ", ".join(sorted(there))))
 
 
+def check_variables(kimg, extractions):
+    """The kernel has some room for the per-CPU variables of all modules
+    together, and some for their VNET variables."""
+    for set_name, what, var in (
+            ("set_pcpu", "per-CPU", "pcpu_entry_modspace"),
+            ("set_vnet", "VNET", "vnet_entry_modspace")):
+        align = extract.COPY_ALIGN[set_name]
+        need = sum(-(-v.size // align) * align for x in extractions
+                   for v in x.variables if v.set == set_name)
+        if not need:
+            continue
+        room = [s.size for s in kimg.matches(var)]
+        if not room:
+            raise BuildError("the kernel has no room for %s variables of a "
+                             "module (no '%s')" % (what, var))
+        if need > max(room):
+            raise BuildError("the new %s variables have %d bytes; the kernel "
+                             "has %d for those of all modules" %
+                             (what, need, max(room)))
+
+
 def check_limits(kimg, extractions):
     """kernel/ of this repository refuses a module with more records than
     it takes; its message at kldload names no number."""
+    check_variables(kimg, extractions)
     if kimg.live_patch_side != "livepatch":
         return
     funcs = sum(len(x.funcs) for x in extractions)
@@ -1479,6 +1501,7 @@ def analyze(pairs, kimg, kmoddir, line_ctx=None, keep_line_only=False,
         units.append((target, d, pi))
     exposed = extract.exposed_statics([(t, d) for t, d, _pi in units])
     shared = extract.shared_globals(units)
+    added = extract.added_globals(units)
     for (_t, d, _pi), names in zip(units, extract.wanted_data(units)):
         d.wanted = names
     for target, d, pi in units:
@@ -1487,7 +1510,7 @@ def analyze(pairs, kimg, kmoddir, line_ctx=None, keep_line_only=False,
         tu = len(extractions)
         out = os.path.join(kmoddir, "kpb_tu%d.o" % tu)
         extractions.append(extract.extract(d, pi, kimg, tu, out, target,
-                                           others, exposed, shared))
+                                           others, exposed, shared, added))
     extract.settle_externals(extractions)
     return [d for _t, d, _pi in units], extractions
 
@@ -1518,6 +1541,10 @@ def kept_fail_points(diffs, kimg):
                    for m in map(_FAIL_POINT.search, d.new_objects) if m})
 
 
+_COPIES = {"set_pcpu": " (every CPU has its own)",
+           "set_vnet": " (every network stack has its own)"}
+
+
 def print_report(diffs, extractions, fh=sys.stderr):
     for d in diffs:
         if not (d.has_changes or d.errors or d.warnings):
@@ -1542,7 +1569,8 @@ def print_report(diffs, extractions, fh=sys.stderr):
             print("    part     %s (of %s)" % (n, d.parts[n]), file=fh)
         for n in d.new_objects:
             if n not in d.new_sysctls and n not in d.constants:
-                print("    new data %s" % n, file=fh)
+                print("    new data %s%s" % (n, _COPIES.get(
+                    getattr(d, "copies", {}).get(n), "")), file=fh)
         for n in sorted(getattr(d, "constants", {})):
             print("    constant %s (the patch brings the new one, for %s)" %
                   (n, ", ".join(d.constants[n])), file=fh)

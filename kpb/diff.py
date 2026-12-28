@@ -645,6 +645,7 @@ class TUDiff:
         self.wanted = []         # of new_objects, for extract.wanted_data()
         self.data = []           # data.Change: what the kernel shall write
         self.constants = {}      # changed ones the patch brings -> readers
+        self.copies = {}         # new object -> its set of COPIED_SETS
         self.errors = []
         self.warnings = []
 
@@ -668,6 +669,7 @@ class TUDiff:
                 "new_sysctls": self.new_sysctls,
                 "changed_data": [c.as_dict() for c in self.data],
                 "changed_constants": self.constants,
+                "new_variables_with_copies": self.copies,
                 "renamed": self.renamed, "line_names": self.line_names,
                 "ambiguous": self.ambiguous,
                 "probe_sites": self.probe_sites, "errors": self.errors,
@@ -898,6 +900,9 @@ def diff_objects(orig, patched, line_ctx=None, touched=None, chosen=()):
         oname = patched.rename.get(name, name)
         if oname not in orig.objects:
             res.new_objects.append(name)
+            where = patched.sec(psym.shndx).name
+            if where in COPIED_SETS:
+                res.copies[name] = where
             continue
         old = data_signature(orig, orig.objects[oname])
         new = data_signature(patched, psym)
@@ -935,6 +940,8 @@ def diff_objects(orig, patched, line_ctx=None, touched=None, chosen=()):
     psets = {s.name: s for s in patched.elf.sections
              if s.name.startswith(LINKER_SET_PREFIX)}
     for name in sorted(set(osets) | set(psets)):
+        if name in COPIED_SETS:
+            continue    # variables: compared one by one
         if name == SDT_TRACEPOINT_SET and diff_tracepoints(
                 orig, osets.get(name), patched, psets.get(name), res):
             continue
@@ -952,8 +959,8 @@ def diff_objects(orig, patched, line_ctx=None, touched=None, chosen=()):
                 linker_set_signature(orig, osets[name]) != \
                 linker_set_signature(patched, psets[name]):
             res.errors.append(
-                "linker set '%s' changed (SYSINIT/SYSCTL/MODULE/DPCPU/VNET "
-                "entries); not supported" % name)
+                "linker set '%s' changed (SYSINIT/SYSCTL/MODULE entries); "
+                "not supported" % name)
 
     init_funcs = sysinit_targets(orig)
     for name in res.changed:

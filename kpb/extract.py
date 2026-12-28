@@ -33,7 +33,7 @@ import re
 import struct
 
 from . import a64, data, elf
-from .diff import (DiffError, POSSIBLE_BIASES, SDT_TRACEPOINT_PLACE,
+from .diff import (COPIED_SETS, DiffError, POSSIBLE_BIASES, SDT_TRACEPOINT_PLACE,
                    SDT_TRACEPOINT_SET, SDT_TRACEPOINT_SIZE, SYSCTL_SET)
 from .kernel import KernelError
 from .module import SET_ENDS
@@ -48,6 +48,9 @@ MAX_ALIGN = 1 << 21         # more than any section of a kernel asks for
 # The records of the tracepoints whose probe is one of the module that the
 # patch changes (LIVEPATCH_SITES_SET of kernel/, with the linker's prefix).
 LIVEPATCH_SITES_SET = "set_livepatch_sites"
+# What dpcpu_alloc() and vnet_data_alloc() align the variables of a module
+# to, whatever they ask for.
+COPY_ALIGN = {"set_pcpu": 8, "set_vnet": 16}
 # The old and new values of the static data that the kernel shall change.
 VALUES_SECTION = ".kpatch.values"
 
@@ -84,6 +87,7 @@ class Extraction:
         self.relocs = []     # LocalReloc
         self.data = []       # data.Record
         self.copied = []     # unchanged locals copied into the patch
+        self.variables = []  # Variable: new ones with a copy per CPU or vnet
         self.relaxed = 0     # GOT references rewritten as direct ones
         self.probe_sites = 0  # DTrace SDT tracepoint records carried
         self.provides = set()  # global symbols the object defines
@@ -91,6 +95,15 @@ class Extraction:
         self.missing = []    # externals the kernel does not have
         self.warnings = []
         self.errors = []
+
+
+class Variable:
+    """A new variable of a set of diff.COPIED_SETS."""
+
+    def __init__(self, name, set_name, size):
+        self.name = name
+        self.set = set_name
+        self.size = size
 
 
 def missing_external(name):
@@ -211,7 +224,7 @@ def relax_file(path):
 
 class _Extractor:
     def __init__(self, tudiff, obj, kimg, tu_id, out_path, target=None,
-                 others=None, exposed=None, shared=None):
+                 others=None, exposed=None, shared=None, added=None):
         self.d = tudiff
         self.obj = obj
         self.k = kimg
@@ -224,6 +237,7 @@ class _Extractor:
         self.others = others    # for what the target takes from another
         self.exposed = exposed or {}    # exposed_statics()
         self.shared = shared or {}      # shared_globals()
+        self.added = added or {}        # added_globals()
         self.tu = tu_id
         self.res = Extraction(tu_id, obj.srcfile, out_path)
         self.res.target = target
@@ -231,8 +245,12 @@ class _Extractor:
         self.arm64 = obj.insns is a64
         self.pointer = a64.R_ABS64 if self.arm64 else elf.R_X86_64_64
         # arm64: writer symbol of the kernel -> its address in the image;
-        # the literals with the pages of such symbols.
+        # the literals with the pages of such symbols; the symbols that
+        # another object of the patch defines, and those of variables with
+        # copies (diff.COPIED_SETS), which are not where the file has them.
         self.address = {}
+        self.elsewhere = set()
+        self.copies = set()
         self.literals = {}
         self.litsec = self.litsym = None
         self.included_funcs = set(tudiff.changed) | set(tudiff.new_funcs) | \
@@ -311,6 +329,9 @@ class _Extractor:
 
     def define(self, sym, name, bind):
         key = ("def", sym.index)
+        if key not in self.symmap and sym.type == elf.STT_OBJECT and \
+                self.obj.sec(sym.shndx).name in COPIED_SETS:
+            self.symmap[key] = self.define_variable(sym, name, bind)
         if key not in self.symmap:
             newname = None
             if sym.type == elf.STT_FUNC:
@@ -323,6 +344,44 @@ class _Extractor:
             if bind == elf.STB_GLOBAL:
                 self.res.provides.add(name)
         return self.symmap[key]
+
+    def define_variable(self, sym, name, bind):
+        """A new variable of DPCPU_DEFINE() or VNET_DEFINE().  All of a
+        file are in one section, the kernel's too, so the patch gets a set
+        with the new ones only.  The kernel's module linker gives the set
+        room in every CPU's area, or every network stack's, copies the
+        first values there and relocates what refers to it."""
+        sec = self.obj.sec(sym.shndx)
+        if data.pointers(self.obj, sym):
+            raise ExtractError(
+                "the first value of '%s' holds a pointer; the kernel's "
+                "module linker copies it before it is relocated" % name)
+        first = data.contents(self.obj, sym)
+        # What the variable asks for is not in the object: no more than
+        # this, a type having a multiple of its alignment for a size.
+        align = max(sec.addralign, 1)
+        while (sym.value | sym.size) % align:
+            align //= 2
+        most = self.tpsecs[sec.name].align if sec.name in self.tpsecs \
+            else 1
+        out = self.set_section(sec, sec.name)
+        out.align = max(most, align)
+        at = -(-len(out.data) // align) * align
+        out.data = out.data + bytes(at - len(out.data)) + first
+        out.size = len(out.data)
+        if bind != elf.STB_LOCAL and name == sym.name:
+            name = self.link_name(name)
+        wsym = self.w.add_symbol(name, at, sym.size, bind, sym.type, out)
+        self.copies.add(wsym)
+        if bind == elf.STB_GLOBAL:
+            self.res.provides.add(name)
+        self.res.variables.append(Variable(sym.name, sec.name, sym.size))
+        room = COPY_ALIGN[sec.name]
+        if align > room:
+            self.res.warnings.append(
+                "'%s' may want an alignment of %d; the kernel aligns such "
+                "variables of a module to %d" % (sym.name, align, room))
+        return wsym
 
     def undef(self, name, bind=elf.STB_GLOBAL):
         key = ("undef", name)
@@ -395,6 +454,15 @@ class _Extractor:
         return self.undef(shared_name(objname, name) if objname in there
                           else name)
 
+    def added_global(self, name, wsym):
+        """wsym; noted, when another object of the patch adds what it
+        stands for (added_globals())."""
+        if name in self.added:
+            self.elsewhere.add(wsym)
+            if self.added[name]:
+                self.copies.add(wsym)
+        return wsym
+
     def resolve(self, sym):
         """Writer symbol standing for a named symbol of the patched object."""
         sym = self.main_name(sym)
@@ -404,7 +472,7 @@ class _Extractor:
             if wsym is not None:
                 return wsym
             if name in self.shared:
-                return self.shared_global(name)
+                return self.added_global(name, self.shared_global(name))
             if self.t is not self.k and self.module_has_global(name):
                 return self.module_global(name)
             if self.t is not self.k and self.others is not None and \
@@ -417,7 +485,7 @@ class _Extractor:
                     and not self.k.matches(name)):
                 self.res.missing.append(name)
                 self.res.warnings.append(missing_external(name))
-            return self.undef(name, bind)
+            return self.added_global(name, self.undef(name, bind))
         if sym.shndx >= elf.SHN_LORESERVE:
             raise ExtractError("symbol %s has special section index %#x" %
                                (name, sym.shndx))
@@ -771,7 +839,11 @@ class _Extractor:
         """process() for AArch64.  What the patch has itself, and every
         branch, is for the linker as it is (it makes a branch to a
         symbol of the kernel go through its table of pointers).  A
-        reference to the kernel's data is rewritten: a64.py says how."""
+        reference to the kernel's data is rewritten: a64.py says how.  So
+        is one to a new variable of which every CPU or network stack has a
+        copy: the kernel corrects a pointer to it, but no instructions.
+        Where it will be is not known, so the pointer leads to the
+        variable and not to the page it is on."""
         wsec = self.secmap[idx]
         name = self.obj.sec(idx).name
         code = bool(wsec.flags & elf.SHF_EXECINSTR)
@@ -789,15 +861,19 @@ class _Extractor:
                 r, rtype not in a64.BRANCH_RELOCS | a64.DISTANCE_RELOCS)
             page = rtype in a64.PAGE_RELOCS
             if not (page or rtype in a64.LO12_RELOCS) or \
-                    wsym.shndx != elf.SHN_UNDEF:
+                    wsym not in self.copies and (
+                        wsym.shndx != elf.SHN_UNDEF or
+                        wsym in self.elsewhere):
                 self.w.add_rela(wsec, offset, wsym, rtype, addend)
                 continue
-            if wsym not in self.address:
+            if wsym not in self.address and wsym not in self.copies:
                 raise ExtractError(
                     "%s: reference at %#x to '%s', which is not one symbol "
                     "of the kernel: a patch for arm64 cannot reach the "
                     "data of another module" % (name, offset, wsym.name))
-            addr = self.address[wsym] + addend
+            addr = addend
+            if wsym not in self.copies:
+                addr += self.address[wsym]
             try:
                 insn = a64.word(data, offset)
                 insn = a64.page_to_literal(insn) if page else \
@@ -900,11 +976,12 @@ class _Extractor:
     def set_section(self, sec, name):
         """The section of the patch for a linker set, for entries of sec:
         the records of the sites (sdt's set, or the one of kernel/,
-        LIVEPATCH_SITES_SET), or new sysctls."""
+        LIVEPATCH_SITES_SET), new sysctls, or new variables."""
         if name not in self.tpsecs:
             self.check_align(sec)
             self.tpsecs[name] = self.w.add_section(
-                name, sec.type, sec.flags, b"", sec.addralign, sec.entsize)
+                name, elf.SHT_PROGBITS, sec.flags, b"", sec.addralign,
+                sec.entsize)
             if self.arm64:
                 # The kernel finds a set of a linked module by two symbols,
                 # which the linker makes only when an object asks for them
@@ -1120,6 +1197,27 @@ def shared_name(objname, name):
     return "__kpb_%s_%s" % (_ident(objname), name)
 
 
+def new_globals(d, obj):
+    """The symbols of the global functions and data that a patch adds to
+    an object (diff.TUDiff, diff.ObjInfo of the patched one)."""
+    new = set(d.new_funcs)
+    syms = [obj.funcs[n] for n in new] + \
+        [obj.objects[n] for n in d.new_objects] + \
+        [s for s in obj.elf.symbols
+         if s.defined and s.name in obj.aliases and
+         obj.aliases[s.name].name in new]
+    return [s for s in syms if not s.local]
+
+
+def added_globals(units):
+    """{name: every CPU or network stack has a copy of it} of what the
+    patch adds, for the objects that use what another one defines.  units:
+    as for shared_globals()."""
+    return {sym.name: sym.type == elf.STT_OBJECT and
+            obj.sec(sym.shndx).name in COPIED_SETS
+            for _target, d, obj in units for sym in new_globals(d, obj)}
+
+
 def shared_globals(units):
     """{name: {kernel or module}} of the global functions and data that a
     patch adds to more than one of them, through a file that is compiled
@@ -1128,16 +1226,9 @@ def shared_globals(units):
     None, TUDiff, ObjInfo of the patched object)]."""
     there = {}
     for target, d, obj in units:
-        new = set(d.new_funcs)
-        syms = [obj.funcs[n] for n in new] + \
-            [obj.objects[n] for n in d.new_objects] + \
-            [s for s in obj.elf.symbols
-             if s.defined and s.name in obj.aliases and
-             obj.aliases[s.name].name in new]
-        for sym in syms:
-            if not sym.local:
-                there.setdefault(sym.name, set()).add(
-                    KERNEL if target is None else target.name)
+        for sym in new_globals(d, obj):
+            there.setdefault(sym.name, set()).add(
+                KERNEL if target is None else target.name)
     return {name: objs for name, objs in there.items() if len(objs) > 1}
 
 
@@ -1153,11 +1244,11 @@ def wanted_data(units):
 
 
 def extract(tudiff, patched_obj, kimg, tu_id, out_path, target=None,
-            others=None, exposed=None, shared=None):
+            others=None, exposed=None, shared=None, added=None):
     """Write the patch object for one TU; return an Extraction.  target:
     the kernel.ModuleImage of the module the object is part of; others:
-    the kernel.OtherModules that this one may depend on; exposed and
-    shared: the exposed_statics() and shared_globals() of the whole
-    patch."""
+    the kernel.OtherModules that this one may depend on; exposed, shared
+    and added: the exposed_statics(), shared_globals() and
+    added_globals() of the whole patch."""
     return _Extractor(tudiff, patched_obj, kimg, tu_id, out_path,
-                      target, others, exposed, shared).run()
+                      target, others, exposed, shared, added).run()

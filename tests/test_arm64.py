@@ -122,10 +122,13 @@ def can_build():
 
 class Loaded:
     """A patch module in memory, as the kernel's linker leaves it; with
-    target, the module it changes (at address 0)."""
+    target, the module it changes (at address 0).  moved: where the kernel
+    puts the variables of a set, {name of the set: address}."""
 
-    def __init__(self, path, kimg, target=None):
+    def __init__(self, path, kimg, target=None, moved=None):
         self.elf = elf.ElfFile(path)
+        self.sets = [(MODBASE + s.addr, s.size, moved[s.name])
+                     for s in self.elf.sections if s.name in (moved or {})]
         self.mem = {}               # address -> 8-byte value written
         self.kimg = kimg
         self.target = target
@@ -140,8 +143,17 @@ class Loaded:
                     raise AssertionError("relocation type %d" % r.type)
                 value = self.lookup(self.elf.dynsymbols[r.sym])
                 if value is not None:
-                    value += r.addend
+                    value = self.relocaddr(value) + r.addend
+            if r.type == a64.R_RELATIVE:
+                value = self.relocaddr(value)
             self.mem[MODBASE + r.offset] = value
+
+    def relocaddr(self, addr):
+        """elf_relocaddr() of link_elf.c."""
+        for start, size, base in self.sets:
+            if start <= addr < start + size:
+                return addr - start + base
+        return addr
 
     def lookup(self, sym):
         """elf_lookup() of link_elf.c; for a symbol of the patch's
@@ -193,7 +205,9 @@ class Loaded:
             if w & 0xFF000000 == 0x58000000:            # ldr x, literal
                 at = addr + sign(w >> 5 & 0x7FFFF, 19) * 4
                 value = self.mem[at]
-                assert value % 4096 == 0, hex(value)
+                assert value % 4096 == 0 or any(
+                    base <= value < base + size
+                    for _start, size, base in self.sets), hex(value)
                 page[w & 31] = value
                 continue
             if w & 0x9F000000 == 0x90000000:            # adrp

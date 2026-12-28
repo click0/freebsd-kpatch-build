@@ -1,0 +1,66 @@
+--- a/sys/netinet/ip_input.c
++++ b/sys/netinet/ip_input.c
+@@ -50,6 +50,7 @@
+ #include <sys/rmlock.h>
+ #include <sys/rwlock.h>
+ #include <sys/sdt.h>
++#include <sys/smp.h>
+ #include <sys/syslog.h>
+ #include <sys/sysctl.h>
+ #include <sys/hash.h>
+@@ -106,6 +107,43 @@
+ 
+ VNET_DEFINE(int, rsvp_on);
+ 
++/* kpatch-build test: variables with a copy per vnet and per CPU. */
++VNET_DEFINE_STATIC(u_int, kpb_ip_seen) = 7000;
++#define	V_kpb_ip_seen	VNET(kpb_ip_seen)
++SYSCTL_UINT(_net_inet_ip, OID_AUTO, kpb_seen, CTLFLAG_VNET | CTLFLAG_RW,
++    &VNET_NAME(kpb_ip_seen), 0, "packets, and 7000");
++
++struct kpb_ip_sizes {
++	u_long	of[200];
++};
++DPCPU_DEFINE_STATIC(u_int, kpb_ip_cpu) = 40;
++DPCPU_DEFINE_STATIC(struct kpb_ip_sizes, kpb_ip_sizes);
++
++static int
++kpb_ip_cpus(SYSCTL_HANDLER_ARGS)
++{
++	struct kpb_ip_sizes *sizes;
++	u_long sum;
++	u_int v[2];
++	int cpu, error, i;
++
++	error = 0;
++	CPU_FOREACH(cpu) {
++		sizes = DPCPU_ID_PTR(cpu, kpb_ip_sizes);
++		for (sum = i = 0; i < nitems(sizes->of); i++)
++			sum += sizes->of[i];
++		v[0] = DPCPU_ID_GET(cpu, kpb_ip_cpu);
++		v[1] = sum;
++		error = SYSCTL_OUT(req, v, sizeof(v));
++		if (error != 0)
++			break;
++	}
++	return (error);
++}
++SYSCTL_PROC(_net_inet_ip, OID_AUTO, kpb_cpus,
++    CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE, NULL, 0, kpb_ip_cpus, "IU",
++    "for every CPU, its packets and 40, and those counted by their size");
++
+ VNET_DEFINE(int, ipforwarding);
+ SYSCTL_INT(_net_inet_ip, IPCTL_FORWARDING, forwarding, CTLFLAG_VNET | CTLFLAG_RW,
+     &VNET_NAME(ipforwarding), 0,
+@@ -497,6 +535,11 @@
+ 	}
+ 
+ 	IPSTAT_INC(ips_total);
++	atomic_add_int(&V_kpb_ip_seen, 1);
++	critical_enter();
++	(*DPCPU_PTR(kpb_ip_cpu))++;
++	(*DPCPU_PTR(kpb_ip_sizes)).of[min(m->m_pkthdr.len / 8, 199)]++;
++	critical_exit();
+ 
+ 	if (__predict_false(m->m_pkthdr.len < sizeof(struct ip)))
+ 		goto tooshort;

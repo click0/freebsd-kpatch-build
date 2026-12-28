@@ -127,10 +127,12 @@ Checks before anything is built:
   the patch; other static data that is changed has to be named
   (`--change-data`), and the kernel writes the new values when the patch is
   enabled and the old ones when it is disabled (`kernel/` only);
+* a new sysctl goes into the patch, and is there while the patch is
+  loaded; so does a new variable of which every CPU or every network
+  stack has its own (`DPCPU_DEFINE()`, `VNET_DEFINE()`);
 * changes that a live patch cannot express are refused: static data that
-  is not named so or changes its size, linker sets (SYSINIT, MODULE, DPCPU, VNET, a sysctl
-  that changes; a new sysctl goes into the patch, and is there while the
-  patch is loaded), assembly sources (a header that they include may
+  is not named so or changes its size, linker sets (SYSINIT, MODULE, a
+  sysctl that changes), assembly sources (a header that they include may
   change, as long as their code stays the same). A changed SYSINIT
   callback gets a warning.
   The DTrace SDT probe sites of a changed function go into the patch
@@ -381,8 +383,13 @@ kpatch-build inspect --kernel kernel.full fix.ko             # records, checked
 * structure layouts, and static or global data that changes its size (a
   constant that only functions of its file read may); on the upstream
   kernel side no static data at all (see below);
-* new or changed `SYSINIT`, `MODULE`, `DPCPU`, `VNET` entries (linker
-  sets), and changed `SYSCTL` entries; new ones can;
+* new or changed `SYSINIT` and `MODULE` entries (linker sets), and
+  changed `SYSCTL` entries; new ones can;
+* the first value of a variable of `DPCPU_DEFINE()` or `VNET_DEFINE()`,
+  which every CPU or network stack has copied; a new variable can come
+  with the patch, without a pointer in its first value and within the
+  room the kernel keeps for modules (2048 bytes for each CPU, eight
+  pages for each network stack);
 * assembly files;
 * code in kernel modules (`.ko`) on the upstream kernel side, which
   supports only the kernel itself as a target (`kernel/` patches
@@ -573,7 +580,9 @@ on its stack, no longer keeps a set from being switched;
 `objhooks.vm` counts the calls of a
 patch's hooks for a module as the module comes and goes and the patch
 is switched; `data.vm` changes static data of a module and an operation
-of the file system the VM runs from (`--change-data`); `perthread.vm` switches the same patches thread by thread
+of the file system the VM runs from (`--change-data`); `vars.vm` adds
+per-CPU and per-vnet variables to `ip_input()` and to a module and counts
+packets in two jails; `perthread.vm` switches the same patches thread by thread
 (`--per-thread`): over a sleeping thread the switch starts, stays open
 until the thread has left, and can be turned round, and nothing is
 stopped while it waits; a sleeper in the way is woken on request

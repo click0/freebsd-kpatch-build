@@ -167,7 +167,9 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       keep a thread asleep below the call
                       (kpbmod_call.c, module-call) and a tenth with
                       a table of functions, a variable and constants
-                      (kpbmod_data.c, module-data, module-data-two), which
+                      (kpbmod_data.c, module-data, module-data-two)
+                      and an eleventh with a per-CPU and a per-vnet
+                      variable (kpbmod_vars.c, module-vars), which
                       run-cycle.sh copies to sys/modules/kpbmod of the
                       tree, as it does kpbuse/, a module that takes a
                       function from kpbmod.ko (module-use)
@@ -207,6 +209,10 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       data.vm: static data that patches change, of the
                       test module and the vnode operations of UFS
                       (data-vop.patch);
+                      vars.vm: per-CPU and per-vnet variables that
+                      patches add, one of them in ip_input()
+                      (ip-vars.patch), with jails that have their own
+                      network stack;
                       perthread.vm: sets switched thread by thread,
                       over sleeping threads and turned round, and
                       perthread-module.vm (a module's functions) and
@@ -415,7 +421,7 @@ applies to FreeBSD's branches, and opens an issue.
   sysctl, nanosleep, callout, shadow, follow, veto, replace,
   replace-set, module,
   twomodules, extmod, port (which fetches the source of a port once),
-  busy, stale, objhooks, data, perthread, dtrace, nmi, mce and stress in one
+  busy, stale, objhooks, data, vars, perthread, dtrace, nmi, mce and stress in one
   boot, then preload with two more. After a
   change to what it reads from a module (`livepatch_read()`, the link
   hooks), also run
@@ -829,6 +835,17 @@ applies to FreeBSD's branches, and opens an issue.
   (`tests/fuzz/test_fuzz_data.py` runs these functions on the host
   against a model). A set may have data and no function; it is
   switched with all threads at once. `data.vm`, `tests/test_data.py`.
+- New variables of `DPCPU_DEFINE()` and `VNET_DEFINE()` (docs/DESIGN.md
+  section 2) are in `set_pcpu` and `set_vnet` of the patch, one by one
+  (`Extractor.define_variable()`: never the file's whole section, which
+  holds the kernel's own too); `diff.COPIED_SETS` names the two sets. The
+  kernel's module linkers do the rest, `kernel/` nothing. They copy the
+  first values before they relocate them (no pointer in one), and have
+  room for 2048 bytes for each CPU of all modules (`check_variables()`).
+  On arm64 they correct pointers only, so `adrp` and `add` of the new
+  code become a load of the variable's own address (`self.copies`), also
+  when another file of the patch defines it (`extract.added_globals()`).
+  `vars.vm`, `tests/test_data.py`.
 - The address of a changed function is the original's in the patch's
   code and data, its new code is only branched to
   (`extract.takes_address()`, `func_at()`): the kernel keeps such
