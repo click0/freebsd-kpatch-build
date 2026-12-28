@@ -37,7 +37,7 @@ import tempfile
 import threading
 import time
 
-from . import (a64, bmeta, diff, elf, extract, meta, module, patchmap,
+from . import (a64, bmeta, diff, elf, extract, layout, meta, module, patchmap,
                snapshot)
 from .kernel import (KernelError, KernelImage, ModuleImage, OtherModules,
                      REQUEST_PATH, comment_strings)
@@ -47,6 +47,8 @@ COMPILERS = re.compile(r"(^|/)(cc|c\+\+|clang(\+\+)?(-\d+)?|gcc\d*|"
 DROP_WITH_ARG = {"-MF", "-MT", "-MQ", "-o"}
 DROP_FLAGS = {"-MD", "-MMD", "-MP", "-Werror"}
 EXTRA_FLAGS = ["-ffunction-sections", "-fdata-sections", "-Wno-error"]
+# Flags that begin as those that ask for debug information do.
+NOT_DEBUG = ("-g0", "-gz", "-gline-tables-only", "-g1")
 ALWAYS_REBUILT = {"vers.c"}
 # Sources that are never linked: genassym.sh and genoffset.sh make headers
 # of the sizes of their symbols (assym.inc, ia32_assym.h, offset.inc, ...),
@@ -347,8 +349,13 @@ class CompileCmd:
             if a in DROP_FLAGS or a.startswith(("-MF", "-MT", "-MQ")):
                 continue
             argv.append(a)
-        return argv + (EXTRA_FLAGS if sections and self.src.endswith(".c")
-                       else ["-Wno-error"]) + ["-o", out]
+        if not sections or not self.src.endswith(".c"):
+            return argv + ["-Wno-error", "-o", out]
+        # The debug information says how structures are laid out
+        # (layout.py); -g changes nothing of the code.
+        if not any(a.startswith("-g") and a not in NOT_DEBUG for a in argv):
+            argv.append("-g")
+        return argv + EXTRA_FLAGS + ["-o", out]
 
 
 SEPARATORS = (";", "&&", "||", "|", "&")
@@ -1267,6 +1274,18 @@ def check_chosen(diffs, chosen):
                              ", ".join(sorted(there))))
 
 
+def check_layouts(found, allowed):
+    """Every name of --layout-ok is that of a structure with another
+    layout."""
+    there = {layout.plain(f.name) for f in found}
+    left = sorted({layout.plain(n) for n in allowed} - there)
+    if left:
+        raise BuildError("--layout-ok %s: the patch does not change the "
+                         "layout of a structure of that name%s" % (
+                             left[0], "" if not there else " (it does that "
+                             "of %s)" % ", ".join(sorted(there))))
+
+
 def check_variables(kimg, extractions):
     """The kernel has some room for the per-CPU variables of all modules
     together, and some for their VNET variables."""
@@ -1475,13 +1494,14 @@ def other_modules(objdir, images):
 
 
 def analyze(pairs, kimg, kmoddir, line_ctx=None, keep_line_only=False,
-            touched=None, others=None, chosen=()):
+            touched=None, others=None, chosen=(), layouts=()):
     """pairs: list of (srcfile, orig_obj, patched_obj), with the
     kernel.ModuleImage as a fourth item for an object of a module;
     line_ctx: {patched_obj: patchmap.LineContext}; touched: the
     patchmap.Touched of the patches; others: the kernel.OtherModules
     those modules may depend on; chosen: the names of static data that
-    the kernel shall change (--change-data).  Returns report."""
+    the kernel shall change (--change-data); layouts: those of structures
+    that may have another layout (--layout-ok).  Returns report."""
     units, extractions = [], []
     os.makedirs(kmoddir, exist_ok=True)
     for pair in pairs:
@@ -1504,6 +1524,7 @@ def analyze(pairs, kimg, kmoddir, line_ctx=None, keep_line_only=False,
     added = extract.added_globals(units)
     for (_t, d, _pi), names in zip(units, extract.wanted_data(units)):
         d.wanted = names
+    layout.check([d for _t, d, _pi in units], layouts)
     for target, d, pi in units:
         if not d.has_changes or d.errors:
             continue
@@ -1579,6 +1600,11 @@ def print_report(diffs, extractions, fh=sys.stderr):
                   "place(s) of it when the patch is enabled, and what was "
                   "there when it is disabled)" % (c.name, len(c.places)),
                   file=fh)
+        for f in getattr(d, "layouts", ()):
+            if f.allowed:
+                print("    layout   %s (%s; --layout-ok: no object with the "
+                      "old one gets to the new code)" % (f.name, f.text()),
+                      file=fh)
         for n in d.new_sysctls:
             print("    sysctl   %s (new; there while the patch is loaded)" %
                   n, file=fh)
@@ -1608,6 +1634,11 @@ def print_report(diffs, extractions, fh=sys.stderr):
             print("    warning: %s" % w, file=fh)
         for e in ex.errors:
             print("    ERROR: %s" % e, file=fh)
+    untyped = [d.srcfile for d in diffs if getattr(d, "typed", None) is False]
+    if untyped:
+        print("  note: no debug information (-g) in the objects of %s: "
+              "whether the patch gives a structure another layout was not "
+              "looked at" % layout.named(untyped), file=fh)
     for name, where in shared_sysctls(diffs) if extractions else ():
         print("  note: the sysctl %s is new in %s: the kernel registers the "
               "first alone, and says of the rest that it \"failed to "
@@ -1684,6 +1715,7 @@ def build_locked(args, locks):
     if per_thread:
         check_per_thread(kimg, args.buildpatch)
     chosen = list(getattr(args, "change_data", None) or ())
+    layouts = list(getattr(args, "layout_ok", None) or ())
     if chosen:
         check_data(kimg, args.buildpatch)
     only = set(getattr(args, "only", None) or ())
@@ -1955,7 +1987,8 @@ def build_locked(args, locks):
                                  getattr(args, "keep_line_only", False),
                                  patchmap.touched([p for sp in sps
                                                    for p in sp.patches]),
-                                 other_modules(objdir, images), chosen)
+                                 other_modules(objdir, images), chosen,
+                                 layouts)
     log("results:")
     print_report(diffs, extractions)
     with open(os.path.join(workdir, "report.json"), "w") as fh:
@@ -1974,6 +2007,7 @@ def build_locked(args, locks):
             "\"What cannot be live-patched\""
             if any(diff.DATA_CHANGED in e for e in errors) else ""))
     check_chosen(diffs, chosen)
+    check_layouts([f for d in diffs for f in d.layouts], layouts)
     if extractions and not any(x.funcs or x.data for x in extractions):
         lines = sum(len(d.line_only) for d in diffs)
         raise BuildError(

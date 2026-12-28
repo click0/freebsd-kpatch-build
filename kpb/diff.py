@@ -646,6 +646,8 @@ class TUDiff:
         self.data = []           # data.Change: what the kernel shall write
         self.constants = {}      # changed ones the patch brings -> readers
         self.copies = {}         # new object -> its set of COPIED_SETS
+        self.layouts = []        # layout.Finding, of every object, in one
+        self.typed = None        # is there debug information to compare
         self.errors = []
         self.warnings = []
 
@@ -670,6 +672,7 @@ class TUDiff:
                 "changed_data": [c.as_dict() for c in self.data],
                 "changed_constants": self.constants,
                 "new_variables_with_copies": self.copies,
+                "changed_structures": [f.as_dict() for f in self.layouts],
                 "renamed": self.renamed, "line_names": self.line_names,
                 "ambiguous": self.ambiguous,
                 "probe_sites": self.probe_sites, "errors": self.errors,
