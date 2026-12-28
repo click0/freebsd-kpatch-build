@@ -1,0 +1,96 @@
+# vars.vm — new per-CPU and per-vnet variables in a patch (kpatch-build)
+#
+# Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh on a tree
+# with kernel/ (also part of --suite).  module-vars.patch adds a variable of
+# DPCPU_DEFINE() and one of VNET_DEFINE() to kpbmod_vars.c of the test
+# module, which has one of each already; ip-vars.patch does the same in
+# ip_input.c of the kernel, with a sysctl for each.  The kernel's module
+# linker gives them room in the area of every CPU and of every network stack
+# when it loads the patch, and takes it back with the patch.
+#
+#	debug.kpbmod.vars	cpu 101 net 201: counts of the reads
+#	  module-vars.patch	cpu 101 net 201 slot 1001 seen 5001
+#	net.inet.ip.kpb_seen	7000 and the packets of this network stack
+#	net.inet.ip.kpb_cpus	for every CPU 40 and its packets, and those
+#				packets counted by their size
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.4.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+
+@module mod_vars module-vars.patch
+@module ip_vars ip-vars.patch
+@include boot.vm
+kldstat -q -n kpbmod.ko
+@expect-rc 1
+
+# Network stacks from before the patch and from after it.
+jail -c name=kpbold vnet persist allow.raw_sockets && jexec kpbold ifconfig lo0 inet 127.0.0.1/8 up
+@expect-rc 0
+kldload kpbmod && kldload /mnt/mod_vars.ko
+@expect-rc 0
+jail -c name=kpbnew vnet persist allow.raw_sockets && jexec kpbnew ifconfig lo0 inet 127.0.0.1/8 up
+@expect-rc 0
+
+# The variables of the module itself, and with them the new ones: each CPU
+# and each network stack begins with the first values.
+for c in 0 1 1; do cpuset -l $c sysctl -n debug.kpbmod.vars; done
+@expect (?s)^cpu 101 net 201\s+cpu 101 net 202\s+cpu 102 net 203\s*$
+sysctl kern.patch.mod_vars.enable=1
+@expect-rc 0
+for c in 0 1 1; do cpuset -l $c sysctl -n debug.kpbmod.vars; done
+@expect (?s)^cpu 102 net 204 slot 1001 seen 5001\s+cpu 103 net 205 slot 1001 seen 5002\s+cpu 104 net 206 slot 1002 seen 5003\s*$
+for j in kpbold kpbnew; do jexec $j cpuset -l 0 sysctl -n debug.kpbmod.vars; done
+@expect (?s)^cpu 103 net 201 slot 1002 seen 5001\s+cpu 104 net 201 slot 1003 seen 5001\s*$
+# What the set counted stays while it is disabled.
+sysctl kern.patch.mod_vars.enable=0 && cpuset -l 0 sysctl -n debug.kpbmod.vars
+@expect (?m)^cpu 105 net 207\s*$
+sysctl kern.patch.mod_vars.enable=1 && cpuset -l 0 sysctl -n debug.kpbmod.vars
+@expect (?m)^cpu 106 net 208 slot 1004 seen 5004\s*$
+
+# The kernel has 2048 bytes for the per-CPU variables of all modules, and
+# the second patch does not find room.
+kldload /mnt/ip_vars.ko
+@expect-rc 1
+dmesg | tail -5
+@expect pcpu module space is out of space
+sysctl net.inet.ip.kpb_seen
+@expect-rc 1
+sysctl kern.patch.mod_vars.enable=0 && kldunload mod_vars && kldunload kpbmod
+@expect-rc 0
+
+# The kernel's own function.  Nothing but the pings is on these networks.
+kldload /mnt/ip_vars.ko
+@expect-rc 0
+sysctl -n net.inet.ip.kpb_cpus | tr ' ' '\n' | sort | uniq -c
+@expect (?s)^\s*(\d+) 0\s+\1 40\s*$
+for j in kpbold kpbnew; do jexec $j sysctl -n net.inet.ip.kpb_seen; done
+@expect (?s)^7000\s+7000\s*$
+sysctl kern.patch.ip_vars.enable=1
+@expect-rc 0
+jexec kpbold ping -c 2 127.0.0.1 && jexec kpbnew ping -c 3 127.0.0.1
+@expect-rc 0
+for j in kpbold kpbnew; do jexec $j sysctl -n net.inet.ip.kpb_seen; done
+@expect (?s)^7004\s+7006\s*$
+sysctl -n net.inet.ip.kpb_cpus | tr ' ' '\n' | awk 'NR % 2 { n += $1 - 40; next } { s += $1 } END { print (n >= 10 && n == s ? "counted" : "lost"), n, s }'
+@expect counted
+# Written in one network stack, and not in another.
+jexec kpbold sysctl net.inet.ip.kpb_seen=3 && for j in kpbold kpbnew; do jexec $j sysctl -n net.inet.ip.kpb_seen; done
+@expect (?s)3\s+7006\s*$
+# One that is made now, and goes with the patch in use.
+jail -c name=kpblast vnet persist allow.raw_sockets && jexec kpblast ifconfig lo0 inet 127.0.0.1/8 up && jexec kpblast ping -c 1 127.0.0.1 && jexec kpblast sysctl -n net.inet.ip.kpb_seen
+@expect (?m)^7002\s*$
+jail -r kpblast
+@expect-rc 0
+sysctl kern.patch.ip_vars.enable=0 && jexec kpbnew ping -c 1 127.0.0.1 && jexec kpbnew sysctl -n net.inet.ip.kpb_seen
+@expect (?m)^7006\s*$
+kldunload ip_vars && sysctl net.inet.ip.kpb_seen
+@expect-rc 1
+
+# The room is given back, and has the first values again.
+i=0; while [ $i -lt 10 ]; do kldload /mnt/ip_vars.ko && sysctl kern.patch.ip_vars.enable=1 > /dev/null && jexec kpbnew ping -c 1 127.0.0.1 > /dev/null && [ "$(jexec kpbnew sysctl -n net.inet.ip.kpb_seen)" = 7002 ] && sysctl kern.patch.ip_vars.enable=0 > /dev/null && kldunload ip_vars || break; i=$((i + 1)); done; echo "loaded=$i"
+@expect loaded=10\b
+jail -r kpbold && jail -r kpbnew
+@expect-rc 0
+vmstat -m | grep livepatch

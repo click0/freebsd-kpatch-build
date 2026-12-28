@@ -29,6 +29,7 @@
 @include stale.vm
 @include objhooks.vm
 @include data.vm
+@include vars.vm
 @include perthread.vm
 @include dtrace.vm
 @include nmi.vm

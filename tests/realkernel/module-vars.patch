@@ -1,0 +1,40 @@
+--- a/sys/modules/kpbmod/kpbmod_vars.c
++++ b/sys/modules/kpbmod/kpbmod_vars.c
+@@ -37,21 +37,35 @@
+ DPCPU_DEFINE_STATIC(u_int, kpbmod_vars_cpu) = 100;
+ VNET_DEFINE_STATIC(u_int, kpbmod_vars_net) = 200;
+ #define	V_kpbmod_vars_net	VNET(kpbmod_vars_net)
++/* A quarter of the room that the kernel has for those of all modules. */
++struct kpbmod_vars_slot {
++	u_long	pad[63];
++	u_long	reads;
++};
++DPCPU_DEFINE_STATIC(struct kpbmod_vars_slot, kpbmod_vars_slot) = {
++	.reads = 1000,
++};
++VNET_DEFINE_STATIC(u_int, kpbmod_vars_seen) = 5000;
++#define	V_kpbmod_vars_seen	VNET(kpbmod_vars_seen)
+ 
+ static int
+ kpbmod_vars_show(SYSCTL_HANDLER_ARGS)
+ {
+ 	char buf[80];
+-	u_int cpu, net;
++	u_int cpu, net, seen;
++	u_long slot;
+ 
+ 	/* sysctl(8) asks for the length first. */
+ 	if (req->oldptr == NULL)
+ 		return (SYSCTL_OUT(req, NULL, sizeof(buf)));
+ 	critical_enter();
+ 	cpu = ++*DPCPU_PTR(kpbmod_vars_cpu);
++	slot = ++(*DPCPU_PTR(kpbmod_vars_slot)).reads;
+ 	critical_exit();
+ 	net = atomic_fetchadd_int(&V_kpbmod_vars_net, 1) + 1;
+-	snprintf(buf, sizeof(buf), "cpu %u net %u", cpu, net);
++	seen = atomic_fetchadd_int(&V_kpbmod_vars_seen, 1) + 1;
++	snprintf(buf, sizeof(buf), "cpu %u net %u slot %lu seen %u", cpu, net,
++	    slot, seen);
+ 	return (sysctl_handle_string(oidp, buf, sizeof(buf), req));
+ }
+ SYSCTL_PROC(_debug_kpbmod, OID_AUTO, vars,
