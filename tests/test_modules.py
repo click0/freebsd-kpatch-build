@@ -20,12 +20,10 @@ import io
 import json
 import os
 import shutil
-import struct
 import sys
 import tempfile
 import types
 import unittest
-import zlib
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -199,26 +197,42 @@ class ModuleImageTest(ModuleCase):
             m.find("mod_helper", want_local=False)
 
     def test_identity(self):
-        m = ModuleImage(self.ko)
-        n, crc = 0, 0
-        for s in elf.ElfFile(self.ko).symbols:
-            if s.type == elf.STT_FUNC and s.defined and s.name:
-                crc = zlib.crc32(s.name.encode() + b"\0" +
-                                 struct.pack("<Q", s.size), crc)
-                n += 1
+        # What it is made of: tests/fuzz/test_fuzz_modid.py, which has
+        # the kernel's code for it.
+        n, crc = ModuleImage(self.ko).func_id()
         self.assertEqual(n, 8)
-        self.assertEqual(m.func_id(), (n, crc))
-        # Another build of the module: one function grew.
-        other = os.path.join(self.work(), "demo.ko")
-        os.makedirs(os.path.dirname(other))
-        obj = os.path.join(os.path.dirname(other), "mod_main.o")
-        tp.sh([tp.CC, "-c"] + tp.KFLAGS +
-              [os.path.join(FIX, "module_patched", "mod_main.c"), "-o", obj])
-        tp.sh([tp.LD, "-r", "-o", other, obj] +
-              [os.path.join(self.moddir, f[:-2] + ".o") for f in UNITS[1:]])
-        n2, crc2 = ModuleImage(other).func_id()
-        self.assertEqual(n2, n)
-        self.assertNotEqual(crc2, crc)
+        self.assertEqual(n, len([s for s in elf.ElfFile(self.ko).symbols
+                                 if s.type == elf.STT_FUNC and s.defined]))
+        with open(os.path.join(FIX, "module", "mod_util.c")) as fh:
+            util = fh.read()
+        self.assertEqual(util.count("x * 10"), 1)
+        with open(os.path.join(FIX, "module_patched", "mod_main.c")) as fh:
+            grown = fh.read()
+
+        def rebuild(name, text):
+            d = self.work()
+            os.makedirs(d)
+            objs = []
+            for f in UNITS:
+                src = os.path.join(FIX, "module", f)
+                if f == name:
+                    src = os.path.join(d, f)
+                    with open(src, "w") as fh:
+                        fh.write(text)
+                objs.append(os.path.join(d, f[:-2] + ".o"))
+                tp.sh([tp.CC, "-c"] + tp.KFLAGS + [src, "-o", objs[-1]])
+            ko = os.path.join(d, "demo.ko")
+            tp.sh([tp.LD, "-r", "-o", ko] + objs)
+            tp.sh([OBJCOPY] + ["-L" + x for x in LOCALIZED] + [ko])
+            return ModuleImage(ko).func_id()
+
+        # The same source, built in another directory.
+        self.assertEqual(rebuild("mod_util.c", util), (n, crc))
+        # One function grew; one has another constant, and its old size.
+        other = [rebuild("mod_main.c", grown),
+                 rebuild("mod_util.c", util.replace("x * 10", "x * 12"))]
+        self.assertEqual([o[0] for o in other], [n, n])
+        self.assertEqual(len({crc} | {o[1] for o in other}), 3)
 
     def test_patchable(self):
         m = ModuleImage(self.ko)

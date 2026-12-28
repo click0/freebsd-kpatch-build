@@ -375,6 +375,7 @@ class ModuleImage:
             self._by_name.setdefault(sym.name, []).append(sym)
         self._globals = None
         self._probes = None
+        self._id = None
         self._files = self._file_names()
 
     @staticmethod
@@ -493,16 +494,65 @@ class ModuleImage:
 
     def func_id(self):
         """(count, CRC-32) of the function symbols the module defines:
-        names, each with its NUL, and sizes, in symbol table order
-        (struct livepatch_md_obj of kernel/)."""
-        n, crc = 0, 0
-        for s in self._defined(self.elf):
-            if s.type != elf.STT_FUNC:
+        the number of them, and the checksum of their names, each with
+        its NUL, and sizes, in symbol table order, and of the module's
+        code (struct livepatch_md_obj of kernel/)."""
+        if self._id is None:
+            funcs = [s for s in self._defined(self.elf)
+                     if s.type == elf.STT_FUNC]
+            crc = 0
+            for s in funcs:
+                crc = zlib.crc32(s.name.encode("utf-8", "replace") + b"\0" +
+                                 struct.pack("<Q", s.size), crc)
+            if self.linked:
+                # The relocations are all in the data.
+                for r in self.elf.dyn_relas():
+                    crc = self._rela_crc(crc, r.offset, r.type, r.addend,
+                                         r.sym, self.elf.dynsymbols)
+                for s in funcs:
+                    crc = zlib.crc32(self.elf.read_vaddr(s.value, s.size) or
+                                     b"", crc)
+            else:
+                crc = self._code_crc(crc)
+            self._id = len(funcs), crc & 0xFFFFFFFF
+        return self._id
+
+    @staticmethod
+    def _rela_crc(crc, off, rtype, addend, sym, syms):
+        name = syms[sym].name if sym < len(syms) else ""
+        return zlib.crc32(struct.pack("<QQq", off, rtype, addend) +
+                          name.encode("utf-8", "replace") + b"\0", crc)
+
+    def _code_crc(self, crc):
+        """crc continued over the executable sections of a relocatable
+        module: each one's relocations, as the file has them, then its
+        bytes, with those that the relocations fill in as 0."""
+        syms = self.elf.symbols
+        tables = {}
+        for sec in self.elf.sections:
+            if sec.type == elf.SHT_RELA and self.elf.symtab is not None and \
+                    sec.link == self.elf.symtab.index:
+                tables.setdefault(sec.info, []).append(sec.data)
+        for sec in self.elf.sections:
+            if not sec.is_alloc or not sec.flags & elf.SHF_EXECINSTR:
                 continue
-            crc = zlib.crc32(s.name.encode("utf-8", "replace") + b"\0" +
-                             struct.pack("<Q", s.size), crc)
-            n += 1
-        return n, crc & 0xFFFFFFFF
+            if sec.type == elf.SHT_NOBITS:
+                raise KernelError("%s: section %s holds code that the file "
+                                  "has not" % (self.path, sec.name))
+            if sec.type != elf.SHT_PROGBITS or not sec.size:
+                continue
+            code = bytearray(sec.data)
+            for data in tables.get(sec.index, []):
+                for off, info, addend in struct.iter_unpack(
+                        "<QQq", data[:len(data) // 24 * 24]):
+                    rtype = info & 0xFFFFFFFF
+                    crc = self._rela_crc(crc, off, rtype, addend, info >> 32,
+                                         syms)
+                    size = 8 if rtype == elf.R_X86_64_64 else 4
+                    if off + size <= len(code):
+                        code[off:off + size] = bytes(size)
+            crc = zlib.crc32(bytes(code), crc)
+        return crc
 
     # -- symbols -------------------------------------------------------------
 

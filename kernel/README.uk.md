@@ -27,7 +27,7 @@
 | `sys/kern/kern_livepatch.c` | `sys/kern/` | записи, sysctl, перемикання (рандеву + перегляд стеків), кумулятивні набори, модулі як цілі, тіньові змінні |
 | `sys/amd64/amd64/livepatch_machdep.c` | `sys/amd64/amd64/` | `jmp rel32`, запис у код, межі стека й вказівники кадрів, притримування NMI і machine check під час перемикання |
 | `sys/arm64/arm64/livepatch_machdep.c` | `sys/arm64/arm64/` | те саме для arm64: перехід на місток (veneer) у коді ядра або, для функції модуля, у патчі (інакше — вміст містка просто на місці), запис у код, межі стека |
-| `patches/link_elf_obj.c.diff`, `patches/link_elf.c.diff`, `patches/link_elf-ctf.c.diff` | `sys/kern/link_elf_obj.c`, `sys/kern/link_elf.c` | чотири хуки в лінкері модулів amd64 і в лінкері arm64, одна функція для коду live patching (`-ctf`: пошук, якого немає у FreeBSD 14) |
+| `patches/link_elf_obj.c.diff`, `patches/link_elf.c.diff`, `patches/link_elf-ctf.c.diff` | `sys/kern/link_elf_obj.c`, `sys/kern/link_elf.c` | чотири хуки в лінкері модулів amd64 і в лінкері arm64, дві функції для коду live patching (`-ctf`: пошук, якого немає у FreeBSD 14) |
 | `sys/sys/textown.h`, `sys/kern/subr_textown.c` | `sys/sys/`, `sys/kern/` | хто й де пише в код ядра: входи функцій, на яких стоїть перехід патча, і запитання, яке ставлять інші, перш ніж писати (є в кожному ядрі) |
 | `patches/sdt_machdep.c.diff`, `patches/sdt_machdep-arm64.c.diff` | `sys/x86/x86/sdt_machdep.c`, `sys/arm64/arm64/sdt_machdep.c` | це запитання ставить sdt із DTrace |
 | `patches/cpu_machdep.c.diff` або, у FreeBSD 14, `patches/trap-nmi.c.diff` | `sys/x86/x86/cpu_machdep.c`, `sys/amd64/amd64/trap.c` | обробник NMI спершу питає, чи не триває перемикання |

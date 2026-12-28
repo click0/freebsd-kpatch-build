@@ -139,9 +139,20 @@ struct livepatch_md_reloc {
 
 /*
  * A module that the patch changes or refers to, as the patch was built
- * against it: the number of function symbols it defines, and the CRC-32
- * (as crc32()) of their names, each with its NUL, and sizes (8 bytes,
- * little endian), in symbol table order.
+ * against it: the number of function symbols it defines, and a CRC-32 (as
+ * crc32()) of what its file has, one after the other, every number little
+ * endian:
+ *
+ * - of each of those symbols, in symbol table order, the name with its NUL
+ *   and the size (8 bytes);
+ * - the code of the module.  In a relocatable object, for each executable
+ *   section in the file's order: of each relocation of the section, in the
+ *   file's order, its offset, type and addend (8 bytes each) and the name
+ *   of its symbol with its NUL; then the section, with the fields that
+ *   these relocations fill in (8 bytes for R_X86_64_64, else 4) as 0.  In
+ *   a shared object, where no relocation is in the code: the same of each
+ *   of its relocations, those of the calls last, then the bytes of the
+ *   function that each symbol names, in symbol table order.
  */
 struct livepatch_md_obj {
 	const char	*name;		/* "foo.ko" */
@@ -211,14 +222,17 @@ struct livepatch_md {
  * livepatch_link_stays(): an unload of the module was begun, and has been
  *	refused by a handler of kld_unload_try or by a module in the file.
  *
- * And one function of each module linker for this code:
+ * And two functions of each module linker for this code:
  *
  * link_elf_obj_livepatch_relocate(): applies once more the relocations of
  *	a loaded live patch against SHN_FREEBSD_KPATCH symbols, after a
  *	module they refer to has been loaded.  Those with an addend only:
  *	one that keeps its addend in place cannot be applied twice.
- * link_elf_livepatch_relocate(): the same for a module that is a shared
- *	object, as they are on arm64.
+ * link_elf_obj_livepatch_crc(): goes on with the CRC of a module over its
+ *	code (struct livepatch_md_obj), before anything but the module's
+ *	relocations has written there.
+ * link_elf_livepatch_relocate(), link_elf_livepatch_crc(): the same for a
+ *	module that is a shared object, as they are on arm64.
  *
  * The sets become visible under kern.patch once the module is fully
  * loaded (kld_load event, or at boot for preloaded modules).
@@ -230,6 +244,10 @@ void	livepatch_link_unload(linker_file_t lf);
 void	livepatch_link_stays(linker_file_t lf);
 int	link_elf_obj_livepatch_relocate(linker_file_t lf);
 int	link_elf_livepatch_relocate(linker_file_t lf);
+uint32_t link_elf_obj_livepatch_crc(linker_file_t lf, uint32_t crc);
+uint32_t link_elf_livepatch_crc(linker_file_t lf, uint32_t crc);
+/* crc32_raw(), whose header those two files cannot have next to zlib's. */
+uint32_t livepatch_crc(const void *buf, size_t size, uint32_t crc);
 
 /*
  * Shadow variables, for the code of a patch: data that a fix has to add
@@ -493,6 +511,8 @@ void	livepatch_md_veneers(uintptr_t *lo, uintptr_t *hi);
  * more (link_elf_obj_livepatch_relocate(), link_elf_livepatch_relocate()).
  */
 int	livepatch_md_relocate(linker_file_t lf);
+/* link_elf_obj_livepatch_crc(), link_elf_livepatch_crc(). */
+uint32_t livepatch_md_code_crc(linker_file_t lf, uint32_t crc);
 /*
  * Write text, with interrupts disabled: with every CPU stopped, or where
  * no CPU runs those bytes meanwhile (a stub; livepatch_md_poke()).

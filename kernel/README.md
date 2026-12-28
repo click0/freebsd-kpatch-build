@@ -25,7 +25,7 @@ leave any idea from it.
 | `sys/kern/kern_livepatch.c` | `sys/kern/` | records, sysctls, transitions (rendezvous + stack scan), cumulative sets, modules as targets, shadow variables |
 | `sys/amd64/amd64/livepatch_machdep.c` | `sys/amd64/amd64/` | `jmp rel32`, text write, stack bounds and frame pointers, NMIs and machine checks held back during a switch |
 | `sys/arm64/arm64/livepatch_machdep.c` | `sys/arm64/arm64/` | the same for arm64: a branch to a veneer in the kernel's text or, for a function of a module, in the patch (else what the veneer holds, in place), text write, stack bounds |
-| `patches/link_elf_obj.c.diff`, `patches/link_elf.c.diff`, `patches/link_elf-ctf.c.diff` | `sys/kern/link_elf_obj.c`, `sys/kern/link_elf.c` | four hooks in the module linker of amd64 and in that of arm64, one function for the live-patching code (`-ctf`: a lookup that FreeBSD 14 has not) |
+| `patches/link_elf_obj.c.diff`, `patches/link_elf.c.diff`, `patches/link_elf-ctf.c.diff` | `sys/kern/link_elf_obj.c`, `sys/kern/link_elf.c` | four hooks in the module linker of amd64 and in that of arm64, two functions for the live-patching code (`-ctf`: a lookup that FreeBSD 14 has not) |
 | `sys/sys/textown.h`, `sys/kern/subr_textown.c` | `sys/sys/`, `sys/kern/` | who writes the kernel's text where: the entries that hold a jump of a patch, and the question other writers ask before they write (in every kernel) |
 | `patches/sdt_machdep.c.diff`, `patches/sdt_machdep-arm64.c.diff` | `sys/x86/x86/sdt_machdep.c`, `sys/arm64/arm64/sdt_machdep.c` | DTrace's sdt asks that question |
 | `patches/cpu_machdep.c.diff`, or `patches/trap-nmi.c.diff` in FreeBSD 14 | `sys/x86/x86/cpu_machdep.c`, `sys/amd64/amd64/trap.c` | the handler of an NMI asks first whether a switch is being made |
