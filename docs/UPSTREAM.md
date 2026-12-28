@@ -3367,3 +3367,32 @@ of `distinfo`, the port stages, `make check-plist` and `portlint -A` find
 nothing, the package is made, added, run on the VM's kernel and deleted,
 and `make install` and `make deinstall` work. Still not tested: a build
 in poudriere.
+
+### 2026-12-28: a call among the first instructions
+
+Upstream not looked at in this round; the code is `kernel/` and the tool.
+A function whose first five bytes hold a `call` was the last kind that a
+switch thread by thread left out for a reason of its own: a stub that
+calls leaves a return address into itself on the stack. Now the stub
+pushes the address behind the call in the function and jumps to what the
+call names, so the callee returns into the function, behind the jump at
+its entry; `ret` and jumps without a condition are taken as the last of
+the first instructions (docs/DESIGN.md 4.9). In `LIVEPATCH-MINI` 17139 of
+the 17159 patchable functions start with what a stub can run (17025
+before), in `LIVEPATCH-GENERIC` 39632 of 39661, in the modules of a
+GENERIC kernel of 15.1 10460 of 11266 (10348 before).
+
+What had to change with it is the scan. While the entry leads to the
+stub, the five bytes before such a return address are the jump, not a
+call, and a scan that asks only the text takes the word for data and the
+thread for one outside. It now asks the bytes the function had. A kernel
+without that question was the control: with two threads asleep in what
+the old functions had called, the switch must say that two threads are to
+go, and that kernel's did not; `perthread.vm` stops there.
+
+The runs (4 CPUs, in QEMU, sources of 2026-12-05):
+
+| Run | Result |
+|---|---|
+| amd64: `perthread.vm` on `LIVEPATCH-DEBUG` without the question | failed at the count of the threads, as it must |
+| amd64: `--suite` on `LIVEPATCH-DEBUG` | 726 checks, passed |
