@@ -3510,3 +3510,50 @@ The runs (in QEMU, sources of 2026-12-05):
 | amd64: `fuzz.vm` on `LIVEPATCH-DEBUG` (3 CPUs) | 2400 damaged modules, 300 of them of a patch that changes data: none bad, nothing left allocated |
 | arm64: `--suite` on `LIVEPATCH-ARM64-DEBUG` | 738 checks, passed |
 | the host's tests | all pass; `test_fuzz_data.py` over 2000 cases, too |
+
+### 2026-12-28: new per-CPU and per-vnet variables in a patch
+
+Upstream not looked at; the code is the tool alone. A patch may add a
+variable of its own, but one that every CPU has a copy of
+(`DPCPU_DEFINE`) or every network stack (`VNET_DEFINE`) was refused:
+such variables lie in a linker set, and a changed set is one the tool
+does not know what to do with. The kernel's linker gives the variables of
+any module it loads their room, copies the first values there and takes
+the room back at the unload, so a patch only has to bring them as a
+module does. It does now (docs/DESIGN.md 2). What stays refused: a first
+value with a pointer in it, which the linker would copy before it is
+relocated, and more than the room there is for all modules together
+(2048 bytes for each CPU, eight pages for each network stack).
+
+`vars.vm` has a module whose patch counts for each CPU and each jail with
+a network of its own, old jails and new ones; `ip_input()`, patched to
+count its packets in the same way; a second patch that finds no room next
+to the first; and ten loads and unloads, which leave no room taken.
+
+Of the real fixes tried so far (the rounds of 14.5, 15.1 and 15.2 above)
+one adds such variables, `ea5714dd3` of `stable/15` for the NMIs of AMD's
+IBS, two of them. The tool takes them now and refuses the fix for the
+function they are for: `nmi_handle_intr()` runs before the kernel can
+hold an NMI back for a switch.
+
+Seen on the way, in FreeBSD's own code and with any module: `dpcpu_free()`
+looks at the entry behind the last one of its list of free room without
+asking whether there is one, when the module that took the last bytes of
+the room is unloaded after the one before it.
+
+One check of `perthread.vm` failed in the first suite run: a switch with
+two sleepers in its way told of one. The sleepers of the test module wake
+ten times a second; a scan that meets one of them on a CPU leaves it on
+its side and, when it has found another thread in the way, ends there
+(docs/DESIGN.md 4.9). 300 switches in a loop told of one sleeper at first
+in 4, and of both soon after in all 300. The script waits for that now.
+
+The runs (in QEMU, sources of 2026-12-05):
+
+| Run | Result |
+|---|---|
+| amd64: `vars.vm` on `LIVEPATCH-DEBUG` (3 CPUs) | 15 checks, passed |
+| arm64: `vars.vm` on `LIVEPATCH-ARM64-DEBUG` | 15 checks, passed |
+| amd64: `--suite` on `LIVEPATCH-DEBUG` (3 CPUs), with the corrected `perthread.vm` | 792 checks, passed |
+| arm64: `--suite` on `LIVEPATCH-ARM64-DEBUG` | 752 checks, passed |
+| the host's tests | all pass |
