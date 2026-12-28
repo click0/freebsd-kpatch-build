@@ -461,6 +461,12 @@ not a plan to replace the author's subsystem.
 - [x] The build of a module that a patch changes is told by its code,
       too, not only by the names and sizes of its functions (2026-12-28;
       `extmod.vm`, `tests/fuzz/test_fuzz_modid.py`; docs/DESIGN.md 4.8).
+- [x] Static data that a patch changes: `build --change-data NAME` writes
+      the new first values of a table or a variable in the stop of the
+      switch, and the old ones back; a changed constant that only
+      functions of its file read comes with the patch without an option
+      (2026-12-28; `data.vm`, `tests/fuzz/test_fuzz_data.py`,
+      docs/DESIGN.md 4.14).
 - [ ] arm64, what is left: an arm64 machine that is not QEMU.
 
 ## Upstream items worth tracking

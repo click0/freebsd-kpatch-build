@@ -2302,6 +2302,16 @@ open; the branch's form has neither.
   made from a diff for each (`--kernel-patch`); one diff cannot name
   files of both, because they have no directory in common. A binary
   module without its objects cannot be a target.
+- **The tool compares code, not types.** A patch that gives a structure
+  a field moves the fields behind it, and to the tool the functions that
+  read them are changed functions like any other. The patch is built and
+  can be loaded, and the new code then reads the structures that are
+  there by the new layout and writes behind their end. Of the fixes tried
+  `053bec5fa` of `stable/15` (`struct iflib_ctx`) is one: with it the
+  network interface was dead after its next `ifconfig down`
+  (docs/UPSTREAM.md, 2026-12-28). So look for structures in the diff
+  first; a patch for a small fix that changes dozens of functions which
+  the diff does not touch is a sign of one.
 - **Static data is written, not converted** (4.14). `--change-data`
   replaces the first value of an object that still holds it. What the
   kernel has made of the old values since (a sum of a table, a copy in
