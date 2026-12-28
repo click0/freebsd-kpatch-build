@@ -1,6 +1,6 @@
 --- a/kpbext_b.c
 +++ b/kpbext_b.c
-@@ -28,12 +28,16 @@
+@@ -40,12 +40,16 @@
  	return (v + kpbext_value);
  }
  
@@ -14,6 +14,6 @@
  	v = kpbext_add(2) + kpbext_scale(3);
 +	/* kpatch-build test: with a function the same patch adds to the kernel. */
 +	v += 7000 + kpbext_value + kpb_ext_base();
+ 	kpbext_state.last = v;
+ 	v += kpbext_state.step;
  	return (sysctl_handle_int(oidp, &v, 0, req));
- }
- SYSCTL_PROC(_debug_kpbext, OID_AUTO, b,

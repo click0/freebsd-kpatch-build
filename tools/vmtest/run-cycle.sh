@@ -169,6 +169,19 @@ while read -r d; do
 	    mv "$WORK/modules.txt.new" "$WORK/modules.txt" ||
 	    fail "rewriting modules.txt"
 	EXT+=("$c")
+	# Another build of the module: the same files, with other.mk for
+	# the Makefile.  No patch is made for it.
+	[ -f "$from/other.mk" ] || continue
+	mkdir -p "$c-other"
+	for f in "$from"/*; do
+		case ${f##*/} in
+		Makefile) continue ;;
+		other.mk) o=$c-other/Makefile ;;
+		*) o=$c-other/${f##*/} ;;
+		esac
+		cmp -s "$f" "$o" || cp "$f" "$o" || fail "copying $f"
+	done
+	EXT+=("$c-other")
 done < <(awk '{ for (i = 3; i < NF; i++)
 	if ($i == "--module-dir") print $(i + 1) }' "$WORK/modules.txt" |
     sort -u)
@@ -234,6 +247,14 @@ if [ "$DO_KERNEL" = 1 ] || [ ! -f "$KOBJ/kernel.full" ]; then
 	    -s -j"$(nproc)" > "$WORK/kernel.log" 2>&1 ||
 	    fail "buildkernel, see $WORK/kernel.log"
 fi
+# The kernel does not load the GOT references of the host's clang.  They
+# are rewritten where the module was built: a patch names the build of its
+# module by the code, too.
+if [ -z "$MODARG" ] && [ -d "$KOBJ/modules" ]; then
+	find "$KOBJ/modules" -name '*.ko' -exec \
+	    python3 "$KPB/tools/vmtest/relaxko.py" --in-place {} + ||
+	    fail "relaxko.py"
+fi
 BUILD_ID=$(python3 -c 'import sys
 sys.path.insert(0, sys.argv[1])
 from kpb.kernel import KernelImage
@@ -269,6 +290,7 @@ for d in ${EXT[*]-}; do
 		cat "\$d.log"
 		exit 1
 	}
+	python3 '$KPB/tools/vmtest/relaxko.py' --in-place "\$d"/*.ko
 done
 while read -r name patch more; do
 	echo "== \$name (\$(basename "\$patch")\${more:+ \$more})"
@@ -297,22 +319,13 @@ mkdir "$WORK/xfer"
 cp "$KOBJ/kernel" "$WORK/xfer/kernel"
 cp "$WORK"/out/*.ko "$WORK/xfer/"
 if [ -z "$MODARG" ] && [ -d "$KOBJ/modules" ]; then
-	# As the kernel loads them: without the GOT references of the
-	# host's clang (tools/vmtest/relaxko.py).
 	mkdir "$WORK/xfer/kmod"
-	find "$KOBJ/modules" -name '*.ko' | while read -r ko; do
-		python3 "$KPB/tools/vmtest/relaxko.py" "$ko" \
-		    "$WORK/xfer/kmod/$(basename "$ko")" ||
-		    fail "relaxko.py $ko"
-	done
+	find "$KOBJ/modules" -name '*.ko' -exec cp {} "$WORK/xfer/kmod/" \; ||
+	    fail "copying the modules"
 fi
 for d in ${EXT[@]+"${EXT[@]}"}; do
 	mkdir -p "$WORK/xfer/kmod"
-	for ko in "$d"/*.ko; do
-		python3 "$KPB/tools/vmtest/relaxko.py" "$ko" \
-		    "$WORK/xfer/kmod/$(basename "$ko")" ||
-		    fail "relaxko.py $ko"
-	done
+	cp "$d"/*.ko "$WORK/xfer/kmod/" || fail "copying the modules of $d"
 done
 if [ -z "$PATCH" ]; then
 	python3 "$KPB/tools/vmtest/vm.py" --fuzz "$SCRIPT" |
