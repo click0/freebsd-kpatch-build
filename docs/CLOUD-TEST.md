@@ -76,7 +76,7 @@ in a patch module. It does so in the build directory, before the patches
 are built: a patch knows its module by the code, too.
 
 `fuzz.vm` gives 300 damaged copies of each test module to `kldload`
-(seven modules; the copies of the three that patch a module are tried
+(eight modules; the copies of the four that patch a module are tried
 twice: with that module loaded before them and after them).
 `KPB_FUZZ_N` and `KPB_FUZZ_SEED` in the
 environment change the count and the seed (default 1); the copies and

@@ -123,8 +123,12 @@ Checks before anything is built:
   rules and passed explicitly. This avoids a mismatch in the upstream
   `buildpatch` that can select the wrong symbol (finding C1 in
   [docs/ANALYSIS.md](docs/ANALYSIS.md));
-* changes that a live patch cannot express are refused: modified static data
-  or initializers, linker sets (SYSINIT, MODULE, DPCPU, VNET, a sysctl
+* a changed constant that only functions of its file read comes along with
+  the patch; other static data that is changed has to be named
+  (`--change-data`), and the kernel writes the new values when the patch is
+  enabled and the old ones when it is disabled (`kernel/` only);
+* changes that a live patch cannot express are refused: static data that
+  is not named so or changes its size, linker sets (SYSINIT, MODULE, DPCPU, VNET, a sysctl
   that changes; a new sysctl goes into the patch, and is there while the
   patch is loaded), assembly sources (a header that they include may
   change, as long as their code stays the same). A changed SYSINIT
@@ -212,6 +216,7 @@ kldunload fix_foo
 | `--replace` | a cumulative patch: enabling it disables every other enabled patch in the same switch (`kernel/` only) |
 | `--replace-set SET` | a cumulative patch that takes the place of the patch `SET` only and leaves the other enabled ones alone; can be repeated (`kernel/` only) |
 | `--per-thread` | a patch that is switched thread by thread: enabling and disabling do not fail while threads are in the functions, each thread moves to the other code when it has left them (`kernel/` only) |
+| `--change-data NAME` | the patch changes the first value of this static data (a function in a table of methods, a limit): the kernel writes the new values when the patch is enabled and the old ones when it is disabled, and refuses to enable it when the data holds something else by then; can be repeated (`kernel/` only) |
 | `--only OBJECT` | patch only this object: `kernel`, or a module by its file name (`cc_dctcp.ko`); can be repeated (default: the kernel and every module built with it that the patch changes) |
 | `--module-dir DIR` | a module built outside the kernel build (a port, a driver of your own): the directory of its `Makefile`, with the module built there. The patches are then for its sources and apply in `DIR`, not in `SRCDIR`; can be repeated (`kernel/` only) |
 | `--module-src DIR` | with several `--module-dir`: the directory the patches apply in |
@@ -373,8 +378,9 @@ kpatch-build inspect --kernel kernel.full fix.ko             # records, checked
 
 ## What cannot be live-patched
 
-* changes to existing static/global data, initializers or structure layouts
-  (a value can be set by a hook, see below);
+* structure layouts, and static or global data that changes its size (a
+  constant that only functions of its file read may); on the upstream
+  kernel side no static data at all (see below);
 * new or changed `SYSINIT`, `MODULE`, `DPCPU`, `VNET` entries (linker
   sets), and changed `SYSCTL` entries; new ones can;
 * assembly files;
@@ -392,11 +398,22 @@ kpatch-build inspect --kernel kernel.full fix.ko             # records, checked
   [docs/DESIGN.md](docs/DESIGN.md#6-limitations)).
 
 A fix that gives existing data another value (one more function in a
-table of operations, a larger limit) can be made fit: leave that line
-out of the patch and set the value in a hook. The hook may stand in the
-patched source file, where the file's static data is in reach. In
-FreeBSD 15.1 the fix that gives fdescfs a `VOP_ACCESS()` method is one of
-these; with its line of `fdesc_vnodeops` taken out, it gets
+table of operations, a larger limit) has to name the data. In FreeBSD
+15.1 the fix that gives fdescfs a `VOP_ACCESS()` method is one of these:
+
+```sh
+kpatch-build build --change-data fdesc_vnodeops fix-fdescfs.patch
+```
+
+`build` says so when it refuses such a patch without the option. Look at
+the fix first: the kernel writes the new first value over the old one,
+which is right for data that nothing else writes to
+([docs/DESIGN.md](docs/DESIGN.md#414-static-data-that-a-patch-changes)).
+
+When a value depends on more than that, or on the upstream kernel side,
+leave the line out of the patch and set the value in a hook. The hook may
+stand in the patched source file, where the file's static data is in
+reach. For fdescfs that would be
 
 ```c
 void	fix_coming(void);
@@ -555,7 +572,8 @@ that has left the function, with the return address of its call still
 on its stack, no longer keeps a set from being switched;
 `objhooks.vm` counts the calls of a
 patch's hooks for a module as the module comes and goes and the patch
-is switched; `perthread.vm` switches the same patches thread by thread
+is switched; `data.vm` changes static data of a module and an operation
+of the file system the VM runs from (`--change-data`); `perthread.vm` switches the same patches thread by thread
 (`--per-thread`): over a sleeping thread the switch starts, stays open
 until the thread has left, and can be turned round, and nothing is
 stopped while it waits; a sleeper in the way is woken on request
@@ -578,7 +596,7 @@ with the CPUs stopped, and then runs `perthread.vm`;
 `run-cycle.sh --suite` runs all of them in one run of the VM (one boot,
 and two more for `preload.vm`); they also
 pass on `LIVEPATCH-GENERIC` (`GENERIC` with `options LIVEPATCH`).
-`tests/fuzz/fuzz.vm` gives 2100 damaged copies of the test modules
+`tests/fuzz/fuzz.vm` gives 2400 damaged copies of the test modules
 to `kldload` on the debug kernel: none may panic it, stay loaded or leak,
 and those that must be refused are.
 
