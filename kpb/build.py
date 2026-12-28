@@ -1276,11 +1276,13 @@ def check_variables(kimg, extractions):
         align = extract.COPY_ALIGN[set_name]
         need = sum(-(-v.size // align) * align for x in extractions
                    for v in x.variables if v.set == set_name)
+        if not need:
+            continue
         room = [s.size for s in kimg.matches(var)]
-        if need and not room:
+        if not room:
             raise BuildError("the kernel has no room for %s variables of a "
                              "module (no '%s')" % (what, var))
-        if need and need > max(room):
+        if need > max(room):
             raise BuildError("the new %s variables have %d bytes; the kernel "
                              "has %d for those of all modules" %
                              (what, need, max(room)))

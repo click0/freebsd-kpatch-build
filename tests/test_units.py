@@ -280,7 +280,8 @@ def fake_extraction(funcs=(("f", 0),), relocs=(), target=None):
         funcs=[extract.PatchedFunc(n, "__kpb_new_0_" + n, p, "x.c", False,
                                    obj) for n, p in funcs],
         relocs=[extract.LocalReloc("__kpb_0_" + n, n, p, "x.c", obj)
-                for n, p in relocs])
+                for n, p in relocs],
+        variables=[])
 
 
 class ModuleWriterTest(TmpCase):
