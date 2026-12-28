@@ -57,6 +57,9 @@ kpb/data.py           static data that a patch changes (--change-data):
                       the places that differ, constants that come along,
                       tables of vnode operations that take from a
                       changed one
+kpb/dwarf.py          the types in an object's debug information (DWARF
+                      2 to 5, stdlib only)
+kpb/layout.py         structures to which a patch gives another layout
 kpb/module.py         module records (kpatch_info), Makefile, finalize, reader
 kpb/meta.py           kpb_meta.c + Makefile for buildpatch.mk (--buildpatch)
 kpb/bmeta.py          bmake meta files (META_MODE): commands, files read
@@ -110,7 +113,8 @@ tests/                unittest suite, fixtures (filemon/: meta files
                       the port, and the tool where it installs it;
                       test_publish: snapshots of build directories,
                       lists of patches; test_data: static data that a
-                      patch changes, for both architectures)
+                      patch changes, for both architectures;
+                      test_layout: structures with another layout)
 tests/fuzz/           fuzz tests (README.md there): test_fuzz_*.py, one
                       per reader, with fuzzlib.py; C code of kernel/
                       on the host under ASan and UBSan
@@ -846,6 +850,19 @@ applies to FreeBSD's branches, and opens an issue.
   code become a load of the variable's own address (`self.copies`), also
   when another file of the patch defines it (`extract.added_globals()`).
   `vars.vm`, `tests/test_data.py`.
+- A patch that gives a structure another layout is refused, by the debug
+  information of the original and of the patched objects
+  (`layout.check()`, called when it is known which objects something is
+  taken of; docs/DESIGN.md 2): the size, each member's place, size and
+  type (`layout.same_type()`: what one has written the other reads), a new
+  member where none was. The structures inside which a changed one lies
+  are named with it, not by themselves. `--layout-ok NAME` is the user's
+  word that no object of the other layout gets to the code: never guess
+  it, and never warn instead of refusing. `CompileCmd.variant()` adds
+  `-g` for these objects, not for those compared with the kernel's code.
+  Debug information that cannot be read is a warning, not an error.
+  `tests/test_layout.py`, `tests/fuzz/test_fuzz_layout.py` (against
+  `offsetof` and `sizeof` of both compilers).
 - The address of a changed function is the original's in the patch's
   code and data, its new code is only branched to
   (`extract.takes_address()`, `func_at()`): the kernel keeps such
