@@ -1,0 +1,30 @@
+--- a/sys/ufs/ufs/ufs_vnops.c
++++ b/sys/ufs/ufs/ufs_vnops.c
+@@ -2998,6 +2998,18 @@
+ 	return (vn_read_from_obj(vp, uio));
+ }
+ 
++/* kpatch-build test: a file name is a byte shorter than it can be. */
++static int
++ufs_pathconf_short(struct vop_pathconf_args *ap)
++{
++	int error;
++
++	error = ufs_pathconf(ap);
++	if (error == 0 && ap->a_name == _PC_NAME_MAX)
++		(*ap->a_retval)--;
++	return (error);
++}
++
+ /* Global vfs data structures for ufs. */
+ struct vop_vector ufs_vnodeops = {
+ 	.vop_default =		&default_vnodeops,
+@@ -3023,7 +3035,7 @@
+ 	.vop_mknod =		ufs_mknod,
+ 	.vop_need_inactive =	ufs_need_inactive,
+ 	.vop_open =		ufs_open,
+-	.vop_pathconf =		ufs_pathconf,
++	.vop_pathconf =		ufs_pathconf_short,
+ 	.vop_poll =		vop_stdpoll,
+ 	.vop_print =		ufs_print,
+ 	.vop_read_pgcache =	ufs_read_pgcache,

@@ -3,7 +3,7 @@
 # Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh (-s this
 # file) on a tree with kernel/ of this repository, best with a debug
 # kernel (--overlay -k LIVEPATCH-DEBUG, SMP=4).  The @fuzz lines make
-# run-cycle.sh write mutants of the seven modules (fuzzmod.py in this
+# run-cycle.sh write mutants of the eight modules (fuzzmod.py in this
 # directory: what is changed and why) to /mnt/fuzz/NAME on the transfer
 # disk, with fuzz-guest.sh, which loads each of them.  The second is a
 # cumulative patch that names the sets it replaces (one of them a set
@@ -26,6 +26,9 @@
 # seventh is a patch for that module that is switched thread by thread,
 # loaded in the same two orders: on arm64 the ways out of the module's
 # function lie in the patch's room for stubs, whose symbol is damaged.
+# The eighth changes static data of that module: its mutants also damage
+# the list of the places and of what is written there, and are loaded in
+# the same two orders, too.
 # KPB_FUZZ_N and KPB_FUZZ_SEED in the environment of run-cycle.sh
 # override the count and the seed.  No mutant may panic the kernel, stay loaded or leave memory
 # behind; the modules themselves must still work afterwards.
@@ -49,6 +52,8 @@
 @fuzz own_probes 300
 @module pt_hold ../realkernel/module-hold.patch --per-thread
 @fuzz pt_hold 300
+@module mod_data ../realkernel/module-data.patch --change-data kpbmod_data_ops --change-data kpbmod_data_limit
+@fuzz mod_data 300
 @include ../realkernel/boot.vm
 # cron sleeps in nanosleep(2) between its minutes.
 service cron onestop
@@ -116,6 +121,12 @@ sh /mnt/fuzz-guest.sh /mnt/fuzz/pt_hold pt_hold 'test "$(sysctl -n debug.kpbmod.
 @expect FUZZ: pt_hold: \d+ mutants, .* [1-9]\d* enabled, \d+ busy, 0 bad
 sysctl -n debug.kpbmod.hold
 @expect (?m)^0\s*$
+@timeout 3600
+sh /mnt/fuzz-guest.sh /mnt/fuzz/mod_data mod_data 'test "$(sysctl -n debug.kpbmod.data_limit)" = 100'
+@expect-rc 0
+@expect FUZZ: mod_data: \d+ mutants, .* [1-9]\d* enabled, \d+ busy, 0 bad
+sysctl -n debug.kpbmod.data
+@expect (?m)^plain 11 twice 20 state busy\s*$
 kldunload kpbmod
 @expect-rc 0
 @timeout 3600
@@ -126,6 +137,10 @@ sh /mnt/fuzz-guest.sh /mnt/fuzz/own_probes own_probes 'sysctl debug.kpbmod.sdt=3
 sh /mnt/fuzz-guest.sh /mnt/fuzz/pt_hold pt_hold 'test "$(sysctl -n debug.kpbmod.hold)" = 1000' kpbmod
 @expect-rc 0
 @expect FUZZ: pt_hold: \d+ mutants, .* [1-9]\d* enabled, \d+ busy, \d+ times kpbmod kept out, 0 bad
+@timeout 3600
+sh /mnt/fuzz-guest.sh /mnt/fuzz/mod_data mod_data 'test "$(sysctl -n debug.kpbmod.data_limit)" = 100' kpbmod
+@expect-rc 0
+@expect FUZZ: mod_data: \d+ mutants, .* [1-9]\d* enabled, \d+ busy, \d+ times kpbmod kept out, 0 bad
 kldstat -q -n kpbmod.ko
 @expect-rc 1
 

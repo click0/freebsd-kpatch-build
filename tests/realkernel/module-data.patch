@@ -1,0 +1,34 @@
+--- a/sys/modules/kpbmod/kpbmod_data.c
++++ b/sys/modules/kpbmod/kpbmod_data.c
+@@ -57,18 +57,28 @@
+ 	return (2 * v);
+ }
+ 
++int	kpbmod_data_triple(int);
++
++/* kpatch-build test: for the second place of the table */
++int
++kpbmod_data_triple(int v)
++{
++
++	return (3 * v);
++}
++
+ /* Not static, or the compiler sees that nothing here writes to it. */
+ extern struct kpbmod_data_op kpbmod_data_ops[];
+ struct kpbmod_data_op kpbmod_data_ops[] = {
+ 	{ "plain", kpbmod_data_plain },
+-	{ "twice", kpbmod_data_twice },
++	{ "twice", kpbmod_data_triple },
+ };
+ 
+-static int kpbmod_data_limit = 10;
++static int kpbmod_data_limit = 100;
+ SYSCTL_INT(_debug_kpbmod, OID_AUTO, data_limit, CTLFLAG_RW,
+     &kpbmod_data_limit, 0, "what the functions of the table are given");
+ 
+-static const char *const kpbmod_data_states[] = { "idle", "busy" };
++static const char *const kpbmod_data_states[] = { "idle", "at work" };
+ static u_int kpbmod_data_state = 1;
+ SYSCTL_UINT(_debug_kpbmod, OID_AUTO, data_state, CTLFLAG_RW,
+     &kpbmod_data_state, 0, "the state whose name is shown");

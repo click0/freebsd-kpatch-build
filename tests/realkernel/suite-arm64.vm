@@ -28,6 +28,7 @@
 @include busy.vm
 @include stale.vm
 @include objhooks.vm
+@include data.vm
 @include perthread-module.vm
 @include perthread-arm64.vm
 @include perthread-kernel.vm

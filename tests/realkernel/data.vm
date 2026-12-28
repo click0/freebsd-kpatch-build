@@ -1,0 +1,202 @@
+# data.vm — static data that a patch changes (kpatch-build)
+#
+# Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh on a tree
+# with kernel/ (also part of --suite).  module-data.patch changes static
+# data of kpbmod_data.c in the test module: a function in a table and the
+# first value of a variable, which the kernel writes when the set is enabled
+# and takes back when it is disabled (build --change-data), and a table of
+# constant strings, which comes with the patch.  module-data-two.patch
+# changes the same two places to something else and no function: it replaces
+# the first set.  data-vop.patch puts a new function into the table of vnode
+# operations ufs_vnodeops, from which those of FFS, whose files are here,
+# took it when the kernel started.
+#
+#	debug.kpbmod.data	plain 11 twice 20 state busy
+#	  module-data.patch	plain 101 twice 300 state at work
+#	  module-data-two.patch	plain 1001 twice 4000 state busy
+#	getconf NAME_MAX /	255, with data-vop.patch 254
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.4.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+
+@module mod_data module-data.patch --change-data kpbmod_data_ops --change-data kpbmod_data_limit
+@module data_two module-data-two.patch --replace --change-data kpbmod_data_ops --change-data kpbmod_data_limit
+@module data_pt module-data.patch --per-thread --change-data kpbmod_data_ops --change-data kpbmod_data_limit
+@module vop_short data-vop.patch --change-data ufs_vnodeops
+@include boot.vm
+kldstat -q -n kpbmod.ko
+@expect-rc 1
+
+# On and off, with the module there.
+kldload kpbmod && kldload /mnt/mod_data.ko && kldload /mnt/data_two.ko
+@expect-rc 0
+sysctl -n debug.kpbmod.data
+@expect (?m)^plain 11 twice 20 state busy\s*$
+sysctl -n kern.patch.mod_data.data
+@expect (?m)^kpbmod_data_limit\+0:4=old kpbmod_data_ops\+24:8=old\s*$
+sysctl kern.patch.mod_data.enable=1
+@expect-rc 0
+sysctl -n debug.kpbmod.data debug.kpbmod.data_limit
+@expect (?s)^plain 101 twice 300 state at work\s+100\s*$
+sysctl -n kern.patch.mod_data.data
+@expect (?m)^kpbmod_data_limit\+0:4=new kpbmod_data_ops\+24:8=new\s*$
+sysctl kern.patch.mod_data.enable=0
+@expect-rc 0
+sysctl -n debug.kpbmod.data debug.kpbmod.data_limit
+@expect (?s)^plain 11 twice 20 state busy\s+10\s*$
+i=0; while [ $i -lt 100 ]; do sysctl kern.patch.mod_data.enable=1 > /dev/null && sysctl kern.patch.mod_data.enable=0 > /dev/null || break; i=$((i + 1)); done; echo "switched=$i"
+@expect switched=100\b
+sysctl -n debug.kpbmod.data
+@expect (?m)^plain 11 twice 20 state busy\s*$
+
+# Data that do not hold what the module was built with: the set is not
+# enabled, and nothing of it is changed.
+sysctl debug.kpbmod.data_limit=50
+@expect-rc 0
+sysctl kern.patch.mod_data.enable=1
+@expect-rc 1
+@expect Inappropriate file type or format
+dmesg | tail -1
+@expect livepatch: mod_data: the static data kpbmod_data_limit no longer holds what it was built with
+sysctl -n debug.kpbmod.data kern.patch.mod_data.enable
+@expect (?s)^plain 51 twice 100 state busy\s+0\s*$
+sysctl debug.kpbmod.data_limit=10
+@expect-rc 0
+
+# Data that something else has written to while the set was enabled stay as
+# they are; the rest goes back.
+sysctl kern.patch.mod_data.enable=1 && sysctl debug.kpbmod.data_limit=77
+@expect-rc 0
+sysctl -n debug.kpbmod.data
+@expect (?m)^plain 78 twice 231 state at work\s*$
+sysctl kern.patch.mod_data.enable=0
+@expect-rc 0
+dmesg | grep 'the static data' | tail -1
+@expect livepatch: mod_data: the static data kpbmod_data_limit has been changed by something else since and stays as it is
+sysctl -n debug.kpbmod.data
+@expect (?m)^plain 78 twice 154 state busy\s*$
+sysctl debug.kpbmod.data_limit=10
+@expect-rc 0
+
+# One set for another: the second has data alone.  Each has what the build
+# put there as the old value.
+sysctl kern.patch.mod_data.enable=1 && sysctl kern.patch.data_two.enable=1
+@expect-rc 0
+sysctl -n kern.patch.mod_data.enable kern.patch.data_two.enable debug.kpbmod.data
+@expect (?s)^0\s+1\s+plain 1001 twice 4000 state busy\s*$
+sysctl -n kern.patch.mod_data.data kern.patch.data_two.data
+@expect (?s)limit\+0:4=old kpbmod_data_ops\+24:8=old\s.*limit\+0:4=new kpbmod_data_ops\+24:8=new\s*$
+# A set whose data are changed by another enabled set is not enabled.
+sysctl kern.patch.mod_data.enable=1
+@expect-rc 1
+sysctl kern.patch.data_two.enable=0
+@expect-rc 0
+sysctl -n debug.kpbmod.data
+@expect (?m)^plain 11 twice 20 state busy\s*$
+# When the new set cannot have its data, the old one keeps its own.
+sysctl kern.patch.mod_data.enable=1 && sysctl debug.kpbmod.data_limit=77
+@expect-rc 0
+sysctl kern.patch.data_two.enable=1
+@expect-rc 1
+sysctl -n kern.patch.mod_data.enable kern.patch.data_two.enable debug.kpbmod.data
+@expect (?s)^1\s+0\s+plain 78 twice 231 state at work\s*$
+sysctl debug.kpbmod.data_limit=100 && sysctl kern.patch.data_two.enable=1
+@expect-rc 0
+sysctl kern.patch.data_two.enable=0
+@expect-rc 0
+sysctl -n debug.kpbmod.data
+@expect (?m)^plain 11 twice 20 state busy\s*$
+
+# A thread that took the new function from the table before the set was
+# disabled still calls it: the patch stays until it has.
+sysctl kern.patch.mod_data.enable=1
+@expect-rc 0
+daemon -f sysctl debug.kpbmod.data_hold=1
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.data_hold)" = 1 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n debug.kpbmod.data_hold'
+@expect (?m)^1\s*$
+sysctl kern.patch.mod_data.enable=0
+@expect-rc 0
+kldunload mod_data
+@expect-rc 1
+@expect Device busy
+dmesg | grep 'may still use' | tail -1
+@expect livepatch: mod_data\.ko: thread \d+ \(pid \d+, sysctl\) may still use kpbmod_data_ops of it \(0x[0-9a-f]+\); try again later
+# The set is as it was, and can be enabled and disabled.
+sysctl kern.patch.mod_data.enable=1 && sysctl kern.patch.mod_data.enable=0
+@expect-rc 0
+sysctl debug.kpbmod.data_hold=0
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.data_hold)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n debug.kpbmod.data_hold'
+@expect (?m)^0\s*$
+sh -c 'n=0; until dmesg | grep "data_hold calls" || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done' | tail -1
+@expect kpbmod: data_hold calls 21\b
+kldunload mod_data && kldunload data_two
+@expect-rc 0
+
+# The module goes and comes under the enabled set: its data are changed
+# before its code runs.
+kldload /mnt/mod_data.ko && sysctl kern.patch.mod_data.enable=1
+@expect-rc 0
+kldunload kpbmod
+@expect-rc 0
+sysctl -n kern.patch.mod_data.data
+@expect (?m)^kpbmod_data_limit\+0:4=pending kpbmod_data_ops\+24:8=pending\s*$
+kldload kpbmod
+@expect-rc 0
+sysctl -n debug.kpbmod.data
+@expect (?m)^plain 101 twice 300 state at work\s*$
+sysctl kern.patch.mod_data.enable=0
+@expect-rc 0
+sysctl -n debug.kpbmod.data
+@expect (?m)^plain 11 twice 20 state busy\s*$
+# Enabled while the module is not there.
+kldunload kpbmod && sysctl kern.patch.mod_data.enable=1 && kldload kpbmod
+@expect-rc 0
+sysctl -n debug.kpbmod.data
+@expect (?m)^plain 101 twice 300 state at work\s*$
+sysctl kern.patch.mod_data.enable=0 && kldunload mod_data
+@expect-rc 0
+
+# Thread by thread: the data are changed when every thread has the new code,
+# and changed back before the first goes back.
+kldload /mnt/data_pt.ko && sysctl kern.patch.data_pt.enable=1
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n kern.patch.data_pt.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n kern.patch.data_pt.enable kern.patch.data_pt.per_thread debug.kpbmod.data'
+@expect (?s)^1\s+1\s+plain 101 twice 300 state at work\s*$
+sysctl kern.patch.data_pt.enable=0
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n kern.patch.data_pt.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n kern.patch.data_pt.enable debug.kpbmod.data'
+@expect (?s)^0\s+plain 11 twice 20 state busy\s*$
+sysctl debug.kpbmod.data_limit=50
+@expect-rc 0
+sysctl kern.patch.data_pt.enable=1
+@expect-rc 1
+@expect Inappropriate file type or format
+sysctl -n kern.patch.data_pt.enable kern.patch.data_pt.transition debug.kpbmod.data
+@expect (?s)^0\s+0\s+plain 51 twice 100 state busy\s*$
+kldunload data_pt && kldunload kpbmod
+@expect-rc 0
+
+# A vnode operation: the tables of FFS have it from the changed one.
+getconf NAME_MAX /
+@expect (?m)^255\s*$
+kldload /mnt/vop_short.ko && sysctl kern.patch.vop_short.enable=1
+@expect-rc 0
+getconf NAME_MAX / && getconf NAME_MAX /dev
+@expect (?s)^254\s+255\s*$
+sysctl -n kern.patch.vop_short.data
+@expect ufs_vnodeops\+\d+:8=new.* ffs_vnodeops1\+\d+:8=new.*
+i=0; while [ $i -lt 50 ]; do sysctl kern.patch.vop_short.enable=0 > /dev/null && sysctl kern.patch.vop_short.enable=1 > /dev/null || break; i=$((i + 1)); done; echo "switched=$i"
+@expect switched=50\b
+find /etc /usr/share/misc -type f | xargs cat | wc -c
+@expect-rc 0
+sysctl kern.patch.vop_short.enable=0
+@expect-rc 0
+getconf NAME_MAX /
+@expect (?m)^255\s*$
+kldunload vop_short
+@expect-rc 0
+vmstat -m | grep livepatch
