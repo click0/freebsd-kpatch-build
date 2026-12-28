@@ -101,6 +101,9 @@ kldunload pt_forms && kldunload kpbmod
 # (kpbmod_call.c).  Two threads sleep in what the old functions called.
 # The jumps are written over the calls, and only the bytes the functions
 # had say that the two are still inside.
+# (A sleeper of the test module wakes ten times a second and sleeps on.
+# A scan that meets one of the two on a CPU leaves it where it is and
+# counts the other: a later scan has both.)
 kldload kpbmod && kldload /mnt/pt_call.ko
 @expect-rc 0
 sysctl -n kern.patch.pt_call.per_thread debug.kpbmod.call
@@ -114,12 +117,12 @@ sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.call_hold)" = 2 ] || [ $n = 100 ];
 sysctl kern.patch.pt_call.enable=1
 @expect-rc 0
 dmesg | grep 'thread by thread' | tail -1
-@expect livepatch: pt_call: enabling thread by thread, 2 thread\(s\) to go
+@expect livepatch: pt_call: enabling thread by thread, [12] thread\(s\) to go
 # Other threads run the new code, scan after scan.
 sh -c 'i=0; while [ $i -lt 20 ]; do [ "$(sysctl -n debug.kpbmod.call)" = "frame 121 alone 131 ret 7 140 jump 140" ] || exit 1; sleep 0.1; i=$((i+1)); done; echo "new=$i open=$(sysctl -n kern.patch.pt_call.transition) stubs=$(sysctl -n kern.text_claims)"'
 @expect-rc 0
 @expect new=20 open=1 stubs=4\s
-sysctl -n kern.patch.transition | tr ',' '\n' | sort
+sh -c 'n=0; until t=$(sysctl -n kern.patch.transition); echo "$t" | grep -q "2 thread(s) to go" || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; echo "$t" | tr "," "\n" | sort'
 @expect 2 thread\(s\) to go
 @expect (?m)in kpbmod_call_frame\s*$
 @expect (?m)in kpbmod_call_alone\s*$
@@ -159,7 +162,7 @@ sysctl kern.patch.pt_call.enable=1
 @expect-rc 0
 sleep 1
 @expect-rc 0
-sysctl -n kern.patch.transition | tr ',' '\n' | sort
+sh -c 'n=0; until t=$(sysctl -n kern.patch.transition); echo "$t" | grep -q "2 thread(s) to go" || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; echo "$t" | tr "," "\n" | sort'
 @expect 2 thread\(s\) to go
 @expect (?m)in kpbmod_call_frame\s*$
 @expect (?m)in kpbmod_call_alone\s*$
