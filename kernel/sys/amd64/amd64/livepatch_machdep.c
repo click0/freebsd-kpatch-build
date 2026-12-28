@@ -226,6 +226,12 @@ livepatch_md_write(uintptr_t addr, const uint8_t *bytes, size_t len)
 }
 
 void
+livepatch_md_write_data(uintptr_t addr, const uint8_t *bytes, size_t len)
+{
+	livepatch_md_write(addr, bytes, len);
+}
+
+void
 livepatch_md_sync(void)
 {
 	u_int regs[4];
@@ -593,6 +599,17 @@ uintptr_t
 livepatch_md_switch_pc(struct thread *td __unused)
 {
 	return (0);
+}
+
+const uintptr_t *
+livepatch_md_switch_regs(struct thread *td, size_t *n)
+{
+	const struct pcb *pcb;
+
+	pcb = td->td_pcb;
+	*n = (offsetof(struct pcb, pcb_rbx) - offsetof(struct pcb, pcb_r15)) /
+	    sizeof(uintptr_t) + 1;
+	return ((const uintptr_t *)&pcb->pcb_r15);
 }
 
 /*
