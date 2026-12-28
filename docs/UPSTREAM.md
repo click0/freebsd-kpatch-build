@@ -3396,3 +3396,4 @@ The runs (4 CPUs, in QEMU, sources of 2026-12-05):
 |---|---|
 | amd64: `perthread.vm` on `LIVEPATCH-DEBUG` without the question | failed at the count of the threads, as it must |
 | amd64: `--suite` on `LIVEPATCH-DEBUG` | 726 checks, passed |
+| arm64 (the scan is shared): `--suite` on `LIVEPATCH-ARM64-DEBUG` | 686 checks, passed |
