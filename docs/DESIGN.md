@@ -143,6 +143,36 @@ sysctl reaches the code of the first. When such a patch is unloaded the
 kernel prints `failed(22) to unregister sysctl` of the second, which was
 never registered.
 
+A variable that the patch adds with `DPCPU_DEFINE()` or `VNET_DEFINE()`
+is of another kind: every CPU has its own, or every network stack, and
+the code adds the address of the variable to where the area of the CPU or
+of the stack begins. All such variables of a file are in one section, the
+kernel's too, so the patch gets a section of that name with the new ones
+only (`Extractor.define_variable()`); the others are reached where the
+kernel or the module has them. The rest is what the kernel's module
+linker does for every module: it finds the set, gives it room in the
+areas, copies the first values there for every CPU and every stack, those
+made later too, and corrects what refers to it. That happens at
+`kldload`, so the variables are there before the patch is enabled, and
+they keep their values while it is disabled. On arm64 the linker corrects
+pointers and no instructions, so the code takes the address of a new
+variable from a pointer next to it, as it does for the kernel's data
+(4.13). Three things follow from how the kernel does it:
+
+- the first value cannot hold a pointer: the copies are made before the
+  linker relocates it. The tool refuses such a variable;
+- the room is what the kernel keeps for all modules together, 2048 bytes
+  for each CPU and eight pages for each stack (`pcpu_entry_modspace`,
+  `vnet_entry_modspace`). The tool refuses a patch that needs more
+  (`build.check_variables()`); when other modules have taken the room,
+  `kldload` fails with `ENOSPC`, and the kernel names the size;
+- there is no constructor. `VNET_SYSINIT()` is a linker set that stays
+  refused, so a variable that needs more than a first value gets it from
+  a hook of the patch, or from the code that uses it first.
+
+`vars.vm` runs both kinds, for a function of the kernel and one of a
+module.
+
 New data otherwise comes with the code that refers to it. A file can add
 a variable for another one to use, or a sysctl, and none of its own
 functions differs: the fix for AMD's erratum 1718 puts both into `pmap.c`,
@@ -2572,6 +2602,13 @@ open; the branch's form has neither.
     comes under the enabled set; a switch thread by thread; a vnode
     operation of UFS, which the tables of FFS have from it, 50 times
     under the file system that the system runs from;
+  - `tests/realkernel/vars.vm`: patches that add variables of
+    `DPCPU_DEFINE()` and `VNET_DEFINE()` to `ip_input()` and to
+    `kpbmod.ko`, which have such variables already. Each CPU and each
+    network stack begins with the first values, a stack made before the
+    patch was loaded and one made after it; what one counts the others do
+    not have; a patch that finds no room for its per-CPU variables is not
+    loaded; the room comes back with the unload, ten times;
   - `tests/realkernel/perthread.vm`: the patches of `busy.vm` built
     with `--per-thread`. With a thread asleep in the old function the
     enable returns and the switch stays open: other threads run the

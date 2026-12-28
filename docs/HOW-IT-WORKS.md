@@ -125,14 +125,16 @@ that takes a lock or asserts something. Such functions are reported and
 left out.
 
 A live patch replaces code, not data. The tool refuses a patch that
-changes static data, linker sets (`SYSINIT`, `MODULE`, `DPCPU`, `VNET`, a
-`SYSCTL` that is there) or assembly sources, and names the symbol. There
-are three exceptions. A constant that only functions of the file read
+changes static data, linker sets (`SYSINIT`, `MODULE`, a `SYSCTL` that is
+there) or assembly sources, and names the symbol. There
+are four exceptions. A constant that only functions of the file read
 comes with the patch. Data that is named with `--change-data` (a table
 of methods, a limit) gets its new values from the kernel when the patch
 is enabled, and the old ones when it is disabled. A new `SYSCTL` goes
 into the patch: the kernel registers it when the patch is loaded, and
-takes it away with the patch.
+takes it away with the patch. A new variable of `DPCPU_DEFINE()` or
+`VNET_DEFINE()` does, too: every CPU, or every network stack, gets its own
+when the patch is loaded.
 
 ## 4. How the new code finds the old kernel
 
