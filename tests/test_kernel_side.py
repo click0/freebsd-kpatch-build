@@ -71,7 +71,7 @@ CC = os.environ.get("CC", "clang")
 STRUCTS = {"info": "livepatch_md", "set": "livepatch_md_set",
            "func": "livepatch_md_func", "reloc": "livepatch_md_reloc",
            "obj": "livepatch_md_obj", "replace": "livepatch_md_replace",
-           "objhook": "livepatch_md_objhook"}
+           "objhook": "livepatch_md_objhook", "data": "livepatch_md_data"}
 
 
 def read(path):
@@ -120,6 +120,12 @@ class KernelSideTest(unittest.TestCase):
                      % module.SET_PERTHREAD)
         lines.append('_Static_assert(sizeof(LIVEPATCH_STUBS_SYMBOL) == '
                      'sizeof("%s"), "stubs");' % module.STUBS_SYMBOL)
+        lines.append('_Static_assert(sizeof(LIVEPATCH_DATA_SYMBOL) == '
+                     'sizeof("%s"), "data");' % module.DATA_SYMBOL)
+        lines.append("_Static_assert(LIVEPATCH_DATA_VOP == %d, \"vop\");"
+                     % module.DATA_VOP)
+        lines.append("_Static_assert(LIVEPATCH_DATA_BYPASS == %d, \"by\");"
+                     % module.DATA_BYPASS)
         lines.append("_Static_assert(LIVEPATCH_STUB_SIZE == %d, \"s\");"
                      % module.STUB_SIZE)
         lines.append("#ifdef __aarch64__")
@@ -159,6 +165,9 @@ class KernelSideTest(unittest.TestCase):
                          % x86.ENTRY_MAX)
         self.assertRegex(read(MI), r"#define\tLIVEPATCH_MAX_OBJHOOKS\t+%d\s"
                          % module.MAX_OBJHOOKS)
+        self.assertIn('"%s"' % module.DATA_SYMBOL, read(HEADER))
+        self.assertRegex(read(MI), r"#define\tLIVEPATCH_MAX_DATA\t+%d\s"
+                         % module.MAX_DATA)
         self.assertRegex(read(MI), r"#define\tLIVEPATCH_MAX_REPLACES\t+%d\s"
                          % module.MAX_REPLACES)
         self.assertRegex(read(MI), r"#define\tLIVEPATCH_MAX_FUNCS\t+%d\s"
