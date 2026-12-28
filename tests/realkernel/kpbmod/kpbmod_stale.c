@@ -118,7 +118,7 @@ static int kpbmod_stale_sleep(char *buf) __used __noinline;
 #define	KPBMOD_STALE_STR(n)	KPBMOD_STALE_STR1(n)
 #ifdef __aarch64__
 __asm__(
-"	.text\n"
+"	.section	.text.kpbmod_stale_late,\"ax\",%progbits\n"
 "	.globl	kpbmod_stale_late\n"
 "	.type	kpbmod_stale_late,%function\n"
 "	.p2align 2\n"
@@ -133,6 +133,7 @@ __asm__(
 "	ldp	x29, x30, [sp], #16\n"
 "1:	ret\n"
 "	.size	kpbmod_stale_late,.-kpbmod_stale_late\n"
+"	.section	.text.kpbmod_stale_over,\"ax\",%progbits\n"
 "	.globl	kpbmod_stale_over\n"
 "	.type	kpbmod_stale_over,%function\n"
 "	.p2align 2\n"
@@ -149,10 +150,11 @@ __asm__(
 "	mov	sp, x29\n"
 "	ldp	x29, x30, [sp], #16\n"
 "1:	ret\n"
-"	.size	kpbmod_stale_over,.-kpbmod_stale_over\n");
+"	.size	kpbmod_stale_over,.-kpbmod_stale_over\n"
+"	.text\n");
 #else
 __asm__(
-"	.text\n"
+"	.section	.text.kpbmod_stale_late,\"ax\",%progbits\n"
 "	.globl	kpbmod_stale_late\n"
 "	.type	kpbmod_stale_late,@function\n"
 "	.p2align 4\n"
@@ -167,6 +169,7 @@ __asm__(
 "	leave\n"
 "1:	retq\n"
 "	.size	kpbmod_stale_late,.-kpbmod_stale_late\n"
+"	.section	.text.kpbmod_stale_over,\"ax\",%progbits\n"
 "	.globl	kpbmod_stale_over\n"
 "	.type	kpbmod_stale_over,@function\n"
 "	.p2align 4\n"
@@ -181,7 +184,8 @@ __asm__(
 "	callq	kpbmod_stale_sleep\n"
 "	leave\n"
 "1:	retq\n"
-"	.size	kpbmod_stale_over,.-kpbmod_stale_over\n");
+"	.size	kpbmod_stale_over,.-kpbmod_stale_over\n"
+"	.text\n");
 #endif
 
 static int (*volatile kpbmod_stale_fn)(int) = kpbmod_stale_leaf;

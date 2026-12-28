@@ -1,6 +1,6 @@
 --- a/sys/modules/kpbmod/kpbmod_stale.c
 +++ b/sys/modules/kpbmod/kpbmod_stale.c
-@@ -198,12 +198,15 @@
+@@ -202,12 +202,15 @@
  	KPBMOD_KEEP(pad);
  	mode = atomic_load_int(&kpbmod_stale_mode);
  	if ((mode & KPBMOD_STALE_LIVE) != 0)
