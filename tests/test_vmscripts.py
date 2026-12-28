@@ -1021,6 +1021,16 @@ class TestModuleTest(unittest.TestCase):
         self.assertIn("for m in kpbmod kpbuse; do\n", text)
         self.assertIn('"$KPB/tests/realkernel/$m"/*', text)
 
+    def test_one_script_only(self):
+        """A second -s is refused, not taken instead of the first."""
+        r = subprocess.run(
+            ["bash", os.path.join(ROOT, "tools", "vmtest", "run-cycle.sh"),
+             "-s", os.path.join(RK, "busy.vm"),
+             "-s", os.path.join(RK, "stale.vm")],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn(b"one -s only", r.stderr)
+
     def test_a_module_that_depends_on_it(self):
         """twomodules.vm: kpbuse.ko uses kpbmod_scale() already, and the
         patch for it a variable that it has no reference to."""

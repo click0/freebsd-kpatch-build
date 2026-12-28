@@ -65,6 +65,7 @@ KERNCONF=
 NAME=
 PATCH=
 SCRIPT=$KPB/tests/realkernel/hostname.vm
+GIVEN=
 SUITE=0
 DO_KERNEL=1
 DO_VM=1
@@ -76,7 +77,11 @@ while [ $# -gt 0 ]; do
 	-k) KERNCONF=$2; shift 2 ;;
 	-n) NAME=$2; shift 2 ;;
 	-p) PATCH=$(realpath "$2"); shift 2 ;;
-	-s) SCRIPT=$(realpath "$2"); shift 2 ;;
+	-s) [ -z "$GIVEN" ] || {
+		echo "$0: one -s only: a script takes others in by @include" >&2
+		exit 2
+	    }
+	    GIVEN=1 SCRIPT=$(realpath "$2"); shift 2 ;;
 	--arch) ARCH=$2; shift 2 ;;
 	--suite) SUITE=1; shift ;;
 	--overlay) OVERLAY=1; shift ;;
