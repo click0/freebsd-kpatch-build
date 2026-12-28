@@ -3430,3 +3430,4 @@ The runs (4 CPUs but for the control, in QEMU, sources of 2026-12-05):
 | amd64: the new `stale.vm` on a `LIVEPATCH-DEBUG` that looks at the first bytes only | failed at the first new sleeper, refused as busy, as it must |
 | amd64: `--suite` on `LIVEPATCH-DEBUG` | 739 checks, passed |
 | amd64: `nop.vm` on `LIVEPATCH-NOP` | 146 checks, passed |
+| arm64: `--suite` on `LIVEPATCH-ARM64-DEBUG` | 699 checks, passed |
