@@ -2129,11 +2129,11 @@ open; the branch's form has neither.
   decided on 2026-12-17 to keep it as a limit.
 - **Conservative scan.** A return address left by a call that has
   returned, in a slot the current frames do not overwrite, still counts
-  where 4.12 cannot tell it: in the innermost frame of a stack; in the
-  frame of code that 4.12 does not know for a function with a frame
-  (assembly, a function that jumps through a pointer or out of itself
-  before it makes its frame) after a call through a pointer or of a
-  function without a frame, or next to a trap frame there; and as a
+  where 4.12 cannot tell it: in the innermost frame of a thread that is
+  on a CPU; in the frame of code that 4.12 does not know for a function
+  with a frame (assembly, a function that jumps through a pointer or out
+  of itself before it makes its frame) after a call through a pointer or
+  of a function without a frame, or next to a trap frame there; and as a
   program counter in a trap frame left over as a whole. It makes an
   attempt fail; the retries get past it unless a sleeping thread keeps
   it. Before the filter of 4.3, a stale pointer into the module's data
