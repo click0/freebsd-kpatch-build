@@ -132,6 +132,7 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       instructions read memory; module-back;
                       module-entry: functions written by hand that
                       start with a test, a jump, 16 bits, a lock;
+                      module-call: with a call, a return, a jump;
                       entry-forms-arm64: functions whose first
                       instruction there takes the program counter;
                       new-failpoint: a fail point, unloaded while set);
@@ -153,7 +154,10 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       function that sleeps in a page fault and one
                       that does in an instruction laid elsewhere, as
                       ld does on arm64 (kpbmod_fault.c,
-                      module-fault), which
+                      module-fault) and a ninth with functions that
+                      start with a call, a return or a jump and can
+                      keep a thread asleep below the call
+                      (kpbmod_call.c, module-call), which
                       run-cycle.sh copies to sys/modules/kpbmod of the
                       tree, as it does kpbuse/, a module that takes a
                       function from kpbmod.ko (module-use)
@@ -535,20 +539,29 @@ applies to FreeBSD's branches, and opens an issue.
   threads at once). An instruction may have
   a memory operand; for one relative to `%rip` `livepatch_md_stub()`
   corrects the displacement, because the stub is elsewhere (the
-  tool only has to know the length). A jump on a condition is one of
+  tool only has to know the length). A jump is one of
   them too: the stub's copy has 32 bits of distance and aims at the
   same place, which must not be one of the instructions the stub
-  runs, and a short jump is four bytes longer there, which both
+  runs, and a short jump is four bytes longer there (three without a
+  condition), which both
   sides count against the sixteen bytes (`room` in
-  `livepatch_md_entry()` and `x86.entry_len()`). Never a `call` (a
-  return address into a stub, or one that no call stands before:
-  docs/DESIGN.md 4.9), nothing that can trap but by its memory
+  `livepatch_md_entry()` and `x86.entry_len()`). A `ret` and a jump
+  without a condition must be the last of them (what stands behind one
+  may be reached by the table of a switch). `call rel32` is the last by
+  its length: the stub pushes the address behind it in the function
+  and jumps, never calls (a return address into a stub), and because
+  no call stands before that address in memory while the entry leads
+  to the stub, the scan looks for it in the bytes the function had
+  (`livepatch_retaddr()`, `livepatch_call_target()`, the `own` of
+  `struct livepatch_range`: docs/DESIGN.md 4.9). No call or jump
+  through a pointer, nothing that can trap but by its memory
   operand (no `div`), a `lock` only where memory is written, and
   nothing that changes the interrupt flag or a control register. The
   instructions may take all sixteen bytes when the function goes on
   behind them (`livepatch_md_entry()` is given the function's size).
-  `kpbmod_entry.c` of the test module has such functions, written by
-  hand; `perthread.vm` runs them through their stubs. `nop` is one of them: a
+  `kpbmod_entry.c` and `kpbmod_call.c` of the test module have such
+  functions, written by hand; `perthread.vm` runs them through their
+  stubs. `nop` is one of them: a
   kernel built with `-fpatchable-function-entry=5` starts every C
   function with one of five bytes (`livepatch_md_entry_single()`,
   `x86.entry_single()`: no thread can be stopped inside what the jump

@@ -16,6 +16,7 @@
 @include perthread-module.vm
 @module pt_back module-back.patch --per-thread
 @module pt_forms module-entry.patch --per-thread
+@module pt_call module-call.patch --per-thread
 
 # The kernel reads a function for jumps into the instructions that a stub
 # would run in its place, and switches the set with all threads at once
@@ -92,6 +93,87 @@ sysctl debug.kpbmod.hold=0
 sh -c 'n=0; until [ "$(sysctl -n kern.patch.pt_forms.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; echo "open=$(sysctl -n kern.patch.pt_forms.transition) enabled=$(sysctl -n kern.patch.pt_forms.enable) $(sysctl -n debug.kpbmod.entry) refused=$(dmesg | grep -c "pt_forms: not switched thread by thread")"'
 @expect (?m)^open=0 enabled=0 test 1 2 word 3 -1 1234 0 count 4 0 1 loop 15 time 6 push 8 bit 9 10 refused=0\s*$
 kldunload pt_forms && kldunload kpbmod
+@expect-rc 0
+
+# Functions whose call lies under the jump at their entry: behind the
+# frame, as most of the functions have it that no stub could run before,
+# and first of all; and two that a stub leaves by a return and by a jump
+# (kpbmod_call.c).  Two threads sleep in what the old functions called.
+# The jumps are written over the calls, and only the bytes the functions
+# had say that the two are still inside.
+kldload kpbmod && kldload /mnt/pt_call.ko
+@expect-rc 0
+sysctl -n kern.patch.pt_call.per_thread debug.kpbmod.call
+@expect (?s)^1\s+frame 21 alone 31 ret 7 40 jump 50\s*$
+daemon -f -p /tmp/call1.pid sysctl debug.kpbmod.call_hold=1
+@expect-rc 0
+daemon -f -p /tmp/call2.pid sysctl debug.kpbmod.call_hold=2
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.call_hold)" = 2 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n debug.kpbmod.call_hold'
+@expect (?m)^2\s*$
+sysctl kern.patch.pt_call.enable=1
+@expect-rc 0
+dmesg | grep 'thread by thread' | tail -1
+@expect livepatch: pt_call: enabling thread by thread, 2 thread\(s\) to go
+# Other threads run the new code, scan after scan.
+sh -c 'i=0; while [ $i -lt 20 ]; do [ "$(sysctl -n debug.kpbmod.call)" = "frame 121 alone 131 ret 7 140 jump 140" ] || exit 1; sleep 0.1; i=$((i+1)); done; echo "new=$i open=$(sysctl -n kern.patch.pt_call.transition) stubs=$(sysctl -n kern.text_claims)"'
+@expect-rc 0
+@expect new=20 open=1 stubs=4\s
+sysctl -n kern.patch.transition | tr ',' '\n' | sort
+@expect 2 thread\(s\) to go
+@expect (?m)in kpbmod_call_frame\s*$
+@expect (?m)in kpbmod_call_alone\s*$
+sysctl debug.kpbmod.call_hold=0
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n kern.patch.pt_call.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; echo "open=$(sysctl -n kern.patch.pt_call.transition) enabled=$(sysctl -n kern.patch.pt_call.enable) $(sysctl -n debug.kpbmod.call)"'
+@expect (?m)^open=0 enabled=1 frame 121 alone 131 ret 7 140 jump 140\s*$
+dmesg | grep 'kpbmod: call_hold returned' | sort | tail -2
+@expect call_hold returned 21\s
+@expect call_hold returned 31\s
+# A thread in the new code keeps a disable open: the stubs make the calls
+# for everybody else, and the functions return behind them.
+daemon -f -p /tmp/call1.pid sysctl debug.kpbmod.call_hold=1
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.call_hold)" = 1 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n debug.kpbmod.call_hold'
+@expect (?m)^1\s*$
+sysctl kern.patch.pt_call.enable=0
+@expect-rc 0
+sysctl -n kern.patch.transition
+@expect ^pt_call: disabling, scan \d+, 1 thread\(s\) to go: \d+ \(pid \d+, sysctl\) in pt_call\.ko\s*$
+sh -c 'i=0; while [ $i -lt 200 ]; do [ "$(sysctl -n debug.kpbmod.call)" = "frame 21 alone 31 ret 7 40 jump 50" ] || exit 1; i=$((i+1)); done; echo "own=$i open=$(sysctl -n kern.patch.pt_call.transition) stubs=$(sysctl -n kern.text_claims)"'
+@expect-rc 0
+@expect own=200 open=1 stubs=4\s
+# Two threads that a stub has made the call for: their stacks name the
+# functions, not the stubs.  The disable is turned round, and they are the
+# ones in the way.
+daemon -f -p /tmp/call2.pid sysctl debug.kpbmod.call_hold=1
+@expect-rc 0
+daemon -f -p /tmp/call3.pid sysctl debug.kpbmod.call_hold=2
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.call_hold)" = 3 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n debug.kpbmod.call_hold'
+@expect (?m)^3\s*$
+sh -c 'procstat -kk $(cat /tmp/call2.pid); procstat -kk $(cat /tmp/call3.pid)'
+@expect kpbmod_call_wait\+0x[0-9a-f]+ kpbmod_call_frame\+0x9 kpbmod_call_hold\+0x
+@expect kpbmod_call_wait\+0x[0-9a-f]+ kpbmod_call_alone\+0x5\s
+sysctl kern.patch.pt_call.enable=1
+@expect-rc 0
+sleep 1
+@expect-rc 0
+sysctl -n kern.patch.transition | tr ',' '\n' | sort
+@expect 2 thread\(s\) to go
+@expect (?m)in kpbmod_call_frame\s*$
+@expect (?m)in kpbmod_call_alone\s*$
+sysctl debug.kpbmod.call_hold=0
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n kern.patch.pt_call.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; echo "open=$(sysctl -n kern.patch.pt_call.transition) enabled=$(sysctl -n kern.patch.pt_call.enable) $(sysctl -n debug.kpbmod.call)"'
+@expect (?m)^open=0 enabled=1 frame 121 alone 131 ret 7 140 jump 140\s*$
+dmesg | grep 'kpbmod: call_hold returned' | tail -3 | sort
+@expect (?s)returned 121\s.*returned 21\s.*returned 31\s
+sysctl kern.patch.pt_call.enable=0
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n kern.patch.pt_call.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; echo "open=$(sysctl -n kern.patch.pt_call.transition) enabled=$(sysctl -n kern.patch.pt_call.enable) $(sysctl -n debug.kpbmod.call) refused=$(dmesg | grep -c "pt_call: not switched thread by thread")"'
+@expect (?m)^open=0 enabled=0 frame 21 alone 31 ret 7 40 jump 50 refused=0\s*$
+kldunload pt_call && kldunload kpbmod
 @expect-rc 0
 
 @include perthread-kernel.vm

@@ -14,7 +14,7 @@ KMOD=	kpbmod
 SRCS=	kpbmod_a.c kpbmod_b.c kpbmod_stale.c kpbmod_sdt.c kpbmod_fault.c
 .if ${MACHINE_CPUARCH} == "amd64"
 # NMIs, and functions written by hand.
-SRCS+=	kpbmod_nmi.c kpbmod_back.c kpbmod_entry.c
+SRCS+=	kpbmod_nmi.c kpbmod_back.c kpbmod_entry.c kpbmod_call.c
 .endif
 
 .include <bsd.kmod.mk>

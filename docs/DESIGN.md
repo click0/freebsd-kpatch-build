@@ -427,7 +427,10 @@ writes the sysctl:
    are a `call`, `e8 rel32` or `ff /2`, lying in the same code) or the
    **interrupted program counter** of a trap frame (the next words are a
    kernel `%cs` and a plausible `%rflags`, as every interrupt, exception
-   and the rendezvous IPI leave them). So the scan sees return addresses
+   and the rendezvous IPI leave them). In the first bytes of a function,
+   which the jump at its entry may have overwritten, the call is looked
+   for in the bytes the function had (`livepatch_retaddr()`; 4.9 has
+   calls there). So the scan sees return addresses
    and the program counters saved by interrupts and preemption alike, and
    a thread stopped between the first and the fifth byte of a function is
    found too (finding A1); but stale data and function pointers, which an
@@ -1047,62 +1050,72 @@ livepatch, in the form that fits here:
   nobody), and the flags are dead there. When one of the two is the
   function's own code, its first instructions, which the jump at the
   entry has overwritten, run in the stub; so they must be instructions
-  that do the same anywhere, or can be made to (`endbr64`, `push`/`pop`
-  of a register, `mov`, `movzx`, `lea`, arithmetic and tests between
-  registers or a register and memory, the same with an immediate,
-  `sub $imm,%rsp`, `testb $1,4(%rdi)` and the like, on 16 bits too,
-  `inc`, `dec`, `not`, `neg`, shifts and rotations, `imul`, `xchg`,
-  the tests of a bit, `setcc`, `cmovcc` and `cdqe`, and with a
+  that do the same anywhere, or can be made to (`endbr64`,
+  `push`/`pop` of a register, `mov`, `movzx`, `lea`, arithmetic and
+  tests between registers or a register and memory, the same with an
+  immediate, `sub $imm,%rsp`, `testb $1,4(%rdi)` and the like, on 16
+  bits too, `inc`, `dec`, `not`, `neg`, shifts and rotations, `imul`,
+  `xchg`, the tests of a bit, `setcc`, `cmovcc` and `cdqe`, and with a
   `lock` prefix where memory is written; a `push` of an immediate,
-  `bswap`, `pause`, `rdtsc`, `rdtscp` and the three fences, which
-  have no operand to get wrong; a `nop` of any length, the long ones
-  that align the head of a loop included; memory addressed by
-  registers, at a fixed offset in `%gs`, as the load of `curthread`
-  is, or by `%rip`, as a global variable is: the stub is elsewhere, so
+  `bswap`, `pause`, `rdtsc`, `rdtscp` and the three fences, which have
+  no operand to get wrong; a `nop` of any length, the long ones that
+  align the head of a loop included; memory addressed by registers, at
+  a fixed offset in `%gs`, as the load of `curthread` is, or by
+  `%rip`, as a global variable is: the stub is elsewhere, so
   `livepatch_md_stub()` gives such an instruction the displacement
   that reaches the same place from there, and refuses the function
-  when 32 bits cannot hold it; and a jump on a condition, of which
-  the stub gets a copy with 32 bits of distance that aims at the same
-  place in the function, never at one of the instructions that the
-  stub runs),
-  whole instructions that cover the five bytes of the jump within
-  sixteen, also as the stub has them (a short jump is four bytes
-  longer there), with more of the function behind them, and no jump
-  of the function may aim into them. On
-  the test kernel (`LIVEPATCH-MINI`, frame pointers) 17025 of the
-  17159 patchable functions start so, 99.2% (13116, 76%, before
-  memory operands were taken, 15755, 92%, without those relative to
-  `%rip`, 16301, 95%, before the tests of a byte, the 16-bit
-  operations and the jumps, 16972, 98.9%, before the long nops
-  and the instructions without operands, and 17017 before the tests
-  of a bit; 2026-12-24); `LIVEPATCH-DEBUG` 99.2% and
-  `LIVEPATCH-GENERIC` 99.1%. In the modules of a GENERIC kernel of
-  15.1 it is 92%, 10264 of 11184: some 800 of the others are routines
-  for SSE and AVX, whose registers a stub has no business with. In the
-  kernel most of the others start with a `call` within the first five
-  bytes (113 of the 134 in `LIVEPATCH-MINI`). A stub cannot run a call: made from there it
-  leaves a return address into the stub on the stack of a thread that
-  may sleep for as long as it likes, and made of a `push` of the
-  address behind the call in the function and a `jmp`, it leaves one
-  that no `call` stands before any more, because the jump to the stub
-  has overwritten it, so the reading of a stack (4.3) would not take
-  it for a return address. Of the rest 20 start with what only the
-  kernel's own low code does (moves of control and debug registers,
-  `fxsave`, `wbinvd`, `sti`, `pushf`), which is left alone on
-  purpose: where the interrupt flag or a control register changes, a
-  thread must not be found in a stub in between. The last one is a
-  `jmp`. (Eight more, with `sbb`, `bt`, `bsr`, a rotation, `cdqe` or
-  a locked `or` of a byte, were left out for as long as nobody wanted
-  to change one of them; then a security fix of 15.1 did, for
-  `rack_update_pcm_ack()` of tcp_rack.ko, which starts with a `bt`.)
-  A function that
-  starts with a loop used to be refused too: the compiler puts a
-  `nop` of twelve bytes behind the frame so that the head of the
-  loop is aligned, sixteen bytes with the frame, which is all a stub
-  has room for and one more than was taken.
-  `kpatch-build` checks both rules when
-  it builds the
-  patch (`kpb/x86.py`, held to the kernel's own decoder by a test that
+  when 32 bits cannot hold it; a jump, of which the stub gets a copy
+  with 32 bits of distance that aims at the same place in the
+  function, never at one of the instructions that the stub runs;
+  `ret`; and `call rel32`, see below), whole instructions that cover
+  the five bytes of the jump within sixteen, also as the stub has them
+  (a short jump on a condition is four bytes longer there, one without
+  three), with more of the function behind them, and no jump of the
+  function may aim into them. A `ret` and a jump without a condition
+  have to be the last of them: what stands behind one is reached from
+  elsewhere, perhaps by the table of a switch, where no search for
+  jumps finds it. On the test kernel (`LIVEPATCH-MINI`, frame
+  pointers) 17139 of the 17159 patchable functions start so, 99.9%
+  (13116, 76%, before memory operands were taken, 15755, 92%, without
+  those relative to `%rip`, 16301, 95%, before the tests of a byte,
+  the 16-bit operations and the jumps, 16972, 98.9%, before the long
+  nops and the instructions without operands, 17017 before the tests
+  of a bit, and 17025, 99.2%, before calls, returns and jumps without
+  a condition; 2026-12-28), and 39632 of the 39661 in
+  `LIVEPATCH-GENERIC`. In the modules of a GENERIC kernel of 15.1 it is
+  93%, 10460 of 11266: the others are routines for SSE and AVX, whose
+  registers a stub has no business with. In the kernel the others start
+  with what only the kernel's own low code does (moves of control and
+  debug registers, `fxsave`, `wbinvd`, `sti`, `pushf`), which is left
+  alone on purpose: where the interrupt flag or a control register changes,
+  a thread must not be found in a stub in between. (Eight more, with
+  `sbb`, `bt`, `bsr`, a rotation, `cdqe` or a locked `or` of a byte,
+  were left out for as long as nobody wanted to change one of them;
+  then a security fix of 15.1 did, for `rack_update_pcm_ack()` of
+  tcp_rack.ko, which starts with a `bt`.) A call within the first five
+  bytes (113 functions of `LIVEPATCH-MINI`, nearly all with a frame
+  before it) is not made from the stub: that would leave a return
+  address into the stub on the stack of a thread that may sleep for as
+  long as it likes. The stub pushes the address behind the call in the
+  function and jumps to the function that is called, which returns
+  there, behind the jump at the entry, as if the function had called
+  it. These are ten bytes, as many as the call and the jump back,
+  which is not needed then. (A `push` extends the sign of its 32 bits:
+  a function outside the top 2 GB, where the kernel and its modules
+  are, would be switched with all threads at once.) While the entry
+  leads to the stub, no `call` stands before that address in memory
+  any more, for a thread that made the call before the switch began no
+  less than for one whose stub did. So the scan looks for the call in
+  the bytes the function had (4.3), and `livepatch_stale()` (4.12)
+  reads there which function it names. A call through a pointer is not
+  taken (no function of the test kernels starts with one), nor one
+  that the function ends with. `perthread.vm` has threads asleep below
+  both kinds of such a call. A function that starts with a loop used
+  to be refused too: the compiler puts a `nop` of twelve bytes behind
+  the frame so that the head of the loop is aligned, sixteen bytes
+  with the frame, which is all a stub has room for and one more than
+  was taken. `kpatch-build` checks both rules when it builds the patch
+  (`kpb/x86.py`, held to the kernel's own decoder by a test that
   compiles `livepatch_machdep.c` on the host) and refuses
   `--per-thread` for a function that fails them. The kernel checks
   both again: the first on the entry, the second by reading the
@@ -1110,10 +1123,10 @@ livepatch, in the form that fits here:
   instruction lengths of its own (`livepatch_md_insn()`,
   `livepatch_md_entry_jumps()`; the tables are those of `kpb/x86.py`,
   and a test compares the two decoders on every pair of first bytes,
-  on random bytes and on compiled code). A function that fails
-  either, or whose code cannot be read so (a breakpoint of kinst in
-  the middle of it), is switched with all threads at once instead.
-  In the test kernels no function has such a jump (0 of 38053 in
+  on random bytes and on compiled code). A function that fails either,
+  or whose code cannot be read so (a breakpoint of kinst in the middle
+  of it), is switched with all threads at once instead. In the test
+  kernels no function has such a jump (0 of 38053 in
   `LIVEPATCH-GENERIC`) and every one can be read: compilers do not
   jump into a prologue, so the check guards against a patch built by
   something else.
@@ -2183,9 +2196,9 @@ open; the branch's form has neither.
 4. Per-task consistency model, asynchronous transitions (done: 4.9,
    `build --per-thread`; threads change sides at the edge of the
    kernel and sleepers are woken on request; the first instructions
-   may read memory, also by `%rip`, and jump on a condition); what is
-   left of it: unloading by
-   reference count instead of a stack check.
+   may read memory, also by `%rip`, and may jump, call and return);
+   what is left of it: unloading by reference count instead of a
+   stack check.
 5. Text ownership shared with DTrace fbt, kinst and sdt, the sdt probe
    sites of a changed function in the patch module, and probes that
    come back by themselves when a patch goes, also those fbt left out
@@ -2400,9 +2413,13 @@ open; the branch's form has neither.
     of twelve bytes before a loop, with `rdtsc` and `lfence`, with
     a `push` of an immediate, `pause` and `bswap`, and with a test of
     a bit and a `setb` of what it found (`kpbmod_entry.c`), each
-    called through its stub, the first three and the last both ways; nothing stays allocated
-    and no thread is left. The parts that arm64 runs too are scripts of
-    their own, `perthread-module.vm` (the switches with a sleeper) and
+    called through its stub, the first three and the last both ways;
+    and for four that start with a call behind the frame, with a call,
+    with a return and with a jump (`kpbmod_call.c`): threads asleep in
+    what the first two called, before the switch or from a stub, keep
+    it open, and their stacks name the functions; nothing stays
+    allocated and no thread is left. The parts that arm64 runs too
+    are scripts of their own, `perthread-module.vm` (the switches with a sleeper) and
     `perthread-kernel.vm`;
   - `tests/realkernel/perthread-arm64.vm` (4.13): a set without room
     for veneers and one with it replace each other for the same

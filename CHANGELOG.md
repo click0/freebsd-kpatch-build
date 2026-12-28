@@ -11,6 +11,14 @@
 - `kernel/README.md`, `docs/DESIGN.md`, `docs/ANALYSIS.md` and
   `docs/PUBLISHING.md` in Ukrainian, too: the `.uk.md` files next to
   them. README.uk.md and the Ukrainian overview link them.
+- `build --per-thread` takes functions that have a `call`, a `ret` or a
+  jump without a condition in their first five bytes, on amd64: 99.9% of
+  the kernel's functions instead of 99.2%. The stub makes the call by a
+  push of the address behind it in the function and a jump, and the scan
+  of the stacks looks for that call in the bytes the function had,
+  because the jump at the entry has overwritten it.
+  `tests/realkernel/kpbmod/kpbmod_call.c`, `perthread.vm`;
+  docs/DESIGN.md 4.9.
 
 ## 0.4.0 (2026-12-27)
 

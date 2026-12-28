@@ -1,0 +1,38 @@
+--- a/sys/modules/kpbmod/kpbmod_call.c
++++ b/sys/modules/kpbmod/kpbmod_call.c
+@@ -101,7 +101,7 @@
+ "	push	%rbp\n"
+ "	mov	%rsp, %rbp\n"
+ "	call	kpbmod_call_wait\n"
+-"	add	$20, %eax\n"
++"	add	$120, %eax\n"	/* kpatch-build test: 100 more */
+ "	pop	%rbp\n"
+ "	ret\n"
+ "	.size	kpbmod_call_frame,.-kpbmod_call_frame\n"
+@@ -113,7 +113,7 @@
+ "	.type	kpbmod_call_alone,@function\n"
+ "kpbmod_call_alone:\n"
+ "	call	kpbmod_call_wait\n"
+-"	add	$30, %eax\n"
++"	add	$130, %eax\n"
+ "	ret\n"
+ "	.size	kpbmod_call_alone,.-kpbmod_call_alone\n"
+ "	.text\n");
+@@ -126,7 +126,7 @@
+ "	test	%edi, %edi\n"
+ "	je	1f\n"
+ "	ret\n"
+-"1:	movl	$40, (%rsi)\n"
++"1:	movl	$140, (%rsi)\n"
+ "	ret\n"
+ "	.size	kpbmod_call_ret,.-kpbmod_call_ret\n"
+ "	.text\n");
+@@ -139,7 +139,7 @@
+ "	push	%rbp\n"
+ "	mov	%rsp, %rbp\n"
+ "	jmp	2f\n"
+-"1:	add	$10, %esi\n"
++"1:	add	$40, %esi\n"
+ "	dec	%edi\n"
+ "2:	test	%edi, %edi\n"
+ "	jne	1b\n"

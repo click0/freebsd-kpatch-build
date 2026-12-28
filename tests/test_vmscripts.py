@@ -203,8 +203,8 @@ class VmScriptsTest(unittest.TestCase):
                           "hold_all", "mod_fault", "mod_stale", "priv_note",
                           "mod_objhook", "pt_hold",
                           "pt_all",
-                          "pt_two", "pt_back", "pt_forms", "host_pt",
-                          "nano_pt", "pt_entry", "req_all", "req_pt",
+                          "pt_two", "pt_back", "pt_forms", "pt_call",
+                          "host_pt", "nano_pt", "pt_entry", "req_all", "req_pt",
                           "purge_null", "priv_veto", "own_probes",
                           "nmi_step", "mca_quiet"])
         # On arm64 that without what is not there: the functions written
@@ -214,8 +214,8 @@ class VmScriptsTest(unittest.TestCase):
         items, mods = vm.parse_script(os.path.join(RK, "suite-arm64.vm"))
         self.assertEqual([m[0] for m in amd64
                           if m[0] not in {m[0] for m in mods}],
-                         ["re_probe", "pt_back", "pt_forms", "nmi_step",
-                          "mca_quiet"])
+                         ["re_probe", "pt_back", "pt_forms", "pt_call",
+                          "nmi_step", "mca_quiet"])
         self.assertEqual([m[0] for m in mods if "--per-thread" in m],
                          ["pt_hold", "pt_all", "pt_two", "pt_first",
                           "host_pt", "nano_pt", "pt_entry", "req_pt"])
@@ -1147,6 +1147,62 @@ class TestModuleTest(unittest.TestCase):
         self.assertIn('"loop %d time %d push %d bit %d %d"', self.read(
             "kpbmod_entry.c"))
 
+    @unittest.skipUnless(shutil.which("clang"), "needs clang")
+    def test_entries_with_a_call(self):
+        """perthread.vm: functions whose call lies under the jump at
+        their entry, and where it returns to, which the script looks for
+        on the stacks; and two that start with a return and a jump."""
+        self.assertIn("kpbmod_call.c", self.sources("amd64"))
+        self.assertNotIn("kpbmod_call.c", self.sources("aarch64"))
+        text = self.read("kpbmod_call.c")
+        asm = re.findall(r"(?s)\n(__asm__\(.*?\);)\n", text)
+        self.assertEqual(len(asm), 4)
+        tmp = tempfile.mkdtemp(prefix="kpb-vm.")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        with open(os.path.join(tmp, "call.c"), "w") as f:
+            f.write("\n".join(asm) + "\n")
+        subprocess.check_call(["clang", "-O1", "-c", "call.c"], cwd=tmp)
+        ef = elf.ElfFile(os.path.join(tmp, "call.o"))
+        script = os.path.join(RK, "perthread.vm")
+        with open(script) as f:
+            lines = f.read()
+        for name, ends, entry, single in (
+                ("frame", [1, 4, 9, 12, 13, 14], 9, False),
+                ("alone", [5, 8, 9], 5, True),
+                ("ret", [2, 4, 5, 11, 12], 5, False),
+                ("jump", [1, 4, 6, 9, 11, 13, 15, 17, 18, 19], 6, False)):
+            sec = [s for s in ef.sections
+                   if s.name == ".text.kpbmod_call_" + name][0]
+            sym = [s for s in ef.symbols
+                   if s.name == "kpbmod_call_" + name][0]
+            self.assertEqual((sym.type, sym.value, sym.size),
+                             (elf.STT_FUNC, 0, sec.size))
+            code = bytes(sec.data)
+            self.assertEqual([i.end for i in x86.decode(code)], ends, name)
+            self.assertEqual(x86.entry_len(code), entry, name)
+            self.assertEqual(x86.entry_single(code), single, name)
+            self.assertIsNone(x86.per_thread_problem(code), name)
+            if name in ("frame", "alone"):
+                self.assertEqual(code[entry - 5], 0xe8, name)
+                self.assertRegex(lines, r"kpbmod_call_%s\\\+0x%x( |\\s)"
+                                 % (name, entry))
+                continue
+            # The comment's offsets of the jump and of the return.
+            last = x86.decode(code, 0, entry)[-1]
+            self.assertEqual(code[last.start], 0xc3 if name == "ret" else
+                             0xeb, name)
+            self.assertIn(" *\t+%d\t%s" % (last.start, "ret" if name == "ret"
+                                           else "jmp\t+11"), text)
+        with open(os.path.join(RK, "module-call.patch")) as f:
+            patch = f.read()
+        self.assertIn('+"\tadd\t$120, %eax\\n"', patch)
+        self.assertIn('+"\tadd\t$130, %eax\\n"', patch)
+        self.assertIn('+"1:\tmovl\t$140, (%rsi)\\n"', patch)
+        self.assertIn('+"1:\tadd\t$40, %esi\\n"', patch)
+        _, mods = vm.parse_script(script)
+        self.assertIn(("pt_call", "module-call.patch", ("--per-thread",)),
+                      [(m[0], os.path.basename(m[1]), m[2:]) for m in mods])
+
     def test_machine_checks(self):
         """mce.vm: a patch for the function that the handler of a machine
         check scans the banks with, which is not one of those that
@@ -1244,7 +1300,8 @@ class TestModuleTest(unittest.TestCase):
                      "module-hold.patch", "module-hold-all.patch",
                      "module-nmi.patch", "module-stale.patch",
                      "module-back.patch", "module-entry.patch",
-                     "module-sdt.patch", "module-fault.patch"):
+                     "module-sdt.patch", "module-fault.patch",
+                     "module-call.patch"):
             with open(os.path.join(RK, name)) as f:
                 parts = re.split(r"(?m)^(?=--- a/)", f.read())
             for part in parts:
@@ -1268,7 +1325,8 @@ class TestModuleTest(unittest.TestCase):
         self.assertEqual(seen, {"kpbmod_a.c", "kpbmod_b.c",
                                 "kpbmod_nmi.c", "kpbmod_stale.c",
                                 "kpbmod_back.c", "kpbmod_entry.c",
-                                "kpbmod_sdt.c", "kpbmod_fault.c"})
+                                "kpbmod_sdt.c", "kpbmod_fault.c",
+                                "kpbmod_call.c"})
 
 
 class ExternalTestModuleTest(unittest.TestCase):

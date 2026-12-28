@@ -1730,7 +1730,7 @@ main(int argc, char **argv)
         defines += re.findall(
             r"(?m)^#define\tLIVEPATCH_(?:TEXT_MAX\t16|STUB_SIZE\t.*)$",
             header)
-        self.assertEqual(len(defines), 21, defines)
+        self.assertEqual(len(defines), 24, defines)
         body = md[md.index("uintptr_t\nlivepatch_md_copy("):]
         src = os.path.join(tmp, "md.c")
         with open(src, "w") as f:
@@ -1878,9 +1878,12 @@ int main(void)
             (64, 5, "4881eccc000000", 0),               # sub $0xcc, %rsp
             (64, 5, "0f1f440000cc", 0),                 # after the nop
             (64, 6, "0f1f440000cc", errno.EBUSY),
-            # call rel32 is not known here: every byte from there on.
-            (64, 5, "55e8cc000000", errno.EBUSY),
+            (64, 5, "55e8cc000000", 0),                 # call rel32
             (64, 5, "55e800000000cc", 0),
+            (64, 7, "55e800000000cc", errno.EBUSY),
+            # enter is not known here: every byte from there on.
+            (64, 5, "55c8cc000000", errno.EBUSY),
+            (64, 5, "55c800000000cc", 0),
         )
         tmp = tempfile.mkdtemp(prefix="kpb-ks.")
         try:
@@ -2033,9 +2036,9 @@ livepatch_md_trappc(const uintptr_t *w, uintptr_t top)
 }
 
 static uintptr_t
-livepatch_call_target(uintptr_t v, uintptr_t lo)
+livepatch_call_target(const struct livepatch_range *r, uintptr_t v)
 {
-	(void)lo;
+	(void)r;
 	return (v == V_DIRECT ? LEAF : 0);
 }
 
@@ -2168,6 +2171,164 @@ main(void)
         self.assertEqual(len(got), len(cases))
         for (c, want), g in zip(cases, got):
             self.assertEqual(g, want, c)
+
+    OWN_HARNESS = r"""
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef unsigned int u_int;
+#define	LIVEPATCH_INT3		0xcc
+#define	LIVEPATCH_CALL		0xe8
+#define	LIVEPATCH_CALL_LEN	5
+#define	LIVEPATCH_GRP5		0xff
+#define	LIVEPATCH_PLT_LEN	20
+%(range)s
+
+/* Every function starts with a landing pad of HEAD bytes. */
+static size_t
+livepatch_md_head(uintptr_t addr)
+{
+	(void)addr;
+	return (HEAD);
+}
+
+static bool
+livepatch_code_ok(uintptr_t addr, size_t len)
+{
+	(void)addr;
+	(void)len;
+	return (true);
+}
+
+static uintptr_t
+livepatch_md_plt(uintptr_t at)
+{
+	(void)at;
+	return (0);
+}
+
+%(code)s
+
+/*
+ * Each line: the bytes of a function, those it had before a jump was
+ * written ("-": the range has none), and an offset in it.  Whether a
+ * return address there is one, and where the call before it leads, from
+ * the start of the function.
+ */
+int
+main(void)
+{
+	static uint8_t text[64], own[64];
+	struct livepatch_range r[2];
+	char line[400], h[2][140];
+	uintptr_t t, v;
+	size_t i, k, n;
+	unsigned int b, off;
+
+	while (fgets(line, sizeof(line), stdin) != NULL) {
+		if (sscanf(line, "%%139s %%139s %%u", h[0], h[1], &off) != 3)
+			return (2);
+		n = 0;
+		for (k = 0; k < 2; k++) {
+			n = strcmp(h[k], "-") == 0 ? 0 : strlen(h[k]) / 2;
+			for (i = 0; i < n; i++) {
+				if (sscanf(h[k] + 2 * i, "%%2x", &b) != 1)
+					return (2);
+				(k == 0 ? text : own)[i] = (uint8_t)b;
+			}
+		}
+		memset(r, 0, sizeof(r));
+		i = 0;
+		livepatch_range_own(r, &i, (uintptr_t)text, sizeof(text), "f",
+		    own, n);
+		/* The same function again adds nothing. */
+		livepatch_range_own(r, &i, (uintptr_t)text, sizeof(text), "g",
+		    text, 1);
+		if (i != 1 || r[0].lo != (uintptr_t)text + HEAD ||
+		    strcmp(r[0].name, "f") != 0 || r[1].own != NULL)
+			return (3);
+		v = (uintptr_t)text + off;
+		t = livepatch_call_target(&r[0], v);
+		printf("%%d ", (int)livepatch_retaddr(&r[0], v));
+		if (t == 0)
+			printf("-\n");
+		else
+			printf("%%ld\n", (long)(intptr_t)(t - (uintptr_t)text));
+	}
+	return (0);
+}
+"""
+
+    @unittest.skipUnless(shutil.which(CC), "needs clang")
+    def test_calls_under_the_jump(self):
+        # A return address whose call the jump to a stub has written
+        # over: the bytes the function had tell, and where the call leads
+        # counts from the function.  Behind the jump the two are the same.
+        def body(path, start):
+            code = read(path)
+            i = code.index(start)
+            return code[i:code.index("\n}\n", i) + 3]
+
+        mi = read(MI)
+        i = mi.index("struct livepatch_range {")
+        harness = self.OWN_HARNESS % {
+            "range": mi[i:mi.index("\n};\n", i) + 4],
+            "code": "\n".join(
+                [body(MD, "static bool\nlivepatch_md_call_indirect("),
+                 body(MD, "bool\nlivepatch_md_retaddr("),
+                 body(MD, "uintptr_t\nlivepatch_md_call_target("),
+                 body(MI, "static bool\nlivepatch_retaddr("),
+                 body(MI, "static uintptr_t\nlivepatch_call_target("),
+                 body(MI, "static void\nlivepatch_range_add("),
+                 body(MI, "static void\nlivepatch_range_func("),
+                 body(MI, "static void\nlivepatch_range_own(")])}
+        jmp = "e900001000"
+        frame = "554889e5" + "e834120000" + "85c0" + "e800020000" + "c3"
+        half = jmp + frame[10:]
+        alone = "e834120000" + "5dc3" + "00" * 9
+        cases = (
+            (0, frame, "-", 9, "1 %d" % (9 + 0x1234)),
+            (0, frame, frame, 9, "1 %d" % (9 + 0x1234)),
+            # Under the jump: only what the function had tells.
+            (0, half, "-", 9, "0 -"),
+            (0, half, frame, 9, "1 %d" % (9 + 0x1234)),
+            (0, half, frame, 16, "1 %d" % (16 + 0x200)),
+            (0, half, frame, 11, "0 -"), (0, half, frame, 4, "0 -"),
+            (0, jmp + alone[10:], alone, 5, "1 %d" % (5 + 0x1234)),
+            (0, jmp + alone[10:], alone, 7, "0 -"),
+            # Behind the bytes that are kept.
+            (0, half, frame[:20], 9, "1 %d" % (9 + 0x1234)),
+            (0, half, frame[:20], 16, "1 %d" % (16 + 0x200)),
+            (0, half, frame[:16], 9, "0 -"),
+            # The range starts behind a landing pad: so do the bytes.
+            (4, "f30f1efa" + half, "f30f1efa" + frame, 13,
+             "1 %d" % (13 + 0x1234)),
+            (4, "f30f1efa" + jmp + alone[10:], "f30f1efa" + alone, 9,
+             "1 %d" % (9 + 0x1234)),
+            (4, "f30f1efa" + half, "f30f1efa", 13, "0 -"),
+        )
+        tmp = tempfile.mkdtemp(prefix="kpb-own.")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        src = os.path.join(tmp, "own.c")
+        with open(src, "w") as f:
+            f.write(harness)
+        for head in (0, 4):
+            exe = os.path.join(tmp, "own%d" % head)
+            p = subprocess.run([CC, "-std=gnu11", "-O1", "-Wall", "-Werror",
+                                "-DHEAD=%d" % head, "-o", exe, src],
+                               stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT,
+                               universal_newlines=True)
+            self.assertEqual(p.returncode, 0, p.stdout)
+            mine = [c for c in cases if c[0] == head]
+            q = subprocess.run([exe], input="".join(
+                "%s %s %d\n" % c[1:4] for c in mine),
+                stdout=subprocess.PIPE, universal_newlines=True, timeout=60)
+            self.assertEqual(q.returncode, 0)
+            self.assertEqual(q.stdout.splitlines(), [c[4] for c in mine])
 
     # The next try reads the stack of the thread that makes it: here the
     # stub that stands for livepatch_rendezvous() does, after it has saved
@@ -2519,7 +2680,7 @@ livepatch_md_branch(uintptr_t at)
         known = [("554889e5415790", 6), ("554889e553c3", 5),
                  ("554889e55dc3", 5), ("554889e5c3", 0),
                  ("f30f1efa554889e5", 5), ("4883ec184889f8c3", 7),
-                 ("4881ec00010000c3", 7), ("e800000000c3", 0),
+                 ("4881ec00010000c3", 7), ("e800000000c3", 5),
                  ("488b0500000000c3", 7), ("48b80000000000000000", 0),
                  ("b801000000c3", 5), ("b801000000", 0),
                  ("41b80100000090", 6), ("5531c031c0c3", 5),
@@ -2548,7 +2709,7 @@ livepatch_md_branch(uintptr_t at)
                  ("654c8b0d00000000c3", 0), ("4c8b0d00000000c3", 7),
                  ("f0480fb10f9090c3", 5),
                  ("554889e54157", 0), ("4055405540554055405590", 6),
-                 ("4855", 0), ("ebfe9090909090", 0), ("cc4889e5415741", 0),
+                 ("4855", 0), ("cc4889e5415741", 0),
                  # nop: what -fpatchable-function-entry=5 puts first, and
                  # the other forms of it
                  ("0f1f440008554889e5", 5), ("0f1f440000c3", 5),
@@ -2635,8 +2796,38 @@ livepatch_md_branch(uintptr_t at)
                  ("554889e56a00ff7510c3", 6), ("6800000000c3", 5),
                  ("554889e50fce5dc3", 6), ("554889e5480fce5dc3", 7),
                  ("554889e5660fce5dc3", 0), ("554889e50f095dc3", 0),
-                 ("554889e5fb5dc3", 0), ("554889e50f20c05dc3", 0)]
-        single = {"48b80000000000000000", "f0480fb10f9090c3",
+                 ("554889e5fb5dc3", 0), ("554889e50f20c05dc3", 0),
+                 # a return or a jump without a condition, which is
+                 # the last of them, and does not aim at one of them;
+                 # what stands behind one is reached from elsewhere
+                 ("85c97401c383fa01c3", 5), ("554889e5c390", 5),
+                 ("c39090909090", 0), ("5555c3909090", 0),
+                 ("554889e5eb0c662e0f1f8400", 6), ("554889e5ebfa90", 6),
+                 ("554889e5ebfc90", 0), ("554889e5eb00c3", 6),
+                 ("554889e5eb10", 0), ("554889e5eb", 0),
+                 ("ebfe9090909090", 0), ("9090eb0290c3", 0),
+                 ("909090eb02c3", 5), ("e900000000c3", 5),
+                 ("e9fbffffffc3", 5), ("e9fcffffffc3", 0),
+                 ("e900000000", 0), ("e9000000", 0),
+                 ("554889e5e900000000c3", 9), ("f3c3909090", 0),
+                 ("554889e5f3c390", 0), ("554889e5ffe090", 0),
+                 # no longer than the stub has room for: a short jump
+                 # takes three bytes more there
+                 ("85ff7405eb0290", 6), ("480fba67293deb0290", 6),
+                 ("66ebfe909090", 0), ("48e90000000090", 0),
+                 # a call by name, the last of them wherever it stands;
+                 # not one that nothing follows (it does not return), one
+                 # cut short, one with a prefix or through a pointer
+                 ("554889e5e8000000005dc3", 9), ("5055e800000000c3", 7),
+                 ("85ff7405e80000000090c3", 9), ("85ff7402e80000000090c3", 0),
+                 ("554889e5e800000000", 0), ("554889e5e8000000", 0),
+                 ("e800000000", 0), ("66e800000000c3", 0),
+                 ("48e800000000c3", 0), ("554889e5ffd05dc3", 0),
+                 ("554889e5ff15000000005dc3", 0)]
+        single = {"e800000000c3", "e800000000", "e900000000c3",
+                  "e9fbffffffc3", "e9fcffffffc3", "e900000000",
+                  "480fba67293deb0290",
+                  "48b80000000000000000", "f0480fb10f9090c3",
                   "1500010000c3", "480fba67293d0f83c3", "f0480fba2f01c3",
                   "f0480fab37c3", "480f454708c3",
                   "f6050000000001c3", "f7470400010000c3", "3d00010000c3",
@@ -2678,6 +2869,7 @@ livepatch_md_branch(uintptr_t at)
             "4881ec00010000", "31c0", "4531c0", "85ff", "89fb", "4c89e7",
             "f30f1efa", "5d", "415f", "b801000000", "41b802000000",
             "4883e4f0", "c3", "90", "0f1f00", "e800000000", "eb02",
+            "e900000000", "ebfa",
             "6666662e0f1f840000000000", "662e0f1f840000000000",
             "2e0f1f840000000000", "66666690", "f390", "6a00",
             "6800000000", "0f31", "0f01f9", "0faee8", "0faef0", "0fce",
@@ -3020,7 +3212,24 @@ int main(void)
             "S %x 0 %x 7510488b0534120000 %x" % (at, new, fn + 9),
             "S %x 0 %x 741074107410 %x" % (at, new, fn + 6),
             # and one whose aim the stub cannot reach
-            "S %x 0 %x 0f84000000805555 %x" % (at, new, fn + 8)]
+            "S %x 0 %x 0f84000000805555 %x" % (at, new, fn + 8),
+            # a call of what is 0x1234 bytes behind the function's first
+            # nine, one alone that aims backwards, one behind a short
+            # jump, and more instructions than a stub has room for
+            "S %x 0 %x 554889e5e834120000 %x" % (at, new, fn + 9),
+            "S %x %x 0 e8fbefffff %x" % (at, new, fn + 5),
+            "S %x 0 %x 85ff7405e834120000 %x" % (at, new, fn + 9),
+            "S %x 0 %x 554889e5e834120080 %x" % (at, new, fn + 9),
+            # and a function that 32 bits with a sign cannot name
+            "S %x 0 %x 554889e5e834120000 %x" % (
+                0x7fff2000, 0x7fff3000, 0x80000009),
+            # a short jump without a condition behind the frame, a long
+            # one, a return behind a jump over it, and a jump whose aim
+            # the stub cannot reach
+            "S %x 0 %x 554889e5eb0c %x" % (at, new, fn + 6),
+            "S %x %x 0 e9fb0f0000 %x" % (at, new, fn + 5),
+            "S %x 0 %x 85c97401c3 %x" % (at, new, fn + 5),
+            "S %x 0 %x e900000080 %x" % (at, new, fn + 5)]
         tmp = tempfile.mkdtemp(prefix="kpb-ks.")
         try:
             got = [g.split() for g in self.md_harness(tmp)(asks)]
@@ -3030,7 +3239,9 @@ int main(void)
         self.assertEqual([int(g[0]) for g in got],
                          [0, 0, 0, errno.ERANGE, errno.ERANGE, errno.EINVAL,
                           errno.EINVAL, 0, 0, errno.ERANGE, 0, 0, 0,
-                          errno.EINVAL, errno.ERANGE])
+                          errno.EINVAL, errno.ERANGE, 0, 0, 0,
+                          errno.ERANGE, errno.ERANGE, 0, 0, 0,
+                          errno.ERANGE])
         head = "654c8b1c2500000000" + "41f783" + \
             self.TD_FLAGS.to_bytes(4, "little").hex() + \
             self.TDF.to_bytes(4, "little").hex()
@@ -3102,6 +3313,42 @@ int main(void)
         self.assertEqual(code[32:35].hex(), "488b05")
         disp = int.from_bytes(code[35:39], "little", signed=True)
         self.assertEqual(at + 39 + disp, fn + 9 + 0x1234)
+        # A call: a push of the address behind it in the function, and a
+        # jump to where it leads from there; nothing after that.
+        for g, lens, to, back in (
+                (got[15], [1, 3, 5, 5], fn + 9 + 0x1234, fn + 9),
+                (got[16], [5, 5], fn + 5 - 0x1005, fn + 5),
+                (got[17], [2, 6, 5, 5], fn + 9 + 0x1234, fn + 9)):
+            code = bytes.fromhex(g[1])
+            end = code.index(b"\xcc" * 3)
+            insns = x86.decode(code, 26, end)
+            self.assertEqual([n.length for n in insns], lens, code.hex())
+            push, jmp = insns[-2:]
+            self.assertEqual((code[push.start], code[jmp.start]),
+                             (0x68, 0xe9))
+            self.assertEqual(int.from_bytes(
+                code[push.start + 1:push.end], "little", signed=True),
+                back - (1 << 64))
+            self.assertEqual(rel(code, jmp), to, code.hex())
+            self.assertEqual(set(code[end:]), {0xcc})
+        self.assertEqual(bytes.fromhex(got[15][1])[26:30].hex(), "554889e5")
+        # A jump without a condition has 32 bits of distance there too; a
+        # return is what it was.
+        for g, lens, kind, to, back in (
+                (got[20], [1, 3, 5, 5], 0xe9, fn + 18, fn + 6),
+                (got[21], [5, 5], 0xe9, fn + 0x1000, fn + 5),
+                (got[22], [2, 6, 1, 5], 0xc3, None, fn + 5)):
+            code = bytes.fromhex(g[1])
+            end = code.index(b"\xcc" * 3)
+            insns = x86.decode(code, 26, end)
+            self.assertEqual([n.length for n in insns], lens, code.hex())
+            self.assertEqual(code[insns[-2].start], kind)
+            if to is not None:
+                self.assertEqual(rel(code, insns[-2]), to, code.hex())
+            self.assertEqual(rel(code, insns[-1]), back, code.hex())
+            self.assertEqual(set(code[end:]), {0xcc})
+        code = bytes.fromhex(got[22][1])
+        self.assertEqual(rel(code, x86.decode(code, 26, 40)[1]), fn + 5)
         # In words, where a disassembler is at hand.
         objdump = shutil.which("llvm-objdump") or shutil.which("objdump")
         if objdump is None:
