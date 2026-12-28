@@ -391,7 +391,7 @@ extern u_int	livepatch_marking;
 #else
 #define	LIVEPATCH_TEXT_MAX	16
 #endif
-/* How much of a function livepatch_md_framed() is given to look at. */
+/* How much of a function is looked at first for its frame. */
 #ifdef __aarch64__
 #define	LIVEPATCH_FRAME_MAX	40
 #else
@@ -624,8 +624,13 @@ uintptr_t livepatch_md_branch(uintptr_t at);
  * livepatch_md_plt(): when the LIVEPATCH_PLT_LEN bytes at at are an entry
  * of a module's procedure linkage table, where the address lies that it
  * jumps to; 0 otherwise.
- * livepatch_md_framed(): whether a function with these first bytes makes
- * its frame before it does anything else.  livepatch_md_text(): whether
+ * livepatch_md_step(): what the instruction at offset at of the n bytes of
+ * a function at p, which has no frame yet, does to its way: goes on to
+ * the next one, len bytes on (ON), makes the frame there (FRAME), leaves
+ * the function or stops the kernel (END), jumps to offset to, always
+ * (JUMP) or on a condition (COND).  DOUBT is every other: a call, a jump
+ * through a pointer, a breakpoint, what changes the registers of the
+ * frame or cannot be read.  livepatch_md_text(): whether
  * len bytes at addr are text of the kernel itself.
  * livepatch_md_switch_ret(): the address that the call of the switch
  * returns to in a thread that is switched out, whose stack is [lo, hi),
@@ -639,7 +644,16 @@ uintptr_t livepatch_md_frame_up(uintptr_t fp, uintptr_t top);
 uintptr_t livepatch_md_call_target(uintptr_t v, uintptr_t lo);
 #define	LIVEPATCH_PLT_LEN	20
 uintptr_t livepatch_md_plt(uintptr_t at);
-bool	livepatch_md_framed(const uint8_t *p, size_t n);
+enum livepatch_step {
+	LIVEPATCH_STEP_DOUBT,
+	LIVEPATCH_STEP_ON,
+	LIVEPATCH_STEP_FRAME,
+	LIVEPATCH_STEP_END,
+	LIVEPATCH_STEP_JUMP,
+	LIVEPATCH_STEP_COND
+};
+enum livepatch_step livepatch_md_step(const uint8_t *p, size_t n, size_t at,
+	    size_t *len, size_t *to);
 bool	livepatch_md_text(uintptr_t addr, size_t len);
 /*
  * For a switch thread by thread.  How many of the bytes at text, the

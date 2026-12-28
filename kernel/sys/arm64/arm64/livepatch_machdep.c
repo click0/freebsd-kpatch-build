@@ -99,11 +99,13 @@ typedef vm_offset_t	a64_va_t;
 #define	A64_LDR_X16_16		0x58000090U	/* ldr x16, .+16 */
 #define	A64_LDR_20		0x580000a0U	/* ldr x<0-31>, .+20 */
 #define	A64_BR_X16		0xd61f0200U
+#define	A64_RET			0xd65f03c0U
 #define	A64_RET_X16		0xd65f0200U
 #define	A64_BR_X17		0xd61f0220U
 #define	A64_ADD_X16		0x91000210U	/* add x16, x16, #<12 bits> */
 #define	A64_ADD_MAX		0xfffU
 #define	A64_BRK			0xd4200000U
+#define	A64_BRK_TRAP		0xd4200020U	/* brk #1 */
 #define	A64_B			0x14000000U
 #define	A64_BL			0x94000000U
 #define	A64_B_MASK		0xfc000000U
@@ -587,42 +589,71 @@ livepatch_md_frame_up(uintptr_t fp, uintptr_t top)
  * A function that calls has to save the link register, and compiled code
  * saves it in a frame record and nowhere else (the kernel is built with
  * -fno-omit-frame-pointer): 'stp x29, x30' to the stack and an 'add' that
- * makes x29 the address of that pair.  Here they are looked for where the
- * compiler puts them when it saves the registers before it does anything
- * else: behind a landing pad and room made on the stack, with nothing but
- * other registers saved between the two.
+ * makes x29 the address of that pair, with nothing between the two but
+ * other registers saved and, for a stack that has to be aligned further,
+ * an address below them worked out in a register.  Whether this is so
+ * where the stp i stands, whose next instruction is at offset at.
  */
-bool
-livepatch_md_framed(const uint8_t *p, size_t n)
+static bool
+livepatch_md_record(const uint8_t *p, size_t n, size_t at, uint32_t i)
 {
-	uint32_t i;
-	size_t at, off;
+	size_t off;
 
-	n &= ~(size_t)(A64_LEN - 1);
-	at = 0;
-#define	A64_NEXT()	(at < n ? (memcpy(&i, p + at, sizeof(i)),	\
-			    at += A64_LEN, true) : false)
-	if (!A64_NEXT())
-		return (false);
-	if (livepatch_md_landing(i) && !A64_NEXT())
-		return (false);
-	if ((i & 0xffc003ffU) == 0xd10003ffU && !A64_NEXT())
-		return (false);			/* sub sp, sp, #n */
-	if ((i & 0xffc07fffU) == 0xa9807bfdU)	/* stp x29, x30, [sp, #n]! */
-		off = 0;
-	else if ((i & 0xffc07fffU) == 0xa9007bfdU)	/* [sp, #n] */
+	off = 0;
+	if ((i & 0xffc07fffU) == 0xa9007bfdU)	/* stp x29, x30, [sp, #n] */
 		off = ((i >> 15) & 0x7f) * sizeof(uint64_t);
-	else
-		return (false);
-	while (A64_NEXT()) {
+	for (; at < n && n - at >= A64_LEN; at += A64_LEN) {
+		memcpy(&i, p + at, sizeof(i));
 		if ((i & 0xffc003ffU) == 0x910003fdU)	/* add x29, sp, #n */
 			return (((i >> 10) & 0xfff) == off);
 		if ((i & 0xffc003e0U) != 0xa90003e0U &&	/* stp a, b, [sp] */
-		    (i & 0xffc003e0U) != 0xf90003e0U)	/* str a, [sp] */
-			return (false);
+		    (i & 0xffc003e0U) != 0xf90003e0U &&	/* str a, [sp] */
+		    ((i & 0xff8003e0U) != 0xd10003e0U || (i & 31) >= 29))
+			return (false);		/* sub a, sp, #n */
 	}
-#undef	A64_NEXT
 	return (false);
+}
+
+/*
+ * The record may lie anywhere in the function's storage, so room made on
+ * the stack before it is like any other instruction; x29 and x30 have to
+ * be the caller's until they are saved.  The compiler's trap is brk #1.
+ */
+enum livepatch_step
+livepatch_md_step(const uint8_t *p, size_t n, size_t at, size_t *len,
+    size_t *to)
+{
+	uint32_t i;
+
+	if (at % A64_LEN != 0 || at >= n || n - at < A64_LEN)
+		return (LIVEPATCH_STEP_DOUBT);
+	memcpy(&i, p + at, sizeof(i));
+	*len = A64_LEN;
+	if ((i & 0xffc07fffU) == 0xa9807bfdU ||	/* stp x29, x30, [sp, #n]! */
+	    (i & 0xffc07fffU) == 0xa9007bfdU)	/* [sp, #n] */
+		return (livepatch_md_record(p, n, at + A64_LEN, i) ?
+		    LIVEPATCH_STEP_FRAME : LIVEPATCH_STEP_DOUBT);
+	if (i == A64_RET || i == A64_BRK_TRAP)
+		return (LIVEPATCH_STEP_END);
+	if ((i & A64_B_MASK) == A64_B) {
+		*to = livepatch_md_b_target(i, at);
+		return (LIVEPATCH_STEP_JUMP);
+	}
+	if (A64_IS_BCOND(i) || A64_IS_CB(i) || A64_IS_TB(i)) {
+		*to = livepatch_md_cond_target(i, at);
+		return (LIVEPATCH_STEP_COND);
+	}
+	if ((i & A64_B_MASK) == A64_BL ||
+	    (i & 0x1e000000U) == 0 ||		/* no instruction, or SME */
+	    (i & 0xfe000000U) == 0xd6000000U ||	/* br, blr, ret, eret */
+	    (i & 0xff000000U) == 0xd4000000U)	/* svc, hvc, smc, brk, hlt */
+		return (LIVEPATCH_STEP_DOUBT);
+	/* What an instruction writes is named last; a pair names two. */
+	if ((i & 31) == 29 || (i & 31) == 30 ||
+	    ((i & 0x3a000000U) == 0x28000000U &&
+	    (((i >> 10) & 31) == 29 || ((i >> 10) & 31) == 30)))
+		return (LIVEPATCH_STEP_DOUBT);
+	return (LIVEPATCH_STEP_ON);
 }
 
 /*

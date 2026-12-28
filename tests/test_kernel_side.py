@@ -79,6 +79,21 @@ def read(path):
         return f.read()
 
 
+def frame_steps():
+    """The answers of livepatch_md_step(), from the header."""
+    header = read(HEADER)
+    i = header.index("enum livepatch_step {\n")
+    return header[i:header.index("\n};\n", i) + 4]
+
+
+def frame_walk():
+    """livepatch_framed() of the shared file, which asks for the steps."""
+    mi = read(MI)
+    i = mi.index("#define\tLIVEPATCH_FRAME_STEPS")
+    return ("#ifndef MAX\n#define MAX(a, b) ((a) > (b) ? (a) : (b))\n#endif\n"
+            + mi[i:mi.index("\n}\n", i) + 3])
+
+
 class KernelSideTest(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which(CC), "needs clang")
@@ -1716,7 +1731,7 @@ main(int argc, char **argv)
         'R HEX' with livepatch_md_retaddr() of the address behind those
         bytes and where the call they end with goes, from there ('-':
         livepatch_md_call_target() gives none),
-        'F HEX' with livepatch_md_framed(),
+        'F HEX' with livepatch_framed(),
         'I HEX' with the length of the instruction there and where it
         jumps, from its start ('-': it is no jump),
         'J LEN HEX' with what livepatch_md_entry_jumps() says of a
@@ -1752,6 +1767,8 @@ struct pcpu { struct thread *pc_curthread; };
 typedef unsigned int u_int;
 static void le32enc(void *p, uint32_t v) { memcpy(p, &v, 4); }
 static uint32_t le32dec(const void *p) { uint32_t v; memcpy(&v, p, 4); return (v); }
+%s
+%s
 %s
 %s
 static size_t unhex(const char *s, uint8_t *out, size_t max)
@@ -1814,7 +1831,7 @@ int main(void)
 			printf("%%s\\n", why == NULL ? "-" : why);
 		} else if (sscanf(line, "F %%255s", hex) == 1) {
 			n = unhex(hex, in, sizeof(in));
-			printf("%%d\\n", (int)livepatch_md_framed(in, n));
+			printf("%%d\\n", (int)livepatch_framed(in, n));
 		} else if (sscanf(line, "O %%zu %%lx %%lx %%255s", &len, &on,
 		    &off, hex) == 4) {
 			/* Right before the end of what can be read. */
@@ -1838,7 +1855,8 @@ int main(void)
 	}
 	return (0);
 }
-""" % (self.TD_FLAGS, self.TDF, "\n".join(defines), body))
+""" % (self.TD_FLAGS, self.TDF, "\n".join(defines), frame_steps(), body,
+       frame_walk()))
         exe = os.path.join(tmp, "md")
         p = subprocess.run([CC, "-std=gnu11", "-O1", "-Wall", "-Werror",
                             "-o", exe, src], stdout=subprocess.PIPE,
@@ -1939,8 +1957,36 @@ int main(void)
             ("4883ec18", 0),                            # sub $24, %rsp
             ("e900010000554889e5", 0),                  # a patch's jump
             ("cc4889e5", 0),                            # a probe
-            ("31c0554889e5", 0),                        # something first
-            ("53554889e5", 0),
+            # Something first, that no call is part of.
+            ("31c0554889e5", 1), ("4889f8554889e5", 1),
+            ("85ff7404554889e5c3", 1),                  # a test and a way
+            ("85ff7504554889e5c3", 1),                  # out, both ways
+            ("85ff7401c3554889e5", 1),
+            ("eb0190554889e5", 1),
+            ("85ff740590554889e50f0b", 1),              # ud2: none goes on
+            ("85ff7406554889e5c3", 0),                  # leaves the bytes
+            ("eb05554889e5", 0), ("ebf9554889e5", 0),
+            ("e800000000554889e5", 0),                  # a call
+            ("85ff740590554889e5e800000000", 0),
+            ("ffd0554889e5", 0), ("ffe0554889e5", 0),   # by a pointer
+            ("85ff7401cc554889e5", 0),                  # a probe
+            ("0fa2554889e5", 0),                        # cpuid: not known
+            ("c3", 0), ("31c0c3", 0), ("0f0b", 0),      # no frame at all
+            # The frame would not stand below the return address, or not
+            # name the caller's.
+            ("53554889e5", 0), ("4153554889e5", 0), ("6a00554889e5", 0),
+            ("ff37554889e5", 0), ("5b554889e5", 0),
+            ("4883ec08554889e5", 0), ("488d6424f8554889e5", 0),
+            ("4889fd554889e5", 0), ("bd01000000554889e5", 0),
+            ("4987ec554889e5", 0), ("480fcd554889e5", 0),
+            ("490fcd554889e5", 1),                      # bswap %r13
+            ("41bd01000000554889e5", 1),                # mov $1, %r13d
+            ("4889e0554889e5", 0),                      # mov %rsp, %rax
+            ("488b442408554889e5", 1),                  # mov 8(%rsp), %rax
+            ("4883670810554889e5", 1),                  # andq $16, 8(%rdi)
+            ("49c1ec03554889e5", 1),                    # shr $3, %r12
+            ("48c1ed03554889e5", 0),                    # shr $3, %rbp
+            ("65488b042500000000554889e5", 1),          # mov %gs:0, %rax
         )
         tmp = tempfile.mkdtemp(prefix="kpb-ks.")
         try:
@@ -2003,6 +2049,7 @@ int main(void)
 
     STALE_HARNESS = r"""
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -2050,7 +2097,7 @@ livepatch_md_retaddr(uintptr_t v, uintptr_t lo)
 }
 
 static uintptr_t
-livepatch_func_of(uintptr_t a)
+livepatch_func_of(uintptr_t a, size_t *size __attribute__((unused)))
 {
 	return (a >= KERNBASE && a < F_ASM + 0x100 ? a & ~0xffUL : 0);
 }
@@ -3481,6 +3528,7 @@ typedef unsigned int u_int;
 #define TDF_UNUSED12 0x00400000
 %(psr)s
 %(defines)s
+%(steps)s
 /* What a stub reads: which side the running thread is on. */
 struct thread {
 	char td_pad[0x104];
@@ -3512,6 +3560,7 @@ livepatch_md_text(uintptr_t addr __unused, size_t len __unused)
 	return (kernel);
 }
 %(body)s
+%(walk)s
 #undef KASSERT_FAILED
 #define KASSERT_FAILED (-1)
 %(stub)s
@@ -3550,7 +3599,7 @@ static void hex(const void *p, size_t n)
  * 'K 0|1|2': the text is a module's, the kernel's, or a module's that is
  * near the kernel.
  * 'B OFF HEX': livepatch_md_branch() at OFF of these bytes, from there.
- * 'E HEX': livepatch_md_framed() of these bytes.
+ * 'E HEX': livepatch_framed() of these bytes.
  * 'L OFF HEX': livepatch_md_plt() of these bytes, OFF from the start of a
  * page, and from there.
  * 'Y HEX': livepatch_md_entry() of a function of these bytes.
@@ -3686,7 +3735,7 @@ int main(void)
 				    (long)(t - (uintptr_t)text - len));
 		} else if (sscanf(line, "E %%8999s", a) == 1) {
 			n = unhex(a, text, LIVEPATCH_FRAME_MAX);
-			printf("%%d\n", (int)livepatch_md_framed(text, n));
+			printf("%%d\n", (int)livepatch_framed(text, n));
 		} else if (sscanf(line, "L %%zu %%8999s", &len, a) == 2) {
 			memset(text, 0, sizeof(text));
 			unhex(a, text + len, sizeof(text) - len);
@@ -3781,11 +3830,13 @@ int main(void)
             with open(src, "w") as f:
                 f.write(cls.HARNESS % {
                     "psr": cls.PSR, "defines": "\n".join(defines),
+                    "steps": frame_steps(), "walk": frame_walk(),
                     "body": "\n".join(body(n) for n in (
                         "livepatch_md_insn", "livepatch_md_b_target",
                         "livepatch_md_cond_target",
                         "livepatch_md_landing", "livepatch_md_head",
-                        "livepatch_md_long", "livepatch_md_framed",
+                        "livepatch_md_long", "livepatch_md_record",
+                        "livepatch_md_step",
                         "livepatch_md_auth",
                         "livepatch_md_br", "livepatch_md_near",
                         "livepatch_md_need", "livepatch_md_site_jump",
@@ -4226,6 +4277,12 @@ int main(void)
              "; stp x24, x23, [sp, #64]; stp x22, x21, [sp, #80]"
              "; stp x20, x19, [sp, #96]; add x29, sp, #16", 1),
             ("sub sp, sp, #112; " + rec % 96 + "; add x29, sp, #96", 1),
+            ("paciasp; stp x29, x30, [sp, #-96]!; sub x9, sp, #1056; "
+             "stp x28, x27, [sp, #16]; mov x29, sp", 1),
+            ("stp x29, x30, [sp, #-96]!; sub sp, sp, #1056; "
+             "mov x29, sp", 0),
+            ("stp x29, x30, [sp, #-96]!; sub x29, sp, #16; "
+             "mov x29, sp", 0),
             # x29 is not made the address of the record, or not here.
             ("sub sp, sp, #112; " + rec % 96 + "; add x29, sp, #80", 0),
             ("paciasp; stp x29, x30, [sp, #-16]!; bl .", 0),
@@ -4233,8 +4290,29 @@ int main(void)
             ("paciasp; stp x29, x30, [sp, #-16]!" + "; stp x20, x19, "
              "[sp, #16]" * 8 + "; mov x29, sp", 0),
             # Something else first, or no record.
+            ("stp x30, x19, [sp, #-16]!; " + rec % 0 + "; mov x29, sp", 0),
+            # Something first, that no call is part of.
             ("bti c; cbz x0, .+8; paciasp; stp x29, x30, [sp, #-16]!; "
-             "mov x29, sp", 0),
+             "mov x29, sp", 1),
+            ("cbz x0, .+16; paciasp; " + rec % 0 + "; mov x29, sp; ret", 1),
+            ("tbnz w0, #3, .+8; ret; " + rec % 0 + "; mov x29, sp", 1),
+            ("ldr w8, [x0, #8]; cmp w8, #2; b.ne .+16; sub sp, sp, #16; " +
+             rec % 0 + "; mov x29, sp; brk #1", 1),
+            ("b .+8; nop; " + rec % 0 + "; mov x29, sp", 1),
+            ("cbz x0, .+16; " + rec % 0 + "; mov x29, sp; bl .", 0),
+            ("cbz x0, .+16; " + rec % 0 + "; mov x29, sp; blr x3", 0),
+            ("cbz x0, .+16; " + rec % 0 + "; mov x29, sp; br x3", 0),
+            ("cbz x0, .+16; " + rec % 0 + "; mov x29, sp; b .+64", 0),
+            ("cbz x0, .+16; " + rec % 0 + "; mov x29, sp; retaa", 0),
+            ("cbz x0, .+16; " + rec % 0 + "; mov x29, sp; brk #0x40d", 0),
+            ("cbz x0, .+16; " + rec % 0 + "; mov x29, sp; .inst 0", 0),
+            ("cbz x0, .-4; " + rec % 0 + "; mov x29, sp", 0),
+            ("mov x0, #0; ret", 0),
+            # x29 or x30 is not the caller's any more.
+            ("mov x30, x3; " + rec % 0 + "; mov x29, sp", 0),
+            ("ldp x3, x30, [x0]; " + rec % 0 + "; mov x29, sp", 0),
+            ("mov x29, #0; " + rec % 0 + "; mov x29, sp", 0),
+            ("add x0, x30, #4; " + rec % 0 + "; mov x29, sp", 1),
             ("stp x0, x1, [sp, #-16]!; mov x29, sp", 0),
             ("stp x29, x30, [x0, #16]; mov x29, sp", 0),
             ("ldp x29, x30, [sp], #16; ret", 0),
