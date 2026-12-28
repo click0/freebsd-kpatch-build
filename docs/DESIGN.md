@@ -268,8 +268,9 @@ by the test suite).
 A live patch is an ordinary `.ko` with a global symbol `kpatch_info` and
 four sections (a fifth for a patch that changes a module, a sixth for a
 cumulative patch that names the sets it replaces, a seventh for hooks
-for a module; a patch whose set is switched thread by thread, or that
-changes a module of arm64, also brings room for code, 4.9 and 4.13):
+for a module, an eighth for static data; a patch whose set is switched
+thread by thread, or that changes a module of arm64, also brings room for
+code, 4.9 and 4.13):
 
 | Record | Section | Contents |
 |---|---|---|
@@ -280,6 +281,7 @@ changes a module of arm64, also brings room for code, 4.9 and 4.13):
 | `struct livepatch_md_obj` (16) | `.kpatch.objs` | `kernel/` only, behind the global symbol `livepatch_objs`: a module the patch changes and what identifies its build (4.8) |
 | `struct livepatch_md_replace` (16) | `.kpatch.replaces` | `kernel/` only, behind the global symbol `livepatch_replaces`: a cumulative set of the patch and the name of a set it replaces (4.6) |
 | `struct livepatch_md_objhook` (32) | `.kpatch.objhooks` | `kernel/` only, behind the global symbol `livepatch_objhooks`: a set of the patch, a module it changes, and two optional hooks for that module's coming and going (4.8) |
+| `struct livepatch_md_data` (64) | `.kpatch.data` | `kernel/` only, behind the global symbol `livepatch_data`: a place in static data that a set changes, with the old bytes and the new ones, which are in `.kpatch.values` (4.14) |
 | 48 bytes for each function record, filled with `int3` | `.text.livepatch_stubs` | `kernel/` only, behind the global symbol `livepatch_stubs`: executable room in which the kernel writes the stubs of a switch thread by thread (4.9); the records are not changed. On arm64 96 bytes, filled with `brk #0`: the stub and two veneers (4.13) |
 
 A new function usually refers to static functions and variables of the
@@ -369,6 +371,7 @@ kern.patch.trampolines        enabled redirections: "old:sympos old -> new (set)
 kern.patch.<set>.enable       0/1 (write needs root, securelevel <= 0)
 kern.patch.<set>.syms         functions of the set (name:sympos)
 kern.patch.<set>.file         module that holds the set
+kern.patch.<set>.data         static data it changes: name+offset:size=state (4.14)
 kern.patch.<set>.replace      1: a cumulative set (4.6), read-only
 kern.patch.<set>.replaces     the sets it replaces: their names, or "*"
 kern.patch.shadow_count       shadow variables in use (4.7)
@@ -2065,6 +2068,114 @@ here the lines bring that along, for the same reason: the list of
 claims changes in a stop, which such a CPU does not join in the middle
 of asking and writing.
 
+### 4.14 Static data that a patch changes
+
+The new code is a copy next to the old one; data is not copied, because
+the kernel has gone on with it since it started. Two kinds of change to
+data that is there can still be made.
+
+**Constants come along.** When a patch changes a constant that only
+functions of the file read, the new functions can have a constant of
+their own: the patch brings it, and every function that reads it goes
+into the patch, changed or not (`data.own_constant()`). The constant may
+get another size, a longer table for one. It has to be static,
+read-only, reached from functions and from no other data, and without
+the address of code or of writable data in it. The report says
+`constant ring_states (the patch brings the new one, for
+iflib_txd_db_check)`. No option is needed: nothing in the kernel is
+written.
+
+**Other data is written in place**, when the user names it: `build
+--change-data NAME`. Without the option the tool refuses the patch and
+says how to name the object. A first value is what the source says the
+object starts with; what it holds later is the kernel's own, and only
+the person who reads the fix can tell that nothing writes to it. A table
+of methods is the usual case (10 of 288 real fixes of 14.5, 15.1 and 15.2
+change such data).
+
+The tool compares the object of the two builds in units of eight bytes
+(less, when the alignment is less) and makes a record of each place that
+differs, `struct livepatch_md_data`: set, object, offset, size, the old
+bytes and the new. A pointer in either is a relocation like any other of
+the patch; for the old one the tool reads in `kernel.full` or `foo.ko`
+where it leads. The size of the object must stay: what lies behind it
+belongs to others.
+
+The kernel writes the new values where no thread runs:
+
+| Switch | When the values are written |
+|---|---|
+| all threads at once | in the stop that writes the jumps, before the CPUs go on; for a cumulative set the old values of the replaced sets are put back first, in the same stop |
+| thread by thread | on, in a stop of its own when the last thread has moved to the new code; off, before the first goes back: the old code never meets the new values |
+| a module that comes under an enabled set | when it is linked, before its code runs |
+
+Before that it compares. A place that does not hold the old value has
+been written to by something else since the kernel started: the set is
+not enabled (`EFTYPE`, `the static data NAME no longer holds what it was
+built with`), and nothing of it is written. When the set is disabled, a
+place that no longer holds the new value is somebody else's: it stays,
+and the console says so. `kern.patch.<set>.data` shows each place as
+`old`, `new`, `changed` or `pending` (its module is not loaded).
+
+New code may run with the old values for a while (thread by thread), and
+a thread may have read an old value just before the switch and use it
+after. A value is read once by most code; a fix whose values only work
+together with each other or with the new code needs a look for that.
+
+**Tables of vnode operations.** `struct vop_vector` is not what the
+source says once the kernel runs: `vfs_vector_op_register()` fills each
+operation that a table leaves out with that of the table it names in
+`vop_default`. So a record with `LIVEPATCH_DATA_VOP` holds a null pointer
+where the source has nothing, and the kernel puts there, or compares
+with, what the registration would. For a table with a `vop_bypass` of its
+own that is this one; a registered table does not show whose it is, so
+the tool says so (`LIVEPATCH_DATA_BYPASS`). And a table that has taken an
+operation from the changed one keeps its copy: `data.heirs()` looks
+through the kernel and all its modules for tables that inherit the
+operation, directly or through another, and each gets a record behind
+that of the table it takes from. (FFS has its operations from
+`ufs_vnodeops` in this way; `tmpfs_vnodeop_nonc_entries` from
+`tmpfs_vnodeop_entries`.) `vop_fplookup_vexec` and
+`vop_fplookup_symlink` have a rule of their own in the kernel
+(`cache_vop_vector_register()`) and are refused where a null pointer is
+involved. A module that the build does not know and that inherits the
+operation keeps the old one.
+
+**Tables of driver methods.** `kobj(9)` remembers for each class of
+drivers where it has found a method: the address of the entry in the
+table. Another function in an entry is therefore seen by the next call.
+An entry that becomes one for another method is not, where the class has
+been asked for that method before and had none: it goes on with the
+default. The tool warns of such an entry.
+
+**Leaving the patch.** The new value of a method table leads into the
+patch module. After the set is disabled the kernel has no such pointer,
+but a thread may have read it before and be on its way there. A disable
+does not see it, because the thread is in none of the patch's code. So
+the unload looks once more (`livepatch_left()`): every thread, for a
+return address into the module as in a switch, and for the addresses
+that the records have put into the data, in the registers a switch or an
+interrupt has saved and in each word of the stacks. When one is found
+`kldunload` fails with `EBUSY` and names the thread (`thread 100123 (pid
+42, sysctl) may still use kpbmod_data_ops of it`). Here a word that is
+left over counts as one in use: it only keeps the module loaded, and not
+the set enabled.
+
+A set may have data and no function: a fix that adds a function and
+puts it into a table changes no other code. There is nothing to switch
+thread by thread then, and `--per-thread` is refused.
+
+What stays refused, with the option too: an object that changes its
+size, one that is read once, when the kernel starts or the module is
+loaded (what an entry of `SYSINIT` or `MODULE` points to), and the first
+value of a variable of which every CPU or every network stack has a copy
+(`DPCPU_DEFINE`, `VNET_DEFINE`). And in a module of amd64 a changed pointer to something without a name, a string
+for one: the loader puts every section of such a module where it likes,
+and the patch has no name to ask for.
+
+`tests/realkernel/data.vm`, `tests/test_data.py`,
+`tests/fuzz/test_fuzz_data.py`.
+
 ## 5. Why not the upstream branch's approach
 
 | Branch / D59491 | Here | Reason |
@@ -2191,6 +2302,24 @@ open; the branch's form has neither.
   made from a diff for each (`--kernel-patch`); one diff cannot name
   files of both, because they have no directory in common. A binary
   module without its objects cannot be a target.
+- **The tool compares code, not types.** A patch that gives a structure
+  a field moves the fields behind it, and to the tool the functions that
+  read them are changed functions like any other. The patch is built and
+  can be loaded, and the new code then reads the structures that are
+  there by the new layout and writes behind their end. Of the fixes tried
+  `053bec5fa` of `stable/15` (`struct iflib_ctx`) is one: with it the
+  network interface was dead after its next `ifconfig down`
+  (docs/UPSTREAM.md, 2026-12-28). So look for structures in the diff
+  first; a patch for a small fix that changes dozens of functions which
+  the diff does not touch is a sign of one.
+- **Static data is written, not converted** (4.14). `--change-data`
+  replaces the first value of an object that still holds it. What the
+  kernel has made of the old values since (a sum of a table, a copy in
+  an allocated structure, an entry in a list) is not touched; that is a
+  hook's work. An object that grows cannot be changed, nor can a
+  structure get a field: that is for a shadow variable (4.7). A table of
+  vnode operations of a module that was not built with the kernel does
+  not follow the one it takes its operations from.
 - **Pointers to what only the patch has.** A function or variable that a
   patch adds goes away with its module. If the kernel keeps a pointer
   to it (a callout, a handler, an item of a list), disabling the set
@@ -2283,7 +2412,9 @@ open; the branch's form has neither.
   `livepatch_stale()` (4.12) on random stacks against the three
   arguments worked out on their own (`test_fuzz_stale.py`), and
   `livepatch_framed()` of both architectures on random functions whose
-  ways are known (`test_fuzz_frames.py`); each also builds the code with
+  ways are known (`test_fuzz_frames.py`), and the code that writes static
+  data (4.14) in random switches of sets whose data something else writes
+  to as well (`test_fuzz_data.py`); each also builds the code with
   known mistakes put in and must find them.
 - `tools/vmtest/run-cycle.sh --overlay`: applies `kernel/` to a stock
   tree, builds `LIVEPATCH-MINI`, a patch, and runs a script in QEMU:
@@ -2432,6 +2563,15 @@ open; the branch's form has neither.
     `going` before the unload under the enabled set and after a
     disable; neither under a disabled set, nor when a cumulative set
     replaces theirs;
+  - `tests/realkernel/data.vm`: patches that change static data (4.14):
+    a function in a table and a limit in `kpbmod.ko`, switched on and off
+    100 times; data that holds something else keeps the set from being
+    enabled, and data written to under the enabled set stays; a set of
+    data alone takes the place of another; a thread that has taken the
+    new function from the table keeps the patch loaded; a module that
+    comes under the enabled set; a switch thread by thread; a vnode
+    operation of UFS, which the tables of FFS have from it, 50 times
+    under the file system that the system runs from;
   - `tests/realkernel/perthread.vm`: the patches of `busy.vm` built
     with `--per-thread`. With a thread asleep in the old function the
     enable returns and the switch stays open: other threads run the
@@ -2563,12 +2703,13 @@ open; the branch's form has neither.
     (one boot, then two more for `preload.vm`); also
     on `LIVEPATCH-GENERIC` (`GENERIC`: every driver, DTrace hooks);
   - `tests/fuzz/fuzz.vm` on `LIVEPATCH-DEBUG`: 300 damaged copies
-    of each of seven modules, one of them the patch for `cc_dctcp.ko`
+    of each of eight modules, one of them the patch for `cc_dctcp.ko`
     with its list of modules, tried with the module loaded before it
     and after it, one a patch that is switched thread by thread (4.9),
     one with SDT probe sites in its code, one with those of probes
-    that a module defines and one that switches a function of a module
-    thread by thread, these two tried twice as well
+    that a module defines, one that switches a function of a module
+    thread by thread and one that changes static data of a module, these
+    three tried twice as well
     (`tests/fuzz/fuzzmod.py`: record fields, counters, build-id, the
     relocations and symbols of the records, the symbol of the room for
     stubs, strings; the file stays a well-formed object, so the checks

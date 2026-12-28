@@ -175,6 +175,25 @@ subsystem, so they may sleep but must not load or unload a module or
 switch a set. Like the hooks of a set they do not run for a set that a
 cumulative set replaces.
 
+### Static data
+
+A patch built with `kpatch-build build --change-data NAME` also changes
+the first value of an object: a function in a table of methods, a limit.
+The new values are written together with the jumps and taken back when
+the set is disabled.
+
+```
+# sysctl kern.patch.fix_foo.data
+kern.patch.fix_foo.data: tmpfs_vnodeop_entries+424:8=new
+```
+
+The set is not enabled when the object no longer holds what it was built
+with (`EFTYPE`), and an object that something else has written to since
+stays as it is when the set is disabled; the console names it. `kldunload`
+of such a patch can fail with `EBUSY` while a thread still has the
+address of one of its functions from the table; try again later. See
+`../docs/DESIGN.md`, 4.14.
+
 ### A switch thread by thread
 
 A set switched as above needs a moment at which no thread is in the
@@ -408,7 +427,7 @@ branch's own kernel changes reverted, `LIVEPATCH-MINI` and the debug
 kernel `LIVEPATCH-DEBUG` (`WITNESS`, `INVARIANTS`; stress run with 4
 CPUs, shadow variables, cumulative sets, a patch for a module,
 switches thread by thread and DTrace's fbt, kinst and sdt at patched
-functions included, and 2100 damaged modules given to
+functions included, and 2400 damaged modules given to
 `kldload`: `tests/fuzz/fuzz.vm`), `LIVEPATCH-GENERIC` and
 `LIVEPATCH-NOP` (a `nop` at every function's entry), all in
 `tests/realkernel/`, QEMU; on arm64 `LIVEPATCH-ARM64` and

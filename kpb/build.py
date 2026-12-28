@@ -1228,6 +1228,45 @@ def check_targets(kimg, buildpatch):
                              "kernel" if side else "no live-patching code"))
 
 
+# kern_livepatch.c: what reads the list of static data of a patch.
+_HAS_DATA = "livepatch_read_data"
+
+
+def check_data(kimg, buildpatch, per_thread=False, extractions=None):
+    """Static data that a patch changes (--change-data) is written by
+    kernel/ of this repository only."""
+    if buildpatch:
+        raise BuildError("--change-data cannot be used with --buildpatch: "
+                         "buildpatch(8) writes no records of data")
+    side = kimg.live_patch_side
+    if side != "livepatch" or not kimg.matches(_HAS_DATA):
+        raise BuildError("--change-data needs a kernel with 'options "
+                         "LIVEPATCH' (kernel/ of kpatch-build); this one "
+                         "has %s" % (
+                             "an older version of that code, which changes "
+                             "no data" if side == "livepatch" else
+                             "the upstream code, which changes no data"
+                             if side else "no live-patching code"))
+    if per_thread and extractions is not None and \
+            not any(x.funcs for x in extractions):
+        raise BuildError("--per-thread: the patch changes data and no "
+                         "function; data changes for every thread at once")
+
+
+def check_chosen(diffs, chosen):
+    """Every name of --change-data is that of data the patch changes."""
+    there = {c.name for d in diffs for c in d.data}
+    failed = {n for n in chosen
+              if any("'%s'" % n in e for d in diffs for e in d.errors)}
+    left = sorted(set(chosen) - there - failed)
+    if left:
+        raise BuildError("--change-data %s: the patch does not change the "
+                         "first value of static data of that name%s" % (
+                             left[0], "" if not there else
+                             " (it does that of %s)" %
+                             ", ".join(sorted(there))))
+
+
 def check_limits(kimg, extractions):
     """kernel/ of this repository refuses a module with more records than
     it takes; its message at kldload names no number."""
@@ -1243,6 +1282,11 @@ def check_limits(kimg, extractions):
         raise BuildError("the patch refers to %d symbols by position; the "
                          "kernel side takes %d in one module" %
                          (relocs, module.MAX_RELOCS))
+    places = len(module.data_order(extractions))
+    if places > module.MAX_DATA:
+        raise BuildError("the patch changes static data in %d places; the "
+                         "kernel side takes %d in one module" %
+                         (places, module.MAX_DATA))
 
 
 def check_request_path(kimg, extractions):
@@ -1294,6 +1338,9 @@ def write_module_sources(kmoddir, name, extractions, kimg, hooks, sources,
         check_request_path(kimg, extractions)
     if targets:
         check_targets(kimg, buildpatch)
+    data = bool(module.data_order(extractions))
+    if data:
+        check_data(kimg, buildpatch, per_thread, extractions)
     check_limits(kimg, extractions)
     if obj_hooks and not targets:
         raise BuildError("hooks for %s, but the patch changes no module" %
@@ -1319,7 +1366,7 @@ def write_module_sources(kmoddir, name, extractions, kimg, hooks, sources,
         fh.write(module.render_makefile(name, objs, srcdir,
                                         finalize_command(), extra, targets,
                                         bool(replaces), bool(obj_hooks),
-                                        stubs))
+                                        stubs, data))
 
 
 def check_module(ko, name, extractions, kimg, per_thread=False):
@@ -1343,6 +1390,12 @@ def check_module(ko, name, extractions, kimg, per_thread=False):
     if [(r["sym"], r["sympos"], r["obj"]) for r in pm.relocs] != \
             [(r.real_name, r.sympos, r.obj) for r in relocs]:
         problems.append("relocation records differ")
+    if [(r["set"], r["sym"], r["sympos"], r["obj"], r["off"], r["size"],
+         bool(r["flags"] & module.DATA_VOP),
+         bool(r["flags"] & module.DATA_BYPASS)) for r in pm.data] != \
+            [(name, r.name, r.sympos, r.obj, r.off, r.size, r.vop, r.bypass)
+             for r in module.data_order(extractions)]:
+        problems.append("records of static data differ")
     got = [(o["name"], o["funcs"], o["id"]) for o in pm.objs]
     if got != module.targets_of(extractions):
         problems.append("module list %r" % got)
@@ -1400,12 +1453,13 @@ def other_modules(objdir, images):
 
 
 def analyze(pairs, kimg, kmoddir, line_ctx=None, keep_line_only=False,
-            touched=None, others=None):
+            touched=None, others=None, chosen=()):
     """pairs: list of (srcfile, orig_obj, patched_obj), with the
     kernel.ModuleImage as a fourth item for an object of a module;
     line_ctx: {patched_obj: patchmap.LineContext}; touched: the
     patchmap.Touched of the patches; others: the kernel.OtherModules
-    those modules may depend on.  Returns report."""
+    those modules may depend on; chosen: the names of static data that
+    the kernel shall change (--change-data).  Returns report."""
     units, extractions = [], []
     os.makedirs(kmoddir, exist_ok=True)
     for pair in pairs:
@@ -1413,7 +1467,8 @@ def analyze(pairs, kimg, kmoddir, line_ctx=None, keep_line_only=False,
         target = pair[3] if len(pair) > 3 else None
         oi = diff.ObjInfo(o, srcfile)
         pi = diff.ObjInfo(p, srcfile)
-        d = diff.diff_objects(oi, pi, (line_ctx or {}).get(p), touched)
+        d = diff.diff_objects(oi, pi, (line_ctx or {}).get(p), touched,
+                              chosen)
         if keep_line_only and d.line_only:
             kept, d.line_only = d.line_only, []
             d.changed = sorted(d.changed + kept)
@@ -1486,8 +1541,16 @@ def print_report(diffs, extractions, fh=sys.stderr):
         for n in sorted(d.parts):
             print("    part     %s (of %s)" % (n, d.parts[n]), file=fh)
         for n in d.new_objects:
-            if n not in d.new_sysctls:
+            if n not in d.new_sysctls and n not in d.constants:
                 print("    new data %s" % n, file=fh)
+        for n in sorted(getattr(d, "constants", {})):
+            print("    constant %s (the patch brings the new one, for %s)" %
+                  (n, ", ".join(d.constants[n])), file=fh)
+        for c in getattr(d, "data", ()):
+            print("    data     %s (static data; the kernel writes %d "
+                  "place(s) of it when the patch is enabled, and what was "
+                  "there when it is disabled)" % (c.name, len(c.places)),
+                  file=fh)
         for n in d.new_sysctls:
             print("    sysctl   %s (new; there while the patch is loaded)" %
                   n, file=fh)
@@ -1505,6 +1568,10 @@ def print_report(diffs, extractions, fh=sys.stderr):
         if ex.probe_sites:
             print("    note: %d DTrace SDT probe site(s) of the new code go "
                   "into the patch" % ex.probe_sites, file=fh)
+        for n, w, h in sorted({(r.name, r.obj, r.heir_of) for r in ex.data
+                               if r.heir_of}):
+            print("    data     %s%s takes its operation from %s" % (
+                n, "" if w == KERNEL else " (%s)" % w, h), file=fh)
         for r in ex.relocs:
             print("    static ref %s (%s, sympos %d%s)" %
                   (r.real_name, r.srcfile, r.sympos,
@@ -1526,6 +1593,7 @@ def without_problems(diffs, extractions):
     problem was found in, when there is one elsewhere."""
     changed = {getattr(d, "target", KERNEL) for d in diffs if d.changed}
     bad = {getattr(d, "target", KERNEL) for d in diffs if d.errors}
+    changed |= {getattr(d, "target", KERNEL) for d in diffs if d.data}
     bad |= {KERNEL if x.target is None else x.target.name
             for x in extractions if x.errors}
     return sorted(changed - bad) if bad else []
@@ -1547,6 +1615,11 @@ def report_json(diffs, extractions, kimg):
             {"name": r.real_name, "file": r.srcfile, "sympos": r.sympos,
              "object": r.obj, "symbol": r.local_name}
             for ex in extractions for r in ex.relocs],
+        "static_data": [
+            {"name": r.name, "sympos": r.sympos, "object": r.obj,
+             "offset": r.off, "size": r.size, "vnode_operation": r.vop,
+             "taken_from": r.heir_of}
+            for ex in extractions for r in ex.data],
     }
 
 
@@ -1582,6 +1655,9 @@ def build_locked(args, locks):
     per_thread = bool(getattr(args, "per_thread", False))
     if per_thread:
         check_per_thread(kimg, args.buildpatch)
+    chosen = list(getattr(args, "change_data", None) or ())
+    if chosen:
+        check_data(kimg, args.buildpatch)
     only = set(getattr(args, "only", None) or ())
     # Modules built outside the kernel build: the patches are for their
     # sources.  The tree of the kernel is left alone, unless patches
@@ -1851,7 +1927,7 @@ def build_locked(args, locks):
                                  getattr(args, "keep_line_only", False),
                                  patchmap.touched([p for sp in sps
                                                    for p in sp.patches]),
-                                 other_modules(objdir, images))
+                                 other_modules(objdir, images), chosen)
     log("results:")
     print_report(diffs, extractions)
     with open(os.path.join(workdir, "report.json"), "w") as fh:
@@ -1869,7 +1945,8 @@ def build_locked(args, locks):
             ".  A hook can set a value that the patch cannot: README.md, "
             "\"What cannot be live-patched\""
             if any(diff.DATA_CHANGED in e for e in errors) else ""))
-    if not any(x.funcs for x in extractions) and extractions:
+    check_chosen(diffs, chosen)
+    if extractions and not any(x.funcs or x.data for x in extractions):
         lines = sum(len(d.line_only) for d in diffs)
         raise BuildError(
             "the patch adds functions or data and changes no function, and "

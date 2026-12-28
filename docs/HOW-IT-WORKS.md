@@ -96,7 +96,7 @@ objects can be compared function by function.
 ```mermaid
 flowchart TD
     O["a pair of objects<br/>original and patched"]
-    Dd{"static data, an initializer<br/>or a linker set differs?"}
+    Dd{"static data or a linker set<br/>differs, and was not named?"}
     X["refused: the tool stops<br/>and names the symbol"]
     P["each function<br/>of the patched object"]
     Q{"same name in the<br/>original object?"}
@@ -125,10 +125,14 @@ that takes a lock or asserts something. Such functions are reported and
 left out.
 
 A live patch replaces code, not data. The tool refuses a patch that
-changes static data or initializers, linker sets (`SYSINIT`, `MODULE`,
-`DPCPU`, `VNET`, a `SYSCTL` that is there) or assembly sources, and
-names the symbol. A new `SYSCTL` goes into the patch: the kernel
-registers it when the patch is loaded, and takes it away with the patch.
+changes static data, linker sets (`SYSINIT`, `MODULE`, `DPCPU`, `VNET`, a
+`SYSCTL` that is there) or assembly sources, and names the symbol. There
+are three exceptions. A constant that only functions of the file read
+comes with the patch. Data that is named with `--change-data` (a table
+of methods, a limit) gets its new values from the kernel when the patch
+is enabled, and the old ones when it is disabled. A new `SYSCTL` goes
+into the patch: the kernel registers it when the patch is loaded, and
+takes it away with the patch.
 
 ## 4. How the new code finds the old kernel
 
@@ -463,7 +467,7 @@ flowchart TD
     U["unit tests<br/>synthetic kernel, real compiler,<br/>upstream buildpatch(8) as reference"]
     F["fuzz tests<br/>damaged objects, images, modules,<br/>diffs, meta files; C code of kernel/<br/>on random input, under sanitizers"]
     V["VM tests, QEMU<br/>real kernels: MINI, DEBUG, GENERIC"]
-    VF["VM fuzz<br/>2100 damaged modules given to kldload"]
+    VF["VM fuzz<br/>2400 damaged modules given to kldload"]
     CI["CI on every push<br/>unit and fuzz tests"]
 
     U --> CI
@@ -485,9 +489,9 @@ flowchart TD
 
 ## 13. What it cannot do
 
-- Change data: static variables, initializers, structure layouts (a
-  hook of the patch can set a value; shadow variables are the way around
-  the last one).
+- Change a structure's layout or the size of static data (shadow
+  variables are the way around the first), or a value that the running
+  kernel has changed since it started.
 - Patch assembly sources, or what the build generates other files from.
 - Patch a function that some thread never leaves: the switch gives
   `EBUSY` and names the thread, or, thread by thread, stays open until

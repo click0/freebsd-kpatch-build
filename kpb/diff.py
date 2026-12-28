@@ -28,7 +28,7 @@ Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 import hashlib
 import re
 
-from . import a64, elf, x86
+from . import a64, data, elf, x86
 
 # Sections that never matter for code comparison.
 IGNORED_PREFIXES = (".debug", ".comment", ".note", ".llvm_addrsig",
@@ -643,6 +643,8 @@ class TUDiff:
         self.probe_sites = {}    # changed or new function -> SDT sites
         self.new_sysctls = []    # those of new_objects that are one
         self.wanted = []         # of new_objects, for extract.wanted_data()
+        self.data = []           # data.Change: what the kernel shall write
+        self.constants = {}      # changed ones the patch brings -> readers
         self.errors = []
         self.warnings = []
 
@@ -652,7 +654,7 @@ class TUDiff:
         bring.  A sysctl that the source adds comes with nothing else, and
         so may a variable that another file uses."""
         return bool(self.changed or self.new_funcs or self.new_sysctls or
-                    self.wanted)
+                    self.wanted or self.data)
 
     def as_dict(self):
         return {"file": self.srcfile, "orig": self.orig_path,
@@ -664,30 +666,50 @@ class TUDiff:
                 "parts": self.parts,
                 "new_objects": self.new_objects,
                 "new_sysctls": self.new_sysctls,
+                "changed_data": [c.as_dict() for c in self.data],
+                "changed_constants": self.constants,
                 "renamed": self.renamed, "line_names": self.line_names,
                 "ambiguous": self.ambiguous,
                 "probe_sites": self.probe_sites, "errors": self.errors,
                 "warnings": self.warnings}
 
 
+SYSINIT_SETS = ("set_sysinit_set", "set_sysuninit_set")
+# What their entries point to is read when the kernel starts or the module
+# is loaded, and never again.
+ONCE_SETS = SYSINIT_SETS + ("set_modmetadata_set",)
+
+# The sets that hold variables of DPCPU_DEFINE() and VNET_DEFINE(): what
+# the file has are the first values, and the code uses copies of them.
+COPIED_SETS = {
+    "set_pcpu": "every CPU has its own copy, made when it started",
+    "set_vnet": "every network stack has its own copy, made with it",
+}
+
+
+def set_records(obj, names):
+    """Names of the objects that the entries of linker sets point to."""
+    out = set()
+    for sec in obj.elf.sections:
+        if sec.name in names:
+            for r in obj.elf.relas_for(sec.index):
+                d = describe_target(obj, r)
+                if d[0] == "sym" and d[1] in obj.objects:
+                    out.add(d[1])
+    return out
+
+
 def sysinit_targets(obj):
     """Functions reachable from SYSINIT/SYSUNINIT records in this object."""
     result = set()
-    for sec in obj.elf.sections:
-        if sec.name not in ("set_sysinit_set", "set_sysuninit_set"):
-            continue
-        for r in obj.elf.relas_for(sec.index):
+    for name in set_records(obj, SYSINIT_SETS):
+        rec = obj.objects[name]
+        for r in obj.relas_in(rec.shndx, rec.value, rec.value + rec.size):
             d = describe_target(obj, r)
-            if d[0] != "sym" or d[1] not in obj.objects:
-                continue
-            rec = obj.objects[d[1]]
-            for r2 in obj.relas_in(rec.shndx, rec.value,
-                                   rec.value + rec.size):
-                d2 = describe_target(obj, r2)
-                if d2[0] == "sym" and d2[1] in obj.funcs:
-                    result.add(d2[1])
-                elif d2[0] == "sym" and d2[1] in obj.aliases:
-                    result.add(obj.aliases[d2[1]].name)
+            if d[0] == "sym" and d[1] in obj.funcs:
+                result.add(d[1])
+            elif d[0] == "sym" and d[1] in obj.aliases:
+                result.add(obj.aliases[d[1]].name)
     return result
 
 
@@ -794,11 +816,41 @@ def used_by_code(obj):
     return used
 
 
-def diff_objects(orig, patched, line_ctx=None, touched=None):
+def diff_data(orig, osym, patched, psym, name, chosen):
+    """(data.Change, None) for an object whose first value the patch
+    changes and the user has chosen to be written (--change-data), else
+    (None, what to say about it)."""
+    said = ("static data '%s' changed (initializer, size or the pointers "
+            "it holds)" % name)
+    vop = data.is_vop_vector(orig, name)
+    try:
+        if name in set_records(orig, ONCE_SETS):
+            raise data.DataError("it is read once, when the kernel starts or "
+                                 "the module is loaded")
+        if orig.sec(osym.shndx).name in COPIED_SETS:
+            raise data.DataError(COPIED_SETS[orig.sec(osym.shndx).name])
+        places = data.changed_places(
+            orig, osym, patched, psym,
+            lambda a, b: describe_target(orig, a) ==
+            describe_target(patched, b), vop)
+    except data.DataError as e:
+        return None, "%s; %s%s: %s" % (
+            said, DATA_CHANGED, ", nor does --change-data" if name in chosen
+            else "", e)
+    if name not in chosen:
+        return None, ("%s; %s, unless the kernel shall write the new values "
+                      "into it (--change-data %s)" % (said, DATA_CHANGED,
+                                                      name))
+    return data.Change(name, psym.name, places, data.contents(orig, osym),
+                       sorted(data.pointers(orig, osym)), vop), None
+
+
+def diff_objects(orig, patched, line_ctx=None, touched=None, chosen=()):
     """Compare two ObjInfo instances of the same TU.  line_ctx: the
     patch's LineContext of the TU's source file (kpb/patchmap.py), or None
     to report every difference as a change; touched: what the lines of
-    the patch name (patchmap.Touched), for pair_numbered()."""
+    the patch name (patchmap.Touched), for pair_numbered(); chosen: the
+    names of static data that the kernel shall change."""
     if orig.srcfile != patched.srcfile:
         raise DiffError("source file mismatch: %s vs %s" %
                         (orig.srcfile, patched.srcfile))
@@ -839,8 +891,8 @@ def diff_objects(orig, patched, line_ctx=None, touched=None):
                         "a function of its own" if name in orig.funcs else
                         "none")))
     res.removed_funcs = sorted(set(orig.funcs) - set(patched.funcs))
-    settle_parts(orig, patched, res)
 
+    refs = None
     for name in sorted(patched.objects):
         psym = patched.objects[name]
         oname = patched.rename.get(name, name)
@@ -852,9 +904,24 @@ def diff_objects(orig, patched, line_ctx=None, touched=None):
         if moved_place(old, new):
             res.line_data.append(oname)
         elif old != new:
-            res.errors.append(
-                "static data '%s' changed (initializer, size or the "
-                "pointers it holds); %s" % (oname, DATA_CHANGED))
+            if refs is None:
+                refs = data.references(patched)
+            users = data.own_constant(patched, psym, refs)
+            if users is not None and oname not in chosen:
+                # What reads the new one is a function of the patch.
+                res.constants[name] = users
+                res.new_objects.append(name)
+                again = [n for n in users if n in orig.funcs]
+                res.changed = sorted(set(res.changed + again))
+                res.line_only = [n for n in res.line_only if n not in again]
+                continue
+            change, why = diff_data(orig, orig.objects[oname], patched, psym,
+                                    oname, chosen)
+            if change is None:
+                res.errors.append(why)
+            else:
+                res.data.append(change)
+    settle_parts(orig, patched, res)
 
     # Not told apart in what follows: the target has the original's.
     for here, there in ((orig.funcs, patched.funcs),

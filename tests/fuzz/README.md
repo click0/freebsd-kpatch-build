@@ -33,6 +33,7 @@ input in a directory it prints.
 | `test_fuzz_stale.py` | `livepatch_stale()` of `kernel/` with the two amd64 functions it calls, compiled into `stale-harness.c`, on random stacks: chains of frame pointers that loop, leave the stack or end in any value (-8 among them, as a program's `%rbp` may be), return addresses, contexts saved by interrupts, noise | nothing read outside the stack; the answer of each of the three arguments of docs/DESIGN.md 4.12, worked out by the harness on its own; five copies with a known mistake fail (the first fuzz run found a sum that wrapped in `livepatch_md_frame_up()`) |
 | `test_fuzz_frames.py` | `livepatch_framed()` of `kernel/`, which finds the functions that make their frame before they call, with the machine code of amd64 and arm64, compiled into `frames-harness.c`, on random functions of a few instructions whose kinds are known, on random bytes and on what clang makes of functions that test something first | the answer that follows from the instructions; nothing read outside the function; an end on any bytes; ten copies with a known mistake fail |
 | `test_fuzz_modid.py` | what tells a module's build: `livepatch_obj_id()` of `kernel/` with the function that `kernel/patches` adds to each module linker for it, compiled into `modid-harness.c`, which loads a module as they do; on modules of both kinds as clang makes them and with changes in their code and relocations | the number that `ModuleImage.func_id()` makes from the file; another one for a build that differs in a constant, a call or the order of two fields; nothing read outside a section; eight copies with a known mistake fail |
+| `test_fuzz_data.py` | the functions of `kernel/` that write the static data of a set, compiled into `data-harness.c`, on random data and tables of vnode operations that take from one another: sets enabled, replaced, only tried and disabled at random, while a sysctl writes to the same bytes and a module comes and goes | the memory that the sources of the enabled patch give, with what the sysctl wrote; a set refused exactly when a place does not hold the old value, and then nothing changed or forgotten; six copies with a known mistake fail |
 | `test_fuzz_vm.py` | the pieces of the VM run below, checked on the host | mutants are repeatable, stay loadable objects and are sorted into the right kinds; `fuzz-guest.sh` counts right |
 
 `fuzzlib.py` holds what they share: the seed, the mutation of binary
@@ -44,7 +45,7 @@ new reader of the tool gets a target here.
 
 ## In a VM: the kernel side
 
-`fuzz.vm` gives damaged copies of seven test modules to `kldload` on a
+`fuzz.vm` gives damaged copies of eight test modules to `kldload` on a
 kernel with `kernel/` of this repository (best a debug kernel); one of
 them is a cumulative patch that names the sets it replaces, so
 that list is damaged too; another patches a kernel module
@@ -67,7 +68,9 @@ the module defines, which are in a set of their own and get a partner
 in the module when the two meet; it is tried twice like the third. So is
 the seventh, a patch for that module that is switched thread by thread:
 on arm64 the kernel writes the ways out of the module's function into
-the room for stubs when patch and module meet:
+the room for stubs when patch and module meet. The eighth, tried twice as
+well, changes static data of that module: its list of places, sizes and
+values is damaged:
 
 ```sh
 SRC=$WORK/src-lp SMP=4 tools/vmtest/run-cycle.sh --overlay \

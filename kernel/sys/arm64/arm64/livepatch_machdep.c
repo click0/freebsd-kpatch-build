@@ -466,6 +466,25 @@ livepatch_md_write(uintptr_t addr, const uint8_t *bytes, size_t len)
 }
 
 void
+livepatch_md_write_data(uintptr_t addr, const uint8_t *bytes, size_t len)
+{
+	a64_va_t alias;
+	uint64_t v;
+	size_t i;
+
+	if (!arm64_get_writable_addr((a64_va_t)addr, &alias))
+		panic("livepatch: cannot write the data at %#lx", addr);
+	if (len == sizeof(v)) {
+		/* A pointer: one store. */
+		memcpy(&v, bytes, sizeof(v));
+		*(volatile uint64_t *)alias = v;
+		return;
+	}
+	for (i = 0; i < len; i++)
+		((volatile uint8_t *)alias)[i] = bytes[i];
+}
+
+void
 livepatch_md_sync(void)
 {
 	isb();
@@ -545,6 +564,13 @@ uintptr_t
 livepatch_md_switch_pc(struct thread *td)
 {
 	return (LIVEPATCH_ADDR(td->td_pcb->pcb_x[PCB_LR]));
+}
+
+const uintptr_t *
+livepatch_md_switch_regs(struct thread *td, size_t *n)
+{
+	*n = nitems(td->td_pcb->pcb_x);
+	return ((const uintptr_t *)td->td_pcb->pcb_x);
 }
 
 /* It keeps nothing on the stack: all of that is its caller's. */

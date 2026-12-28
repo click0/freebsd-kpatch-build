@@ -36,6 +36,19 @@
   this: with one of them older, a patch that names a module is refused
   (`built for another foo.ko`). `tests/realkernel/extmod.vm`,
   `tests/fuzz/test_fuzz_modid.py`; docs/DESIGN.md 4.8.
+- `build --change-data NAME`: a patch may change static data that the
+  running kernel has, a function in a table of methods or the first
+  value of a variable. `kernel/` writes the new values in the stop that
+  writes the jumps and the old ones when the set is disabled; it does
+  not enable a set whose data holds something else by then, and an
+  unload waits for threads that have read an address of the patch from
+  the data (`struct livepatch_md_data`, `kern.patch.<set>.data`). Tables
+  of vnode operations that take theirs from a changed one are changed
+  with it. A set may have data and no function. Without the option such
+  a patch is refused as before. `tests/realkernel/data.vm`;
+  docs/DESIGN.md 4.14.
+- A changed constant that only functions of its file read comes along
+  with the patch, together with those functions; it may change its size.
 
 ## 0.4.0 (2026-12-27)
 

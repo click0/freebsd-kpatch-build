@@ -72,6 +72,10 @@
  * to the replacement and to the stub, for a function of a module, which
  * the kernel's own veneers are too far from.
  *
+ * A set can change static data, too: the global symbol
+ * LIVEPATCH_DATA_SYMBOL, an extension, points to an array of struct
+ * livepatch_md_data that ends with an entry without a set.
+ *
  * A patch for a module may have DTrace SDT tracepoints of the probes that
  * the module defines in its code.  sdt cannot have them, because they stay
  * when the module goes.  Their records, each a struct sdt_tracepoint, are
@@ -109,6 +113,7 @@
 #define	LIVEPATCH_OBJS_SYMBOL	"livepatch_objs"
 #define	LIVEPATCH_REPLACES_SYMBOL "livepatch_replaces"
 #define	LIVEPATCH_OBJHOOKS_SYMBOL "livepatch_objhooks"
+#define	LIVEPATCH_DATA_SYMBOL	"livepatch_data"
 #define	LIVEPATCH_SITES_SET	"livepatch_sites"
 
 struct livepatch_md_func {
@@ -188,6 +193,38 @@ struct livepatch_md_objhook {
 	void		(*coming)(void);
 	void		(*going)(void);
 };
+
+/*
+ * Static data that a set changes: a place in an object of the kernel or of
+ * a module, what the object's build put there, and what is there while the
+ * set is enabled.  Both are written where no thread runs: with the jumps
+ * of the set (thread by thread: when the last thread runs the new code,
+ * and before the first goes back), or before a module that comes runs.
+ * A set whose data does not hold the first value is not enabled; a place
+ * that no longer holds the second is left alone when the set is disabled.
+ *
+ * With LIVEPATCH_DATA_VOP the object is a struct vop_vector and the place
+ * one of its operations.  A null pointer, in either value, then stands for
+ * what vfs_vector_op_register() makes of it: the operation of the vector
+ * it takes its defaults from, or, for a vector with a vop_bypass of its
+ * own (LIVEPATCH_DATA_BYPASS, which cannot be told once it is registered),
+ * that one.  A record with two null pointers is for a vector that takes
+ * this operation from another one that the set changes; it follows the
+ * record of that one.
+ */
+struct livepatch_md_data {
+	const char	*set;		/* a set of this patch */
+	const char	*sym;		/* the object */
+	const char	*obj;		/* "kernel" (or NULL), or "foo.ko" */
+	int		sympos;
+	int		flags;		/* LIVEPATCH_USING_SYMPOS, below */
+	size_t		off;		/* the place in the object */
+	size_t		size;
+	const void	*old_val;	/* size bytes each, in the patch */
+	const void	*new_val;
+};
+#define	LIVEPATCH_DATA_VOP	0x2
+#define	LIVEPATCH_DATA_BYPASS	0x4
 
 struct livepatch_md {
 	int		version;	/* LIVEPATCH_MD_VERSION */
@@ -518,6 +555,9 @@ uint32_t livepatch_md_code_crc(linker_file_t lf, uint32_t crc);
  * no CPU runs those bytes meanwhile (a stub; livepatch_md_poke()).
  */
 void	livepatch_md_write(uintptr_t addr, const uint8_t *bytes, size_t len);
+/* The same for data, read-only or not; at most 8 bytes, in one quadword. */
+void	livepatch_md_write_data(uintptr_t addr, const uint8_t *bytes,
+	    size_t len);
 /* Make this CPU see modified text (serializing instruction). */
 void	livepatch_md_sync(void);
 /*
@@ -610,6 +650,8 @@ void	livepatch_md_stack(struct thread *td, uintptr_t running_sp,
  * on amd64, where livepatch_md_switch_ret() finds it.
  */
 uintptr_t livepatch_md_switch_pc(struct thread *td);
+/* The registers that its switch saved, *n of them. */
+const uintptr_t *livepatch_md_switch_regs(struct thread *td, size_t *n);
 /*
  * Does a word found on a stack place the thread in code?  v (> lo) is a
  * return address after a call that lies in [lo, v); the word at w, on a

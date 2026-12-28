@@ -1,0 +1,29 @@
+--- a/sys/modules/kpbmod/kpbmod_data.c
++++ b/sys/modules/kpbmod/kpbmod_data.c
+@@ -57,14 +57,24 @@
+ 	return (2 * v);
+ }
+ 
++int	kpbmod_data_four(int);
++
++/* kpatch-build test: another one for that place */
++int
++kpbmod_data_four(int v)
++{
++
++	return (4 * v);
++}
++
+ /* Not static, or the compiler sees that nothing here writes to it. */
+ extern struct kpbmod_data_op kpbmod_data_ops[];
+ struct kpbmod_data_op kpbmod_data_ops[] = {
+ 	{ "plain", kpbmod_data_plain },
+-	{ "twice", kpbmod_data_twice },
++	{ "twice", kpbmod_data_four },
+ };
+ 
+-static int kpbmod_data_limit = 10;
++static int kpbmod_data_limit = 1000;
+ SYSCTL_INT(_debug_kpbmod, OID_AUTO, data_limit, CTLFLAG_RW,
+     &kpbmod_data_limit, 0, "what the functions of the table are given");
+ 

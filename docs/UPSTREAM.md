@@ -3461,3 +3461,52 @@ The runs (in QEMU, sources of 2026-12-05):
 | amd64: `nop.vm` on `LIVEPATCH-NOP` (2 CPUs) | 146 checks, passed |
 | amd64: `fuzz.vm` on `LIVEPATCH-DEBUG` | 2100 damaged modules: none bad, nothing left allocated |
 | arm64: `--suite` on `LIVEPATCH-ARM64-DEBUG` | 702 checks, passed |
+
+### 2026-12-28: static data that a patch changes
+
+Upstream not looked at; the code is `kernel/` and the tool. A patch
+replaces functions, and what they read stayed as the kernel had it: a
+fix that puts one more function into a table of methods, or gives a
+variable another first value, was refused and left to a hook written by
+hand. `build --change-data NAME` takes it now. The patch lists the places
+that differ with the old and the new bytes, and the kernel writes them in
+the stop in which it writes the jumps (docs/DESIGN.md 4.14). A changed
+constant that only functions of its file read needs no option: it comes
+with the patch, and those functions with it.
+
+The runs found one mistake, in `data.vm`: when a set that was to take the
+place of another one was refused, the kernel forgot a place of the first
+set to which something else had written. `tests/fuzz/test_fuzz_data.py`
+came out of that: it runs the kernel's functions on the host with random
+sets, replacements, refusals and writes from outside, compares them with a
+model, and finds this mistake and five others when they are put in.
+
+Seven fixes of FreeBSD's branches that were refused for their data build
+now, with the tool as it is and without a hook. Five of them were loaded
+on a 15.2 kernel (`GENERIC` with `options LIVEPATCH`, amd64), and four are
+good live patches:
+
+| Fix | What it changes | In the VM |
+|---|---|---|
+| `stable/15`: `tmpfs`, `34a6279f0` | an operation in the table of the file system; `tmpfs_vnodeop_nonc_entries` takes it from the changed table, and is changed with it | a program that is run gets a new access time, on mounts of both kinds, while the patch is enabled, and not before or after |
+| `stable/15`: `msdosfs`, `d76212501` | the same operation there | the same |
+| `stable/15`: `ixgbe`, `df7290113` | a method of the driver | enabled and disabled; no such card in QEMU |
+| `stable/15`: `iflib`, `fc497d31b` | the names of the states of a ring, a constant: no option | traffic through `em0`, the interface down and up, with the patch and after it |
+| `stable/15`: `iflib`, `053bec5fa` (on top of the one before) | the same constant | **not a live patch**: it adds a field to `struct iflib_ctx`, and the interfaces that are there have the old one. The interface was dead after the first `ifconfig down` |
+| 15.1: `fdescfs`, the Linux ABI | `vop_access`; `sv_onexec_old` | built, not loaded |
+
+The last but one is the limit that README names first, structure layouts.
+The tool does not see it: it compares code, and code that reads a field
+elsewhere is changed code like any other (docs/DESIGN.md 6).
+
+`snd_uaudio` of 15.1 stays one for a hook: it changes the size of what it
+changes (a method leaves its table).
+
+The runs (in QEMU, sources of 2026-12-05):
+
+| Run | Result |
+|---|---|
+| amd64: `--suite` on `LIVEPATCH-DEBUG` (3 CPUs) | 778 checks, passed |
+| amd64: `fuzz.vm` on `LIVEPATCH-DEBUG` (3 CPUs) | 2400 damaged modules, 300 of them of a patch that changes data: none bad, nothing left allocated |
+| arm64: `--suite` on `LIVEPATCH-ARM64-DEBUG` | 738 checks, passed |
+| the host's tests | all pass; `test_fuzz_data.py` over 2000 cases, too |

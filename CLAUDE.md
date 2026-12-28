@@ -53,6 +53,10 @@ kpb/patchmap.py       line map of a file before and after the patches +
                       function extents (__LINE__-only differences of debug
                       kernels)
 kpb/extract.py        builds the patch object, PATCH_RELOC for statics
+kpb/data.py           static data that a patch changes (--change-data):
+                      the places that differ, constants that come along,
+                      tables of vnode operations that take from a
+                      changed one
 kpb/module.py         module records (kpatch_info), Makefile, finalize, reader
 kpb/meta.py           kpb_meta.c + Makefile for buildpatch.mk (--buildpatch)
 kpb/bmeta.py          bmake meta files (META_MODE): commands, files read
@@ -105,14 +109,16 @@ tests/                unittest suite, fixtures (filemon/: meta files
                       test_release: the release script; test_port:
                       the port, and the tool where it installs it;
                       test_publish: snapshots of build directories,
-                      lists of patches)
+                      lists of patches; test_data: static data that a
+                      patch changes, for both architectures)
 tests/fuzz/           fuzz tests (README.md there): test_fuzz_*.py, one
                       per reader, with fuzzlib.py; C code of kernel/
                       on the host under ASan and UBSan
                       (test_fuzz_shadow.py, shadow-harness.c;
                       test_fuzz_stale.py, stale-harness.c;
                       test_fuzz_frames.py, frames-harness.c;
-                      test_fuzz_modid.py, modid-harness.c); and the
+                      test_fuzz_modid.py, modid-harness.c;
+                      test_fuzz_data.py, data-harness.c); and the
                       VM run against kernel/: fuzz.vm, fuzzmod.py
                       (damaged copies of a module), fuzz-guest.sh
                       (loads them)
@@ -159,7 +165,9 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       module-fault) and a ninth with functions that
                       start with a call, a return or a jump and can
                       keep a thread asleep below the call
-                      (kpbmod_call.c, module-call), which
+                      (kpbmod_call.c, module-call) and a tenth with
+                      a table of functions, a variable and constants
+                      (kpbmod_data.c, module-data, module-data-two), which
                       run-cycle.sh copies to sys/modules/kpbmod of the
                       tree, as it does kpbuse/, a module that takes a
                       function from kpbmod.ko (module-use)
@@ -196,6 +204,9 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       a left-over return address into that code;
                       objhooks.vm: the hooks of a set for a module
                       that comes and goes;
+                      data.vm: static data that patches change, of the
+                      test module and the vnode operations of UFS
+                      (data-vop.patch);
                       perthread.vm: sets switched thread by thread,
                       over sleeping threads and turned round, and
                       perthread-module.vm (a module's functions) and
@@ -404,11 +415,11 @@ applies to FreeBSD's branches, and opens an issue.
   sysctl, nanosleep, callout, shadow, follow, veto, replace,
   replace-set, module,
   twomodules, extmod, port (which fetches the source of a port once),
-  busy, stale, objhooks, perthread, dtrace, nmi, mce and stress in one
+  busy, stale, objhooks, data, perthread, dtrace, nmi, mce and stress in one
   boot, then preload with two more. After a
   change to what it reads from a module (`livepatch_read()`, the link
   hooks), also run
-  `-s tests/fuzz/fuzz.vm`: 2100 damaged modules (those of the three
+  `-s tests/fuzz/fuzz.vm`: 2400 damaged modules (those of the four
   module patches twice, the module loaded before and after them; those of
   the two patches built with `--per-thread`, enabled through stubs), none
   may panic, stay loaded or leak, and one whose replacement or hook is not the
@@ -789,6 +800,35 @@ applies to FreeBSD's branches, and opens an issue.
   `test_sites_of_a_module_s_probes` runs those functions on the host).
   `fuzz.vm` damages these records without sdt in the kernel, and never
   the probe a record of sdt's set names.
+- Static data (docs/DESIGN.md 4.14): a changed constant that only
+  functions of its file read comes with the patch, and those functions
+  with it (`data.own_constant()`); anything else has to be named by the
+  user (`build --change-data NAME`, never guessed: whether the kernel
+  writes to it, no object file says) and is a record that the kernel
+  writes in place (`livepatch_data`, `struct livepatch_md_data`,
+  `LAYOUT["data"]` of `kpb/module.py`: three places to change together;
+  `kernel/` only, told by the name of `livepatch_read_data()`, which is
+  why that function is `__noinline`). The kernel writes the new values
+  only over the old ones, and the old only over the new
+  (`livepatch_data_blocked()`, `livepatch_data_off()`), with every CPU
+  stopped: in the stop of a switch, or, thread by thread, in one of its
+  own after the last thread has moved and before the first goes back
+  (`livepatch_data_switch()`). In a `struct vop_vector` a null pointer
+  stands for what `vfs_vector_op_register()` makes of it
+  (`livepatch_vop_taken()`: a copy of the rule of
+  `sys/tools/vnode_if.awk`, look at it when that changes; the tool says
+  with `LIVEPATCH_DATA_BYPASS` that the table has a `vop_bypass` of its
+  own, which a registered one does not show), and the
+  tables that take an operation from the changed one have records of
+  their own behind its record (`data.heirs()`). The data can have led a
+  thread into the patch which is in none of its code, so `kldunload`
+  looks for those addresses in every stack and saved register
+  (`livepatch_left()`, only when a value led there: `f->given`); a word
+  left over counts there. A swap that is refused, or only tried
+  (`rv->dry`), leaves the replaced set with its places
+  (`tests/fuzz/test_fuzz_data.py` runs these functions on the host
+  against a model). A set may have data and no function; it is
+  switched with all threads at once. `data.vm`, `tests/test_data.py`.
 - The address of a changed function is the original's in the patch's
   code and data, its new code is only branched to
   (`extract.takes_address()`, `func_at()`): the kernel keeps such

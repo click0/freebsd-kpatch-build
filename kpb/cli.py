@@ -85,7 +85,19 @@ def add_hook_args(p):
                         "'options LIVEPATCH' of kernel/ only)")
 
 
+def add_data_arg(p):
+    p.add_argument("--change-data", action="append", metavar="NAME",
+                   dest="change_data",
+                   help="static data whose first value the patch changes, "
+                        "a table of methods for one (repeatable): the "
+                        "kernel writes the new values into it when the "
+                        "patch is enabled, and the old ones when it is "
+                        "disabled (kernel with 'options LIVEPATCH' of "
+                        "kernel/ only)")
+
+
 def add_patch_args(p):
+    add_data_arg(p)
     p.add_argument("--patch", action="append", metavar="PATCH",
                    help="the patch the objects come from (repeatable); "
                         "with --srcdir, functions whose code differs only "
@@ -188,6 +200,7 @@ def main(argv=None):
     b.add_argument("--check-running", action="store_true",
                    help="require the running kernel to have the same "
                         "build-id")
+    add_data_arg(b)
     b.add_argument("--keep-line-only", action="store_true",
                    help="also patch functions whose code differs only in "
                         "__LINE__ values (left out by default)")
@@ -386,7 +399,8 @@ def cmd_diff(args):
     for src, o, p in args.pairs:
         results.append(diff.diff_objects(diff.ObjInfo(o, src),
                                          diff.ObjInfo(p, src),
-                                         maps.get(p), touched))
+                                         maps.get(p), touched,
+                                         args.change_data or ()))
     if args.json:
         json.dump([r.as_dict() for r in results], sys.stdout, indent=2)
         print()
@@ -409,11 +423,12 @@ def cmd_extract(args):
                                build.other_modules(
                                    os.path.dirname(os.path.abspath(
                                        args.kernel)),
-                                   [args.target] if args.target else []))
+                                   [args.target] if args.target else []),
+                               args.change_data or ())
     build.print_report(diffs, exs, fh=sys.stdout)
     hooks = {h: getattr(args, h) for h in meta.HOOK_NAMES}
     objdir = args.objdir or os.path.dirname(os.path.abspath(args.kernel))
-    if any(x.funcs for x in exs):
+    if any(x.funcs or x.data for x in exs):
         build.write_module_sources(
             args.out, args.name, exs, kimg, hooks, None, args.srcdir, objdir,
             os.path.abspath(args.kernel), [args.hooks] if args.hooks else [],
@@ -449,12 +464,18 @@ def cmd_inspect(args):
            "build_id": pm.build_id.hex(), "sets": pm.sets,
            "relocs": pm.relocs, "marked": pm.marked, "objs": pm.objs,
            "replaces": pm.replaces, "objhooks": pm.objhooks,
-           "stubs": pm.stubs}
+           "data": pm.data, "stubs": pm.stubs}
     problems = module.set_problems(pm) + module.stub_problems(pm)
     notes = []
     recs = [("func", f["old_sym"], f["sympos"], f["old_obj"])
             for st in pm.sets for f in st["funcs"]] + \
-           [("reloc", r["sym"], r["sympos"], r["obj"]) for r in pm.relocs]
+           [("reloc", r["sym"], r["sympos"], r["obj"]) for r in pm.relocs] + \
+           sorted({("data", r["sym"], r["sympos"], r["obj"])
+                   for r in pm.data})
+    for i, r in enumerate(pm.data):
+        if r["set"] not in {st["name"] for st in pm.sets}:
+            problems.append("data record %d: %s is not a set of the patch" %
+                            (i, r["set"]))
     listed = {o["name"]: o for o in pm.objs}
     for i, r in enumerate(pm.objhooks):
         if r["set"] not in {st["name"] for st in pm.sets}:
@@ -564,6 +585,12 @@ def cmd_inspect(args):
         for f in st["funcs"]:
             print("  func  %s #%d (%s) -> %s" % (f["old_sym"], f["sympos"],
                                                  f["old_obj"], f["new_sym"]))
+        for r in pm.data:
+            if r["set"] == st["name"]:
+                print("  data  %s+%d #%d (%s), %d bytes%s" % (
+                    r["sym"], r["off"], r["sympos"], r["obj"], r["size"],
+                    ", a vnode operation" if r["flags"] & module.DATA_VOP
+                    else ""))
         for r in pm.objhooks:
             if r["set"] == st["name"]:
                 print("  hooks %s:%s" % (r["obj"], "".join(

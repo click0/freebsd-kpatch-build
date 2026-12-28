@@ -83,6 +83,7 @@
 #include <sys/sx.h>
 #include <sys/sysctl.h>
 #include <sys/textown.h>
+#include <sys/vnode.h>
 #include <sys/livepatch.h>
 
 #include <vm/vm.h>
@@ -106,6 +107,7 @@ _Static_assert(sizeof(struct livepatch_md_replace) == 16,
     "livepatch_md_replace");
 _Static_assert(sizeof(struct livepatch_md_objhook) == 32,
     "livepatch_md_objhook");
+_Static_assert(sizeof(struct livepatch_md_data) == 64, "livepatch_md_data");
 #endif
 
 #define	LIVEPATCH_MAX_SETS	32
@@ -114,6 +116,8 @@ _Static_assert(sizeof(struct livepatch_md_objhook) == 32,
 #define	LIVEPATCH_MAX_OBJS	64	/* modules a patch changes */
 #define	LIVEPATCH_MAX_REPLACES	64	/* sets a patch names to replace */
 #define	LIVEPATCH_MAX_OBJHOOKS	64	/* hooks of sets for modules */
+#define	LIVEPATCH_MAX_DATA	1024	/* places of static data */
+#define	LIVEPATCH_MAX_DATUM	65536	/* bytes of one */
 #define	LIVEPATCH_MAX_SYM	256	/* longest symbol name */
 #define	LIVEPATCH_MAX_NAME	64	/* longest set name */
 #define	LIVEPATCH_PREFIX	"livepatch_"
@@ -160,6 +164,17 @@ struct livepatch_func {
 	uint8_t		tps[3];		/* first bytes: where */
 };
 
+/* A place in static data that a set changes (struct livepatch_md_data). */
+struct livepatch_data {
+	const struct livepatch_md_data *md;	/* module memory */
+	struct livepatch_set	*set;
+	struct livepatch_target	*target;	/* NULL: the kernel */
+	uintptr_t		addr;		/* 0: not bound */
+	bool			on;		/* holds the new value */
+	bool			undone;		/* the old one, for a moment */
+	bool			left;		/* somebody else's, not ours */
+};
+
 struct livepatch_set {
 	struct livepatch_file	*file;
 	struct livepatch_md_set	*md;
@@ -188,6 +203,9 @@ struct livepatch_file {
 	size_t			nreplaces;
 	const struct livepatch_md_objhook *objhooks;	/* module memory */
 	size_t			nobjhooks;
+	struct livepatch_data	*data;
+	size_t			ndata;
+	bool			given;		/* data has led into the patch */
 	uintptr_t		stubs;		/* room for stubs; 0: none */
 	size_t			nstubs;
 	const void		*sites;		/* DTrace SDT tracepoints of */
@@ -312,6 +330,9 @@ struct livepatch_rv {
 	struct livepatch_file	*file;		/* a patch and a module */
 	struct livepatch_target	*target;	/* it changes, just linked */
 	size_t			count;
+	bool			dry;		/* livepatch_rv_data(): look */
+	const struct livepatch_file *given;	/* a patch whose addresses */
+						/* data has held */
 	struct thread		*self_td;	/* requester */
 	u_int			master;
 	u_int			ncpus;
@@ -455,12 +476,13 @@ livepatch_sym_defined(const Elf_Sym *s)
  * The symbol 'name' of the running kernel or of a loaded module.  With
  * usepos, the sympos-th (from 0) of the symbols with that name, in symbol
  * table order (the rule kpatch-build and buildpatch(8) follow); without,
- * the name must be unique.  The kernel's symbols count when they have a
+ * the name must be unique.  type: of what type the symbol must be, or
+ * STT_NOTYPE.  The kernel's symbols count when they have a
  * value, a module's when the module defines them.
  */
 static int
 livepatch_sym(linker_file_t t, const char *name, int sympos, bool usepos,
-    bool func, uintptr_t *addr, size_t *size)
+    int type, uintptr_t *addr, size_t *size)
 {
 	const Elf_Sym *symtab, *s, *found;
 	linker_symval_t val;
@@ -496,7 +518,7 @@ livepatch_sym(linker_file_t t, const char *name, int sympos, bool usepos,
 	}
 	if (found == NULL)
 		return (ENOENT);
-	if (func && ELF_ST_TYPE(found->st_info) != STT_FUNC)
+	if (type != STT_NOTYPE && ELF_ST_TYPE(found->st_info) != type)
 		return (EFTYPE);
 	if (LINKER_DEBUG_SYMBOL_VALUES(t, (c_linker_sym_t)found, &val) != 0)
 		return (ENOENT);
@@ -675,6 +697,7 @@ livepatch_file_free(struct livepatch_file *f)
 			free(f->sets[i].funcs, M_LIVEPATCH);
 		free(f->sets, M_LIVEPATCH);
 	}
+	free(f->data, M_LIVEPATCH);
 	free(f->reloc_addr, M_LIVEPATCH);
 	free(f->reloc_target, M_LIVEPATCH);
 	free(f->modsite_own, M_LIVEPATCH);
@@ -870,6 +893,401 @@ livepatch_read_objhooks(struct livepatch_file *f)
 }
 
 /*
+ * The static data that the sets change (LIVEPATCH_DATA_SYMBOL), read after
+ * the sets and the modules.  Where the places are is seen when their
+ * objects are bound (livepatch_data_bind()).  The tool goes by the name of
+ * this function: a kernel that has it takes such a list.
+ */
+static struct livepatch_target *livepatch_target_find(struct livepatch_file *f,
+    const char *obj);
+
+static int __noinline
+livepatch_read_data(struct livepatch_file *f)
+{
+	const struct livepatch_md_data *md;
+	struct livepatch_data *d;
+	c_linker_sym_t sym;
+	linker_symval_t val;
+	linker_file_t lf;
+	size_t i, j, n;
+	bool ok, vop;
+
+	lf = f->lf;
+	if (LINKER_LOOKUP_SYMBOL(lf, LIVEPATCH_DATA_SYMBOL, &sym) != 0 ||
+	    LINKER_DEBUG_SYMBOL_VALUES(lf, sym, &val) != 0)
+		return (0);
+	md = (const struct livepatch_md_data *)val.value;
+	for (n = 0;; n++) {
+		if (n > LIVEPATCH_MAX_DATA ||
+		    !livepatch_in_file(lf, &md[n], sizeof(*md))) {
+			printf("livepatch: %s: bad list of static data\n",
+			    lf->filename);
+			return (EINVAL);
+		}
+		if (md[n].set == NULL)
+			break;
+	}
+	if (n == 0)
+		return (0);
+	f->data = mallocarray(n, sizeof(*f->data), M_LIVEPATCH,
+	    M_WAITOK | M_ZERO);
+	f->ndata = n;
+	for (i = 0; i < n; i++) {
+		d = &f->data[i];
+		d->md = &md[i];
+		vop = (md[i].flags & LIVEPATCH_DATA_VOP) != 0;
+		ok = livepatch_set_name_ok(lf, md[i].set) &&
+		    livepatch_str_ok(lf, md[i].sym, LIVEPATCH_MAX_SYM) &&
+		    livepatch_obj_ok(lf, md[i].obj) &&
+		    (md[i].flags & ~(LIVEPATCH_USING_SYMPOS |
+		    (vop ? LIVEPATCH_DATA_VOP | LIVEPATCH_DATA_BYPASS :
+		    0))) == 0 &&
+		    md[i].size > 0 && md[i].size <= LIVEPATCH_MAX_DATUM &&
+		    md[i].off <= SIZE_MAX - LIVEPATCH_MAX_DATUM &&
+		    (!vop || md[i].size == sizeof(uintptr_t)) &&
+		    livepatch_in_file(lf, md[i].old_val, md[i].size) &&
+		    livepatch_in_file(lf, md[i].new_val, md[i].size);
+		for (j = 0; ok && j < f->nsets; j++) {
+			if (strcmp(f->sets[j].name, md[i].set) == 0)
+				break;
+		}
+		if (!ok || j == f->nsets) {
+			printf("livepatch: %s: bad static data record %zu\n",
+			    lf->filename, i);
+			return (EINVAL);
+		}
+		d->set = &f->sets[j];
+		if (livepatch_obj_kernel(md[i].obj))
+			continue;
+		d->target = livepatch_target_find(f, md[i].obj);
+		if (d->target == NULL) {
+			printf("livepatch: %s: %s is not in the patch's list "
+			    "of modules\n", lf->filename, md[i].obj);
+			return (EINVAL);
+		}
+	}
+	return (0);
+}
+
+/*
+ * Can the record change an operation of the vector at addr?  The two that
+ * the name cache calls without a lock are never taken from another vector:
+ * cache_vop_vector_register() gives them a value of its own.
+ */
+static bool
+livepatch_vop_place(const struct livepatch_md_data *md, uintptr_t addr)
+{
+	uintptr_t v[2];
+
+	if ((addr + md->off) % sizeof(uintptr_t) != 0 ||
+	    md->off <= offsetof(struct vop_vector, vop_bypass) ||
+	    md->off >= offsetof(struct vop_vector, registered))
+		return (false);
+	memcpy(&v[0], md->old_val, sizeof(v[0]));
+	memcpy(&v[1], md->new_val, sizeof(v[1]));
+	return ((v[0] != 0 && v[1] != 0) ||
+	    (md->off != offsetof(struct vop_vector, vop_fplookup_vexec) &&
+	    md->off != offsetof(struct vop_vector, vop_fplookup_symlink)));
+}
+
+/*
+ * Find the places of the data records that name t (NULL: the kernel) in
+ * tlf.  They lie inside their objects, and no two of a set overlap.
+ */
+static int
+livepatch_data_bind(struct livepatch_file *f, struct livepatch_target *t,
+    linker_file_t tlf)
+{
+	const struct livepatch_md_data *md;
+	struct livepatch_data *d, *o;
+	uintptr_t addr;
+	size_t i, j, size;
+	int error;
+	bool ok;
+
+	for (i = 0; i < f->ndata; i++) {
+		d = &f->data[i];
+		if (d->target != t)
+			continue;
+		md = d->md;
+		error = livepatch_sym(tlf, md->sym, md->sympos,
+		    (md->flags & LIVEPATCH_USING_SYMPOS) != 0, STT_OBJECT,
+		    &addr, &size);
+		if (error != 0) {
+			printf("livepatch: %s: set %s: no static data %s "
+			    "(sympos %d) in %s: error %d\n",
+			    f->lf->filename, d->set->name, md->sym,
+			    md->sympos, t != NULL ? t->name : "the kernel",
+			    error);
+			return (error == ENOENT ? ENOENT : EINVAL);
+		}
+		ok = md->off <= size && md->size <= size - md->off;
+		if ((md->flags & LIVEPATCH_DATA_VOP) != 0)
+			ok = ok && size == sizeof(struct vop_vector) &&
+			    livepatch_vop_place(md, addr);
+		addr += md->off;
+		for (j = 0; ok && j < i; j++) {
+			o = &f->data[j];
+			ok = o->set != d->set || o->addr == 0 ||
+			    addr >= o->addr + o->md->size ||
+			    o->addr >= addr + md->size;
+		}
+		if (!ok) {
+			printf("livepatch: %s: set %s: bad place in the static "
+			    "data %s (%zu bytes at %zu)\n", f->lf->filename,
+			    d->set->name, md->sym, md->size, md->off);
+			return (EINVAL);
+		}
+		d->addr = addr;
+		d->on = false;
+	}
+	return (0);
+}
+
+/*
+ * What vfs_vector_op_register() puts where the vector v leaves the
+ * operation at off out; NULL before it is registered.  bypass: v has a
+ * vop_bypass of its own, else that was taken from its defaults, too.
+ */
+static uintptr_t
+livepatch_vop_taken(const struct vop_vector *v, size_t off, bool bypass)
+{
+	uintptr_t op;
+
+	if (!v->registered)
+		return (0);
+	op = 0;
+	if (!bypass && v->vop_default != NULL)
+		op = *(const uintptr_t *)((const char *)v->vop_default + off);
+	return (op != 0 ? op : (uintptr_t)v->vop_bypass);
+}
+
+/* What the value val of the record (its old or its new one) is there. */
+static const uint8_t *
+livepatch_data_value(const struct livepatch_data *d, const void *val,
+    uintptr_t *vop)
+{
+
+	if ((d->md->flags & LIVEPATCH_DATA_VOP) != 0) {
+		memcpy(vop, val, sizeof(*vop));
+		if (*vop == 0)
+			*vop = livepatch_vop_taken((const struct vop_vector *)
+			    (d->addr - d->md->off), d->md->off,
+			    (d->md->flags & LIVEPATCH_DATA_BYPASS) != 0);
+		return ((const uint8_t *)vop);
+	}
+	return (val);
+}
+
+static bool
+livepatch_data_is(const struct livepatch_data *d, const void *val)
+{
+	uintptr_t vop;
+
+	return (memcmp((const void *)d->addr,
+	    livepatch_data_value(d, val, &vop), d->md->size) == 0);
+}
+
+static void
+livepatch_data_write(const struct livepatch_data *d, const void *val)
+{
+	const uint8_t *p;
+	uintptr_t vop;
+	size_t i, n;
+
+	p = livepatch_data_value(d, val, &vop);
+	for (i = 0; i < d->md->size; i += n) {
+		n = MIN(sizeof(uintptr_t) - (d->addr + i) % sizeof(uintptr_t),
+		    d->md->size - i);
+		livepatch_md_write_data(d->addr + i, p + i, n);
+	}
+}
+
+/* Is the record one of s, bound, and (t not NULL) of the module t? */
+static bool
+livepatch_data_mine(const struct livepatch_data *d,
+    const struct livepatch_set *s, const struct livepatch_target *t)
+{
+	return (d->set == s && d->addr != 0 && (t == NULL || d->target == t));
+}
+
+/*
+ * These run with every other CPU stopped.  The record of a vector that
+ * takes an operation from another one comes after the one of that: it is
+ * looked at while both have their old values, and written when the other
+ * has been.
+ */
+/* What keeps the data of s from being changed: an object, or NULL. */
+static const char *
+livepatch_data_blocked(const struct livepatch_set *s,
+    const struct livepatch_target *t)
+{
+	const struct livepatch_file *f;
+	size_t i;
+
+	f = s->file;
+	for (i = 0; i < f->ndata; i++) {
+		if (livepatch_data_mine(&f->data[i], s, t) &&
+		    !livepatch_data_is(&f->data[i], f->data[i].md->old_val))
+			return (f->data[i].md->sym);
+	}
+	return (NULL);
+}
+
+/*
+ * The new values; again: undo what livepatch_data_off() has just done, for a
+ * set that stays enabled.
+ */
+static void
+livepatch_data_on(struct livepatch_set *s, const struct livepatch_target *t,
+    bool again)
+{
+	struct livepatch_file *f;
+	struct livepatch_data *d;
+	const uint8_t *p;
+	uintptr_t v;
+	size_t i, j;
+
+	f = s->file;
+	for (i = 0; i < f->ndata; i++) {
+		d = &f->data[i];
+		if (!livepatch_data_mine(d, s, t))
+			continue;
+		if (again && !d->undone) {
+			/* Somebody else's value stays, in a place of ours. */
+			d->on = d->on || d->left;
+			d->left = false;
+			continue;
+		}
+		livepatch_data_write(d, d->md->new_val);
+		d->on = true;
+		d->undone = d->left = false;
+		p = d->md->new_val;
+		for (j = 0; j + sizeof(v) <= d->md->size; j += sizeof(v)) {
+			memcpy(&v, p + j, sizeof(v));
+			if (livepatch_in_file(f->lf, (const void *)v, 1))
+				f->given = true;
+		}
+	}
+}
+
+/*
+ * The old values again.  A place that somebody else has written to since
+ * is theirs.
+ */
+static void
+livepatch_data_off(struct livepatch_set *s)
+{
+	struct livepatch_file *f;
+	struct livepatch_data *d;
+	size_t i;
+
+	f = s->file;
+	for (i = 0; i < f->ndata; i++) {
+		d = &f->data[i];
+		if (d->set != s)
+			continue;
+		d->undone = d->left = false;
+		if (d->on && !livepatch_data_is(d, d->md->new_val)) {
+			d->on = false;
+			d->left = true;
+		}
+	}
+	for (i = 0; i < f->ndata; i++) {
+		d = &f->data[i];
+		if (d->set != s || !d->on)
+			continue;
+		livepatch_data_write(d, d->md->old_val);
+		d->on = false;
+		d->undone = true;
+	}
+}
+
+/*
+ * Change the data of rv->set for that of the sets it replaces, all of it
+ * or (EFTYPE) none; with rv->dry, only see whether that can be done.
+ */
+static int
+livepatch_data_swap(struct livepatch_rv *rv)
+{
+	size_t i;
+
+	for (i = 0; i < rv->nreplaced; i++)
+		livepatch_data_off(rv->replaced[i]);
+	rv->busy.what = livepatch_data_blocked(rv->set, NULL);
+	if (rv->busy.what == NULL && !rv->dry) {
+		livepatch_data_on(rv->set, NULL, false);
+		return (0);
+	}
+	for (i = 0; i < rv->nreplaced; i++)
+		livepatch_data_on(rv->replaced[i], NULL, true);
+	return (rv->busy.what == NULL ? 0 : EFTYPE);
+}
+
+/* The work of a stop for the data alone (a switch thread by thread). */
+static int
+livepatch_rv_data(struct livepatch_rv *rv)
+{
+
+	if (rv->enable)
+		return (livepatch_data_swap(rv));
+	livepatch_data_off(rv->set);
+	return (0);
+}
+
+static bool
+livepatch_has_data(const struct livepatch_set *s)
+{
+	size_t i;
+
+	for (i = 0; i < s->file->ndata; i++) {
+		if (s->file->data[i].set == s)
+			return (true);
+	}
+	return (false);
+}
+
+/*
+ * Is v an address in the patch that the data of one of its sets has held,
+ * a function in a table for one?  The object it is in, or NULL.  A thread
+ * that read the data before it was changed back may still go there.
+ */
+static const char *
+livepatch_data_given(const struct livepatch_file *f, uintptr_t v)
+{
+	const struct livepatch_md_data *md;
+	size_t i, j;
+
+	if (!livepatch_in_file(f->lf, (const void *)v, 1))
+		return (NULL);
+	for (i = 0; i < f->ndata; i++) {
+		md = f->data[i].md;
+		for (j = 0; j + sizeof(v) <= md->size; j += sizeof(v)) {
+			if (memcmp((const char *)md->new_val + j, &v,
+			    sizeof(v)) == 0)
+				return (md->sym);
+		}
+	}
+	return (NULL);
+}
+
+/* After livepatch_data_off(): tell of what was left as it is. */
+static void
+livepatch_data_told(const struct livepatch_set *s)
+{
+	const struct livepatch_data *d;
+	size_t i;
+
+	for (i = 0; i < s->file->ndata; i++) {
+		d = &s->file->data[i];
+		if (d->set == s && d->left)
+			printf("livepatch: %s: the static data %s has been "
+			    "changed by something else since and stays as it "
+			    "is\n", s->name, d->md->sym);
+	}
+}
+
+/*
  * The room for stubs (LIVEPATCH_STUBS_SYMBOL), read after the sets: one
  * for each function record, in their order.  A set that is switched thread
  * by thread needs it.  That the room can be executed is seen when it is
@@ -993,22 +1411,30 @@ livepatch_replaces(const struct livepatch_set *s,
 	return (false);
 }
 
+static struct livepatch_target *
+livepatch_target_find(struct livepatch_file *f, const char *obj)
+{
+	size_t i;
+
+	for (i = 0; i < f->ntargets; i++) {
+		if (strcmp(f->targets[i].name, obj) == 0)
+			return (&f->targets[i]);
+	}
+	return (NULL);
+}
+
 /* The object a record names: NULL for the kernel. */
 static int
 livepatch_target(struct livepatch_file *f, const char *obj,
     struct livepatch_target **tp)
 {
-	size_t i;
 
 	*tp = NULL;
 	if (livepatch_obj_kernel(obj))
 		return (0);
-	for (i = 0; i < f->ntargets; i++) {
-		if (strcmp(f->targets[i].name, obj) == 0) {
-			*tp = &f->targets[i];
-			return (0);
-		}
-	}
+	*tp = livepatch_target_find(f, obj);
+	if (*tp != NULL)
+		return (0);
 	printf("livepatch: %s: %s is not in the patch's list of modules\n",
 	    f->lf->filename, obj);
 	return (EINVAL);
@@ -1130,6 +1556,12 @@ livepatch_unbind(struct livepatch_file *f, struct livepatch_target *t)
 		if (f->reloc_target[i] == t)
 			f->reloc_addr[i] = 0;
 	}
+	for (i = 0; i < f->ndata; i++) {
+		if (f->data[i].target == t) {
+			f->data[i].addr = 0;
+			f->data[i].on = f->data[i].left = false;
+		}
+	}
 	for (i = 0; i < f->nsets; i++) {
 		for (j = 0; j < f->sets[i].nfuncs; j++) {
 			fn = &f->sets[i].funcs[j];
@@ -1165,7 +1597,7 @@ livepatch_bind(struct livepatch_file *f, struct livepatch_target *t,
 			continue;
 		r = &f->md->relocs[i];
 		error = livepatch_sym(tlf, r->sym, r->sympos,
-		    (r->flags & LIVEPATCH_USING_SYMPOS) != 0, false,
+		    (r->flags & LIVEPATCH_USING_SYMPOS) != 0, STT_NOTYPE,
 		    &f->reloc_addr[i], NULL);
 		if (error != 0) {
 			printf("livepatch: %s: cannot resolve %s (sympos %d) "
@@ -1181,7 +1613,8 @@ livepatch_bind(struct livepatch_file *f, struct livepatch_target *t,
 			if (fn->target != t)
 				continue;
 			error = livepatch_sym(tlf, fn->name, fn->sympos,
-			    fn->usepos, true, &fn->old_addr, &fn->old_size);
+			    fn->usepos, STT_FUNC, &fn->old_addr,
+			    &fn->old_size);
 			if (error != 0) {
 				fn->old_addr = 0;
 				printf("livepatch: %s: set %s: no function %s "
@@ -1215,7 +1648,7 @@ livepatch_bind(struct livepatch_file *f, struct livepatch_target *t,
 			}
 		}
 	}
-	return (0);
+	return (livepatch_data_bind(f, t, tlf));
 }
 
 /*
@@ -1296,10 +1729,9 @@ livepatch_read(struct livepatch_file *f)
 			    lf->filename, ms->name);
 			return (EEXIST);
 		}
-		if (ms->funcs_count == 0 ||
-		    ms->funcs_count > LIVEPATCH_MAX_FUNCS ||
-		    !livepatch_in_file(lf, ms->funcs,
-		    ms->funcs_count * sizeof(*ms->funcs))) {
+		if (ms->funcs_count > LIVEPATCH_MAX_FUNCS ||
+		    (ms->funcs_count > 0 && !livepatch_in_file(lf, ms->funcs,
+		    ms->funcs_count * sizeof(*ms->funcs)))) {
 			printf("livepatch: %s: set %s: bad function list\n",
 			    lf->filename, ms->name);
 			return (EINVAL);
@@ -1308,9 +1740,11 @@ livepatch_read(struct livepatch_file *f)
 		s->md = ms;
 		s->name = ms->name;
 		s->replace = (ms->flags & LIVEPATCH_SET_REPLACE) != 0;
-		s->perthread = (ms->flags & LIVEPATCH_SET_PERTHREAD) != 0;
-		s->funcs = mallocarray(ms->funcs_count, sizeof(*s->funcs),
-		    M_LIVEPATCH, M_WAITOK | M_ZERO);
+		/* Data alone is changed for every thread at once. */
+		s->perthread = ms->funcs_count > 0 &&
+		    (ms->flags & LIVEPATCH_SET_PERTHREAD) != 0;
+		s->funcs = mallocarray(MAX(ms->funcs_count, 1),
+		    sizeof(*s->funcs), M_LIVEPATCH, M_WAITOK | M_ZERO);
 		/* Counted as it fills, for livepatch_file_free(). */
 		f->nsets = i + 1;
 		s->nfuncs = ms->funcs_count;
@@ -1365,6 +1799,17 @@ livepatch_read(struct livepatch_file *f)
 	error = livepatch_read_objhooks(f);
 	if (error != 0)
 		return (error);
+	error = livepatch_read_data(f);
+	if (error != 0)
+		return (error);
+	for (i = 0; i < f->nsets; i++) {
+		if (f->sets[i].nfuncs == 0 &&
+		    !livepatch_has_data(&f->sets[i])) {
+			printf("livepatch: %s: set %s changes nothing\n",
+			    lf->filename, f->sets[i].name);
+			return (EINVAL);
+		}
+	}
 	error = livepatch_read_stubs(f);
 	if (error != 0)
 		return (error);
@@ -1830,7 +2275,8 @@ static int	livepatch_rendezvous(struct livepatch_rv *rv);
  * patch in rv->target, a module that has been linked and has not run.
  * Nobody is inside.  The CPUs stop for the other writers of kernel text:
  * none of them writes between the look at the entries and the jumps, and
- * from the end of the stop they are kept out (livepatch_claims()).
+ * from the end of the stop they are kept out (livepatch_claims()).  And
+ * change the static data of the module that those sets change.
  */
 static int
 livepatch_rv_coming(struct livepatch_rv *rv)
@@ -1841,6 +2287,12 @@ livepatch_rv_coming(struct livepatch_rv *rv)
 	size_t i, j;
 	int pass;
 
+	for (i = 0; i < rv->file->nsets; i++) {
+		s = &rv->file->sets[i];
+		if (s->enabled && (rv->busy.what = livepatch_data_blocked(s,
+		    rv->target)) != NULL)
+			return (EFTYPE);
+	}
 	for (pass = 0; pass < 2; pass++) {
 		for (i = 0; i < rv->file->nsets; i++) {
 			s = &rv->file->sets[i];
@@ -1862,6 +2314,8 @@ livepatch_rv_coming(struct livepatch_rv *rv)
 				    fn->len);
 				rv->count++;
 			}
+			if (s->enabled && pass != 0)
+				livepatch_data_on(s, rv->target, false);
 		}
 	}
 	return (0);
@@ -2030,8 +2484,16 @@ livepatch_coming(const struct livepatch_mod *m)
 		}
 		n = 0;
 		what = NULL;
-		if (i < f->nsets && livepatch_rv_simple(livepatch_rv_coming,
-		    f, t, &n, &what) != 0) {
+		if (i < f->nsets)
+			error = livepatch_rv_simple(livepatch_rv_coming, f, t,
+			    &n, &what);
+		if (error == EFTYPE) {
+			livepatch_unbind(f, t);
+			printf("livepatch: %s: the static data %s of %s is not "
+			    "what the patch was made for; %s is not loaded\n",
+			    f->lf->filename, what, lf->filename, lf->filename);
+			return (error);
+		} else if (error != 0) {
 			livepatch_unbind(f, t);
 			printf("livepatch: %s: %s of %s has a DTrace probe "
 			    "where the enabled patch redirects it; %s is "
@@ -2609,12 +3071,27 @@ livepatch_busy(struct livepatch_rv *rv, const struct thread *td,
 	return (EBUSY);
 }
 
+/* The same where the thread has v, which the static data what has held. */
+static int
+livepatch_busy_given(struct livepatch_rv *rv, const struct thread *td,
+    const char *what, uintptr_t v)
+{
+	struct livepatch_range r;
+
+	memset(&r, 0, sizeof(r));
+	r.name = what;
+	return (livepatch_busy(rv, td, &r, v));
+}
+
 static int
 livepatch_scan(struct livepatch_rv *rv, struct thread *td, uintptr_t sp,
     uintptr_t own_below)
 {
 	const struct livepatch_range *r;
+	const uintptr_t *regs;
+	const char *what;
 	uintptr_t fp, lo, hi, own, swret, w, v;
+	size_t i, n;
 	bool copies, ret;
 
 	/* Where a thread that is switched out goes on, if not on its stack. */
@@ -2622,6 +3099,15 @@ livepatch_scan(struct livepatch_rv *rv, struct thread *td, uintptr_t sp,
 		r = livepatch_hit(rv, &v, (uintptr_t)(&v + 1), false, &ret);
 		if (r != NULL)
 			return (livepatch_busy(rv, td, r, v));
+	}
+	if (sp == 0 && rv->given != NULL) {
+		regs = livepatch_md_switch_regs(td, &n);
+		for (i = 0; i < n; i++) {
+			what = livepatch_data_given(rv->given, regs[i]);
+			if (what != NULL)
+				return (livepatch_busy_given(rv, td, what,
+				    regs[i]));
+		}
 	}
 
 	if (!rv->live)
@@ -2644,6 +3130,9 @@ livepatch_scan(struct livepatch_rv *rv, struct thread *td, uintptr_t sp,
 	copies = text_copies_any();
 	for (w = lo; w + sizeof(uintptr_t) <= hi; w += sizeof(uintptr_t)) {
 		v = LIVEPATCH_ADDR(*(const uintptr_t *)w);
+		if (rv->given != NULL && w >= own_below &&
+		    (what = livepatch_data_given(rv->given, v)) != NULL)
+			return (livepatch_busy_given(rv, td, what, v));
 		r = livepatch_hit(rv, (const uintptr_t *)w, hi, w < own_below,
 		    &ret);
 		if (r == NULL && copies) {
@@ -2805,7 +3294,9 @@ livepatch_rv_master(struct livepatch_rv *rv)
 		return (error);
 
 	/*
-	 * Nobody is inside: check the text, then write it.  A function that
+	 * Nobody is inside: check the text and the data, then write them,
+	 * the data first: it is changed as a whole or not at all, and the
+	 * text has been found good by then.  A function that
 	 * a replaced set redirects must hold that set's jump, any other
 	 * function of the new set its own code.
 	 */
@@ -2842,6 +3333,9 @@ livepatch_rv_master(struct livepatch_rv *rv)
 			}
 		}
 	}
+	error = livepatch_rv_data(rv);
+	if (error != 0)
+		return (error);
 
 	for (i = 0; i < s->nfuncs; i++) {
 		fn = &s->funcs[i];
@@ -3127,6 +3621,10 @@ livepatch_report(const struct livepatch_set *s, const struct livepatch_rv *rv,
 	} else if (error == EIO)
 		printf("livepatch: %s: the text of %s is not as expected "
 		    "(DTrace probe?)\n", s->name, rv->busy.what);
+	else if (error == EFTYPE)
+		printf("livepatch: %s: the static data %s no longer holds "
+		    "what it was built with (a sysctl, another patch?)\n",
+		    s->name, rv->busy.what);
 	return (error);
 }
 
@@ -3323,10 +3821,53 @@ livepatch_transition(struct livepatch_set *s, bool enable, bool replace,
 		rv->replaced[i]->enabled = false;
 		printf("livepatch: %s: replaced by %s\n",
 		    rv->replaced[i]->name, s->name);
+		livepatch_data_told(rv->replaced[i]);
 	}
+	if (error == 0 && !enable)
+		livepatch_data_told(s);
 	free(rv->replaced, M_LIVEPATCH);
 	free(rv->ranges, M_LIVEPATCH);
 	free(rv, M_LIVEPATCH);
+	return (error);
+}
+
+/*
+ * The data of s, in a stop of its own, for a switch thread by thread: new
+ * once every thread runs the new code, old before the first one goes back
+ * to the old, so that the old code never meets the new values.  With dry,
+ * only see whether enabling it is possible.
+ */
+static int
+livepatch_data_switch(struct livepatch_set *s, bool enable, bool dry,
+    struct livepatch_set **replaced, size_t nreplaced)
+{
+	struct livepatch_rv *rv;
+	size_t i;
+	int error;
+	bool any;
+
+	sx_assert(&livepatch_lock, SA_XLOCKED);
+	any = livepatch_has_data(s);
+	for (i = 0; i < nreplaced; i++)
+		any = any || livepatch_has_data(replaced[i]);
+	if (!any)
+		return (0);
+	rv = malloc(sizeof(*rv), M_LIVEPATCH, M_WAITOK | M_ZERO);
+	rv->work = livepatch_rv_data;
+	rv->set = s;
+	rv->enable = enable;
+	rv->dry = dry;
+	rv->replaced = replaced;
+	rv->nreplaced = nreplaced;
+	rv->self_td = curthread;
+	error = livepatch_report(s, rv, livepatch_rendezvous(rv));
+	free(rv, M_LIVEPATCH);
+	if (error == 0 && !dry) {
+		for (i = 0; i < nreplaced; i++)
+			livepatch_data_told(replaced[i]);
+		if (!enable)
+			livepatch_data_told(s);
+	}
 	return (error);
 }
 
@@ -4124,6 +4665,21 @@ livepatch_tr_run(struct livepatch_tr *tr, uintptr_t self_sp)
 }
 
 /*
+ * The new values at the end of a switch thread by thread.  The functions
+ * are switched, so there is no way to refuse any more: the values have been
+ * looked at before the switch, and what has changed since is told of.
+ */
+static void
+livepatch_data_late(struct livepatch_set *s, struct livepatch_set **replaced,
+    size_t nreplaced)
+{
+
+	if (livepatch_data_switch(s, true, false, replaced, nreplaced) != 0)
+		printf("livepatch: %s: is enabled without the static data it "
+		    "changes\n", s->name);
+}
+
+/*
  * The switch is complete, one way or the other.  The hooks of sets that
  * are replaced do not run: the new set takes their state over.
  */
@@ -4144,6 +4700,8 @@ livepatch_tr_finish(struct livepatch_tr *tr)
 	if (tr->back) {
 		printf("livepatch: %s: turned back, %s\n", s->name,
 		    tr->enable ? "not enabled" : "still enabled");
+		if (!tr->enable)
+			livepatch_data_late(s, NULL, 0);
 		if (tr->enable && ms->post_patch != NULL)
 			ms->post_patch(ECANCELED);
 		else if (!tr->enable && ms->post_unpatch != NULL)
@@ -4156,6 +4714,7 @@ livepatch_tr_finish(struct livepatch_tr *tr)
 		}
 		s->enabled = true;
 		printf("livepatch: %s: enabled\n", s->name);
+		livepatch_data_late(s, tr->replaced, tr->nreplaced);
 		if (ms->post_patch != NULL)
 			ms->post_patch(0);
 		livepatch_objhooks_run(s, NULL, true);
@@ -4420,7 +4979,13 @@ livepatch_set_enable(struct livepatch_set *s, bool enable, uintptr_t self_sp)
 	}
 
 	if (s->perthread != 0 && (tr = livepatch_tr_new(s, enable)) != NULL) {
-		error = livepatch_tr_run(tr, self_sp);
+		error = livepatch_data_switch(s, enable, enable, tr->replaced,
+		    tr->nreplaced);
+		if (error == 0) {
+			error = livepatch_tr_run(tr, self_sp);
+			if (error != 0 && error != EINPROGRESS && !enable)
+				livepatch_data_late(s, NULL, 0);
+		}
 		if (error == 0) {
 			livepatch_tr_finish(tr);
 			goto out;
@@ -4621,6 +5186,32 @@ livepatch_sysctl_replaces(SYSCTL_HANDLER_ARGS)
 	return (error);
 }
 
+/* The static data that the set changes: object+offset, size, and how it is. */
+static int
+livepatch_sysctl_data(SYSCTL_HANDLER_ARGS)
+{
+	const struct livepatch_data *d;
+	struct livepatch_set *s;
+	struct sbuf sb;
+	size_t i, n;
+	int error;
+
+	s = arg1;
+	sbuf_new_for_sysctl(&sb, NULL, 128, req);
+	sx_slock(&livepatch_lock);
+	for (i = n = 0; !s->file->dying && i < s->file->ndata; i++) {
+		d = &s->file->data[i];
+		if (d->set == s)
+			sbuf_printf(&sb, "%s%s+%zu:%zu=%s", n++ == 0 ? "" :
+			    " ", d->md->sym, d->md->off, d->md->size,
+			    d->addr == 0 ? "pending" : d->on ? "new" : "old");
+	}
+	sx_sunlock(&livepatch_lock);
+	error = sbuf_finish(&sb);
+	sbuf_delete(&sb);
+	return (error);
+}
+
 /* Functions of the set whose module is not loaded. */
 static int
 livepatch_sysctl_pending(SYSCTL_HANDLER_ARGS)
@@ -4708,6 +5299,11 @@ livepatch_register(struct livepatch_file *f)
 		SYSCTL_ADD_PROC(&f->ctx, SYSCTL_CHILDREN(node), OID_AUTO,
 		    "syms", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, s, 0,
 		    livepatch_sysctl_syms, "A", "Functions replaced (name:sympos)");
+		SYSCTL_ADD_PROC(&f->ctx, SYSCTL_CHILDREN(node), OID_AUTO,
+		    "data", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, s, 0,
+		    livepatch_sysctl_data, "A",
+		    "Static data changed (object+offset:size=new, old or "
+		    "pending)");
 		SYSCTL_ADD_STRING(&f->ctx, SYSCTL_CHILDREN(node), OID_AUTO,
 		    "file", CTLFLAG_RD | CTLFLAG_MPSAFE, f->lf->filename, 0,
 		    "Module that holds the set");
@@ -4761,6 +5357,58 @@ livepatch_modules(linker_file_t lf)
 	return (n);
 }
 
+/* The work of livepatch_left(): is every thread outside the ranges? */
+static int
+livepatch_rv_left(struct livepatch_rv *rv)
+{
+	return (livepatch_threads(rv, livepatch_check_td));
+}
+
+/*
+ * No set of f is enabled, but its data has led into the patch: has every
+ * thread left it?  A thread can have read the address before the data was
+ * changed back and go there after that, when it was in none of the patch's
+ * code, or have got there since.  So the threads are looked at once more
+ * before the memory goes, for that address, too, in the registers that an
+ * interrupt or a switch has saved and in every word of a stack: one that
+ * is left over keeps the module, not a switch.
+ */
+static int
+livepatch_left(const struct livepatch_file *f, uintptr_t self_sp)
+{
+	struct livepatch_range ranges[LIVEPATCH_RANGES(1)];
+	struct livepatch_rv *rv;
+	int error;
+
+	sx_assert(&livepatch_lock, SA_XLOCKED);
+	if (!f->given)
+		return (0);
+	memset(ranges, 0, sizeof(ranges));
+	rv = malloc(sizeof(*rv), M_LIVEPATCH, M_WAITOK | M_ZERO);
+	rv->work = livepatch_rv_left;
+	rv->given = f;
+	rv->self_td = curthread;
+	rv->self_sp = self_sp;
+	rv->ranges = ranges;
+	livepatch_range_module(ranges, &rv->nranges, f);
+	error = livepatch_rendezvous_tries(rv);
+	if (error != 0) {
+		if (error == EBUSY)
+			printf("livepatch: %s: thread %d (pid %d, %s) may "
+			    "still use %s of it (%#jx); try again later\n",
+			    f->lf->filename, rv->busy.tid, rv->busy.pid,
+			    rv->busy.comm, rv->busy.what,
+			    (uintmax_t)rv->busy.addr);
+		else
+			printf("livepatch: %s: process %d (%s) kept %s\n",
+			    f->lf->filename, rv->busy.pid, rv->busy.comm,
+			    rv->busy.what);
+		error = EBUSY;
+	}
+	free(rv, M_LIVEPATCH);
+	return (error);
+}
+
 /*
  * The first handler to run: DTrace takes the probes of a file away in its
  * own, and does not give them back when a later one refuses the unload.
@@ -4805,6 +5453,9 @@ livepatch_kld_unload_try(void *arg __unused, linker_file_t lf, int *error)
 			*error = EBUSY;
 		}
 	}
+	if (f != NULL && *error == 0 && !f->dying)
+		*error = livepatch_left(f,
+		    (uintptr_t)__builtin_frame_address(0));
 	/* No set of it is enabled from here on (livepatch_link_stays()). */
 	if (f != NULL && *error == 0 && !f->dying) {
 		f->dying = true;
