@@ -476,17 +476,17 @@ def named(names, most=3):
 
 
 def problem(f):
-    text = "%s has another layout with the patch: %s%s.  " % (
-        f.name, f.text(),
-        "" if not f.holders else ", and so has what holds it (%s)" %
-        named(sorted(f.holders)))
+    inside = ", and so has what holds it (%s)" % named(sorted(f.holders)) \
+        if f.holders else ""
     if f.holes:
-        text += ("Nothing was there, so in the objects that are there when "
-                 "the patch is enabled it is what their memory held, zero "
-                 "where that was cleared (code of %s uses the structure); "
-                 "--layout-ok %s if the new code can do with that")
+        why = ("Nothing was there, so in the objects that are there when "
+               "the patch is enabled it is what their memory held, zero "
+               "where that was cleared (code of %s uses the structure); "
+               "--layout-ok %s if the new code can do with that")
     else:
-        text += ("The objects that are there when the patch is enabled keep "
-                 "the old one (code of %s uses it); --layout-ok %s if none "
-                 "of them gets to the new code")
-    return text % (named(f.files), plain(f.name))
+        why = ("The objects that are there when the patch is enabled keep "
+               "the old one (code of %s uses it); --layout-ok %s if none "
+               "of them gets to the new code, and none that is made with "
+               "the patch to the old code when it is disabled")
+    return "%s has another layout with the patch: %s%s.  %s" % (
+        f.name, f.text(), inside, why % (named(f.files), plain(f.name)))

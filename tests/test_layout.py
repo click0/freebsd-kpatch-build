@@ -144,7 +144,8 @@ class LayoutTest(unittest.TestCase):
                       "and so has what holds it (struct holder, struct "
                       "outer).", self.errors[0])
         self.assertIn("--layout-ok softc if none of them gets to the new "
-                      "code", self.errors[0])
+                      "code, and none that is made with the patch to the "
+                      "old code when it is disabled", self.errors[0])
         self.assertFalse(f.holes)
 
     def test_holder_with_a_change_of_its_own(self):
@@ -359,6 +360,16 @@ int look(struct box *b) { return (other(b)%s); }
         self.assertEqual(read, ["look1.o"] * 2 + ["look1.o", "look2.o"] +
                          ["other%d.o" % i for i in range(2, 7)] +
                          ["look2.o"] * 2)
+
+    def test_names_from_a_damaged_file(self):
+        """A name can be any string; it is not a format."""
+        for holes in (False, True):
+            f = layout.Finding("struct %s%d", ["'100%' is gone"], holes)
+            f.files, f.holders = ["%n.c"], {"struct %(x)s"}
+            text = layout.problem(f)
+            for word in ("struct %s%d has", "'100%' is gone", "%n.c",
+                         "(struct %(x)s)", "--layout-ok %s%d if"):
+                self.assertIn(word, text)
 
     def test_types_in_a_circle(self):
         """A damaged file can say that a structure without a name has

@@ -205,8 +205,13 @@ a structure that lives on the stack of the changed functions, for one. It
 is also for a new member in a hole when the new code can do with what
 was there: `struct bstp_port` gets a flag from `5b3379087` of
 `stable/15`, and the bridge has its memory cleared, so the flag is not
-set in any port that is there. For a fix that needs a member in existing objects there are
-the shadow variables (4.7).
+set in any port that is there. The way back is the one that is easy to
+forget. `958de92ab` of `releng/15.1` does without the list of pages in the
+objects of the device pager, and its code takes any object. The old code
+does not: a mapping of `/dev/mem` made with that patch had no list, and
+the next page the program read after the patch was disabled panicked the
+kernel. For a fix that needs a member in existing objects there are the
+shadow variables (4.7).
 
 New data otherwise comes with the code that refers to it. A file can add
 a variable for another one to use, or a sysctl, and none of its own
