@@ -445,7 +445,7 @@ class DiscoverTest(tu.TmpCase):
         self.assertEqual(cmd.variant("/w/a.o"), [
             "cc", "-target", "x86_64-unknown-freebsd16.0", "-c", "-O2",
             "-I.", "-I" + self.src, os.path.join(self.src, "kern/a.c"),
-            "-ffunction-sections", "-fdata-sections", "-Wno-error", "-o",
+            "-g", "-ffunction-sections", "-fdata-sections", "-Wno-error", "-o",
             "/w/a.o"])
 
     def test_filemon(self):

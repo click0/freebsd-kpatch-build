@@ -469,6 +469,10 @@ not a plan to replace the author's subsystem.
       docs/DESIGN.md 4.14).
 - [x] New per-CPU and per-vnet variables (`DPCPU_DEFINE`, `VNET_DEFINE`)
       in a patch (2026-12-28; `vars.vm`; docs/DESIGN.md 2).
+- [x] A patch that gives a structure another layout is refused, told by
+      the debug information of both builds; `--layout-ok NAME` lets one
+      pass (2026-12-28; `tests/test_layout.py`,
+      `tests/fuzz/test_fuzz_layout.py`; docs/DESIGN.md 2).
 - [ ] arm64, what is left: an arm64 machine that is not QEMU.
 
 ## Upstream items worth tracking

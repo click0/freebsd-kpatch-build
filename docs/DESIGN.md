@@ -174,6 +174,45 @@ variable from a pointer next to it, as it does for the kernel's data
 `vars.vm` runs both kinds, for a function of the kernel and one of a
 module.
 
+The third kind of data is what the kernel has allocated. A patch that
+gives a structure a member moves the members behind it, and to a
+comparison of code the functions that read them are changed functions
+like any other: an offset is a number. The new code would read the
+objects that are there by the new layout and write behind their end. So
+the tool compares the types too. The compiler writes them into the debug
+information of every object (`-g`, which the tool adds when the kernel's
+own flags do not ask for it), `kpb/dwarf.py` reads them, and
+`kpb/layout.py` compares, for every object of which something goes into
+the patch, each structure and union by its name. Another layout is:
+
+- another size;
+- a member that is gone, lies elsewhere, or has another size or type. A
+  type is what the bytes mean: `int` and `u_int` are the same one, and so
+  are `void *` and `struct foo *`, but not `struct foo *` and
+  `struct bar *`, nor two functions with other arguments;
+- a new member where no member was, in a hole for example: its bytes are
+  in the objects that are there, and nobody has set them.
+
+One more member of a union that is no larger for it is none. The patch is
+refused with the name of the structure and what is different, once for
+all files that use it and without those that only have it inside
+(`--layout-ok` for the inner one speaks for them, too: where one of them
+is, one of the inner ones is). A structure that the original of a changed
+file knows by name only is looked up in the other objects of the build.
+`--layout-ok NAME` lets a patch pass whose author knows that no object of
+the other layout gets to the code, when enabled and when disabled again:
+a structure that lives on the stack of the changed functions, for one. It
+is also for a new member in a hole when the new code can do with what
+was there: `struct bstp_port` gets a flag from `5b3379087` of
+`stable/15`, and the bridge has its memory cleared, so the flag is not
+set in any port that is there. The way back is the one that is easy to
+forget. `958de92ab` of `releng/15.1` does without the list of pages in the
+objects of the device pager, and its code takes any object. The old code
+does not: a mapping of `/dev/mem` made with that patch had no list, and
+the next page the program read after the patch was disabled panicked the
+kernel. For a fix that needs a member in existing objects there are the
+shadow variables (4.7).
+
 New data otherwise comes with the code that refers to it. A file can add
 a variable for another one to use, or a sysctl, and none of its own
 functions differs: the fix for AMD's erratum 1718 puts both into `pmap.c`,
@@ -2333,16 +2372,14 @@ open; the branch's form has neither.
   made from a diff for each (`--kernel-patch`); one diff cannot name
   files of both, because they have no directory in common. A binary
   module without its objects cannot be a target.
-- **The tool compares code, not types.** A patch that gives a structure
-  a field moves the fields behind it, and to the tool the functions that
-  read them are changed functions like any other. The patch is built and
-  can be loaded, and the new code then reads the structures that are
-  there by the new layout and writes behind their end. Of the fixes tried
-  `053bec5fa` of `stable/15` (`struct iflib_ctx`) is one: with it the
-  network interface was dead after its next `ifconfig down`
-  (docs/UPSTREAM.md, 2026-12-28). So look for structures in the diff
-  first; a patch for a small fix that changes dozens of functions which
-  the diff does not touch is a sign of one.
+- **The tool compares layouts, not meanings.** A structure that gets
+  another layout is refused (section 2), for the objects that are there
+  keep the old one. What the same bytes stand for no debug information
+  says: a constant or an enumerator with another value, a flag that is
+  used for something else, a lock that now protects one member more. New
+  code reads what old code has written, and the other way round after the
+  patch is disabled, so look for such changes in the diff. Of an object
+  whose debug information cannot be read `build` says so and goes on.
 - **Static data is written, not converted** (4.14). `--change-data`
   replaces the first value of an object that still holds it. What the
   kernel has made of the old values since (a sum of a table, a copy in

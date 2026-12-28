@@ -491,9 +491,10 @@ flowchart TD
 
 ## 13. What it cannot do
 
-- Change a structure's layout or the size of static data (shadow
-  variables are the way around the first), or a value that the running
-  kernel has changed since it started.
+- Change a structure's layout (the tool compares the structures of both
+  builds and refuses the patch; shadow variables are the way around) or
+  the size of static data, or a value that the running kernel has changed
+  since it started.
 - Patch assembly sources, or what the build generates other files from.
 - Patch a function that some thread never leaves: the switch gives
   `EBUSY` and names the thread, or, thread by thread, stays open until

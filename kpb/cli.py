@@ -21,8 +21,8 @@ import re
 import sys
 import tempfile
 
-from . import (__version__, build, diff, elf, extract, hooks, index, meta,
-               module, patchmap, snapshot)
+from . import (__version__, build, diff, elf, extract, hooks, index, layout,
+               meta, module, patchmap, snapshot)
 from .kernel import SIDES, KernelError, KernelImage, ModuleImage
 
 
@@ -96,8 +96,20 @@ def add_data_arg(p):
                         "kernel/ only)")
 
 
+def add_layout_arg(p):
+    p.add_argument("--layout-ok", action="append", metavar="NAME",
+                   dest="layout_ok",
+                   help="a structure to which the patch gives another "
+                        "layout, a member more for one, and of which no "
+                        "object that is there when the patch is enabled or "
+                        "disabled gets to code that expects the other "
+                        "layout, or that code can do with it (repeatable): "
+                        "only you can know that")
+
+
 def add_patch_args(p):
     add_data_arg(p)
+    add_layout_arg(p)
     p.add_argument("--patch", action="append", metavar="PATCH",
                    help="the patch the objects come from (repeatable); "
                         "with --srcdir, functions whose code differs only "
@@ -201,6 +213,7 @@ def main(argv=None):
                    help="require the running kernel to have the same "
                         "build-id")
     add_data_arg(b)
+    add_layout_arg(b)
     b.add_argument("--keep-line-only", action="store_true",
                    help="also patch functions whose code differs only in "
                         "__LINE__ values (left out by default)")
@@ -401,6 +414,7 @@ def cmd_diff(args):
                                          diff.ObjInfo(p, src),
                                          maps.get(p), touched,
                                          args.change_data or ()))
+    layout.check(results, args.layout_ok or ())
     if args.json:
         json.dump([r.as_dict() for r in results], sys.stdout, indent=2)
         print()
@@ -424,7 +438,7 @@ def cmd_extract(args):
                                    os.path.dirname(os.path.abspath(
                                        args.kernel)),
                                    [args.target] if args.target else []),
-                               args.change_data or ())
+                               args.change_data or (), args.layout_ok or ())
     build.print_report(diffs, exs, fh=sys.stdout)
     hooks = {h: getattr(args, h) for h in meta.HOOK_NAMES}
     objdir = args.objdir or os.path.dirname(os.path.abspath(args.kernel))

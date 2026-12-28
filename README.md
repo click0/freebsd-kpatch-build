@@ -219,6 +219,7 @@ kldunload fix_foo
 | `--replace-set SET` | a cumulative patch that takes the place of the patch `SET` only and leaves the other enabled ones alone; can be repeated (`kernel/` only) |
 | `--per-thread` | a patch that is switched thread by thread: enabling and disabling do not fail while threads are in the functions, each thread moves to the other code when it has left them (`kernel/` only) |
 | `--change-data NAME` | the patch changes the first value of this static data (a function in a table of methods, a limit): the kernel writes the new values when the patch is enabled and the old ones when it is disabled, and refuses to enable it when the data holds something else by then; can be repeated (`kernel/` only) |
+| `--layout-ok NAME` | the patch gives the structure `NAME` another layout (a member more, a member elsewhere), and no object of it that is there when the patch is enabled or disabled gets to code that expects the other layout, or that code can do with it (a new member in a hole of memory that was cleared is zero); can be repeated. Only you can know that; without the option `build` refuses the patch |
 | `--only OBJECT` | patch only this object: `kernel`, or a module by its file name (`cc_dctcp.ko`); can be repeated (default: the kernel and every module built with it that the patch changes) |
 | `--module-dir DIR` | a module built outside the kernel build (a port, a driver of your own): the directory of its `Makefile`, with the module built there. The patches are then for its sources and apply in `DIR`, not in `SRCDIR`; can be repeated (`kernel/` only) |
 | `--module-src DIR` | with several `--module-dir`: the directory the patches apply in |
@@ -380,9 +381,12 @@ kpatch-build inspect --kernel kernel.full fix.ko             # records, checked
 
 ## What cannot be live-patched
 
-* structure layouts, and static or global data that changes its size (a
-  constant that only functions of its file read may); on the upstream
-  kernel side no static data at all (see below);
+* structure layouts: the objects that are there keep the old one. `build`
+  compares the structures of both builds and refuses the patch
+  ([docs/DESIGN.md](docs/DESIGN.md#2-pieces));
+* static or global data that changes its size (a constant that only
+  functions of its file read may); on the upstream kernel side no static
+  data at all (see below);
 * new or changed `SYSINIT` and `MODULE` entries (linker sets), and
   changed `SYSCTL` entries; new ones can;
 * the first value of a variable of `DPCPU_DEFINE()` or `VNET_DEFINE()`,

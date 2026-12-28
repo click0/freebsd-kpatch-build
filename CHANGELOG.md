@@ -55,6 +55,14 @@
   that only took such a variable away. A pointer in the first value is
   refused, and so are more bytes than the kernel has room for.
   `tests/realkernel/vars.vm`; docs/DESIGN.md section 2.
+- `build` refuses a patch that gives a structure another layout. It
+  compares the debug information of the original and of the patched
+  objects (`kpb/dwarf.py`, `kpb/layout.py`) and names the structure and
+  the member: until now such a patch was built without a word, and its
+  code read a member that the objects of the running kernel do not have.
+  `--layout-ok NAME` is for a structure of which no such object gets to
+  the new code; `diff` and `extract` have it too. `tests/test_layout.py`,
+  `tests/fuzz/test_fuzz_layout.py`; docs/DESIGN.md section 2.
 
 ## 0.4.0 (2026-12-27)
 

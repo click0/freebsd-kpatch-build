@@ -1,0 +1,492 @@
+"""layout.py — structures to which a patch gives another layout (kpatch-build)
+
+A live patch replaces code; what the old code has allocated stays as it is.
+A patch that adds a member to a structure makes code that reads it in
+objects which have no room for it, and nothing in the code tells: an
+offset or a size is a number like any other.  The debug information of the
+two builds does tell.  This file compares it, structure by structure, for
+the objects of which something goes into the patch.
+
+What counts as another layout: another size; a member that is gone, lies
+elsewhere, or has another size or type; a new one where no member was.
+A new name for bytes that members had before and still have, one more
+member of a union for example, does not.
+
+A structure that only holds a changed one, by value, is named with it and
+not by itself: an object of the one is there where one of the other is.
+
+Author: Vladyslav V. Prodan
+Contact: github.com/click0
+Version: 0.4.0
+Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+"""
+
+from . import dwarf, elf
+from .dwarf import (AT_BIT_LOCATION, AT_BIT_OFFSET, AT_BIT_SIZE,
+                    AT_BYTE_SIZE, AT_DECLARATION, AT_LOCATION, AT_TYPE)
+
+DEPTH = 12              # of types inside types
+STEPS = 200000          # for one structure; more is a damaged file
+LOOK_AT = 5             # definitions of one name, in other objects
+KEEP = 8                # objects whose types are kept in memory
+SAID = 4                # differences that a message lists
+
+
+class Member:
+    __slots__ = ("name", "off", "size", "type")
+
+    def __init__(self, name, off, size, mtype):
+        self.name = name
+        self.off = off          # in bits
+        self.size = size        # in bits; None: an array without a size
+        self.type = mtype       # Types.key()
+
+    def end(self):
+        return self.off + (self.size or 0)
+
+
+class Layout:
+    """What an object says of one structure or union."""
+
+    __slots__ = ("name", "size", "members")
+
+    def __init__(self, name, size, members):
+        self.name = name        # "struct foo", or the name of a typedef
+        self.size = size        # in bytes
+        self.members = members
+
+    def inside(self):
+        """Names of the structures that it holds by value."""
+        out = set()
+        for m in self.members:
+            held(m.type, out)
+        return out
+
+
+def held(key, out):
+    if key[0] == "array":
+        held(key[2], out)
+    elif key[0] == "struct":
+        out.add(key[1])
+    elif key[0] == "anon":
+        for _n, _off, _size, k in key[2]:
+            held(k, out)
+
+
+def same_type(a, b):
+    """Whether what one type has written the other reads as the same.  A
+    number is as good as one of its size; so is a pointer to nothing in
+    particular as one to a structure, but not one to another structure,
+    nor a function called with other arguments."""
+    if a[0] != b[0]:
+        return False
+    if a[0] == "pointer":
+        return a[1] is None or b[1] is None or same_type(a[1], b[1])
+    if a[0] == "array":
+        return a[1] == b[1] and same_type(a[2], b[2])
+    if a[0] == "function":
+        return a[3] == b[3] and len(a[2]) == len(b[2]) and \
+            same_type(a[1], b[1]) and \
+            all(same_type(x, y) for x, y in zip(a[2], b[2]))
+    if a[0] == "anon":
+        return a[1] == b[1] and len(a[2]) == len(b[2]) and \
+            all(x[:3] == y[:3] and same_type(x[3], y[3])
+                for x, y in zip(a[2], b[2]))
+    return a == b
+
+
+class Types:
+    """The structures of one object: by_name, {name: [Layout]}, more than
+    one when functions have a type of that name for themselves."""
+
+    def __init__(self, path):
+        self.dw = dwarf.Dwarf(elf.ElfFile(path))
+        self.known = bool(self.dw.info)
+        self.by_name = {}
+        self._names = {}
+        self._keys = {}
+        self._steps = 0
+        for off, e in self.dw.entries.items():
+            if e.tag == dwarf.TAG_TYPEDEF and e.name:
+                to = self.dw.entries.get(e.attrs.get(AT_TYPE))
+                if to is not None and to.tag in dwarf.KINDS and not to.name:
+                    self._names.setdefault(to.offset, e.name)
+        for off, e in self.dw.entries.items():
+            if e.tag not in dwarf.KINDS or e.attrs.get(AT_DECLARATION):
+                continue
+            name = self.name(e)
+            if name is not None:
+                self.by_name.setdefault(name, []).append(off)
+
+    def name(self, entry):
+        """The name a structure is known by; None: it has none, and is a
+        part of the one around it."""
+        if entry.name:
+            return "%s %s" % (dwarf.KINDS[entry.tag], entry.name)
+        return self._names.get(entry.offset)
+
+    def layouts(self, name):
+        found = self.by_name.get(name, [])
+        for i, off in enumerate(found):
+            if not isinstance(off, Layout):
+                self._steps = 0
+                e = self.dw.entries[off]
+                found[i] = Layout(name, e.attrs.get(AT_BYTE_SIZE, 0),
+                                  self.members(e))
+        return found
+
+    def members(self, entry, base=0, prefix="", depth=0):
+        """The members of a structure, those of the ones without a name
+        inside it among them: 'u.x' for one of a member u."""
+        out = []
+        if depth > DEPTH:
+            return out
+        for m in entry.children:
+            if m.tag != dwarf.TAG_MEMBER:
+                continue
+            self.step()
+            off = base + self.bit_place(m)
+            to = m.attrs.get(AT_TYPE)
+            bare = self.dw.bare(to)
+            if bare is not None and bare.tag in dwarf.KINDS and \
+                    self.name(bare) is None and \
+                    not bare.attrs.get(AT_DECLARATION):
+                out += self.members(bare, off, prefix + (
+                    m.name + "." if m.name else ""), depth + 1)
+                continue
+            size = m.attrs.get(AT_BIT_SIZE)
+            if size is None:
+                size = self.dw.size(to)
+                size = None if size is None else size * 8
+            out.append(Member(prefix + (m.name or "?"), off, size,
+                              self.key(to)))
+        return out
+
+    def step(self):
+        """Types that name each other in a circle would never end."""
+        self._steps += 1
+        if self._steps > STEPS:
+            raise dwarf.DwarfError("%s: types without an end" %
+                                   self.dw.obj.path)
+
+    def bit_place(self, m):
+        """Where a member lies, in bits (little endian)."""
+        at = m.attrs.get(AT_BIT_LOCATION)
+        if at is not None:
+            return at
+        at = (m.attrs.get(AT_LOCATION) or 0) * 8
+        high = m.attrs.get(AT_BIT_OFFSET)
+        if high is None:
+            return at
+        # The way of DWARF 2: counted from the highest bit of a unit of
+        # that many bytes, and less than nothing for a field that begins
+        # in one and ends behind it, in as many bytes as the compiler likes.
+        unit = m.attrs.get(AT_BYTE_SIZE) or \
+            self.dw.size(m.attrs.get(AT_TYPE)) or 0
+        for width in (8, 16, 32, 64):
+            if 0 < (1 << width) - high <= 128:
+                high -= 1 << width
+                break
+        return at + unit * 8 - high - (m.attrs.get(AT_BIT_SIZE) or 0)
+
+    def key(self, off, depth=0):
+        """A type as something to compare with same_type()."""
+        if off in self._keys:
+            return self._keys[off]
+        out = self._key(off, depth)
+        if depth == 0:
+            self._keys[off] = out
+        return out
+
+    def _key(self, off, depth):
+        self.step()
+        e = self.dw.bare(off)
+        if e is None:
+            return ("void",)
+        if depth > DEPTH:
+            return ("deep",)
+        to = e.attrs.get(AT_TYPE)
+        if e.tag == dwarf.TAG_POINTER:
+            t = self.dw.bare(to)
+            if t is None or t.tag not in dwarf.KINDS and \
+                    t.tag not in (dwarf.TAG_FUNCTION, dwarf.TAG_POINTER):
+                return ("pointer", None)
+            if t.tag in dwarf.KINDS:
+                name = self.name(t)
+                return ("pointer", None if name is None else
+                        ("struct", name))
+            return ("pointer", self.key(to, depth + 1))
+        if e.tag == dwarf.TAG_ARRAY:
+            return ("array", self.dw.count(e), self.key(to, depth + 1))
+        if e.tag == dwarf.TAG_FUNCTION:
+            args = [c for c in e.children if c.tag == dwarf.TAG_PARAMETER]
+            return ("function", self.key(to, depth + 1),
+                    tuple(self.key(a.attrs.get(AT_TYPE), depth + 1)
+                          for a in args),
+                    any(c.tag == dwarf.TAG_MORE for c in e.children))
+        if e.tag in dwarf.KINDS:
+            name = self.name(e)
+            if name is not None:
+                return ("struct", name)
+            return ("anon", e.attrs.get(AT_BYTE_SIZE), tuple(
+                (m.name, m.off, m.size, m.type)
+                for m in self.members(e, depth=depth + 1)))
+        return ("number", self.dw.size(off))
+
+
+def bytes_of(bits):
+    return "%d" % (bits // 8) if bits % 8 == 0 else \
+        "%d, bit %d" % (bits // 8, bits % 8)
+
+
+def covered(m, others):
+    """Whether every bit of a member is one of others."""
+    at = m.off
+    for o in sorted(others, key=lambda o: o.off):
+        if o.off <= at < o.end():
+            at = o.end()
+    return at >= m.end() and m.size is not None
+
+
+def differences(old, new):
+    """What makes two layouts different, as a list of phrases; nothing:
+    what one has written the other reads."""
+    was = {m.name: m for m in old.members}
+    now = {m.name: m for m in new.members}
+    gone = [m for m in old.members if m.name not in now]
+    out = []
+    moved = [m for m in new.members
+             if m.name in was and was[m.name].off != m.off]
+    for m in new.members:
+        o = was.get(m.name)
+        if o is None:
+            inplace = [g for g in gone if g.off == m.off and
+                       g.size == m.size]
+            if inplace:
+                gone.remove(inplace[0])
+                out.append("'%s' is where '%s' was" % (m.name,
+                                                       inplace[0].name))
+            elif old.size != new.size or gone or moved or \
+                    not covered(m, old.members):
+                out.append("'%s' is new at byte %s" % (m.name,
+                                                       bytes_of(m.off)))
+            continue
+        if o.size != m.size:
+            out.append("'%s' has another size" % m.name)
+        elif not same_type(o.type, m.type):
+            out.append("'%s' has another type" % m.name)
+    out += ["'%s' is gone" % m.name for m in gone]
+    if moved:
+        first = moved[0]
+        out.append("'%s'%s moved from byte %s to %s" % (
+            first.name, " and %d behind it have" % (len(moved) - 1)
+            if len(moved) > 1 else " has",
+            bytes_of(was[first.name].off), bytes_of(first.off)))
+    if not out and old.size == new.size:
+        return []
+    if old.size != new.size:
+        out.insert(0, "%d bytes instead of %d" % (new.size, old.size))
+    return out
+
+
+def in_holes(old, new):
+    """Whether all that is different are new members where none was: then
+    the objects that are there have the bytes, with whatever is in them."""
+    now = {m.name: m for m in new.members}
+    return old.size == new.size and all(
+        m.name in now and now[m.name].off == m.off and
+        now[m.name].size == m.size and same_type(m.type, now[m.name].type)
+        for m in old.members)
+
+
+def only_through(old, new, changed):
+    """The changed structures that two layouts of one name differ by, when
+    they have the same members otherwise."""
+    if [m.name for m in old.members] != [m.name for m in new.members] or \
+            not all(same_type(o.type, n.type)
+                    for o, n in zip(old.members, new.members)):
+        return set()
+    return new.inside() & changed
+
+
+class Finding:
+    """One structure with another layout: name; what, phrases;
+    files, the sources in whose code it is; holders, the names of those that
+    have it inside; holes, whether it is about in_holes() only."""
+
+    def __init__(self, name, what, holes=False):
+        self.name = name
+        self.what = what
+        self.holes = holes
+        self.files = []
+        self.holders = set()
+        self.allowed = False
+
+    def as_dict(self):
+        return {"name": self.name, "differences": self.what,
+                "files": self.files, "inside": sorted(self.holders),
+                "allowed": self.allowed}
+
+    def text(self):
+        said = self.what[:SAID]
+        if len(self.what) > SAID:
+            said.append("%d more" % (len(self.what) - SAID))
+        return "; ".join(said)
+
+
+def compare(old, new, elsewhere=None):
+    """{name: (old Layout, new Layout, [phrase])} of what two Types have by
+    one name and in two layouts.  elsewhere: a function that gives the
+    layouts of a name in the other original objects, asked for one that
+    this original does not define."""
+    out = {}
+    for name in new.by_name:
+        news = new.layouts(name)
+        olds = old.layouts(name)
+        if not olds and elsewhere is not None:
+            olds = elsewhere(name, news)
+        if not olds:
+            continue
+        for i, n in enumerate(news):
+            if not any(not differences(o, n) for o in olds):
+                o = olds[min(i, len(olds) - 1)]
+                out[name] = (o, n, differences(o, n))
+                break
+    return out
+
+
+class Elsewhere:
+    """Definitions of a structure in the original objects of a build.  One
+    that a file did not use before has no definition in its own."""
+
+    def __init__(self, paths):
+        self.paths = paths
+        self.packed = False     # are they compressed
+        self.types = {}         # path -> Types or None, of the last ones
+        self.found = {}         # name -> (its Layouts so far, paths left)
+
+    def read(self, path):
+        if path not in self.types:
+            if len(self.types) >= KEEP:
+                del self.types[next(iter(self.types))]
+            try:
+                self.types[path] = Types(path)
+            except (dwarf.DwarfError, elf.ElfError):
+                self.types[path] = None
+        return self.types[path]
+
+    def may_have(self, path, name):
+        """Whether a file has the name at all: most do not, and looking for
+        it takes a hundredth of the time of reading the types."""
+        if self.packed:
+            return True
+        word = plain(name).encode("utf-8", "replace") + b"\0"
+        if len(word) > 5:
+            word = b"\0" + word         # a shorter one may be in the entry
+        with open(path, "rb") as fh:
+            return word in fh.read()
+
+    def __call__(self, name, news):
+        """Definitions of the name: one in the layout of one of news, or
+        the first few of all."""
+        if name not in self.found:
+            self.found[name] = [], iter(self.paths)
+        olds, left = self.found[name]
+        while True:
+            for old in olds:
+                if any(not differences(old, n) for n in news):
+                    return [old]
+            path = next(left, None) if len(olds) < LOOK_AT else None
+            if path is None:
+                return olds
+            if self.may_have(path, name):
+                types = self.read(path)
+                if types is not None:
+                    olds += types.layouts(name)
+
+
+def plain(name):
+    """A structure as the user may name it: without the 'struct'."""
+    words = name.split()
+    return words[-1] if words else ""
+
+
+def check(diffs, allowed=()):
+    """Compare the structures of every object of which something goes into
+    the patch.  Sets d.layouts of the diff.TUDiffs, and adds an error to
+    the first object of each target for each structure that is not in
+    allowed (names, --layout-ok)."""
+    allowed = {plain(n) for n in allowed}
+    others = Elsewhere([d.orig_path for d in diffs])
+    found = {}                  # (target, name) -> Finding
+    first = {}
+    for d in diffs:
+        if not d.has_changes:
+            continue
+        try:
+            old, new = Types(d.orig_path), Types(d.patched_path)
+            others.packed = old.dw.packed
+            got = compare(old, new, others)
+        except dwarf.DwarfError as e:
+            d.warnings.append("the debug information cannot be read (%s): "
+                              "whether the patch gives a structure another "
+                              "layout was not looked at" % e)
+            continue
+        d.typed = old.known and new.known
+        if not d.typed:
+            continue
+        target = getattr(d, "target", None)
+        through = {n: only_through(o, w, set(got) - {n})
+                   for n, (o, w, _what) in got.items()}
+        for name, (o, w, what) in got.items():
+            if through[name]:
+                continue
+            f = found.setdefault((target, name),
+                                 Finding(name, what, in_holes(o, w)))
+            f.files.append(d.srcfile)
+            f.holders |= holders(name, through)
+            f.allowed = plain(name) in allowed
+            if f not in first.setdefault(target, (d, []))[1]:
+                first[target][1].append(f)
+    for d, findings in first.values():
+        d.layouts = sorted(findings, key=lambda f: f.name)
+        for f in d.layouts:
+            if not f.allowed:
+                d.errors.append(problem(f))
+    return [f for d, findings in first.values() for f in findings]
+
+
+def holders(name, through):
+    """The structures that hold one, themselves or by another."""
+    out = set()
+    todo = [name]
+    while todo:
+        one = todo.pop()
+        for n, inner in through.items():
+            if one in inner and n not in out:
+                out.add(n)
+                todo.append(n)
+    return out
+
+
+def named(names, most=3):
+    names = list(names)
+    return ", ".join(names[:most]) + (
+        " and %d more" % (len(names) - most) if len(names) > most else "")
+
+
+def problem(f):
+    inside = ", and so has what holds it (%s)" % named(sorted(f.holders)) \
+        if f.holders else ""
+    if f.holes:
+        why = ("Nothing was there, so in the objects that are there when "
+               "the patch is enabled it is what their memory held, zero "
+               "where that was cleared (code of %s uses the structure); "
+               "--layout-ok %s if the new code can do with that")
+    else:
+        why = ("The objects that are there when the patch is enabled keep "
+               "the old one (code of %s uses it); --layout-ok %s if none "
+               "of them gets to the new code, and none that is made with "
+               "the patch to the old code when it is disabled")
+    return "%s has another layout with the patch: %s%s.  %s" % (
+        f.name, f.text(), inside, why % (named(f.files), plain(f.name)))

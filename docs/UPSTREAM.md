@@ -3557,3 +3557,79 @@ The runs (in QEMU, sources of 2026-12-05):
 | amd64: `--suite` on `LIVEPATCH-DEBUG` (3 CPUs), with the corrected `perthread.vm` | 792 checks, passed |
 | arm64: `--suite` on `LIVEPATCH-ARM64-DEBUG` | 752 checks, passed |
 | the host's tests | all pass |
+
+### 2026-12-28: a patch that gives a structure another layout
+
+Upstream not looked at; the code is the tool alone. A member more in a
+structure moves those behind it, and the functions that read them are
+changed functions to a comparison of code, like any other. `build` made a
+patch of them without a word, and its code read the objects of the
+running kernel by a layout they do not have. It happened in the round of
+15.2: `053bec5fa` of `stable/15`, for the states of a ring of `iflib`,
+took the interface away. The tool now compares the types of both builds,
+which the compiler writes into the debug information, and refuses such a
+patch (docs/DESIGN.md 2). `--layout-ok NAME` is for a structure whose
+objects of the other layout do not get to the code, or do no harm there.
+
+The reader of the debug information (DWARF 2 to 5, no library) gives what
+`llvm-dwarfdump` gives for objects of the kernel, amd64 and arm64, and for
+those of clang and gcc in each version, compressed or not. Random
+structures have the layout that `offsetof` and `sizeof` of the two
+compilers say (`tests/fuzz/test_fuzz_layout.py`).
+
+Then the real fixes of the three rounds again. Those of 15.1 and 15.2
+were all built anew, for amd64, without any option (two of the 83 are
+those for which the tool then asks for `--per-thread`):
+
+| Fixes | tried | build | refused for a layout | of these, down as good so far |
+|---|---|---|---|---|
+| 15.2 (`stable/15`) | 146 | 127 | 5 | 4 |
+| 15.1 (`releng/15.1`) | 97 | 83 | 6 | 4 |
+
+So eight fixes that were built and run in those rounds are refused now.
+Three of them do no harm, and `--layout-ok` is right there. Five do, or
+may, and nothing in the runs had said so: what they change was not in use
+in the VM, or not across a switch.
+
+- Harm: `3e52f5095`, `db08b9b9b` (`struct mlx5e_priv`: a member is gone,
+  four behind it move) and `a70e38ecb` (`struct mlx5_special_contexts`
+  grows inside `struct mlx5_core_dev`) of `stable/15`. This is from the
+  code: QEMU does not have that network card. The patch of the first
+  takes functions of six files in which the commit changes no line,
+  because they read the members that moved, and the card's structure was
+  allocated when its driver attached.
+- Harm: `958de92ab` of `releng/15.1`, which takes the list of pages out of
+  `struct vm_object`. Enabling is fine; a mapping of `/dev/mem` made
+  under the patch and read after it was disabled panicked the kernel in
+  `dev_pager_getpages()`. Tried in the VM, with `--layout-ok vm_object`.
+- May do harm: `d51be7d44` of `releng/15.1`, with a new flag of a ZFS
+  volume where another one was. The other is set only while the volume
+  goes away.
+- No harm: `15ce5ce04` and `8592efdda` of `releng/15.1`. `struct
+  zvol_set_prop_int_arg` and `struct phdr_closure` live on the stack of a
+  function that the patch changes, and no thread that is there is moved to
+  the other code.
+- No harm: `5b3379087` of `stable/15`, a flag in a hole of `struct
+  bstp_port`, whose memory the bridge clears. Tried in the VM with two
+  bridges and two links between them, over ports that were made before
+  the patch or with it. The spanning tree saw a link go within 5 s,
+  which it does not on `epair(4)` without the fix.
+
+`662ed9948` of `releng/14.5` is one more: a member in the middle of
+`struct xhci_endpoint_ext`, and each USB endpoint in use would have its
+mode read from another byte. It was down as good, too; of the other
+44 only this one was built again.
+
+One check of `stale.vm` failed in the first run on arm64, and not for
+anything new: `procstat -kk` was to show the stack of a sleeper, which
+wakes ten times a second, and said `<running>`. `stale.vm` and
+`perthread.vm` ask again now.
+
+The runs (in QEMU, sources of 2026-12-05):
+
+| Run | Result |
+|---|---|
+| amd64: `--suite` on `LIVEPATCH-DEBUG` (3 CPUs), every patch built with the new check | 792 checks, passed |
+| amd64: `stale.vm` and `perthread.vm` as they are now | 182 checks, passed |
+| arm64: `--suite` on `LIVEPATCH-ARM64-DEBUG`, with the corrected `stale.vm` | 752 checks, passed |
+| the host's tests | all pass |
