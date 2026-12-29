@@ -63,6 +63,25 @@
   `--layout-ok NAME` is for a structure of which no such object gets to
   the new code; `diff` and `extract` have it too. `tests/test_layout.py`,
   `tests/fuzz/test_fuzz_layout.py`; docs/DESIGN.md section 2.
+- Fixed in `kernel/`, on FreeBSD 14: a switch panicked when the kernel
+  stack of a sleeping process was out of memory at that moment, which
+  FreeBSD 14 does when memory is short, or for processes that sleep long
+  with `vm.swap_idle_enabled=1`. The stacks are brought back and read
+  before the CPUs are stopped. FreeBSD 15 and later never take them out.
+  `tests/realkernel/swapped.vm`; docs/DESIGN.md 4.3.
+- `kernel/`: a switch with all threads at once stops the CPUs for a
+  shorter time. The stacks of the threads that sleep are read before the
+  stop, and in it only those of the threads that have run since. A thread
+  that sleeps in the way costs one stop, not one for each of the 20
+  attempts. `kern.patch.stop_time` counts the microseconds;
+  `tests/realkernel/ahead.vm`; docs/DESIGN.md 4.3.
+- Fixed in `kernel/`: a switch could find the thread that asked for it in
+  a function where it was not, and fail each time, because a function of
+  the switch had saved a register that looks like a return address. Seen
+  with `kern.patch.unwind=0`. `tests/test_kernel_side.py`; docs/DESIGN.md
+  4.3.
+- The test kernel for FreeBSD 14 on amd64 (`LIVEPATCH-DEBUG14`) has
+  `options VIMAGE`, which `vars.vm` needs.
 
 ## 0.4.0 (2026-12-27)
 

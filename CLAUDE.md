@@ -418,14 +418,18 @@ applies to FreeBSD's branches, and opens an issue.
   `kernel-info --functions` counts what each rule accepts.
 - `kernel/` (docs/DESIGN.md): hooks only in `link_elf_obj.c` and, for
   arm64, `link_elf.c`; transitions
-  stop every CPU with `smp_rendezvous()` and scan every kernel stack for
-  return addresses (call-preceded) and trap-frame PCs in the affected
-  code; disable checks the module's functions. Test changes there with
+  stop every CPU with `smp_rendezvous()` and look on the kernel stack of
+  every thread for return addresses (call-preceded) and trap-frame PCs in
+  the affected code (`livepatch_ahead()` reads the stacks before each
+  stop and notes `td_generation` and `TDF_LIVEPATCH` of who is outside:
+  the stop reads only those of threads that have run since; not while
+  another set is switched thread by thread, which needs the flag,
+  `rv->nomark`); disable checks the module's functions. Test changes there with
   `run-cycle.sh --overlay -k LIVEPATCH-DEBUG --suite` (`SMP=4`): hostname,
   sysctl, nanosleep, callout, shadow, follow, veto, replace,
   replace-set, module,
   twomodules, extmod, port (which fetches the source of a port once),
-  busy, stale, objhooks, data, vars, perthread, dtrace, nmi, mce and stress in one
+  busy, ahead, stale, objhooks, data, vars, perthread, dtrace, nmi, mce and stress in one
   boot, then preload with two more. After a
   change to what it reads from a module (`livepatch_read()`, the link
   hooks), also run
@@ -510,7 +514,12 @@ applies to FreeBSD's branches, and opens an issue.
   applied when its function is there (`link_elf-ctf.c.diff`,
   `trap.c.diff`), and `sys/livepatch.h` asks `__FreeBSD_version`. After
   a change to `kernel/` run `sh tools/check-trees.sh`; after one to a
-  diff also the suite on 14 (`LIVEPATCH-DEBUG14`, docs/CLOUD-TEST.md).
+  diff also the suite on 14 (`LIVEPATCH-DEBUG14`, docs/CLOUD-TEST.md);
+  after one to what reads the stacks of threads also
+  `-s tests/realkernel/swapped.vm` there: 14 takes stacks out of memory
+  (`LIVEPATCH_SWAPPED()`, `livepatch_live_swapin()`), and one that is
+  brought back again and again for a thread that has not run keeps the
+  swapper from everybody else (`struct livepatch_note`).
   A VM script tells 14 by `kern.osreldate` where it expects something
   else (`tp` in `dtrace.vm`).
 - Extensions of `kernel/` that the upstream branch does not have: a

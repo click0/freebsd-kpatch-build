@@ -198,7 +198,10 @@ address of one of its functions from the table; try again later. See
 
 A set switched as above needs a moment at which no thread is in the
 functions it changes; with a thread that sleeps in one, the write to
-`enable` fails with `EBUSY`. A patch built with `kpatch-build build
+`enable` fails with `EBUSY`. The CPUs are stopped for that moment, and only
+the stacks of the threads that ran just before it are read then: those of
+the sleepers have been read shortly before (`kern.patch.stop_stacks`,
+`kern.patch.stop_time` in microseconds). A patch built with `kpatch-build build
 --per-thread` is switched thread by thread instead:
 
 ```sh

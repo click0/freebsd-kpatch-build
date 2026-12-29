@@ -226,11 +226,19 @@ not a plan to replace the author's subsystem.
       `transition_poke`; `nop.vm`, `perthread.vm`; docs/DESIGN.md
       4.4, 4.9).
 - [x] What is left of it is not done, by the owner's decision
-      (2026-12-17): a switch with all threads at once still reads
-      every stack with the CPUs stopped, which that model needs by
-      what it is, and the last write of a switch thread by thread is
+      (2026-12-17): a switch with all threads at once still stops the
+      CPUs to see every thread outside the code, which that model needs
+      by what it is, and the last write of a switch thread by thread is
       made in the stop that reads the stacks of the threads on the
       CPUs, which is there anyway.
+- [x] A shorter stop for a switch with all threads at once: the stacks
+      are read before it, and in it only those of the threads that have
+      run since; a thread asleep in the way costs one stop instead of
+      twenty (2026-12-29; `ahead.vm`, `kern.patch.stop_time`;
+      docs/DESIGN.md 4.3).
+- [x] Kernel stacks that FreeBSD 14 has taken out of memory: a switch
+      at such a moment was a panic (2026-12-29; `swapped.vm`, on 14
+      only).
 - [x] Per-task consistency model with asynchronous transitions, for
       functions that are always on some stack: `build --per-thread`,
       `LIVEPATCH_SET_PERTHREAD`, stubs in the patch module that choose
