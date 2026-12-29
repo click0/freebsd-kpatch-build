@@ -3712,3 +3712,7 @@ done with the version of the release (compiled with LLVM 21.1.8 for 15.2,
 | 15.2, arm64: `--suite` on `LIVEPATCH-ARM64-DEBUG14` | 780 checks, passed; no report of `WITNESS` |
 | `fuzz.vm` on the debug kernels of `main`, 15.2 and 14.5, amd64 and arm64 | 2400 damaged modules on each of the six, those of four module patches loaded in two orders: none bad, nothing left allocated |
 | the host's tests | all 617 pass |
+
+The port follows the release and installs `docs/DESIGN.uk.md` and
+`docs/PUBLISHING.uk.md`, too. `tools/vmtest/port-check.sh` passed its 50
+checks in the amd64 VM and in the arm64 one (15.2-STABLE).
