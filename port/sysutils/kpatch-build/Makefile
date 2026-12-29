@@ -1,6 +1,6 @@
 PORTNAME=	kpatch-build
 DISTVERSIONPREFIX=	v
-DISTVERSION=	0.4.0
+DISTVERSION=	0.4.1
 CATEGORIES=	sysutils
 
 MAINTAINER=	admin@support.od.ua
@@ -33,8 +33,9 @@ PORTDOCS=	*
 OPTIONS_DEFINE=	DOCS
 
 KPB_DOCS=	CHANGELOG.md README.md README.uk.md docs/DESIGN.md \
-		docs/HOW-IT-WORKS.md docs/HOW-IT-WORKS.uk.md \
-		docs/PUBLISHING.md docs/how-it-works.html
+		docs/DESIGN.uk.md docs/HOW-IT-WORKS.md \
+		docs/HOW-IT-WORKS.uk.md docs/PUBLISHING.md \
+		docs/PUBLISHING.uk.md docs/how-it-works.html
 
 do-install:
 	${INSTALL_SCRIPT} ${WRKDIR}/kpatch-build ${STAGEDIR}${PREFIX}/bin

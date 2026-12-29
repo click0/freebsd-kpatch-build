@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- The port (`port/sysutils/kpatch-build`) follows release 0.4.1, and
+  installs `docs/DESIGN.uk.md` and `docs/PUBLISHING.uk.md`.
+
 ## 0.4.1 (2026-12-29)
 
 The entries are in no order of time. `docs/releases/0.4.1.md` has the

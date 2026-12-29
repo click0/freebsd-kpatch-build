@@ -1045,9 +1045,7 @@ releases are refused there; starting a workflow is not). The workflow
    set up. The port
    installs `kpb/*.py`, `kernel/` and the documents of `KPB_DOCS` in
    its Makefile: a release that adds a subdirectory to `kpb/` or
-   renames one of those documents changes the port too. The release
-   after 0.4.0 is the first with `docs/DESIGN.uk.md` and
-   `docs/PUBLISHING.uk.md`: add both to `KPB_DOCS` then.
+   renames one of those documents changes the port too.
 
 Only when the owner asks for a release.
 
