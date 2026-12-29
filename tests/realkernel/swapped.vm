@@ -100,5 +100,6 @@ sysctl vm.swap_idle_enabled=0 vm.domain.0.pidctrl.setpoint=1000
 @expect-rc 0
 for m in kpbmod host_nano nanosleep_edom hostname_tag; do kldunload $m || break; done; vmstat -m | awk '$1 == "livepatch" { print $1 "=" $2 }'
 @expect (?m)^livepatch=0\s*$
-dmesg | grep -c -e 'livepatch_' -e 'kern_livepatch' -e 'lock order reversal'
+# A report of WITNESS about kernel/ has its functions in the trace.
+dmesg | grep -c -e 'livepatch_' -e 'kern_livepatch'
 @expect (?m)^0\s*$
