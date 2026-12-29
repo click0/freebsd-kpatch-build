@@ -9,7 +9,7 @@ is declared.  @fuzz lines ask run-cycle.sh for damaged copies of a module
 
 Author: Vladyslav V. Prodan
 Contact: github.com/click0
-Version: 0.4.1
+Version: 0.4.2
 Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 """
 
@@ -890,6 +890,27 @@ class TestModuleTest(unittest.TestCase):
             self.assertIn("static int livepatch_unwind = 2;", f.read())
         with open(os.path.join(RK, "stale.vm")) as f:
             self.assertIn("@expect (?s)^2\\s+20\\s*$", f.read())
+
+    def test_one_attempt_is_made_again(self):
+        """ahead.vm: where a switch has one attempt, a stop that catches a
+        CPU with the lock of a process ends it; the script starts over."""
+        items, _ = vm.parse_script(os.path.join(RK, "ahead.vm"))
+        lines = [cmd for _, cmd in items if isinstance(cmd, str)]
+        first = [i for i, line in enumerate(lines)
+                 if "kern.patch.transition_tries=1 " in line][0]
+        last = [i for i, line in enumerate(lines)
+                if "kern.patch.transition_tries=20 " in line][0]
+        writes = [line for line in lines[first:last]
+                  if re.search(r"nanosleep_edom [01]$", line)]
+        self.assertEqual(len(writes), 4)
+        for line in writes:
+            self.assertRegex(line, "^one ")
+        with open(os.path.join(ROOT, "kernel", "sys", "kern",
+                               "kern_livepatch.c")) as f:
+            text = f.read()
+        # The words that the script looks for, as the kernel writes them.
+        for part in ("process %d (%s) kept %s\\n", '= "the process lock";'):
+            self.assertTrue(part in text, part)
 
     def test_variables_that_go_with_their_object(self):
         """follow.vm: the template's callbacks, then a destructor whose

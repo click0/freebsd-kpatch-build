@@ -1,7 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.4.2 (2026-12-29)
 
+`docs/releases/0.4.2.md` has the short version.
+
+- Version 0.4.2 (`kpb/__init__.py`, file headers, READMEs).
 - The port (`port/sysutils/kpatch-build`) follows release 0.4.1, and
   installs `docs/DESIGN.uk.md` and `docs/PUBLISHING.uk.md`.
 - `build` warns when constants of an enumeration have other numbers with
@@ -18,6 +21,8 @@
   (98.5% before) and 99.8% on arm64 (98.9%), so fewer threads keep a
   switch waiting. `stale.vm`, `tests/fuzz/test_fuzz_frames.py`;
   docs/DESIGN.md 4.12.
+- `ahead.vm` no longer fails when a stop catches another CPU with the lock
+  of a process: a switch that has one attempt is started over then.
 
 ## 0.4.1 (2026-12-29)
 

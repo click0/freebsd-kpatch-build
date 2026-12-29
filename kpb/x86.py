@@ -15,7 +15,7 @@ whole FreeBSD amd64 kernel (1.5 million instructions, no mismatch).
 
 Author: Vladyslav V. Prodan
 Contact: github.com/click0
-Version: 0.4.1
+Version: 0.4.2
 Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 """
 
