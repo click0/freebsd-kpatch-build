@@ -3696,3 +3696,19 @@ The runs (in QEMU, sources of 2026-12-05 and of 14.5):
 | 14.5, amd64: `swapped.vm` | 18 checks, passed; the `kernel/` of 0.4.0 panics |
 | 14.5, arm64: `swapped.vm` | 18 checks, passed |
 | the host's tests | all pass |
+
+### 2026-12-29: before release 0.4.1
+
+Release 0.4.1 is the code of `main` after the entry above with another
+version in it. The suites of `main` and of 14.5 had just run on that code.
+On 15.2-RELEASE they had not run since 0.4.0, and damaged modules had been
+tried on `main` for amd64 alone since a patch can change data. Both were
+done with the version of the release (compiled with LLVM 21.1.8 for 15.2,
+18 for the others):
+
+| Run | Result |
+|---|---|
+| 15.2, amd64: `--suite` on `LIVEPATCH-DEBUG14` | 820 checks, passed; no report of `WITNESS` |
+| 15.2, arm64: `--suite` on `LIVEPATCH-ARM64-DEBUG14` | 780 checks, passed; no report of `WITNESS` |
+| `fuzz.vm` on the debug kernels of `main`, 15.2 and 14.5, amd64 and arm64 | 2400 damaged modules on each of the six, those of four module patches loaded in two orders: none bad, nothing left allocated |
+| the host's tests | all 617 pass |
