@@ -395,8 +395,11 @@ void	livepatch_shadow_page_freed(const void *m);
  * thread leaves; the stubs test it.  It changes when the thread cannot
  * be in a stub or in the code that is left: with every CPU stopped, off
  * the CPUs under the thread's lock, or by the thread itself on its way to
- * user mode.  It is one of the bits of td_flags that <sys/proc.h> keeps
- * free: should that bit be given a use, this no longer compiles.
+ * user mode.  A switch with all threads at once, which cannot be under way
+ * at the same time, marks the threads with it that it has seen outside the
+ * code before it stops the CPUs (livepatch_ahead()).  It is one of the bits
+ * of td_flags that <sys/proc.h> keeps free: should that bit be given a use,
+ * this no longer compiles.
  */
 #if __FreeBSD_version >= 1500000
 #define	TDF_LIVEPATCH		TDF_UNUSED12

@@ -2400,13 +2400,17 @@ main(void)
 typedef int lwpid_t;
 #define MAXCOMLEN 19
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
+#define SBT_1MS 1
+#define free(p, type) free(p)
 %(busy)s
 struct livepatch_rv {
 	struct livepatch_busy busy, seen;
+	struct { void *v; } ahead;
 };
 static struct thread { lwpid_t td_tid; } self = { 7 }, *curthread = &self;
 static volatile uintptr_t half = 0x7fffa000269e1e2eULL;
-static int livepatch_tries = 3, hz = 1000, calls, found;
+static int livepatch_tries = 3, livepatch_ahead_wait, hz = 1000;
+static int calls, found;
 static uintptr_t top;
 static const char *script;
 
@@ -2424,6 +2428,28 @@ scan(void)
 	for (w = __builtin_frame_address(0); (uintptr_t)w < top; w++)
 		if (*w - half == half)
 			found++;
+}
+
+static __attribute__((noinline)) void
+pause_sbt(const char *what, long t, long pr, int flags)
+{
+	__asm__ volatile("" : : "r" (what), "r" (t + pr + flags) : "memory");
+}
+
+/* A thread asleep in the way since the last try: no stop for that. */
+static __attribute__((noinline)) int
+livepatch_ahead(struct livepatch_rv *rv)
+{
+	__builtin_unwind_init();
+	scan();
+	if (*script != 'a')
+		return (0);
+	script++;
+	rv->busy.tid = 300 + calls;
+	strcpy(rv->busy.comm, "a sleeper");
+	rv->busy.what = "a function";
+	rv->busy.addr = half + half;
+	return (EBUSY);
 }
 
 static __attribute__((noinline)) int
@@ -2473,6 +2499,163 @@ main(int argc, char **argv)
 	    error == EIO ? "EIO" : "?", calls, found, rv.busy.tid,
 	    rv.busy.comm, rv.busy.what == NULL ? "-" : rv.busy.what,
 	    rv.busy.addr == half + half);
+	return (0);
+}
+"""
+
+    # Threads as the walks with nothing stopped see them.  Each word of the
+    # command line is one of thread a or b: r it ran, i it is in the code
+    # when it is read, o it is outside, s its stack is out of memory, c it
+    # is another thread with the same number, n it is on a CPU; "+" walks.
+    NOTES_HARNESS = r"""
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/types.h>
+typedef int lwpid_t;
+#define MAXCOMLEN 19
+#define NO_PID 100000
+#define TDF_LIVEPATCH 0x1000
+#define LIVEPATCH_TR_SHOWN 4
+#define LIVEPATCH_SWAPPED(td) ((td)->swapped)
+#define TD_IS_RUNNING(td) ((td)->running)
+%(busy)s
+struct proc { int p_pid; };
+struct thread {
+	lwpid_t td_tid;
+	u_int td_generation;
+	int td_flags;
+	char td_name[MAXCOMLEN + 1];
+	struct proc *td_proc;
+	bool swapped, running, inside;
+};
+%(note)s
+struct livepatch_tr {
+	bool final, back, wake;
+	u_int left, unseen;
+	struct livepatch_notes notes;
+	struct livepatch_busy busy[LIVEPATCH_TR_SHOWN];
+};
+struct livepatch_rv {
+	bool live, ahead_stuck;
+	struct livepatch_notes ahead;
+	struct livepatch_busy busy;
+	struct livepatch_tr *tr;
+};
+%(live)s
+static int reads, woken;
+#define strlcpy copy		/* a newer C library has one */
+static size_t
+copy(char *d, const char *s, size_t n)
+{
+	return (snprintf(d, n, "%%s", s));
+}
+%(busyfn)s
+%(notefn)s
+static int
+livepatch_check_td(struct livepatch_rv *rv, struct thread *td, uintptr_t sp,
+    uintptr_t own)
+{
+	reads++;
+	if (td->swapped || td->running)
+		return (printf("a stack that is not there\n"));
+	return (td->inside ? livepatch_busy(rv, td, "f", 1 + sp + own) : 0);
+}
+static bool
+livepatch_tr_want(const struct livepatch_tr *tr)
+{
+	return (tr->final ? !tr->back : tr->back);
+}
+static bool
+livepatch_tr_try_td(struct livepatch_rv *rv, struct thread *td, uintptr_t sp,
+    uintptr_t own)
+{
+	if (livepatch_check_td(rv, td, sp, own) != 0)
+		return (false);
+	td->td_flags ^= TDF_LIVEPATCH;
+	return (true);
+}
+static void livepatch_tr_ask(struct thread *td) { (void)td; }
+static bool
+livepatch_tr_wake(struct thread *td)
+{
+	(void)td;
+	woken++;
+	return (true);
+}
+%(fns)s
+int
+main(int argc, char **argv)
+{
+	static struct proc p = { 5 };
+	static struct thread t[2];
+	static struct livepatch_note v[3];
+	static struct livepatch_tr tr;
+	static struct livepatch_rv rv;
+	bool stop;
+	int i, k, back;
+
+	stop = strcmp(argv[1], "stop") == 0;
+	rv.live = true;
+	rv.tr = &tr;
+	rv.ahead.v = tr.notes.v = v;
+	rv.ahead.n = tr.notes.n = 3;
+	for (k = 0; k < 2; k++) {
+		t[k].td_tid = NO_PID + 1 + k;
+		t[k].td_generation = 9;
+		t[k].td_flags = stop ? 0 : TDF_LIVEPATCH;
+		t[k].td_proc = &p;
+		snprintf(t[k].td_name, sizeof(t[k].td_name), "%%c", 'a' + k);
+	}
+	for (i = 2; i < argc; i++) {
+		k = argv[i][0] == 'b';
+		switch (argv[i][argv[i][0] == '+' ? 0 : 1]) {
+		case 'r':
+			t[k].td_generation++;
+			t[k].running = false;
+			break;
+		case 'n': t[k].running = true; break;
+		case 'i': t[k].inside = true; break;
+		case 'o': t[k].inside = false; break;
+		case 's': t[k].swapped = true; break;
+		case 'c': t[k].td_flags = 0; break;
+		case 'w': tr.wake = true; break;
+		case '+':
+			reads = back = tr.left = tr.unseen = 0;
+			rv.ahead_stuck = false;
+			memset(&rv.busy, 0, sizeof(rv.busy));
+			for (k = 0; k < 2; k++) {
+				enum livepatch_live got;
+
+				do {
+					got = stop ?
+					    livepatch_ahead_td(&rv, &t[k]) :
+					    livepatch_tr_live_td(&rv, &t[k]);
+					if (got != LIVEPATCH_LIVE_SWAPPED)
+						break;
+					back++;
+					t[k].swapped = false;
+				} while (1);
+			}
+			printf("%%d read %%d back %%s%%s", reads, back,
+			    rv.busy.what == NULL ? "-" : rv.busy.comm,
+			    rv.busy.what != NULL && rv.busy.addr != 1 ? "?" :
+			    "");
+			if (stop)
+				printf(" %%s%%s%%s\n",
+				    rv.ahead_stuck ? "stuck " : "",
+				    (t[0].td_flags & TDF_LIVEPATCH) != 0 ?
+				    "a" : ".",
+				    (t[1].td_flags & TDF_LIVEPATCH) != 0 ?
+				    "b" : ".");
+			else
+				printf(" left %%u unseen %%u woken %%d\n",
+				    tr.left, tr.unseen, woken);
+			break;
+		}
+	}
 	return (0);
 }
 """
@@ -2688,10 +2871,88 @@ livepatch_md_branch(uintptr_t at)
                     # The requester stays in the way however long it waits.
                     ("s0", "EBUSY 1 0 7 a sleeper a function 1"),
                     ("bs0", "EBUSY 2 0 7 a sleeper a function 1"),
+                    # One that sleeps on in the way costs no other stop.
+                    ("baa", "EBUSY 1 0 301 a sleeper a function 1"),
+                    ("ba0", "0 2 0 301 a sleeper a function 1"),
+                    ("bal", "EBUSY 2 0 301 a sleeper a function 1"),
                     ("0", "0 1 0 0  - 0")):
                 q = subprocess.run([exe, script], stdout=subprocess.PIPE,
                                    universal_newlines=True, timeout=60)
                 self.assertEqual(q.stdout.strip("\n"), want, (opt, script))
+
+    @unittest.skipUnless(shutil.which(CC), "needs clang")
+    def test_threads_that_have_not_run(self):
+        # A stack is read, and brought back into memory, once for a thread
+        # that sleeps on, and again when it has run.
+        code = read(MI)
+
+        def text(start, end="\n}\n"):
+            i = code.index(start)
+            return code[i:code.index(end, i) + len(end)]
+
+        tmp = tempfile.mkdtemp(prefix="kpb-notes.")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        src = os.path.join(tmp, "notes.c")
+        exe = os.path.join(tmp, "notes")
+        live = "static enum livepatch_live\n"
+        with open(src, "w") as f:
+            f.write(self.NOTES_HARNESS % {
+                "busy": text("struct livepatch_busy {", "\n};\n"),
+                "note": text("struct livepatch_note {", "\n};\n") +
+                        text("struct livepatch_notes {", "\n};\n"),
+                "live": text("enum livepatch_live {", "\n};\n"),
+                "busyfn": text("static int\nlivepatch_busy("),
+                "notefn":
+                    text("static struct livepatch_note *\nlivepatch_note(") +
+                    text("static const struct livepatch_note *\n"
+                         "livepatch_noted("),
+                "fns": text(live + "livepatch_ahead_td(") +
+                       text("static void\nlivepatch_tr_busy(") +
+                       text(live + "livepatch_tr_live_td(")})
+        p = subprocess.run([CC, "-std=gnu11", "-O1", "-Wall", "-Werror",
+                            "-Wno-unused-function", "-o", exe, src],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           universal_newlines=True)
+        self.assertEqual(p.returncode, 0, p.stdout)
+        for script, want in (
+                # All at once.  Outside, both: read once, and again only
+                # the one that has run.
+                ("stop + + br +", ["2 read 0 back - ab", "0 read 0 back - ab",
+                                   "1 read 0 back - ab"]),
+                # On a CPU: nothing is known, whatever was before.
+                ("stop + an + ar +", ["2 read 0 back - ab",
+                                      "0 read 0 back - .b",
+                                      "1 read 0 back - ab"]),
+                # In the way: the second time nobody needs to look.
+                ("stop ai + + ar ao +", ["2 read 0 back a .b",
+                                         "0 read 0 back a stuck .b",
+                                         "1 read 0 back - ab"]),
+                # Stacks that go out again are left there.
+                ("stop as bs bi + as bs + br bo +",
+                 ["2 read 2 back b a.", "0 read 0 back b stuck a.",
+                  "1 read 1 back - ab"]),
+                # Another thread with the number of one that was outside.
+                ("stop + ac +", ["2 read 0 back - ab", "1 read 0 back - ab"]),
+                # Thread by thread: b goes, a stays and is told of.
+                ("tr ai + + ar ao +",
+                 ["2 read 0 back a left 1 unseen 0 woken 0",
+                  "1 read 0 back a left 1 unseen 0 woken 0",
+                  "1 read 0 back - left 0 unseen 0 woken 0"]),
+                ("tr as ai bn + as + as + ar ao as +",
+                 ["1 read 1 back a left 1 unseen 1 woken 0",
+                  "0 read 0 back a left 1 unseen 1 woken 0",
+                  "0 read 0 back a left 1 unseen 1 woken 0",
+                  "1 read 1 back - left 0 unseen 1 woken 0"]),
+                # To be woken it has to be in memory.
+                ("tr ai + as + aw +",
+                 ["2 read 0 back a left 1 unseen 0 woken 0",
+                  "0 read 0 back a left 1 unseen 0 woken 0",
+                  "1 read 1 back a left 1 unseen 0 woken 1"])):
+            q = subprocess.run([exe] + script.split(), stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT,
+                               universal_newlines=True, timeout=60)
+            self.assertEqual(q.stdout.splitlines(), want, script)
+            self.assertEqual(q.returncode, 0)
 
     @unittest.skipUnless(shutil.which(CC), "needs clang")
     def test_nmi_path_is_the_tool_s(self):

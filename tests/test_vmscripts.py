@@ -200,8 +200,9 @@ class VmScriptsTest(unittest.TestCase):
                           "mod_statics", "mod_two", "mod_use", "ext_fix",
                           "ext_both",
                           "re_probe", "mod_hold",
-                          "hold_all", "mod_fault", "mod_stale", "priv_note",
-                          "mod_objhook", "mod_data", "data_two",
+                          "hold_all", "mod_fault", "host_nano", "mod_data",
+                          "mod_stale", "priv_note",
+                          "mod_objhook", "data_two",
                           "data_pt", "vop_short", "mod_vars", "ip_vars",
                           "pt_hold", "pt_all",
                           "pt_two", "pt_back", "pt_forms", "pt_call",
@@ -218,7 +219,7 @@ class VmScriptsTest(unittest.TestCase):
                          ["re_probe", "pt_back", "pt_forms", "pt_call",
                           "nmi_step", "mca_quiet"])
         self.assertEqual([m[0] for m in mods if "--per-thread" in m],
-                         ["data_pt", "pt_hold", "pt_all", "pt_two",
+                         ["host_nano", "data_pt", "pt_hold", "pt_all", "pt_two",
                           "pt_first", "host_pt", "nano_pt", "pt_entry", "req_pt"])
         items, mods = vm.parse_script(os.path.join(RK, "suite-upstream.vm"))
         self.assertEqual([m[0] for m in mods],

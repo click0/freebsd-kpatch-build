@@ -1,0 +1,104 @@
+# swapped.vm — a switch while kernel stacks are swapped out (kpatch-build)
+#
+# Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh on a
+# FreeBSD 14 tree with kernel/ (-s; not part of --suite).  That release
+# may take the kernel stacks of a process out of memory when the process
+# has slept for a while; FreeBSD 15 leaves them where they are and has no
+# vm.swap_idle_enabled.  A switch has to read every stack.
+#
+# The script tells the page daemon that it wants more free pages than the
+# machine has, and the kernel to swap out what is idle.  Before each switch
+# it waits until the processes that sleep are out.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.4.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+
+@module hostname_tag hostname.patch
+@module nanosleep_edom nanosleep.patch
+@module host_nano host-nanosleep.patch --per-thread
+@module mod_data module-data.patch --change-data kpbmod_data_ops --change-data kpbmod_data_limit
+@include boot.vm
+sysctl vm.swap_idle_enabled vm.swap_enabled vm.domain.0.pidctrl.setpoint
+@expect-rc 0
+# cron sleeps in nanosleep(2) between its minutes.
+service cron onestop
+pkill -x sleep; true
+for m in hostname_tag nanosleep_edom host_nano; do kldload /mnt/$m.ko || break; done; kldload kpbmod && kldload /mnt/mod_data.ko
+@expect-rc 0
+
+# Four processes asleep, each in a sleep of its own.
+sh -c 'for i in 1 2 3 4; do daemon -f sleep $((1000 + i)); done; sleep 1; pgrep -f "^sleep 100" | wc -l'
+@expect (?m)^\s*4\s*$
+# No process is killed for want of memory, and those that sleep go out.
+sysctl vm.pageout_oom_seq=100000000 vm.swap_idle_threshold2=3 vm.swap_idle_enabled=1
+@expect-rc 0
+sysctl vm.domain.0.pidctrl.setpoint=10000000
+@expect-rc 0
+out() { n=0; until [ "$(ps -axo state,args | grep "^[^ ]*W.*[s]leep 100" | wc -l)" -ge 3 ] || [ $n = 100 ]; do sleep 1; n=$((n+1)); done; ps -axo state,args | grep -c "^[^ ]*W.*[s]leep 100"; }
+@timeout 180
+out
+@expect (?m)^[34]\s*$
+
+# With all threads at once.
+sysctl kern.patch.hostname_tag.enable=1
+@expect-rc 0
+sysctl -n kern.hostname
+@expect (?m)^kpatched-freebsd\s*$
+out
+@expect (?m)^[34]\s*$
+sysctl kern.patch.hostname_tag.enable=0
+@expect-rc 0
+# A thread in the way is found on a stack that was out.
+out
+@expect (?m)^[34]\s*$
+sysctl kern.patch.nanosleep_edom.enable=1
+@expect-rc 1
+@expect Device busy
+dmesg | grep 'try again later' | tail -1
+@expect livepatch: nanosleep_edom: thread \d+ \(pid \d+, sleep\) is in kern_clock_nanosleep
+# The unload of a patch whose data have led into it.
+sysctl kern.patch.mod_data.enable=1 && sysctl kern.patch.mod_data.enable=0
+@expect-rc 0
+out
+@expect (?m)^[34]\s*$
+kldunload mod_data
+@expect-rc 0
+kldload /mnt/mod_data.ko && sysctl kern.patch.mod_data.enable=1 && sysctl kern.patch.mod_data.enable=0
+@expect-rc 0
+
+# Thread by thread: the sleepers are in the way, the others are not.
+out
+@expect (?m)^[34]\s*$
+sysctl kern.patch.host_nano.enable=1
+@expect-rc 0
+sysctl -n kern.hostname
+@expect (?m)^kpatched-freebsd\s*$
+# The scans must not bring them back each time: FreeBSD brings nobody else
+# back meanwhile, such as this sleep, which goes out like the others.
+@timeout 90
+sleep 5; sysctl -n kern.patch.transition
+@expect ^host_nano: enabling, scan \d+, 4 thread\(s\) to go: .*\(pid \d+, sleep\) in kern_clock_nanosleep
+# Meanwhile the other patch goes.
+out
+@expect (?m)^[34]\s*$
+kldunload mod_data
+@expect-rc 0
+sysctl -n kern.hostname
+@expect (?m)^kpatched-freebsd\s*$
+pkill -x sleep
+@expect-rc 0
+done_() { n=0; until [ "$(sysctl -n kern.patch.host_nano.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n kern.patch.host_nano.transition kern.patch.host_nano.enable; }
+done_
+@expect (?s)(^|\n)0\s+1\s*$
+sysctl kern.patch.host_nano.enable=0
+@expect-rc 0
+done_
+@expect (?s)(^|\n)0\s+0\s*$
+sysctl vm.swap_idle_enabled=0 vm.domain.0.pidctrl.setpoint=1000
+@expect-rc 0
+for m in kpbmod host_nano nanosleep_edom hostname_tag; do kldunload $m || break; done; vmstat -m | awk '$1 == "livepatch" { print $1 "=" $2 }'
+@expect (?m)^livepatch=0\s*$
+dmesg | grep -c -e 'livepatch_' -e 'kern_livepatch' -e 'lock order reversal'
+@expect (?m)^0\s*$
