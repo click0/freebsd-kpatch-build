@@ -3799,3 +3799,36 @@ of 14.5):
 | 14.5, amd64: `stale.vm` and `swapped.vm` on `LIVEPATCH-DEBUG14` | 80 checks, passed |
 | 14.5, arm64: `stale.vm` and `swapped.vm` on `LIVEPATCH-ARM64-DEBUG14` | 80 checks, passed |
 | the host's tests | all 626 pass |
+
+### 2026-12-29: before release 0.4.2
+
+Release 0.4.2 is the code of `main` after the entry above with another
+version in it. The suites of `main` had just run on that code. Those of
+15.2-RELEASE and 14.5 and the damaged modules were done with the version
+of the release (compiled with LLVM 21.1.8 for 15.2, 18 for the others),
+three virtual machines at a time on 4 CPUs:
+
+| Run | Result |
+|---|---|
+| 15.2, amd64: `--suite` on `LIVEPATCH-DEBUG14` | 833 checks, passed; no report of `WITNESS` |
+| 15.2, arm64: `--suite` on `LIVEPATCH-ARM64-DEBUG14` | `ahead.vm` failed (below); with the script corrected 793 checks, passed; no report of `WITNESS` |
+| 14.5, amd64: `--suite` on `LIVEPATCH-DEBUG14` | 833 checks, passed; no report of `WITNESS` |
+| 14.5, arm64: `--suite` on `LIVEPATCH-ARM64-DEBUG14` | 793 checks, passed; `WITNESS` reported a lock of `vtnet(4)` only, held while its input configures an IPv6 address |
+| `ahead.vm` as corrected on the debug kernels of `main`, amd64 and arm64 | 29 checks each, passed |
+| `fuzz.vm` on the debug kernels of `main`, 15.2 and 14.5, amd64 and arm64 | 2400 damaged modules on each of the six: none bad, nothing left allocated |
+| the host's tests | all 627 pass |
+
+The suite on 15.2, arm64, failed the first time, in `ahead.vm`:
+
+```
+livepatch: nanosleep_edom: process 4453 (sysctl) kept the process lock
+sysctl: kern.patch.nanosleep_edom.enable=1: Device busy
+```
+
+A stop that catches another CPU with the lock of a process cannot read the
+stacks of that process and is made again, up to 20 times by default. The
+script allows one attempt there, to show that one is enough, so a lock
+held at that moment is an error. The same code passed in every run
+before. The script now starts such an attempt over when the kernel names
+the lock, and takes a second stop for the first where there are more
+attempts.

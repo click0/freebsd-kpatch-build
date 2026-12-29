@@ -21,6 +21,8 @@
   (98.5% before) and 99.8% on arm64 (98.9%), so fewer threads keep a
   switch waiting. `stale.vm`, `tests/fuzz/test_fuzz_frames.py`;
   docs/DESIGN.md 4.12.
+- `ahead.vm` no longer fails when a stop catches another CPU with the lock
+  of a process: a switch that has one attempt is started over then.
 
 ## 0.4.1 (2026-12-29)
 
