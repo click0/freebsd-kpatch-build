@@ -30,19 +30,24 @@ sysctl -n kern.patch.ahead_wait
 @expect (?m)^0\s*$
 # "RC stops=N read=N time=0|1" for a write of $2 to a set's enable.
 sw() { s=$(sysctl -n kern.patch.stops); r=$(sysctl -n kern.patch.stop_stacks); t=$(sysctl -n kern.patch.stop_time); sysctl kern.patch.$1.enable=$2 > /dev/null; e=$?; read=$(($(sysctl -n kern.patch.stop_stacks) - r)); echo "rc=$e stops=$(($(sysctl -n kern.patch.stops) - s)) read=$read time=$(($(sysctl -n kern.patch.stop_time) - t))"; }
+# A stop may catch another CPU with the lock of a process, held for a
+# moment, and is made again then: 2 stops for 1.  Where there is only one
+# attempt this ends in an error that names the lock, and one() makes the
+# whole of it again: $1 before each write, then sw $2 $3.
+one() { i=0; while :; do k=$(dmesg | grep -c 'kept the process lock'); eval "$1"; sw $2 $3 > /tmp/one.out; [ $i -lt 5 ] && [ "$(dmesg | grep -c 'kept the process lock')" != "$k" ] || break; i=$((i+1)); pkill -x sleep; sleep 1; done; cat /tmp/one.out; }
 
 # Most stacks are read before the stop.
 all=$(($(procstat -ta | wc -l) - 1)); sw hostname_tag 1; echo "threads=$all few=$((read * 2 < all))"
-@expect rc=0 stops=1 read=\d+ time=[1-9]\d*
+@expect rc=0 stops=[12] read=\d+ time=[1-9]\d*
 @expect threads=\d+ few=1\b
 sw hostname_tag 0; echo "few=$((read * 2 < all))"
-@expect rc=0 stops=1 read=\d+ time=[1-9]\d*
+@expect rc=0 stops=[12] read=\d+ time=[1-9]\d*
 @expect few=1\b
 
 # A thread asleep in the way: the CPUs stop once for it, not at each of
 # the twenty attempts.
 daemon -f sleep 300; sleep 1; sw nanosleep_edom 1
-@expect rc=1 stops=1 read=
+@expect rc=1 stops=[12] read=
 dmesg | grep 'try again later' | tail -1
 @expect livepatch: nanosleep_edom: thread \d+ \(pid \d+, sleep\) is in kern_clock_nanosleep
 pkill -x sleep; sleep 1; pgrep -x sleep | wc -l
@@ -63,21 +68,21 @@ sw nanosleep_edom 0
 # the code when the CPUs stop: the one attempt fails.
 sysctl kern.patch.transition_tries=1 kern.patch.ahead_wait=6000
 @expect-rc 0
-daemon -f sh -c 'sleep 3; exec sleep 300'; sw nanosleep_edom 1
+one "daemon -f sh -c 'sleep 3; exec sleep 300'" nanosleep_edom 1
 @expect rc=1 stops=1 read=
 dmesg | grep 'try again later' | tail -1
 @expect livepatch: nanosleep_edom: thread \d+ \(pid \d+, sleep\) is in kern_clock_nanosleep
 pkill -x sleep; sleep 1; pgrep -x sleep | wc -l
 @expect (?m)^\s*0\s*$
 # So does one for a thread that did not exist yet.
-daemon -f sh -c 'sleep 3; daemon -f sleep 300'; sw nanosleep_edom 1
+one "daemon -f sh -c 'sleep 3; daemon -f sleep 300'" nanosleep_edom 1
 @expect rc=1 stops=1 read=
 pkill -x sleep; sleep 1; pgrep -x sleep | wc -l
 @expect (?m)^\s*0\s*$
 # The other way round, the one attempt is enough.
-daemon -f sleep 4; sleep 1; sw nanosleep_edom 1
+one 'daemon -f sleep 4; sleep 1' nanosleep_edom 1
 @expect rc=0 stops=1 read=
-sw nanosleep_edom 0
+one : nanosleep_edom 0
 @expect rc=0 stops=1 read=
 sysctl kern.patch.transition_tries=20 kern.patch.ahead_wait=0
 @expect-rc 0
