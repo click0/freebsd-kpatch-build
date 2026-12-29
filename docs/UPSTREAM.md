@@ -3633,3 +3633,66 @@ The runs (in QEMU, sources of 2026-12-05):
 | amd64: `stale.vm` and `perthread.vm` as they are now | 182 checks, passed |
 | arm64: `--suite` on `LIVEPATCH-ARM64-DEBUG`, with the corrected `stale.vm` | 752 checks, passed |
 | the host's tests | all pass |
+
+### 2026-12-29: the stacks are read before the stop; stacks out of memory
+
+Upstream not looked at; the code is `kernel/` alone. A switch with all
+threads at once read the stack of every thread with every CPU stopped,
+and did so for each of its 20 attempts. The stacks of the threads that
+are off the CPUs are read before the stop now, and in the stop only those
+of the threads that have run since (docs/DESIGN.md 4.3). The stop itself
+stays, as the owner decided on 2026-12-17. With 1084 threads it reads 3
+stacks instead of 1082, and takes 1.9 ms instead of 35 ms for a patch of
+49 functions (QEMU, `LIVEPATCH-MINI`; the table is in 4.3).
+
+**A panic on FreeBSD 14, there since `kernel/` runs on it** (2026-12-26,
+release 0.4.0 included). FreeBSD 14 takes the kernel stacks of sleeping
+processes out of memory when memory is short, and the scan read where they
+had been. `swapped.vm` on a 14.5 kernel with the `kernel/` of 0.4.0, four
+`sleep` processes out:
+
+```
+Fatal trap 12: page fault while in kernel mode
+current process         = 876 (sysctl)
+```
+
+The stacks are brought back before the stop now. FreeBSD 15 and `main`
+never take them out.
+
+Found on the way, in the new code, by the tests:
+
+- `swapped.vm` hung in a `sleep 3` during a switch thread by thread: a
+  scan each second brought the same stacks back each time, and the swapper
+  of FreeBSD 14 stands aside for ten seconds after each such call. A
+  thread that has not run is gone by a note now.
+- `stale.vm` with `unwind=0`: the thread that asks for the switch was
+  found in the function. Not new in itself: a function of the switch had
+  saved a register with the end of the range, which looks like a return
+  address when the function there ends in a call, and the compiler now
+  put it where the stop reads. Of the switch's own frames only the
+  addresses they return to count now.
+- `vars.vm`, new since the last suite on 14.5, needs `options VIMAGE`,
+  which `MINIMAL` of 14 has not: `LIVEPATCH-DEBUG14` names it now.
+
+Each part of the notes was taken out in turn, in the VM (the count of the
+runs, the flag kept off another set's switch, the test for a thread that
+has not moved) or in the harness of `tests/test_kernel_side.py`, and a
+test failed each time.
+
+The fixes of `releng/14.5` were all built again with the check of the
+layouts (2026-12-28 above), for amd64. `662ed9948` stays the only one that
+is refused for that alone; `a412d0c46`, which was refused for its static
+data, changes a structure (`undo` of `sysv_sem.c`), too. The others end
+as they did.
+
+The runs (in QEMU, sources of 2026-12-05 and of 14.5):
+
+| Run | Result |
+|---|---|
+| amd64: `--suite` on `LIVEPATCH-DEBUG` (3 CPUs), with `ahead.vm` | 820 checks, passed; `WITNESS` reported a lock order of `vtnet(4)` only |
+| arm64: `--suite` on `LIVEPATCH-ARM64-DEBUG`, with `ahead.vm` | 780 checks, passed; `WITNESS` reported lock orders of `vtnet(4)` only |
+| 14.5, amd64: `--suite` on `LIVEPATCH-DEBUG14` | 820 checks, passed; no report of `WITNESS` |
+| 14.5, arm64: `--suite` on `LIVEPATCH-ARM64-DEBUG14` | 780 checks, passed; `WITNESS` reported lock orders of `vtnet(4)` only |
+| 14.5, amd64: `swapped.vm` | 18 checks, passed; the `kernel/` of 0.4.0 panics |
+| 14.5, arm64: `swapped.vm` | 18 checks, passed |
+| the host's tests | all pass |

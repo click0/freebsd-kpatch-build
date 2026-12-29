@@ -356,7 +356,7 @@ the old function at that moment. Press the button to see the step.</p>
   </svg>
   <ol class="t">
     <li data-s="1"><span lang="en">stop every other CPU (<code>smp_rendezvous</code>, interrupts off)</span><span lang="uk">зупинити всі інші процесори (<code>smp_rendezvous</code>, переривання вимкнено)</span></li>
-    <li data-s="2"><span lang="en">scan every kernel stack for return addresses and interrupted program counters in the old function</span><span lang="uk">переглянути кожен стек ядра: адреси повернення і перервані лічильники команд у старій функції</span></li>
+    <li data-s="2"><span lang="en">look for return addresses and interrupted program counters in the old function, on the kernel stack of every thread (those of the sleepers were read just before the stop)</span><span lang="uk">шукати адреси повернення і перервані лічильники команд у старій функції, на стеку ядра кожного потоку (стеки тих, хто спить, прочитано щойно перед зупинкою)</span></li>
     <li data-s="3"><span lang="en">nobody inside: write <code>jmp</code> over the first 5 bytes</span><span lang="uk">усередині нікого: записати <code>jmp</code> поверх перших 5 байтів</span></li>
     <li data-s="4"><span lang="en">release the CPUs</span><span lang="uk">відпустити процесори</span></li>
   </ol>

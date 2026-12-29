@@ -238,8 +238,9 @@ of the old function at that moment.
 flowchart TD
     S["sysctl kern.patch.fix.enable=1"]
     H["pre_patch hook, if any<br/>may refuse"]
+    A["read the kernel stacks of the threads<br/>that are off the CPUs, nothing stopped"]
     R["stop every other CPU<br/>smp_rendezvous, interrupts off"]
-    SC["scan every kernel stack:<br/>return addresses and interrupted PCs"]
+    SC["read the stacks of the threads<br/>that have run since then:<br/>return addresses and interrupted PCs"]
     Q{"is any thread inside<br/>an old function?"}
     W["write jmp to the new function<br/>at the entry of each old one"]
     REL["release the CPUs"]
@@ -248,10 +249,10 @@ flowchart TD
     OK["enabled<br/>post_patch hook"]
     BUSY["EBUSY<br/>the console names the thread and the function"]
 
-    S --> H --> R --> SC --> Q
+    S --> H --> A --> R --> SC --> Q
     Q -- no --> W --> REL --> OK
     Q -- yes --> WAIT --> T
-    T -- no --> R
+    T -- no --> A
     T -- yes --> BUSY
 ```
 

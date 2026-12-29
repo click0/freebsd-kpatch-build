@@ -163,6 +163,11 @@ WORK=$WORK/r145 SRC=$WORK/src-145 MAKEOBJDIRPREFIX=$WORK/obj SMP=4 \
 The suite is the one of `main`. DTrace's sdt writes no code there, which
 `dtrace.vm` sees by `kern.osreldate`.
 
+`-s tests/realkernel/swapped.vm` is for FreeBSD 14 alone, which may take the
+kernel stacks of a sleeping process out of memory: it has the kernel do so
+and switches patches of both kinds meanwhile. It is not in the suite because
+it sets the machine to be short of memory.
+
 For arm64 (`--arch arm64 -k LIVEPATCH-ARM64-DEBUG14`) the image is that of
 `releases/VM-IMAGES/14.5-RELEASE/aarch64/Latest`. A release image runs
 `freebsd-update` when it boots for the first time; in QEMU that was not

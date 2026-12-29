@@ -458,6 +458,8 @@ kern.patch.woken              threads that were woken so
 kern.patch.crossed            threads that changed sides on their way to user mode
 kern.patch.stops              times that every CPU was stopped (4.9)
 kern.patch.stop_stacks        stacks that were read meanwhile
+kern.patch.stop_time          microseconds that they were stopped for, in all
+kern.patch.ahead_wait         milliseconds between reading ahead and a stop (4.3; tests; default 0)
 kern.patch.transition_poke    0: such a start stops the CPUs even when it reads no stack (default 1)
 kern.patch.pokes              starts whose entries were written with the CPUs running (4.4)
 kern.patch.poke_traps         breakpoints of those writes that a CPU met
@@ -485,14 +487,17 @@ transition and can refuse it (non-zero); `post_patch(error)` and
 Enabling or disabling a set is one synchronous step in the thread that
 writes the sysctl:
 
-1. Take the `livepatch` sx lock and `allproc_lock` (shared), pin to the
-   current CPU.
+1. Take the `livepatch` sx lock and read ahead: with nothing stopped, scan
+   the stacks of the threads that are off the CPUs, one by one, as step 3
+   does, and note who is outside the code (below). Then take
+   `allproc_lock` (shared) and pin to the current CPU.
 2. `smp_rendezvous()`: every CPU records its current thread and the frame
    it is stopped in; all but one then spin with interrupts disabled until
    released.
-3. The remaining CPU scans the live part of every kernel stack, from the
-   saved stack pointer (or the recorded frame) to the top, word by word,
-   for a thread inside the affected code:
+3. The remaining CPU looks at every thread, and scans the live part of the
+   kernel stack of each that was not noted as outside or has run since
+   then, from the saved stack pointer (or the recorded frame) to the top,
+   word by word, for a thread inside the affected code:
    - enabling: inside an old function;
    - disabling: inside any function of the module (from its first to the
      end of its last function symbol), so that after a later `kldunload`
@@ -519,9 +524,75 @@ writes the sysctl:
    CPU executes `cpuid` (serializing) before it leaves the rendezvous; no
    `wbinvd` (finding A5).
 5. If something is found, everything is released, the thread pauses
-   100 ms and tries again, up to `transition_tries` times. Then the write
-   fails with `EBUSY` and the console names the thread:
+   100 ms and tries again from step 1, up to `transition_tries` times. Then
+   the write fails with `EBUSY` and the console names the thread:
    `livepatch: <set>: thread 100123 (pid 42, sleep) is in kern_clock_nanosleep`.
+
+**Reading ahead** (`livepatch_ahead()`) keeps the stop short. At any moment
+almost every thread sleeps, most of them for long, and the stack of a
+thread that does not run does not change. So it is read before the stop,
+while the thread's lock keeps it off the CPUs, as in a scan of 4.9. A
+thread that is outside the code then gets a mark (`TDF_LIVEPATCH`, which is
+free while no set is switched thread by thread), and its `td_generation` is
+noted, which `mi_switch()` counts up each time the thread leaves a CPU. In
+the stop a thread that is off the CPUs, has the mark and still has that
+`td_generation` has not run since, so it is where it was: outside. Both are
+needed. A thread that has run has another count, and one that was created
+since, even with the number of one that has gone, was created without the
+mark. Every other thread is scanned in the stop: the ones on the CPUs,
+those that have run or are new, and those that were found in the code,
+which may have left it. What decides is the stop alone; reading ahead only
+tells it what it need not read again.
+
+Before each further attempt the threads that have run since are read
+again. When a thread is found in the code that was there before the last
+attempt too and has not run since, this attempt would fail like the last
+one, and the CPUs are not stopped for it: a thread asleep in a function
+costs one stop, not twenty.
+
+On `LIVEPATCH-MINI` in QEMU (no hardware virtualization, three CPUs) one
+stop took, on average of ten:
+
+| Threads | Functions of the patch | Stacks read in the stop, before and now | Time stopped, before and now |
+|---|---|---|---|
+| 84 | 1 | 82 and 3 | 1.1 ms and 0.5 ms |
+| 84 | 49 | 82 and 3 | 3.9 ms and 1.5 ms |
+| 1084 | 1 | 1082 and 3 | 8.5 ms and 2.6 ms |
+| 1084 | 49 | 1082 and 3 | 35 ms and 1.9 ms |
+
+A patch may be unloaded while another set is switched thread by thread, and
+the unload reads the stacks when data have led into the patch (4.14). The
+mark belongs to that switch then: nothing is read ahead, and the stop reads
+every stack. `ahead.vm` tries all this; `kern.patch.ahead_wait` keeps the
+kernel waiting between the reading and the stop there, so that threads go
+into the code and out of it, and are created, at that moment.
+
+**Stacks that are out of memory.** FreeBSD 14 may take the kernel stacks
+of a process that sleeps out of memory when memory is short
+(`vm.swap_enabled`, which is on), or once it has slept for a while
+(`vm.swap_idle_enabled`). There is nothing to read then where the stack
+was. The walk that reads ahead, and the one of 4.9, bring the stacks of
+such a process back (`faultin()`, as ptrace(2) does) and read them before
+they let go of the process's lock, which keeps them in memory. When they
+are out again by the time of the stop, that does not matter: the thread has
+not run. A thread that has to be read in the stop and whose stack is out
+makes the attempt fail like a process lock that is held, and the next one
+finds it.
+
+No stack is brought back twice for a thread that has not run since. For
+one that was found in the code the walk notes where, with its
+`td_generation` (`struct livepatch_note`), and goes by the note from then
+on. The scans of 4.9 come every second for as long as a thread sleeps in
+the way, and FreeBSD 14 takes its stack out again each time. That is more
+than a waste: for ten seconds after somebody has called `faultin()` the
+swapper brings back no process of its own accord, so with such scans it
+would never get to the others, and whoever was out of memory would stay
+there until the switch ended (the first run of `swapped.vm` hung that way,
+in a `sleep 3`).
+
+Until 2026-12-29 nothing looked for stacks that are out, and a switch at
+such a moment ended in a page fault, which is a panic. FreeBSD 15 leaves
+the stacks where they are.
 
 Details that keep the scan honest without changing lock semantics
 (unlike `scheduler_stopped` in D59491, finding A4):
@@ -551,9 +622,15 @@ Details that keep the scan honest without changing lock semantics
 - The requesting thread's own frames, below the frame of the sysctl
   handler, are not matched against the code of a module that is being
   left: they hold pointers to the hooks the transition ran and what
-  those left behind. They are matched against old functions like any
-  other frames (so a set cannot patch what the transition itself
-  runs).
+  those left behind. Of the old functions, only the addresses these
+  frames return to are looked for there, the words behind the links of
+  the chain of frames (so a set still cannot patch what the transition
+  itself runs). The other words are variables of the switch and
+  registers its functions saved. One held the end of a function that is
+  left, which looks like a return address when that function ends in a
+  call: `stale.vm` with `unwind=0` named the thread that asked, and
+  whether it did was up to the compiler. Where the chain is lost, every
+  word counts, as before.
 - The requesting thread is looked at first. Functions on the way of the
   request, from `amd64_syscall()` or `do_el0_sync()` to `sysctl_root()`,
   are always on its stack, so a switch of all threads at once can never
@@ -1271,8 +1348,9 @@ livepatch, in the form that fits here:
   without looking for threads inside them.
 
 What a switch costs the rest of the system can be read:
-`kern.patch.stops` counts the times that every CPU was stopped, and
-`kern.patch.stop_stacks` the stacks that were read meanwhile. A switch
+`kern.patch.stops` counts the times that every CPU was stopped,
+`kern.patch.stop_stacks` the stacks that were read meanwhile and
+`kern.patch.stop_time` the microseconds that it took. A switch
 that waits for a sleeper stops nothing while it waits
 (`perthread.vm` checks that over two seconds of scans).
 
@@ -2333,10 +2411,12 @@ open; the branch's form has neither.
   on the stack of the idle `acpi_task_2` thread blocked every disable
   (stress run, `UPSTREAM.md`).
 - **Interrupts are off on every CPU during the scan** of a switch with
-  all threads at once (4.2). The time grows with the number of threads.
+  all threads at once (4.3). The stop looks at every thread, but reads
+  only the stacks of those that ran a moment ago; the time grows slowly
+  with the number of threads. An unload that has to read the stacks while
+  another set is switched thread by thread still reads all of them.
   A switch thread by thread (4.9) stops the CPUs only to look at the
-  threads that run on them, and reads the stacks of the others without
-  that.
+  threads that run on them.
 - **One module, one set in practice.** Disabling a set checks all of the
   module's code, so with several sets in one module, disabling one waits
   for threads in the others.

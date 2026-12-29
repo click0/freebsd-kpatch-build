@@ -261,11 +261,20 @@ SYSCTL_INT(_kern_patch, OID_AUTO, transition_poke, CTLFLAG_RWTUN,
 /* What the switches have cost the rest of the system. */
 static u_long livepatch_stops;
 static u_long livepatch_stop_stacks;
+static u_long livepatch_stop_time;
 SYSCTL_ULONG(_kern_patch, OID_AUTO, stops, CTLFLAG_RD, &livepatch_stops, 0,
     "Times that every CPU was stopped");
 SYSCTL_ULONG(_kern_patch, OID_AUTO, stop_stacks, CTLFLAG_RD,
     &livepatch_stop_stacks, 0,
     "Stacks that were read while every CPU was stopped");
+SYSCTL_ULONG(_kern_patch, OID_AUTO, stop_time, CTLFLAG_RD,
+    &livepatch_stop_time, 0,
+    "Microseconds that every CPU has been stopped for, in all");
+static int livepatch_ahead_wait;
+SYSCTL_INT(_kern_patch, OID_AUTO, ahead_wait, CTLFLAG_RW,
+    &livepatch_ahead_wait, 0,
+    "Milliseconds between reading the stacks ahead and stopping the CPUs "
+    "(for tests)");
 /* Threads that a switch thread by thread did not have to wait for. */
 static u_long livepatch_crossed;
 static u_long livepatch_woken;
@@ -319,6 +328,23 @@ struct livepatch_busy {
 	uintptr_t		addr;
 };
 
+/*
+ * What was read of a thread with nothing stopped (livepatch_live()): it
+ * holds until the thread has run, which counts td_generation up.
+ */
+struct livepatch_note {
+	u_int			gen;
+	bool			out;	/* outside the code; it has
+					   TDF_LIVEPATCH then */
+	const char		*what;	/* or where it was, */
+	uintptr_t		addr;	/* and by which address */
+};
+
+struct livepatch_notes {
+	struct livepatch_note	*v;	/* by thread number */
+	u_int			n;
+};
+
 struct livepatch_rv {
 	int			(*work)(struct livepatch_rv *);
 	bool			live;		/* nothing is stopped */
@@ -341,7 +367,14 @@ struct livepatch_rv {
 	uintptr_t		self_sp;	/* requester, above our frames */
 	struct livepatch_range	*ranges;
 	size_t			nranges;
+	/* What was read before the stop (livepatch_ahead()). */
+	struct livepatch_notes	ahead;
+	bool			ahead_stuck;	/* asleep in the way since */
+	bool			nomark;		/* TDF_LIVEPATCH is in use */
+	u_int			unread;		/* of the last walk */
+	u_int			*left;		/* what it counts, if so */
 	int			error;
+	sbintime_t		time;		/* that the stop took */
 	/* What blocked the attempt, and an earlier one. */
 	struct livepatch_busy	busy;
 	struct livepatch_busy	seen;
@@ -3058,31 +3091,58 @@ livepatch_stale(const struct livepatch_range *r, uintptr_t w, uintptr_t v,
 	return (t != 0 && livepatch_entry_framed(t));
 }
 
-/* The thread is in the range r, at v. */
+/*
+ * The thread is in what, by the address v; or it has v, which the static
+ * data what has held.
+ */
 static int
 livepatch_busy(struct livepatch_rv *rv, const struct thread *td,
-    const struct livepatch_range *r, uintptr_t v)
+    const char *what, uintptr_t v)
 {
 	rv->busy.tid = td->td_tid;
 	rv->busy.pid = td->td_proc->p_pid;
 	strlcpy(rv->busy.comm, td->td_name, sizeof(rv->busy.comm));
-	rv->busy.what = r->name;
+	rv->busy.what = what;
 	rv->busy.addr = v;
 	return (EBUSY);
 }
 
-/* The same where the thread has v, which the static data what has held. */
-static int
-livepatch_busy_given(struct livepatch_rv *rv, const struct thread *td,
-    const char *what, uintptr_t v)
-{
-	struct livepatch_range r;
+/*
+ * FreeBSD 14 may take the kernel stacks of a process that sleeps out of
+ * memory: there is nothing to read then where they were.  Said of a
+ * thread under its lock, or with every CPU stopped.
+ */
+#ifdef TD_IS_SWAPPED
+#define	LIVEPATCH_SWAPPED(td)	(TD_IS_SWAPPED(td) != 0)
+#else
+#define	LIVEPATCH_SWAPPED(td)	false
+#endif
 
-	memset(&r, 0, sizeof(r));
-	r.name = what;
-	return (livepatch_busy(rv, td, &r, v));
+/*
+ * The frames of the switch itself, on the stack of the thread that makes
+ * it: from fp, where the innermost is, up to where its caller's begin.
+ * All their functions keep a frame pointer, and nothing is interrupted
+ * there: so the addresses that are returned to are those behind the links
+ * of the chain, and any other word is a variable of ours or a register
+ * that one of the functions saved.  It may hold the end of a range, which
+ * looks like a return address when the function there ends in a call, or
+ * what reading other stacks has left (livepatch_ahead()).
+ *
+ * Is w, not below the word asked about before, one of those addresses?
+ * True also where the chain is lost.
+ */
+static bool
+livepatch_own_ret(uintptr_t w, uintptr_t *fp, uintptr_t hi)
+{
+	while (*fp != 0 && w > *fp + sizeof(uintptr_t))
+		*fp = livepatch_md_frame_up(*fp, hi);
+	return (*fp == 0 || w == *fp + sizeof(uintptr_t));
 }
 
+/*
+ * Is the thread outside the ranges?  0, EBUSY, or EAGAIN when its stack is
+ * not there to be read; rv->busy then tells of the thread.
+ */
 static int
 livepatch_scan(struct livepatch_rv *rv, struct thread *td, uintptr_t sp,
     uintptr_t own_below)
@@ -3090,22 +3150,30 @@ livepatch_scan(struct livepatch_rv *rv, struct thread *td, uintptr_t sp,
 	const struct livepatch_range *r;
 	const uintptr_t *regs;
 	const char *what;
-	uintptr_t fp, lo, hi, own, swret, w, v;
+	uintptr_t fp, link, lo, hi, own, swret, w, v;
 	size_t i, n;
 	bool copies, ret;
+
+	if (rv->nranges == 0 && rv->given == NULL)
+		return (0);
+	if (sp == 0 && LIVEPATCH_SWAPPED(td)) {
+		(void)livepatch_busy(rv, td,
+		    "a kernel stack that is swapped out", 0);
+		return (EAGAIN);
+	}
 
 	/* Where a thread that is switched out goes on, if not on its stack. */
 	if (sp == 0 && (v = livepatch_md_switch_pc(td)) != 0) {
 		r = livepatch_hit(rv, &v, (uintptr_t)(&v + 1), false, &ret);
 		if (r != NULL)
-			return (livepatch_busy(rv, td, r, v));
+			return (livepatch_busy(rv, td, r->name, v));
 	}
 	if (sp == 0 && rv->given != NULL) {
 		regs = livepatch_md_switch_regs(td, &n);
 		for (i = 0; i < n; i++) {
 			what = livepatch_data_given(rv->given, regs[i]);
 			if (what != NULL)
-				return (livepatch_busy_given(rv, td, what,
+				return (livepatch_busy(rv, td, what,
 				    regs[i]));
 		}
 	}
@@ -3127,12 +3195,15 @@ livepatch_scan(struct livepatch_rv *rv, struct thread *td, uintptr_t sp,
 		fp = rv->cpu_fp[td->td_oncpu];
 	else
 		fp = 0;
+	link = fp;
 	copies = text_copies_any();
 	for (w = lo; w + sizeof(uintptr_t) <= hi; w += sizeof(uintptr_t)) {
+		if (w < own_below && !livepatch_own_ret(w, &link, hi))
+			continue;
 		v = LIVEPATCH_ADDR(*(const uintptr_t *)w);
 		if (rv->given != NULL && w >= own_below &&
 		    (what = livepatch_data_given(rv->given, v)) != NULL)
-			return (livepatch_busy_given(rv, td, what, v));
+			return (livepatch_busy(rv, td, what, v));
 		r = livepatch_hit(rv, (const uintptr_t *)w, hi, w < own_below,
 		    &ret);
 		if (r == NULL && copies) {
@@ -3152,7 +3223,7 @@ livepatch_scan(struct livepatch_rv *rv, struct thread *td, uintptr_t sp,
 			livepatch_stale_seen++;
 			continue;
 		}
-		return (livepatch_busy(rv, td, r, v));
+		return (livepatch_busy(rv, td, r->name, v));
 	}
 	return (0);
 }
@@ -3265,14 +3336,254 @@ livepatch_threads(struct livepatch_rv *rv, livepatch_td_fn *fn)
 	return (0);
 }
 
+/* The thread's note, if there is room for one. */
+static struct livepatch_note *
+livepatch_note(const struct livepatch_notes *ns, const struct thread *td)
+{
+	u_int i;
+
+	i = (u_int)(td->td_tid - NO_PID);
+	return (i < ns->n ? &ns->v[i] : NULL);
+}
+
+/*
+ * The note of a thread that is off the CPUs, if it says where the thread
+ * is: it has not run since.  mi_switch() counts td_generation up each time
+ * a thread leaves a CPU.  The note may be one of a thread that is gone and
+ * had this one's number.  "Outside" is not taken from that: the thread was
+ * created without the flag.  "In the way" may be, until the thread runs.
+ */
+static const struct livepatch_note *
+livepatch_noted(const struct livepatch_notes *ns, const struct thread *td)
+{
+	const struct livepatch_note *n;
+
+	n = livepatch_note(ns, td);
+	if (n == NULL || n->gen != td->td_generation ||
+	    (n->out ? (td->td_flags & TDF_LIVEPATCH) == 0 : n->what == NULL))
+		return (NULL);
+	return (n);
+}
+
+/* Make room for a note of every thread there is now. */
+static void
+livepatch_notes_room(struct livepatch_notes *ns)
+{
+	struct livepatch_note *v;
+	struct thread *td;
+	struct proc *p;
+	u_int n;
+
+	n = 0;
+	sx_slock(&allproc_lock);
+	FOREACH_PROC_IN_SYSTEM(p) {
+		PROC_LOCK(p);
+		FOREACH_THREAD_IN_PROC(p, td)
+			n = MAX(n, (u_int)(td->td_tid - NO_PID) + 1);
+		PROC_UNLOCK(p);
+	}
+	sx_sunlock(&allproc_lock);
+	if (n <= ns->n)
+		return;
+	v = mallocarray(n, sizeof(*v), M_LIVEPATCH, M_WAITOK | M_ZERO);
+	if (ns->n != 0)
+		memcpy(v, ns->v, ns->n * sizeof(*v));
+	free(ns->v, M_LIVEPATCH);
+	ns->v = v;
+	ns->n = n;
+}
+
 /* Is the thread outside the ranges? */
 static int
 livepatch_check_td(struct livepatch_rv *rv, struct thread *td, uintptr_t sp,
     uintptr_t own)
 {
+	const struct livepatch_note *n;
+
 	if (sp == 0 && TD_GET_STATE(td) == TDS_INACTIVE)
 		return (0);
+	/* It was, and sleeps on since then (livepatch_ahead()). */
+	if (sp == 0 && !rv->live &&
+	    (n = livepatch_noted(&rv->ahead, td)) != NULL && n->out)
+		return (0);
 	return (livepatch_scan(rv, td, sp, own));
+}
+
+/*
+ * A walk over the threads with nothing stopped.  A thread that is off the
+ * CPUs stays where it is while its lock is held, and what it saved when it
+ * left the CPU is complete.  fn gets each with its lock held, and says
+ * whether it has given it back (LIVEPATCH_LIVE_UNLOCKED), or that it needs
+ * the stack of a thread that has none in memory (LIVEPATCH_LIVE_SWAPPED):
+ * the stacks of the process are brought back then, stay while its lock is
+ * held, and fn is called for its threads once more.  Where that cannot be
+ * done now the process is counted in rv->unread.
+ *
+ * A stack must not be asked for again while its thread has not run
+ * (struct livepatch_note): it would go in and out of memory all the time.
+ * And FreeBSD 14 brings no other process back for ten seconds after one
+ * has been brought back by someone else than its swapper, so scans that do
+ * it every second would keep all others out.
+ */
+enum livepatch_live {
+	LIVEPATCH_LIVE_DONE,
+	LIVEPATCH_LIVE_UNLOCKED,
+	LIVEPATCH_LIVE_SWAPPED,
+};
+
+typedef enum livepatch_live livepatch_live_fn(struct livepatch_rv *,
+    struct thread *);
+
+/* The threads of one process; false when a stack is needed that is out. */
+static bool
+livepatch_live_proc(struct livepatch_rv *rv, struct proc *p,
+    livepatch_live_fn *fn)
+{
+	enum livepatch_live got;
+	struct thread *td;
+	u_int left;
+
+	PROC_LOCK_ASSERT(p, MA_OWNED);
+	left = rv->left != NULL ? *rv->left : 0;
+	FOREACH_THREAD_IN_PROC(p, td) {
+		thread_lock(td);
+		got = fn(rv, td);
+		if (got != LIVEPATCH_LIVE_UNLOCKED)
+			thread_unlock(td);
+		if (got == LIVEPATCH_LIVE_SWAPPED) {
+			/* They are all looked at once more. */
+			if (rv->left != NULL)
+				*rv->left = left;
+			return (false);
+		}
+	}
+	return (true);
+}
+
+/*
+ * Bring the kernel stacks of the process back.  Its lock, and the one of
+ * the list of processes, are held; the latter is given up meanwhile, since
+ * faultin() takes it.  The process does not go away: it is held, and its
+ * threads cannot run.
+ */
+static bool
+livepatch_live_swapin(struct livepatch_rv *rv, struct proc *p,
+    livepatch_live_fn *fn)
+{
+#ifdef TD_IS_SWAPPED
+	bool seen;
+
+	if (p->p_state != PRS_NORMAL || (p->p_flag & (P_WEXIT | P_INMEM |
+	    P_SWAPPINGOUT | P_SWAPPINGIN)) != 0)
+		return (false);
+	_PHOLD_LITE(p);
+	sx_sunlock(&allproc_lock);
+	faultin(p);
+	seen = livepatch_live_proc(rv, p, fn);
+	PROC_UNLOCK(p);
+	sx_slock(&allproc_lock);
+	PROC_LOCK(p);
+	_PRELE(p);
+	return (seen);
+#else
+	return (false);
+#endif
+}
+
+static void
+livepatch_live(struct livepatch_rv *rv, livepatch_live_fn *fn)
+{
+	struct proc *p;
+
+	rv->live = true;
+	rv->unread = 0;
+	sx_slock(&allproc_lock);
+	FOREACH_PROC_IN_SYSTEM(p) {
+		PROC_LOCK(p);
+		/* One that is being created has run no code. */
+		if (p->p_state != PRS_NEW &&
+		    !livepatch_live_proc(rv, p, fn) &&
+		    !livepatch_live_swapin(rv, p, fn))
+			rv->unread++;
+		PROC_UNLOCK(p);
+	}
+	sx_sunlock(&allproc_lock);
+	rv->live = false;
+}
+
+/*
+ * Reading ahead.  A switch with all threads at once has to see every
+ * thread outside the code at one moment, with the CPUs stopped.  Most
+ * threads sleep, and have done so for long: their stacks are read before
+ * the stop, and in the stop only those of the threads that have run since
+ * (and of those on the CPUs).
+ *
+ * A thread that was outside the ranges gets TDF_LIVEPATCH, which is free
+ * while no switch thread by thread is under way, and a note.  Both must be
+ * there in the stop (livepatch_noted()).
+ *
+ * It is done again before every attempt, for what has changed.  A thread
+ * that was in the way at the last one and has not run since is still
+ * there, so the attempt would fail: the CPUs need not stop for it.
+ *
+ * A patch can also be unloaded while another one is switched thread by
+ * thread, which needs the flag (livepatch_left()).  All stacks are read in
+ * the stop then, but brought into memory before.
+ */
+static enum livepatch_live
+livepatch_ahead_swapin(struct livepatch_rv *rv __unused, struct thread *td)
+{
+	return (LIVEPATCH_SWAPPED(td) ? LIVEPATCH_LIVE_SWAPPED :
+	    LIVEPATCH_LIVE_DONE);
+}
+
+static enum livepatch_live
+livepatch_ahead_td(struct livepatch_rv *rv, struct thread *td)
+{
+	const struct livepatch_note *old;
+	struct livepatch_note *n;
+
+	old = livepatch_noted(&rv->ahead, td);
+	if (old != NULL && !TD_IS_RUNNING(td)) {
+		if (!old->out) {
+			(void)livepatch_busy(rv, td, old->what, old->addr);
+			rv->ahead_stuck = true;
+		}
+		return (LIVEPATCH_LIVE_DONE);
+	}
+	td->td_flags &= ~TDF_LIVEPATCH;
+	n = livepatch_note(&rv->ahead, td);
+	if (n == NULL || TD_IS_RUNNING(td))
+		return (LIVEPATCH_LIVE_DONE);
+	if (LIVEPATCH_SWAPPED(td))
+		return (LIVEPATCH_LIVE_SWAPPED);
+	n->gen = td->td_generation;
+	n->out = livepatch_check_td(rv, td, 0, 0) == 0;
+	if (n->out)
+		td->td_flags |= TDF_LIVEPATCH;
+	else {
+		n->what = rv->busy.what;
+		n->addr = rv->busy.addr;
+	}
+	return (LIVEPATCH_LIVE_DONE);
+}
+
+/* EBUSY when the attempt that follows cannot but fail. */
+static int
+livepatch_ahead(struct livepatch_rv *rv)
+{
+
+	/* The work reads no stack. */
+	if (rv->nranges == 0 && rv->given == NULL)
+		return (0);
+	if (rv->nomark) {
+		livepatch_live(rv, livepatch_ahead_swapin);
+		return (0);
+	}
+	livepatch_notes_room(&rv->ahead);
+	rv->ahead_stuck = false;
+	livepatch_live(rv, livepatch_ahead_td);
+	return (rv->ahead_stuck ? EBUSY : 0);
 }
 
 /*
@@ -3485,11 +3796,13 @@ livepatch_rv_action(void *arg)
 	 * No handler of an NMI or of a machine check runs while stacks are
 	 * read and text is written.
 	 */
+	rv->time = sbinuptime();
 	livepatch_md_nmi_hold();
 	rv->error = rv->work(rv);
 	livepatch_claims(rv);
 	livepatch_md_sync();
 	livepatch_md_nmi_release();
+	rv->time = sbinuptime() - rv->time;
 	atomic_store_rel_int(&rv->done, 1);
 	livepatch_md_nmi_resend();
 }
@@ -3553,6 +3866,7 @@ livepatch_rendezvous(struct livepatch_rv *rv)
 	smp_rendezvous(NULL, livepatch_rv_action, NULL, rv);
 	sched_unpin();
 	sx_sunlock(&allproc_lock);
+	livepatch_stop_time += sbttous(rv->time);
 	livepatch_mc_again();
 	/* Nobody reads the old claims any more: that takes interrupts off. */
 	free(__DECONST(void *, rv->claims_old), M_LIVEPATCH);
@@ -3562,10 +3876,11 @@ livepatch_rendezvous(struct livepatch_rv *rv)
 }
 
 /*
- * The same, again while a thread is in the way, as often as the tunable.
- * A process lock that the last try found held says less than a thread
- * that an earlier one found in the code: that one is reported.  Where the
- * requester itself is in the way there is nothing to wait for.
+ * The same, again while a thread is in the way, as often as the tunable,
+ * and each time after the stacks have been read ahead.  A process lock
+ * that the last try found held says less than a thread that an earlier one
+ * found in the code: that one is reported.  Where the requester itself is
+ * in the way there is nothing to wait for.
  */
 static int
 livepatch_rendezvous_tries(struct livepatch_rv *rv)
@@ -3576,7 +3891,12 @@ livepatch_rendezvous_tries(struct livepatch_rv *rv)
 	seen = false;
 	tries = MAX(livepatch_tries, 1);
 	for (try = 1;; try++) {
-		error = livepatch_rendezvous(rv);
+		error = livepatch_ahead(rv);
+		if (error == 0 && livepatch_ahead_wait > 0)
+			pause_sbt("lpahead", SBT_1MS * livepatch_ahead_wait,
+			    0, 0);
+		if (error == 0)
+			error = livepatch_rendezvous(rv);
 		if (error == EBUSY) {
 			/*
 			 * Not kept on this stack: the scan of the next try
@@ -3594,6 +3914,8 @@ livepatch_rendezvous_tries(struct livepatch_rv *rv)
 		rv->busy = rv->seen;
 		error = EBUSY;
 	}
+	free(rv->ahead.v, M_LIVEPATCH);
+	memset(&rv->ahead, 0, sizeof(rv->ahead));
 	return (error);
 }
 
@@ -3961,6 +4283,8 @@ struct livepatch_tr {
 	u_int			crossed;	/* gone by themselves since */
 	bool			wake;		/* the next scan wakes sleepers */
 	bool			hurry;		/* and does not wait for its time */
+	struct livepatch_notes	notes;		/* of those with a stack that
+						   was out of memory */
 	struct livepatch_busy	busy[LIVEPATCH_TR_SHOWN];
 };
 
@@ -3978,6 +4302,7 @@ livepatch_tr_free(struct livepatch_tr *tr)
 	free(tr->old, M_LIVEPATCH);
 	free(tr->new, M_LIVEPATCH);
 	free(tr->gate, M_LIVEPATCH);
+	free(tr->notes.v, M_LIVEPATCH);
 	free(tr, M_LIVEPATCH);
 }
 
@@ -4308,54 +4633,63 @@ livepatch_tr_wake(struct thread *td)
 	return (true);
 }
 
+static enum livepatch_live
+livepatch_tr_live_td(struct livepatch_rv *rv, struct thread *td)
+{
+	const struct livepatch_note *old;
+	struct livepatch_note *n;
+	struct livepatch_tr *tr;
+
+	tr = rv->tr;
+	if (((td->td_flags & TDF_LIVEPATCH) != 0) == livepatch_tr_want(tr))
+		return (LIVEPATCH_LIVE_DONE);
+	if (LIVEPATCH_SWAPPED(td)) {
+		/* To be woken it has to be in memory. */
+		old = tr->wake ? NULL : livepatch_noted(&tr->notes, td);
+		if (old == NULL)
+			return (LIVEPATCH_LIVE_SWAPPED);
+		(void)livepatch_busy(rv, td, old->what, old->addr);
+		livepatch_tr_busy(tr, rv);
+		return (LIVEPATCH_LIVE_DONE);
+	}
+	livepatch_tr_ask(td);
+	if (TD_IS_RUNNING(td)) {
+		tr->unseen++;
+	} else if (!livepatch_tr_try_td(rv, td, 0, 0)) {
+		livepatch_tr_busy(tr, rv);
+		n = livepatch_note(&tr->notes, td);
+		if (n != NULL) {
+			n->gen = td->td_generation;
+			n->what = rv->busy.what;
+			n->addr = rv->busy.addr;
+		}
+		if (tr->wake && livepatch_tr_wake(td))
+			return (LIVEPATCH_LIVE_UNLOCKED);
+	}
+	return (LIVEPATCH_LIVE_DONE);
+}
+
 /*
- * A scan with nothing stopped, of the threads that are off the CPUs: such
- * a thread stays where it is while its lock is held, and what it saved
- * when it left the CPU is complete.  Most threads are so at any time.
- * The others are counted, for a scan with the CPUs stopped.
+ * A scan with nothing stopped, of the threads that are off the CPUs: most
+ * threads are so at any time.  The others are counted, for a scan with
+ * the CPUs stopped.
  */
 static void
 livepatch_tr_live(struct livepatch_rv *rv)
 {
 	struct livepatch_tr *tr;
-	struct thread *td;
-	struct proc *p;
-	bool want;
 
 	tr = rv->tr;
-	want = livepatch_tr_want(tr);
 	tr->left = 0;
 	tr->unseen = 0;
 	tr->crossed = 0;
-	rv->live = true;
-	sx_slock(&allproc_lock);
-	FOREACH_PROC_IN_SYSTEM(p) {
-		PROC_LOCK(p);
-		/* One that is being created has run no code. */
-		if (p->p_state != PRS_NEW) {
-			FOREACH_THREAD_IN_PROC(p, td) {
-				thread_lock(td);
-				if (((td->td_flags & TDF_LIVEPATCH) != 0) ==
-				    want) {
-					thread_unlock(td);
-					continue;
-				}
-				livepatch_tr_ask(td);
-				if (TD_IS_RUNNING(td)) {
-					tr->unseen++;
-				} else if (!livepatch_tr_try_td(rv, td, 0,
-				    0)) {
-					livepatch_tr_busy(tr, rv);
-					if (tr->wake && livepatch_tr_wake(td))
-						continue;
-				}
-				thread_unlock(td);
-			}
-		}
-		PROC_UNLOCK(p);
-	}
-	sx_sunlock(&allproc_lock);
-	rv->live = false;
+#ifdef TD_IS_SWAPPED
+	livepatch_notes_room(&tr->notes);
+#endif
+	rv->left = &tr->left;
+	livepatch_live(rv, livepatch_tr_live_td);
+	rv->left = NULL;
+	tr->unseen += rv->unread;
 	tr->wake = false;
 	tr->scans++;
 }
@@ -4460,9 +4794,7 @@ livepatch_tr_start(struct livepatch_rv *rv)
 	int error;
 
 	tr = rv->tr;
-	if (tr->ngate > tr->nstubs) {
-		rv->ranges = tr->gate;
-		rv->nranges = tr->ngate;
+	if (rv->nranges != 0) {
 		error = livepatch_threads(rv, livepatch_check_td);
 		if (error != 0)
 			return (error);
@@ -4633,6 +4965,10 @@ livepatch_tr_run(struct livepatch_tr *tr, uintptr_t self_sp)
 			error = livepatch_tr_poke(rv);
 		else {
 			rv->work = livepatch_tr_start;
+			if (tr->ngate > tr->nstubs) {
+				rv->ranges = tr->gate;
+				rv->nranges = tr->ngate;
+			}
 			error = livepatch_rendezvous_tries(rv);
 		}
 		if (error != 0) {
@@ -5387,6 +5723,7 @@ livepatch_left(const struct livepatch_file *f, uintptr_t self_sp)
 	rv = malloc(sizeof(*rv), M_LIVEPATCH, M_WAITOK | M_ZERO);
 	rv->work = livepatch_rv_left;
 	rv->given = f;
+	rv->nomark = livepatch_tr != NULL;
 	rv->self_td = curthread;
 	rv->self_sp = self_sp;
 	rv->ranges = ranges;

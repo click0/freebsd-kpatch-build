@@ -1,0 +1,127 @@
+# ahead.vm — the stacks that are read before the CPUs stop (kpatch-build)
+#
+# Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh on a tree
+# with kernel/ (also part of --suite).  A switch with all threads at once
+# reads the stack of every thread that sleeps before it stops the CPUs, and
+# in the stop only those of the threads that have run since.
+# kern.patch.stop_stacks counts the stacks read in stops,
+# kern.patch.ahead_wait keeps the kernel waiting between the two, so that a
+# test can have a thread go into the code, or out of it, at that moment.
+#
+# nanosleep.patch changes kern_clock_nanosleep(), in which sleep(1) sleeps
+# without a break; host-nanosleep.patch changes sysctl_hostname() too.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.4.0
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+
+@module hostname_tag hostname.patch
+@module nanosleep_edom nanosleep.patch
+@module host_nano host-nanosleep.patch --per-thread
+@module mod_data module-data.patch --change-data kpbmod_data_ops --change-data kpbmod_data_limit
+@include boot.vm
+# cron sleeps in nanosleep(2) between its minutes.
+service cron onestop
+pkill -x sleep; true
+kldload /mnt/hostname_tag.ko && kldload /mnt/nanosleep_edom.ko
+@expect-rc 0
+sysctl -n kern.patch.ahead_wait
+@expect (?m)^0\s*$
+# "RC stops=N read=N time=0|1" for a write of $2 to a set's enable.
+sw() { s=$(sysctl -n kern.patch.stops); r=$(sysctl -n kern.patch.stop_stacks); t=$(sysctl -n kern.patch.stop_time); sysctl kern.patch.$1.enable=$2 > /dev/null; e=$?; read=$(($(sysctl -n kern.patch.stop_stacks) - r)); echo "rc=$e stops=$(($(sysctl -n kern.patch.stops) - s)) read=$read time=$(($(sysctl -n kern.patch.stop_time) - t))"; }
+
+# Most stacks are read before the stop.
+all=$(($(procstat -ta | wc -l) - 1)); sw hostname_tag 1; echo "threads=$all few=$((read * 2 < all))"
+@expect rc=0 stops=1 read=\d+ time=[1-9]\d*
+@expect threads=\d+ few=1\b
+sw hostname_tag 0; echo "few=$((read * 2 < all))"
+@expect rc=0 stops=1 read=\d+ time=[1-9]\d*
+@expect few=1\b
+
+# A thread asleep in the way: the CPUs stop once for it, not at each of
+# the twenty attempts.
+daemon -f sleep 300; sleep 1; sw nanosleep_edom 1
+@expect rc=1 stops=1 read=
+dmesg | grep 'try again later' | tail -1
+@expect livepatch: nanosleep_edom: thread \d+ \(pid \d+, sleep\) is in kern_clock_nanosleep
+pkill -x sleep; sleep 1; pgrep -x sleep | wc -l
+@expect (?m)^\s*0\s*$
+# ... and once more when it has gone.
+sysctl kern.patch.transition_tries=200
+@expect-rc 0
+daemon -f sleep 5; sleep 1; sw nanosleep_edom 1; echo "few=$(($(sysctl -n kern.patch.stops) - s <= 4))"
+@expect rc=0 stops=
+@expect few=1\b
+sleep 4242
+@expect-rc 1
+@expect Numerical argument out of domain
+sw nanosleep_edom 0
+@expect rc=0
+
+# A thread that sleeps elsewhere when the stacks are read ahead, and in
+# the code when the CPUs stop: the one attempt fails.
+sysctl kern.patch.transition_tries=1 kern.patch.ahead_wait=6000
+@expect-rc 0
+daemon -f sh -c 'sleep 3; exec sleep 300'; sw nanosleep_edom 1
+@expect rc=1 stops=1 read=
+dmesg | grep 'try again later' | tail -1
+@expect livepatch: nanosleep_edom: thread \d+ \(pid \d+, sleep\) is in kern_clock_nanosleep
+pkill -x sleep; sleep 1; pgrep -x sleep | wc -l
+@expect (?m)^\s*0\s*$
+# So does one for a thread that did not exist yet.
+daemon -f sh -c 'sleep 3; daemon -f sleep 300'; sw nanosleep_edom 1
+@expect rc=1 stops=1 read=
+pkill -x sleep; sleep 1; pgrep -x sleep | wc -l
+@expect (?m)^\s*0\s*$
+# The other way round, the one attempt is enough.
+daemon -f sleep 4; sleep 1; sw nanosleep_edom 1
+@expect rc=0 stops=1 read=
+sw nanosleep_edom 0
+@expect rc=0 stops=1 read=
+sysctl kern.patch.transition_tries=20 kern.patch.ahead_wait=0
+@expect-rc 0
+kldunload hostname_tag && kldunload nanosleep_edom
+@expect-rc 0
+
+# Unloading a patch whose data have led into it reads the stacks too.
+# While another set is switched thread by thread, the mark that says which
+# threads are outside is the one of that switch: a shell that is on its
+# new side stays there.  Its prompt shows the host's name as it sees it.
+kldload kpbmod && kldload /mnt/mod_data.ko && kldload /mnt/host_nano.ko
+@expect-rc 0
+sysctl kern.patch.mod_data.enable=1 && sysctl kern.patch.mod_data.enable=0
+@expect-rc 0
+rm -f /tmp/ps.in /tmp/ps.out; mkfifo /tmp/ps.in && daemon -f sh -c 'exec sh -i 0<> /tmp/ps.in > /tmp/ps.out 2>&1'
+@expect-rc 0
+echo "PS1='at \\h '" > /tmp/ps.in; sleep 1; grep -o 'at [a-z-]*' /tmp/ps.out | tail -1
+@expect (?m)^at freebsd\s*$
+daemon -f sleep 300; sleep 1; sysctl kern.patch.transition_period=600000
+@expect-rc 0
+sysctl kern.patch.host_nano.enable=1
+@expect-rc 0
+sysctl -n kern.patch.transition
+@expect ^host_nano: enabling, scan \d+, \d+ thread\(s\) to go: .*\(pid \d+, sleep\) in kern_clock_nanosleep
+echo : > /tmp/ps.in; sleep 1; grep -o 'at [a-z-]*' /tmp/ps.out | tail -1
+@expect (?m)^at kpatched-freebsd\s*$
+kldunload mod_data
+@expect-rc 0
+echo : > /tmp/ps.in; sleep 1; grep -o 'at [a-z-]*' /tmp/ps.out | tail -2 | uniq -c
+@expect (?m)^\s*2 at kpatched-freebsd\s*$
+sysctl -n kern.patch.host_nano.transition
+@expect (?m)^1\s*$
+echo exit > /tmp/ps.in; pkill -x sleep; sysctl kern.patch.transition_period=1000
+@expect-rc 0
+# The next scan is one that is asked for.
+sh -c 'n=0; until sysctl kern.patch.host_nano.enable=1 > /dev/null; [ "$(sysctl -n kern.patch.host_nano.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n kern.patch.host_nano.transition kern.patch.host_nano.enable'
+@expect (?s)(^|\n)0\s+1\s*$
+sysctl kern.patch.host_nano.enable=0
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n kern.patch.host_nano.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n kern.patch.host_nano.transition kern.patch.host_nano.enable'
+@expect (?s)(^|\n)0\s+0\s*$
+kldunload host_nano && kldunload kpbmod
+@expect-rc 0
+vmstat -m | awk '$1 == "livepatch" { print $1 "=" $2 }'
+@expect (?m)^livepatch=0\s*$
+dmesg | grep -c -e 'livepatch_' -e 'kern_livepatch'
+@expect (?m)^0\s*$
