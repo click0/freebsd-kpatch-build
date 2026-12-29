@@ -1694,7 +1694,8 @@ livepatch_md_stack_reg(const uint8_t *p)
  * The frame is made by push %rbp; mov %rsp,%rbp.  It has to stand right
  * below the return address, so nothing may push before it.  Of the
  * others those a stub may run are known, the ones compilers start a
- * function with; ud2 is where one stops that does not go on.
+ * function with, and in and out by %dx, with which a driver asks its
+ * device first; ud2 is where one stops that does not go on.
  */
 enum livepatch_step
 livepatch_md_step(const uint8_t *p, size_t n, size_t at, size_t *len,
@@ -1713,6 +1714,9 @@ livepatch_md_step(const uint8_t *p, size_t n, size_t at, size_t *len,
 	if (p[0] == LIVEPATCH_RET ||
 	    (n >= 2 && p[0] == 0x0f && p[1] == 0x0b))
 		return (LIVEPATCH_STEP_END);
+	*len = n >= 2 && p[0] == 0x66 ? 2 : 1;
+	if ((p[*len - 1] & 0xfc) == 0xec)	/* in, out by %dx */
+		return (LIVEPATCH_STEP_ON);
 	*len = livepatch_md_movable(p, n, &pcrel, &jump);
 	if (*len == 0 || p[0] == LIVEPATCH_CALL)
 		return (LIVEPATCH_STEP_DOUBT);

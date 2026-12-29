@@ -90,8 +90,9 @@ def frame_walk():
     """livepatch_framed() of the shared file, which asks for the steps."""
     mi = read(MI)
     i = mi.index("#define\tLIVEPATCH_FRAME_STEPS")
+    end = mi.index("\n}\n", mi.index("\nlivepatch_framed(", i)) + 3
     return ("#ifndef MAX\n#define MAX(a, b) ((a) > (b) ? (a) : (b))\n#endif\n"
-            + mi[i:mi.index("\n}\n", i) + 3])
+            + mi[i:end])
 
 
 class KernelSideTest(unittest.TestCase):
@@ -2434,6 +2435,7 @@ main(void)
                  body(MD, "bool\nlivepatch_md_retaddr("),
                  body(MD, "uintptr_t\nlivepatch_md_call_target("),
                  body(MI, "static bool\nlivepatch_retaddr("),
+                 body(MI, "static uintptr_t\nlivepatch_through_plt("),
                  body(MI, "static uintptr_t\nlivepatch_call_target("),
                  body(MI, "static void\nlivepatch_range_add("),
                  body(MI, "static void\nlivepatch_range_func("),

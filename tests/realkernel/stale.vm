@@ -23,6 +23,8 @@
 #				16: functions that test something before
 #				they make their frame;
 #				32: asleep in kpbmod_stale_work() itself
+#				64: functions that jump to another one
+#				before they make their frame
 #
 # busy.vm is the other half: there the sleeper is in the function, and
 # every switch must be refused, with the frame pointers followed as well.
@@ -304,6 +306,73 @@ sysctl kern.patch.transition_tries=20 debug.kpbmod.stale=0
 @expect-rc 0
 sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.stale_last)" = 28 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n debug.kpbmod.stale debug.kpbmod.stale_last'
 @expect (?s)^0\s+28\s*$
+kldunload mod_stale && sysctl debug.kpbmod.stale_mode=0
+@expect-rc 0
+# A function that jumps to another one before it makes a frame: it has
+# none of its own, and the call goes on in the one it jumped to.
+# kpbmod_stale_work() has called kpbmod_stale_pass(), and that went on in
+# the function of the last sleepers, whose frame would be in the chain.
+kldload /mnt/mod_stale.ko && sysctl debug.kpbmod.stale_mode=64
+@expect-rc 0
+daemon -f -p /tmp/stale10.pid sysctl debug.kpbmod.stale=10
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.stale)" = 1 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n debug.kpbmod.stale debug.kpbmod.stale_last'
+@expect (?s)^1\s+31\s*$
+stack $(cat /tmp/stale10.pid)
+@expect kpbmod_stale_sleep\S* kpbmod_stale_past
+st0=$(sysctl -n kern.patch.stale); sysctl kern.patch.unwind=1 kern.patch.transition_tries=20
+@expect-rc 0
+sysctl kern.patch.mod_stale.enable=1
+@expect-rc 0
+echo "stale=$(( $(sysctl -n kern.patch.stale) - st0 ))"
+@expect stale=[1-9]\d*\b
+sysctl kern.patch.mod_stale.enable=0 && sysctl debug.kpbmod.stale=0
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.stale)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n debug.kpbmod.stale'
+@expect (?m)^0\s*$
+# The same of the calling code, after a call through a pointer.
+sysctl debug.kpbmod.stale_mode=66
+@expect-rc 0
+daemon -f -p /tmp/stale11.pid sysctl debug.kpbmod.stale=11
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.stale)" = 1 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n debug.kpbmod.stale debug.kpbmod.stale_last'
+@expect (?s)^1\s+34\s*$
+sysctl kern.patch.unwind=1 kern.patch.transition_tries=2
+@expect-rc 0
+sysctl kern.patch.mod_stale.enable=1
+@expect-rc 1
+@expect Device busy
+st0=$(sysctl -n kern.patch.stale); sysctl kern.patch.unwind=2 kern.patch.transition_tries=20
+@expect-rc 0
+sysctl kern.patch.mod_stale.enable=1
+@expect-rc 0
+echo "stale=$(( $(sysctl -n kern.patch.stale) - st0 ))"
+@expect stale=[1-9]\d*\b
+sysctl kern.patch.mod_stale.enable=0 && sysctl debug.kpbmod.stale=0
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.stale)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n debug.kpbmod.stale'
+@expect (?m)^0\s*$
+# And such a call under way: what kpbmod_stale_pass() jumped to has the
+# frame, and the address above it is that of the call.
+sysctl debug.kpbmod.stale_mode=96
+@expect-rc 0
+daemon -f -p /tmp/stale12.pid sysctl debug.kpbmod.stale=12
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.stale)" = 1 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n debug.kpbmod.stale'
+@expect (?m)^1\s*$
+stack $(cat /tmp/stale12.pid)
+@expect kpbmod_stale_late\S* kpbmod_stale_work
+sysctl kern.patch.unwind=2 kern.patch.transition_tries=2
+@expect-rc 0
+sysctl kern.patch.mod_stale.enable=1
+@expect-rc 1
+@expect Device busy
+dmesg | grep 'try again later' | tail -1
+@expect livepatch: mod_stale: thread \d+ \(pid \d+, sysctl\) is in kpbmod_stale_work \(0x[0-9a-f]+\); try again later
+sysctl kern.patch.transition_tries=20 debug.kpbmod.stale=0
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.stale_last)" = 37 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n debug.kpbmod.stale debug.kpbmod.stale_last'
+@expect (?s)^0\s+37\s*$
 kldunload mod_stale && sysctl debug.kpbmod.stale_mode=0
 @expect-rc 0
 # How often an interrupt had written where a sleeper was to sleep, and

@@ -366,10 +366,14 @@ not a plan to replace the author's subsystem.
       way from its start and `livepatch_md_step()` reads the
       instructions; `stale.vm`, `tests/fuzz/test_fuzz_frames.py`;
       docs/DESIGN.md 4.12).
+- [x] A function that jumps to another one before it makes its frame
+      (2026-12-29, amd64 and arm64: `livepatch_entry_framed()` goes on
+      in the other, eight at most; `stale.vm`,
+      `tests/fuzz/test_fuzz_frames.py`; docs/DESIGN.md 4.12).
 - [ ] What is left of it: a word in the frame of code that is not
       known for a function with a frame (assembly; a function that
-      jumps through a pointer or out of itself before it makes its
-      frame, 1.5% of the functions that call on amd64, 1.1% on arm64).
+      jumps through a pointer before it makes its frame: 0.5% of the
+      functions that call on amd64, 0.2% on arm64).
 - [x] Atomic replace, shadow variables (see above).
 - [x] Replace a chosen set instead of every enabled one: `build
       --replace-set NAME`, `livepatch_replaces` in the module

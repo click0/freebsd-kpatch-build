@@ -2803,24 +2803,15 @@ static bool	livepatch_on_cpu(const struct livepatch_rv *rv,
 		    const struct thread *td);
 
 /*
- * The function that the call before v calls, in the range, or 0.  A call
- * among the first instructions of a function is read where its own bytes
- * are kept, and its distance counts from its place in the function.  A
- * module that is a shared object (arm64) calls functions of other files
- * through its procedure linkage table.
+ * Where a call or a jump to t ends up.  A module that is a shared object
+ * (arm64) reaches functions of other files through its procedure linkage
+ * table; 0 when an entry of that names nothing that can be read.
  */
 static uintptr_t
-livepatch_call_target(const struct livepatch_range *r, uintptr_t v)
+livepatch_through_plt(uintptr_t t)
 {
-	uintptr_t own, slot, t;
+	uintptr_t slot;
 
-	if (v - r->lo <= r->nown) {
-		own = (uintptr_t)r->own;
-		t = livepatch_md_call_target(own + (v - r->lo), own);
-		if (t != 0)
-			t += r->lo - own;
-	} else
-		t = livepatch_md_call_target(v, r->lo);
 	if (t == 0 || !livepatch_code_ok(t, LIVEPATCH_PLT_LEN))
 		return (t);
 	slot = livepatch_md_plt(t);
@@ -2830,6 +2821,26 @@ livepatch_call_target(const struct livepatch_range *r, uintptr_t v)
 	    !livepatch_code_ok(slot, sizeof(slot)))
 		return (0);
 	return (*(const uintptr_t *)slot);
+}
+
+/*
+ * The function that the call before v calls, in the range, or 0.  A call
+ * among the first instructions of a function is read where its own bytes
+ * are kept, and its distance counts from its place in the function.
+ */
+static uintptr_t
+livepatch_call_target(const struct livepatch_range *r, uintptr_t v)
+{
+	uintptr_t own, t;
+
+	if (v - r->lo <= r->nown) {
+		own = (uintptr_t)r->own;
+		t = livepatch_md_call_target(own + (v - r->lo), own);
+		if (t != 0)
+			t += r->lo - own;
+	} else
+		t = livepatch_md_call_target(v, r->lo);
+	return (livepatch_through_plt(t));
 }
 
 /*
@@ -2899,27 +2910,53 @@ livepatch_func_of(uintptr_t a, size_t *size)
 }
 
 /*
- * Whether a function whose code is the n bytes at p makes its frame before
- * it calls: on every way from its start no call and no jump through a
- * pointer comes before the frame is made or the function returns.  A
- * compiler that makes the frame only where it is needed lays a test and
- * an early return before it.  A jump that leaves the n bytes is a doubt
- * as well: what it leads to may call.  The ways are followed for so many
- * instructions and to so many places; most functions make their frame
- * first, and few of the others need more.
+ * What is known of a function and of those it goes on in: a jump out of a
+ * function, with the stack as its caller left it, makes another one of
+ * them answer the call.  framed: one of them makes its frame.
  */
 #define	LIVEPATCH_FRAME_STEPS	256
 #define	LIVEPATCH_FRAME_PLACES	16
+#define	LIVEPATCH_FRAME_FUNCS	8
 
+struct livepatch_ways {
+	uintptr_t	func[LIVEPATCH_FRAME_FUNCS];
+	size_t		nfuncs;
+	bool		framed;
+};
+
+/* One more function to look at; false when there are too many. */
 static bool
-livepatch_framed(const uint8_t *p, size_t n)
+livepatch_way_out(struct livepatch_ways *ways, uintptr_t to)
+{
+	size_t i;
+
+	for (i = 0; i < ways->nfuncs; i++) {
+		if (ways->func[i] == to)
+			return (true);
+	}
+	if (i == LIVEPATCH_FRAME_FUNCS)
+		return (false);
+	ways->func[ways->nfuncs++] = to;
+	return (true);
+}
+
+/*
+ * Follow the ways through a function whose code is the n bytes at p, from
+ * its start to where its frame is made or it returns.  False when a call
+ * comes before that, or a jump through a pointer, or anything else that
+ * cannot be told.  A compiler that makes the frame only where it is needed
+ * lays a test and an early return before it, or a jump to the function
+ * that does the rest: a jump that leaves the n bytes goes into *ways.  The
+ * ways are followed for so many instructions and to so many places; most
+ * functions make their frame first, and few of the others need more.
+ */
+static bool
+livepatch_follow(const uint8_t *p, size_t n, struct livepatch_ways *ways)
 {
 	size_t at, i, k, len, nplaces, place[LIVEPATCH_FRAME_PLACES], to;
 	enum livepatch_step step;
 	int steps;
-	bool framed;
 
-	framed = false;
 	steps = 0;
 	place[0] = 0;
 	nplaces = 1;
@@ -2933,31 +2970,53 @@ livepatch_framed(const uint8_t *p, size_t n)
 			if (step == LIVEPATCH_STEP_DOUBT)
 				return (false);
 			if (step == LIVEPATCH_STEP_FRAME)
-				framed = true;
-			if (step == LIVEPATCH_STEP_JUMP ||
-			    step == LIVEPATCH_STEP_COND) {
-				for (i = 0; i < nplaces && place[i] != to; i++)
-					;
-				if (i == LIVEPATCH_FRAME_PLACES || to >= n)
-					return (false);
-				place[i] = to;
-				nplaces = MAX(nplaces, i + 1);
-			}
+				ways->framed = true;
 			at += len;
+			if (step != LIVEPATCH_STEP_JUMP &&
+			    step != LIVEPATCH_STEP_COND)
+				continue;
+			if (to >= n) {
+				/* Modulo 2^64, so also for one before p. */
+				if (!livepatch_way_out(ways,
+				    (uintptr_t)p + to))
+					return (false);
+				continue;
+			}
+			for (i = 0; i < nplaces && place[i] != to; i++)
+				;
+			if (i == LIVEPATCH_FRAME_PLACES)
+				return (false);
+			place[i] = to;
+			nplaces = MAX(nplaces, i + 1);
 		} while (step == LIVEPATCH_STEP_ON ||
 		    step == LIVEPATCH_STEP_COND);
 	}
-	return (framed);
+	return (true);
 }
 
 /*
- * Whether the function at t makes its frame before it calls: seen in its
- * first bytes, or else in all of it, as long as the symbols say it is.
- * Where an enabled patch has put its jump, what the jump replaced and the
- * code it leads to must both do so in their first bytes.
+ * Whether the n bytes at p show that a function makes its frame before it
+ * calls, on every way and without another function.
  */
 static bool
-livepatch_entry_framed(uintptr_t t)
+livepatch_framed(const uint8_t *p, size_t n)
+{
+	struct livepatch_ways ways;
+
+	ways.nfuncs = 0;
+	ways.framed = false;
+	return (livepatch_follow(p, n, &ways) && ways.nfuncs == 0 &&
+	    ways.framed);
+}
+
+/*
+ * The same of the function at t: seen in its first bytes, or else in all
+ * of it, as long as the symbols say it is.  Where an enabled patch has put
+ * its jump, what the jump replaced must show it in its first bytes, and
+ * the code it leads to is one more function to look at.
+ */
+static bool
+livepatch_follow_func(uintptr_t t, struct livepatch_ways *ways)
 {
 	struct livepatch_file *f;
 	struct livepatch_func *fn;
@@ -2967,8 +3026,10 @@ livepatch_entry_framed(uintptr_t t)
 	if (!livepatch_code_ok(t, sizeof(entry)))
 		return (false);
 	memcpy(entry, (const void *)t, sizeof(entry));
-	if (livepatch_framed(entry, sizeof(entry)))
+	if (livepatch_framed(entry, sizeof(entry))) {
+		ways->framed = true;
 		return (true);
+	}
 	TAILQ_FOREACH(f, &livepatch_files, link) {
 		for (i = 0; i < f->nsets; i++) {
 			for (j = 0; j < f->sets[i].nfuncs; j++) {
@@ -2977,18 +3038,38 @@ livepatch_entry_framed(uintptr_t t)
 				    memcmp(entry, fn->insn, fn->len) != 0)
 					continue;
 				memcpy(entry, fn->saved, fn->len);
-				return (livepatch_framed(entry,
-				    sizeof(entry)) &&
-				    livepatch_code_ok(fn->new_addr,
-				    sizeof(entry)) && livepatch_framed(
-				    (const uint8_t *)fn->new_addr,
-				    sizeof(entry)));
+				if (!livepatch_framed(entry, sizeof(entry)))
+					return (false);
+				ways->framed = true;
+				return (livepatch_way_out(ways, fn->new_addr));
 			}
 		}
 	}
 	return (livepatch_func_of(t, &size) == t &&
 	    livepatch_code_ok(t, size) &&
-	    livepatch_framed((const uint8_t *)t, size));
+	    livepatch_follow((const uint8_t *)t, size, ways));
+}
+
+/*
+ * Whether a call of the function at t has a frame in the chain while it is
+ * under way, wherever it has called on: t makes its frame before it calls,
+ * and so does every function that it jumps to before that.
+ */
+static bool
+livepatch_entry_framed(uintptr_t t)
+{
+	struct livepatch_ways ways;
+	size_t i;
+
+	ways.func[0] = t;
+	ways.nfuncs = 1;
+	ways.framed = false;
+	for (i = 0; i < ways.nfuncs; i++) {
+		t = livepatch_through_plt(ways.func[i]);
+		if (t == 0 || !livepatch_follow_func(t, &ways))
+			return (false);
+	}
+	return (ways.framed);
 }
 
 /*
@@ -3005,11 +3086,12 @@ livepatch_entry_framed(uintptr_t t)
  * fp, by the third:
  *
  * - The call before v names its function, and that function makes its
- *   frame before it calls (livepatch_framed()); and no context that an
- *   interrupt or a trap has saved lies between the two frames around w
- *   (what was interrupted may be the first or the last instructions of a
- *   function, which has no frame there).  Were the call not over, the
- *   frame would be in the chain.
+ *   frame before it calls, or the one that it goes on in by a jump does
+ *   (livepatch_entry_framed()); and no context that an interrupt or a
+ *   trap has saved lies between the two frames around w (what was
+ *   interrupted may be the first or the last instructions of a function,
+ *   which has no frame there).  Were the call not over, the frame would
+ *   be in the chain.
  * - The function of the frame below w was called from inside a function
  *   that makes its frame before it calls (kern.patch.unwind=2).
  *   Then the frame above w is that function's, and w is in its own

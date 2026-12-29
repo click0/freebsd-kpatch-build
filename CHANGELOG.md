@@ -11,6 +11,13 @@
   its own (a callout, a task, an event handler): disabling the patch
   leaves it there. Both are read from the debug information;
   docs/DESIGN.md 2.
+- `kernel/`: a function that jumps to another one before it makes its
+  frame no longer counts as one without a frame when the scan of the
+  stacks asks whether a return address is left over: it goes on in the
+  other. 99.5% of the functions that call others are known so on amd64
+  (98.5% before) and 99.8% on arm64 (98.9%), so fewer threads keep a
+  switch waiting. `stale.vm`, `tests/fuzz/test_fuzz_frames.py`;
+  docs/DESIGN.md 4.12.
 
 ## 0.4.1 (2026-12-29)
 

@@ -3,10 +3,11 @@
 livepatch_framed() of kernel/sys/kern/kern_livepatch.c, with
 livepatch_md_step() of both architectures, follows the ways from the
 start of a function to see whether one of them calls before the frame
-is made (docs/DESIGN.md 4.12).  Here it runs on the host
+is made (docs/DESIGN.md 4.12), and livepatch_entry_framed() goes on into
+the functions that one jumps to before that.  Here they run on the host
 (frames-harness.c) on programs of a few instructions whose kinds are
 known, so that the right answer comes from the program and not from its
-bytes; on random bytes, for the reads (AddressSanitizer) and the end of
+bytes; on several functions that jump to each other; on random bytes, for the reads (AddressSanitizer) and the end of
 the walk; on both sides of its two limits; and on functions a compiler
 makes.  Then mistakes are put into the kernel's code one by one, and the
 programs have to find each.
@@ -17,6 +18,7 @@ Version: 0.4.1
 Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 """
 
+import collections
 import os
 import random
 import re
@@ -43,6 +45,7 @@ MD64 = os.path.join(SYS, "arm64", "arm64", "livepatch_machdep.c")
 HEADER = os.path.join(SYS, "sys", "livepatch.h")
 HARNESS = os.path.join(HERE, "frames-harness.c")
 PROGRAMS = 20           # programs an input of the campaign
+FRAME_MAX = {MD: 16, MD64: 40}  # LIVEPATCH_FRAME_MAX
 
 FUNCTIONS = {
     MD: ("livepatch_md_pad", "livepatch_md_modrm", "livepatch_md_movable",
@@ -65,7 +68,23 @@ KNOWN = (
      "while (step == LIVEPATCH_STEP_ON ||\n\t\t    step == "
      "LIVEPATCH_STEP_COND);", "while (step == LIVEPATCH_STEP_ON);"),
     ("the other way of it", MI, "nplaces = MAX(nplaces, i + 1);", ";"),
-    ("no frame at all", MI, "return (framed);", "return (true || framed);"),
+    ("no frame at all", MI, "ways.nfuncs == 0 &&\n\t    ways.framed);",
+     "ways.nfuncs == 0);"),
+)
+# Mistakes that several functions must show.
+KNOWN_GROUPS = (
+    ("a jump out of a function taken for its end",
+     "if (!livepatch_way_out(ways,\n\t\t\t\t    (uintptr_t)p + to))",
+     "if (false)"),
+    ("the functions behind the first", "for (i = 0; i < ways.nfuncs; i++) {\n"
+     "\t\tt = ", "for (i = 0; i < 1; i++) {\n\t\tt = "),
+    ("the new code of a patched function",
+     "livepatch_way_out(ways, fn->new_addr)", "true"),
+    ("what the jump of a patch replaced", "\t\t\t\tif (!livepatch_framed("
+     "entry, sizeof(entry)))", "\t\t\t\tif (false)"),
+    ("the procedure linkage table", "t = livepatch_through_plt(ways.func[i]);",
+     "t = ways.func[i];"),
+    ("no frame anywhere", "\treturn (ways.framed);", "\treturn (true);"),
 )
 KNOWN64 = (
     ("a call taken for any other instruction", MD64,
@@ -101,8 +120,13 @@ def body(md, mutate=None):
     for name in FUNCTIONS[md]:
         m = re.search(r"(?m)^[a-z][a-z_0-9 *]*\n%s\(" % name, code)
         parts.append(code[m.start():code.index("\n}\n", m.start()) + 3])
-    i = mi.index("#define\tLIVEPATCH_FRAME_STEPS")
-    parts.append(mi[i:mi.index("\n}\n", i) + 3])
+    parts += re.findall(r"(?m)^#define\tLIVEPATCH_(?:PLT_LEN\t.*|"
+                        r"FRAME_MAX\t%d)$" % FRAME_MAX[md], header)
+    for start, last in (("static uintptr_t\nlivepatch_through_plt(", ""),
+                        ("#define\tLIVEPATCH_FRAME_STEPS",
+                         "\nlivepatch_entry_framed(")):
+        i = mi.index(start)
+        parts.append(mi[i:mi.index("\n}\n", mi.index(last, i)) + 3])
     return "\n".join(parts)
 
 
@@ -121,16 +145,18 @@ class Amd64:
     KNOWN = KNOWN
     FRAME = hexes("554889e5 554889e54157 554889e5e800000000")
     # xor, mov, cmp, test, lea, add to memory, shr, movzx, nop, endbr64,
-    # mov %gs:0, mov (%rip), mov 8(%rsp), sub $n of %r12, cmov, pushes none
+    # mov %gs:0, mov (%rip), mov 8(%rsp), sub $n of %r12, cmov, pushes none,
+    # in and out by %dx
     ON = hexes("31c0 4889f8 4883ff10 85ff 488d4708 48ff4710 48c1e803 0fb607"
                " 90 0f1f4000 f30f1efa 65488b042500000000 488b0500100000"
                " 488b442408 4983ec08 480f44c7 f04883471001 66837f0800"
-               " c7470801000000 41bc01000000")
+               " c7470801000000 41bc01000000 ec ed ee ef 66ed 66ef")
     END = hexes("c3 0f0b")
+    PAD, TRAP = b"\x90", b"\xcc"
     # call, call and jmp through a pointer, push, pop, sub of %rsp, mov to
-    # %rbp and from %rsp, a breakpoint, cli, hlt, leave, iret, in
+    # %rbp and from %rsp, a breakpoint, cli, hlt, leave, iret, in by a number
     DOUBT = hexes("e810000000 ffd0 ffe0 41ffe3 ff15e0ffffff 53 4157 6a01"
-                  " 5b 5d 4883ec18 4889fd 4889e0 cc fa f4 c9 48cf ec"
+                  " 5b 5d 4883ec18 4889fd 4889e0 cc fa f4 c9 48cf e440"
                   " ff7710 488d6424f8 0f05")
 
     @staticmethod
@@ -164,6 +190,7 @@ class Arm64:
                0x90000008, 0x9a8903e8, 0xd5033bbf, 0xd538d088, 0xa9012408,
                0xaa1e03e0)
     END = words(0xd65f03c0, 0xd4200020)
+    PAD, TRAP = words(0xd503201f, 0xd42081a0)
     # bl, blr, br, ret x3, brk, svc, eret, udf, mov x30, mov x29, ldp to
     # x30, ldr to x30, a record x29 is not made to name
     DOUBT = words(0x94000010, 0xd63f0100, 0xd61f0120, 0xd65f0060, 0xd42081a0,
@@ -242,6 +269,128 @@ def program(rng, arch):
     return code, framed
 
 
+# What a function of a group is (frames-harness.c).
+UNKNOWN, PLT, PATCHED = 1, 2, 4
+
+
+def group(rng, arch):
+    """Several functions of which some jump to others: (the record for the
+    harness, the least and the most that may be said of the first).  Most:
+    on no way from its first instruction, wherever it leads, does a call
+    come before a frame, and on one there is a frame.  Least: the same,
+    seen by the rule, which wants to know each function it follows, and of
+    a patched one sees the first bytes only."""
+    nfuncs = rng.randrange(1, 7)
+    funcs, kinds, others = [], [], []
+    for f in range(nfuncs):
+        kind = rng.choices((0, UNKNOWN, PLT, PATCHED), (80, 6, 7, 7))[0] \
+            if f + 1 < nfuncs else 0
+        # A new function is one that nothing else leads to a jump by.
+        kinds.append(kind)
+        others.append(rng.randrange(f + 1, nfuncs) if kind & (PLT | PATCHED)
+                      else 0)
+        items = []
+        count = rng.randrange(1, 8)
+        if kind == PATCHED:         # its first bytes, replaced by a jump
+            items = [["frame", rng.choice(arch.FRAME)]] if \
+                rng.random() < 0.6 else [["on", arch.PAD]] * 8
+        elif kind == PLT:
+            items = [["doubt", arch.TRAP]] * 5
+        for _ in range(count if not items else 0):
+            what = rng.choices(("on", "cond", "jump", "end", "frame",
+                                "doubt"), (30, 14, 12, 12, 22, 2))[0]
+            if what in ("cond", "jump"):
+                r = rng.random()
+                if r < 0.35:
+                    to = (f, rng.randrange(count))
+                elif r < 0.96:
+                    to = (rng.randrange(nfuncs), 0)
+                else:
+                    to = (rng.randrange(nfuncs), None)      # in the middle
+                items.append([what, (to, rng.getrandbits(16))])
+            else:
+                items.append([what, rng.choice({
+                    "on": arch.ON, "end": arch.END, "frame": arch.FRAME,
+                    "doubt": arch.DOUBT}[what])])
+        # Behind it what no function runs into, as linkers pad.
+        funcs.append(items)
+    size = [[arch.jump_size(k == "jump", 4) if k in ("cond", "jump") else
+             len(w) for k, w in items] for items in funcs]
+    start, at = [], 0
+    for s in size:
+        start.append(at)
+        at += (sum(s) + 15 & ~15) + 16
+    total = at + 48
+    code = bytearray(arch.TRAP * total)[:total]
+    where = {}
+    for f, s in enumerate(size):
+        at = start[f]
+        for k, n in enumerate(s):
+            where[at] = (f, k)
+            at += n
+    saved = [b""] * nfuncs
+    for f, items in enumerate(funcs):
+        at = start[f]
+        for k, (what, arg) in enumerate(items):
+            if what in ("cond", "jump"):
+                (g, i), bits = arg
+                if i is None:
+                    i = rng.randrange(len(funcs[g]))
+                    arg = ((g, i), bits)
+                    items[k][1] = arg
+                to = start[g] + sum(size[g][:i])
+                arg = arch.jump(bits, what == "jump",
+                                (4, to - at - size[f][k]))
+            code[at:at + len(arg)] = arg
+            at += len(arg)
+        if kinds[f] == PATCHED:
+            n = arch.jump_size(True, 4)
+            saved[f] = bytes(code[start[f]:start[f] + n])
+            code[start[f]:start[f] + n] = arch.jump(
+                0, True, (4, start[others[f]] - start[f] - n))
+
+    def ways(strict):
+        seen, todo, framed = set(), [(0, 0)], False
+        while todo:
+            f, k = at = todo.pop()
+            if at in seen:
+                continue
+            seen.add(at)
+            if k == len(funcs[f]) or funcs[f][k][0] == "doubt" and \
+                    kinds[f] != PLT:
+                return False
+            if k == 0 and kinds[f] == PLT:
+                # Of one entry that leads to another no linker knows.
+                if strict and kinds[others[f]] == PLT:
+                    return False
+                todo.append((others[f], 0))
+                continue
+            if k == 0 and kinds[f] == PATCHED:
+                if strict and funcs[f][0][0] != "frame":
+                    return False
+                todo.append((others[f], 0))
+            if strict and kinds[f] == UNKNOWN and k == 0 and \
+                    funcs[f][0][0] != "frame":
+                return False
+            what, arg = funcs[f][k]
+            framed |= what == "frame"
+            if what in ("cond", "jump"):
+                to = arg[0]
+                if strict and to[1] != 0 and to[0] != f:
+                    return False
+                todo.append(to)
+            if what in ("on", "cond"):
+                todo.append((f, k + 1))
+        return framed
+
+    record = struct.pack("<2I", 0, nfuncs)
+    for f in range(nfuncs):
+        record += struct.pack("<4I8sI", start[f], sum(size[f]), kinds[f],
+                              others[f], saved[f], len(saved[f]))
+    return record + struct.pack("<I", total) + bytes(code), ways(True), \
+        ways(False)
+
+
 @unittest.skipUnless(fuzzlib.c_compilers(), "needs a C compiler")
 class FramesFuzzTest(fuzzlib.FuzzCase):
 
@@ -261,8 +410,11 @@ class FramesFuzzTest(fuzzlib.FuzzCase):
                                {"frames-body.c": body(arch.MD, mutate)})
 
     def ask(self, exe, codes):
-        p = subprocess.run([exe], input=b"".join(
-            struct.pack("<I", len(c)) + c for c in codes),
+        return self.records(exe, [struct.pack("<I", len(c)) + c
+                                  for c in codes])
+
+    def records(self, exe, codes):
+        p = subprocess.run([exe], input=b"".join(codes),
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             env=fuzzlib.SANITIZE_ENV, timeout=fuzzlib.TIMEOUT)
         out = p.stdout.decode(errors="replace")
@@ -292,6 +444,45 @@ class FramesFuzzTest(fuzzlib.FuzzCase):
                           lambda rng: rng.getrandbits(62), one, ())
             # Both answers come often enough to mean something.
             self.assertGreater(min(count), sum(count) // 10, count)
+
+    def groups(self, arch, exe, known):
+        """The first group whose answer is not one it may have."""
+        got = self.records(exe, [r for r, _least, _most in known])
+        for (record, least, most), g in zip(known, got):
+            if least > g or g > most:
+                return "%s, not in %s to %s: %s" % (g, least, most,
+                                                    record.hex())
+        return None
+
+    def test_groups(self):
+        """Functions that go on in others."""
+        for arch in (Amd64, Arm64):
+            count = collections.Counter()
+
+            def one(seed):
+                rng = random.Random(seed)
+                known = [group(rng, arch) for _ in range(PROGRAMS)]
+                count.update((least, most) for _r, least, most in known)
+                wrong = self.groups(arch, self.exe[arch], known)
+                if wrong:
+                    raise AssertionError(wrong)
+
+            self.campaign("groups " + arch.__name__,
+                          lambda rng: rng.getrandbits(62), one, ())
+            total = sum(count.values())
+            self.assertGreater(count[True, True], total // 10, count)
+            self.assertGreater(count[False, False], total // 10, count)
+            self.assertLess(count[False, True], total // 5, count)
+
+    def test_known_mistakes_of_groups(self):
+        for arch in (Amd64, Arm64):
+            rng = random.Random("known")
+            known = [group(rng, arch) for _ in range(6000)]
+            self.assertIsNone(self.groups(arch, self.exe[arch], known))
+            for i, (what, old, new) in enumerate(KNOWN_GROUPS):
+                exe = self.build("%s-g%d" % (arch.__name__, i), arch,
+                                 (what, MI, old, new))
+                self.assertIsNotNone(self.groups(arch, exe, known), what)
 
     def test_known_mistakes(self):
         for arch in (Amd64, Arm64):
@@ -363,6 +554,21 @@ int looked(struct s *p, int state)
 			return (p->fn(p) + slow(p, 1));
 	return (0);
 }
+static __attribute__((noinline)) int rest(struct s *p)
+{
+	note(p);
+	return (slow(p, 2) + 1);
+}
+int handed(struct s *p)
+{
+	if (p == 0)
+		return (-1);
+	if (p->state == 9) {
+		note(p);
+		return (slow(p, 3) + 1);
+	}
+	return (rest(p));
+}
 """
 
     def test_compiled_functions(self):
@@ -389,6 +595,18 @@ int looked(struct s *p, int state)
                 if s.type == elf.STT_FUNC and s.size:
                     data = bytes(ef.sections[s.shndx].data)
                     code[s.name] = data[s.value:s.value + s.size]
+            # One that goes on in another by a jump: alone it is in doubt.
+            here = [s for s in ef.symbols if s.type == elf.STT_FUNC and
+                    s.name in ("handed", "rest")]
+            here.sort(key=lambda s: s.name)
+            text_ = bytes(ef.sections[here[0].shndx].data) + b"\0" * 48
+            self.assertEqual(self.ask(self.exe[arch], [code["handed"]]),
+                             [False], target)
+            self.assertEqual(self.records(self.exe[arch], [
+                struct.pack("<2I", 0, 2) + b"".join(
+                    struct.pack("<4I8sI", s.value, s.size, 0, 0, b"", 0)
+                    for s in here) + struct.pack("<I", len(text_)) + text_]),
+                [True], target)
             names = ("straight", "tested", "looked")
             got = self.ask(self.exe[arch], [code[n] for n in names])
             self.assertEqual(got, [True] * 3, target)
