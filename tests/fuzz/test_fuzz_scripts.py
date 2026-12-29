@@ -5,7 +5,7 @@ tools/vmtest/vm.py on random scripts (includes, @module, @fuzz,
 
 Author: Vladyslav V. Prodan
 Contact: github.com/click0
-Version: 0.4.1
+Version: 0.4.2
 Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 """
 
