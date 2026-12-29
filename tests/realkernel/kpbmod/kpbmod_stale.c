@@ -23,7 +23,7 @@
  * the address left over is one of the kernel then, and this module is
  * one that the patch for it does not change.  With 8 it sleeps under a
  * frame pointer of -8, as a program's %rbp may be (kpbmod_stale_badfp());
- * 16, 32: kpbmod_stale_late().
+ * 16, 32: kpbmod_stale_late(); 64: kpbmod_stale_pass().
  *
  * Author: Vladyslav V. Prodan
  * Contact: github.com/click0
@@ -59,6 +59,7 @@
 #define	KPBMOD_STALE_FP		8	/* stale_mode: a program's %rbp */
 #define	KPBMOD_STALE_LATE	16	/* stale_mode: a test, then a frame */
 #define	KPBMOD_STALE_LIVE	32	/* stale_mode: asleep in _work() */
+#define	KPBMOD_STALE_JUMP	64	/* stale_mode: a test, then a jump */
 #define	KPBMOD_STALE_AGAIN	(-64)	/* from _wait(): make the sleeper again */
 #define	KPBMOD_STALE_TRIES	100
 /* The compiler keeps a buffer as large as it is declared, and unwritten. */
@@ -110,9 +111,18 @@ kpbmod_stale_leaf(int v)
  * first, and the sleeper sleeps under the second.  With 32 the sleeper
  * is still in kpbmod_stale_work(), asleep under the first: the address
  * there is one of a call that is under way.
+ *
+ * Of the other two a compiler makes the way out a jump to another
+ * function, with the stack as their caller left it.  kpbmod_stale_pass()
+ * has no frame at all and goes on in kpbmod_stale_late(), in the place of
+ * which it is called with 64; on arm64 through the procedure linkage
+ * table where the linker has made an entry for it.  kpbmod_stale_past()
+ * is kpbmod_stale_over() with that jump for 0.
  */
 int	kpbmod_stale_late(int v, int (*fn)(int));
 int	kpbmod_stale_over(int v);
+int	kpbmod_stale_pass(int v, int (*fn)(int));
+int	kpbmod_stale_past(int v, int (*fn)(int));
 static int kpbmod_stale_sleep(char *buf) __used __noinline;
 #define	KPBMOD_STALE_STR1(n)	#n
 #define	KPBMOD_STALE_STR(n)	KPBMOD_STALE_STR1(n)
@@ -151,6 +161,31 @@ __asm__(
 "	ldp	x29, x30, [sp], #16\n"
 "1:	ret\n"
 "	.size	kpbmod_stale_over,.-kpbmod_stale_over\n"
+"	.section	.text.kpbmod_stale_pass,\"ax\",%progbits\n"
+"	.globl	kpbmod_stale_pass\n"
+"	.type	kpbmod_stale_pass,%function\n"
+"	.p2align 2\n"
+"kpbmod_stale_pass:\n"
+"	cbz	w0, 1f\n"
+"	b	kpbmod_stale_late\n"
+"1:	ret\n"
+"	.size	kpbmod_stale_pass,.-kpbmod_stale_pass\n"
+"	.section	.text.kpbmod_stale_past,\"ax\",%progbits\n"
+"	.globl	kpbmod_stale_past\n"
+"	.type	kpbmod_stale_past,%function\n"
+"	.p2align 2\n"
+"kpbmod_stale_past:\n"
+"	cbnz	w0, 1f\n"
+"	b	kpbmod_stale_late\n"
+"1:	stp	x29, x30, [sp, #-16]!\n"
+"	mov	x29, sp\n"
+"	sub	sp, sp, #" KPBMOD_STALE_STR(KPBMOD_STALE_BUF) "\n"
+"	mov	x0, sp\n"
+"	bl	kpbmod_stale_sleep\n"
+"	mov	sp, x29\n"
+"	ldp	x29, x30, [sp], #16\n"
+"	ret\n"
+"	.size	kpbmod_stale_past,.-kpbmod_stale_past\n"
 "	.text\n");
 #else
 __asm__(
@@ -185,6 +220,32 @@ __asm__(
 "	leave\n"
 "1:	retq\n"
 "	.size	kpbmod_stale_over,.-kpbmod_stale_over\n"
+"	.section	.text.kpbmod_stale_pass,\"ax\",%progbits\n"
+"	.globl	kpbmod_stale_pass\n"
+"	.type	kpbmod_stale_pass,@function\n"
+"	.p2align 4\n"
+"kpbmod_stale_pass:\n"
+"	movl	%edi,%eax\n"
+"	testl	%edi,%edi\n"
+"	je	1f\n"
+"	jmp	kpbmod_stale_late\n"
+"1:	retq\n"
+"	.size	kpbmod_stale_pass,.-kpbmod_stale_pass\n"
+"	.section	.text.kpbmod_stale_past,\"ax\",%progbits\n"
+"	.globl	kpbmod_stale_past\n"
+"	.type	kpbmod_stale_past,@function\n"
+"	.p2align 4\n"
+"kpbmod_stale_past:\n"
+"	testl	%edi,%edi\n"
+"	je	kpbmod_stale_late\n"
+"	pushq	%rbp\n"
+"	movq	%rsp,%rbp\n"
+"	subq	$" KPBMOD_STALE_STR(KPBMOD_STALE_BUF) ",%rsp\n"
+"	movq	%rsp,%rdi\n"
+"	callq	kpbmod_stale_sleep\n"
+"	leave\n"
+"	retq\n"
+"	.size	kpbmod_stale_past,.-kpbmod_stale_past\n"
 "	.text\n");
 #endif
 
@@ -201,6 +262,9 @@ kpbmod_stale_work(int v)
 	pad[0] = 1;
 	KPBMOD_KEEP(pad);
 	mode = atomic_load_int(&kpbmod_stale_mode);
+	if ((mode & KPBMOD_STALE_JUMP) != 0 && (mode & KPBMOD_STALE_PTR) == 0)
+		return (kpbmod_stale_pass(v, (mode & KPBMOD_STALE_LIVE) != 0 ?
+		    kpbmod_stale_stay : kpbmod_stale_leaf) + v + pad[0]);
 	if ((mode & KPBMOD_STALE_LIVE) != 0)
 		return (kpbmod_stale_late(v, kpbmod_stale_stay) + v + pad[0]);
 	if ((mode & KPBMOD_STALE_PTR) != 0)
@@ -414,6 +478,9 @@ kpbmod_stale(SYSCTL_HANDLER_ARGS)
 		if ((atomic_load_int(&kpbmod_stale_mode) &
 		    KPBMOD_STALE_LATE) != 0)
 			error = kpbmod_stale_over(v);
+		else if ((atomic_load_int(&kpbmod_stale_mode) &
+		    KPBMOD_STALE_JUMP) != 0)
+			error = kpbmod_stale_past(v, kpbmod_stale_leaf);
 		else
 			error = kpbmod_stale_wait();
 		if (error != KPBMOD_STALE_AGAIN)

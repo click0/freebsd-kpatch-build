@@ -3755,3 +3755,47 @@ constant, is not named.
 The host's tests all pass (624); `test_layout.py` and
 `test_fuzz_layout.py` have the new ones, for both architectures, DWARF 2,
 4 and 5, and gcc.
+
+### 2026-12-29: functions that go on in another one before they make a frame
+
+Upstream not looked at; the code is `kernel/`. The entry of 2026-12-28
+on functions that test something first left those that leave by a jump:
+a test, and then the call that the function ends in, which a compiler
+makes a jump. The scan could not say that a call of such a function has
+a frame (docs/DESIGN.md 4.12). The stack is as its caller left it at the
+jump, so the function that it leads to answers the call, and
+`livepatch_entry_framed()` looks at that one in the same way, eight
+functions at most. On amd64 `in` and `out` are read, too: a driver asks
+its device before it makes a frame. The C code of `kernel/` was compiled
+on the host and asked about every function of the kernels:
+
+| Kernel | Functions that call others | Not known to have a frame before | Now |
+|---|---|---|---|
+| amd64 `LIVEPATCH-MINI` | 12554 | 188 (1.5%) | 63 (0.5%) |
+| arm64 `LIVEPATCH-ARM64` | 16968 | 186 (1.1%) | 35 (0.2%) |
+| amd64 `GENERIC` of 15.2 | 28398 | 351 (1.2%) | 120 (0.4%) |
+| arm64 `LIVEPATCH-ARM64-DEBUG14` on 15.2 | 17875 | 245 (1.4%) | 46 (0.3%) |
+
+Of the functions that leave by a jump, at most 3 (amd64) and 7 (arm64)
+have to be looked at. What is left jumps through a pointer, is assembly
+or divides.
+
+`tests/fuzz/test_fuzz_frames.py` puts functions that jump to each other
+together at random, some behind an entry of a procedure linkage table,
+some with a patch's jump over their first bytes, and finds six mistakes
+that are put into the code.
+
+`stale.vm` has functions that jump on, written by hand, next to those of
+2026-12-28: a call that is over, seen by the frames alone; a sleeper
+below one, seen by the code that called; and a call under way, which
+must keep the set out. The runs (in QEMU, sources of 2026-12-05 and
+of 14.5):
+
+| Run | Result |
+|---|---|
+| amd64: the new `stale.vm` on a `LIVEPATCH-DEBUG` that follows no jump out of a function | failed at the first new sleeper, refused as busy, as it must |
+| amd64: `--suite` on `LIVEPATCH-DEBUG` (3 CPUs) | 833 checks, passed; `WITNESS` reported a lock order of `vtnet(4)` only |
+| arm64: `--suite` on `LIVEPATCH-ARM64-DEBUG` | 793 checks, passed; `WITNESS` reported lock orders of `vtnet(4)` only |
+| 14.5, amd64: `stale.vm` and `swapped.vm` on `LIVEPATCH-DEBUG14` | 80 checks, passed |
+| 14.5, arm64: `stale.vm` and `swapped.vm` on `LIVEPATCH-ARM64-DEBUG14` | 80 checks, passed |
+| the host's tests | all 626 pass |

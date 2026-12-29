@@ -1849,8 +1849,7 @@ holds:
    cannot be read as a call through a pointer as well), and that
    function makes its frame, `push %rbp; mov %rsp,%rbp`, before it calls
    (below). Where an enabled patch has put its jump there, the bytes it
-   replaced and the code it leads to must both do so in their first
-   bytes.
+   replaced must do so by themselves, and the code it leads to must, too.
 
 The argument: had the call before `v` not returned, the function it
 called would have a frame, the frame would be a link of the chain, and
@@ -1869,20 +1868,34 @@ made or the function returns (or stops the kernel: `ud2`). When no way
 calls or jumps through a pointer before that, and one of them makes the
 frame, a call of the function that is under way has its frame, as if it
 had made it first; and a thread that was interrupted on the way there
-has the context saved on its stack, which item 2 looks for. Everything
-else is a doubt: a jump that leaves the function (what it leads to may
-call), a breakpoint, an instruction the stubs of 4.9 do not know, on
-amd64 one that moves the stack pointer or has `%rsp` or `%rbp` as an
-operand (the frame has to stand right below the return address and name
-the caller's), more than 256 instructions or 16 places jumped to. The
-first bytes are asked first; only when they do not say it, the symbols
-are asked how long the function is. Until 2026-12-28 only functions that
-make their frame before anything else counted: 11578 of the 12489
-functions of `LIVEPATCH-MINI` that call others (92.7%), and 12302 with
-the ways followed (98.5%). Of the rest 130 leave by a jump before they
-make a frame, 24 jump through a pointer (the table of a switch), and the
-others are assembly, use an instruction that is not known, or jump to
-more places than are followed.
+has the context saved on its stack, which item 2 looks for.
+
+Some functions leave by a jump to another one before they make a frame:
+a test, and what is left to do is a call at the end, which the compiler
+makes a jump. The stack is as the caller left it then, so the other
+function answers the call that is under way, and its frame lies where
+that of the first would have been. `livepatch_entry_framed()` follows it
+like the first, eight functions at most. What a jump leads to has to be
+the start of a function that the symbols know, or make the frame in its
+first bytes; in a module that is a shared object it may be an entry of
+the procedure linkage table, which names the function. For the code that
+called (below) such a jump says nothing against the function it leaves:
+an address inside that function is of a call that it has made itself.
+
+Everything else is a doubt: a jump through a pointer, a breakpoint, an
+instruction that is not known (those of the stubs of 4.9 are, and `in`
+and `out`), on amd64 one that moves the stack pointer or has `%rsp` or
+`%rbp` as an operand (the frame has to stand right below the return
+address and name the caller's), more than 256 instructions or 16 places
+jumped to in one function. The first bytes are asked first; only when
+they do not say it, the symbols are asked how long the function is. Until
+2026-12-28 only functions that make their frame before anything else
+counted: 92.7% of those of `LIVEPATCH-MINI` that call others; with the
+ways followed inside each it was 98.5%. Since 2026-12-29, with the jumps
+to others, it is 12491 of 12554 (99.5%), and 99.6% of a kernel with all
+drivers (`GENERIC` of 15.2). Of the rest 24 jump through a pointer (the
+table of a switch), and the others are assembly, use an instruction that
+is not known (a division), or jump to more places than are followed.
 
 **The code that called** (`kern.patch.unwind=2`, the default). Items 2
 and 3 give up more often than they must. The words of a context that
@@ -2134,8 +2147,8 @@ with nothing between the two but other registers saved and, for a stack
 that is aligned further, an address worked out in a register. The ways
 to it are followed as on amd64 (`livepatch_framed()` asks
 `livepatch_md_step()` of the architecture about each instruction), and
-here `x29` and `x30` have to be the caller's until then: 16782 of the
-16968 functions of `LIVEPATCH-ARM64` that call others (98.9%); 15722
+here `x29` and `x30` have to be the caller's until then: 16933 of the
+16968 functions of `LIVEPATCH-ARM64` that call others (99.8%); 15722
 (92.7%) make it before anything else but room on the stack. For the
 rest, and for assembly, every word counts as before. A call that a patch
 or a module makes goes through the procedure linkage table of the shared
@@ -2419,8 +2432,8 @@ open; the branch's form has neither.
   returned, in a slot the current frames do not overwrite, still counts
   where 4.12 cannot tell it: in the innermost frame of a thread that is
   on a CPU; in the frame of code that 4.12 does not know for a function
-  with a frame (assembly, a function that jumps through a pointer or out
-  of itself before it makes its frame) after a call through a pointer or
+  with a frame (assembly, a function that jumps through a pointer
+  before it makes its frame) after a call through a pointer or
   of a function without a frame, or next to a trap frame there; and as a
   program counter in a trap frame left over as a whole. It makes an
   attempt fail; the retries get past it unless a sleeping thread keeps
@@ -2580,8 +2593,9 @@ open; the branch's form has neither.
   other CPUs in the middle of a step (`test_fuzz_shadow.py`), and
   `livepatch_stale()` (4.12) on random stacks against the three
   arguments worked out on their own (`test_fuzz_stale.py`), and
-  `livepatch_framed()` of both architectures on random functions whose
-  ways are known (`test_fuzz_frames.py`), and the code that writes static
+  `livepatch_entry_framed()` of both architectures on random functions
+  whose ways are known and that jump to each other
+  (`test_fuzz_frames.py`), and the code that writes static
   data (4.14) in random switches of sets whose data something else writes
   to as well (`test_fuzz_data.py`); each also builds the code with
   known mistakes put in and must find them.
@@ -2723,7 +2737,8 @@ open; the branch's form has neither.
     frame: the set is switched past a sleeper whose call was one of such
     a function (`unwind` 1), and past one that sleeps below one after a
     call through a pointer (`2`); while such a call is under way, it is
-    refused;
+    refused. The same with functions that jump to another one before they
+    make a frame;
   - `tests/realkernel/objhooks.vm`: a patch for `kpbmod.ko` and
     `cc_dctcp.ko` with hooks for the first, which count their calls:
     none while that module is absent or the other one comes; `coming`

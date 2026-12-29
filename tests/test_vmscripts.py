@@ -791,6 +791,22 @@ class TestModuleTest(unittest.TestCase):
                 self.assertRegex(text, r'"kpbmod_stale_%s:\\n"\n(?:"\t(?:mov|test)'
                                  r'l\t%%edi,%%e[ad][xi]\\n"\n)*"\t%s\\n"\n"\t%s\\n"'
                                  % (fn, re.escape(test), re.escape(frame)))
+        # Two that jump to another function before they make a frame, of
+        # which the first never makes one.
+        self.assertEqual(sizes["JUMP"], "64")
+        for fn, jumps in (("pass", ("b\tkpbmod_stale_late",
+                                    "jmp\tkpbmod_stale_late")),
+                          ("past", ("b\tkpbmod_stale_late",
+                                    "je\tkpbmod_stale_late"))):
+            codes = re.findall(r'"kpbmod_stale_%s:\\n"\n(.*?)\.size' % fn,
+                               text, re.S)
+            self.assertEqual(len(codes), 2, fn)
+            for code, jump in zip(codes, jumps):
+                self.assertIn('"\t%s\\n"' % jump, code)
+                before, after = code.split(jump)
+                self.assertNotRegex(before, "x29|rbp|sp")
+                self.assertEqual(fn == "past", re.search(
+                    "x29|rbp", after) is not None)
         # The call whose return address stays is not the last thing the
         # function does (a jump would leave none).
         self.assertIn("return (kpbmod_stale_leaf(v) + v + pad[0]);", text)
@@ -811,14 +827,14 @@ class TestModuleTest(unittest.TestCase):
         # Then the three the frames alone cannot tell: refused with
         # them, switched with the symbols of the calling code as well;
         # and one refused both ways.
-        self.assertEqual(text.count("kern.patch.unwind=1"), 8)
-        self.assertEqual(text.count("kern.patch.unwind=2"), 7)
+        self.assertEqual(text.count("kern.patch.unwind=1"), 10)
+        self.assertEqual(text.count("kern.patch.unwind=2"), 9)
         lines = text.split("\n")
         modes = [i for i, line in enumerate(lines)
                  if "debug.kpbmod.stale_mode=" in line]
         self.assertEqual([lines[i].split("stale_mode=")[1] for i in modes],
                          ["2", "1", "0", "5", "0", "8", "0", "16", "18", "32",
-                          "0"])
+                          "0", "64", "66", "96", "0"])
         # The fourth of them is about a function of the kernel, with no
         # patch for the test module loaded.
         self.assertEqual(sizes["KERN"], "4")
@@ -831,7 +847,8 @@ class TestModuleTest(unittest.TestCase):
             self.assertIn("--- a/sys/kern/kern_priv.c\n", f.read())
         for a, b in zip(modes, modes[1:]):
             part = lines[a:b]
-            if lines[a].split("stale_mode=")[1] in ("0", "8", "16", "32"):
+            if lines[a].split("stale_mode=")[1] in (
+                    "0", "8", "16", "32", "64", "96"):
                 continue
             name = "priv_note" if "stale_mode=5" in lines[a] else "mod_stale"
             alone = part.index("sysctl kern.patch.unwind=1 "
@@ -858,7 +875,8 @@ class TestModuleTest(unittest.TestCase):
                       self.read("kpbmod_stale.c"))
         # A call of a function that tests first: told by the frames alone
         # when it is over, and refused when it is under way.
-        for mode, unwind, want in (("16", "1", 0), ("32", "2", 1)):
+        for mode, unwind, want in (("16", "1", 0), ("32", "2", 1),
+                                   ("64", "1", 0), ("96", "2", 1)):
             at = [i for i, x in enumerate(items) if isinstance(x[1], str) and
                   x[1].endswith("stale_mode=" + mode)][0]
             part = [cmd for _, cmd in items[at:]]

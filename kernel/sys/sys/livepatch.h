@@ -693,7 +693,8 @@ uintptr_t livepatch_md_branch(uintptr_t at);
  * a function at p, which has no frame yet, does to its way: goes on to
  * the next one, len bytes on (ON), makes the frame there (FRAME), leaves
  * the function or stops the kernel (END), jumps to offset to, always
- * (JUMP) or on a condition (COND).  DOUBT is every other: a call, a jump
+ * (JUMP) or on a condition (COND); an offset of n or more, counted modulo
+ * 2^64, is outside the function.  DOUBT is every other: a call, a jump
  * through a pointer, a breakpoint, what changes the registers of the
  * frame or cannot be read.  livepatch_md_text(): whether
  * len bytes at addr are text of the kernel itself.
