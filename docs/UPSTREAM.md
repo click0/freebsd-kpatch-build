@@ -3832,3 +3832,6 @@ held at that moment is an error. The same code passed in every run
 before. The script now starts such an attempt over when the kernel names
 the lock, and takes a second stop for the first where there are more
 attempts.
+
+The port follows the release. `tools/vmtest/port-check.sh` passed its 50
+checks in the amd64 VM and in the arm64 one (15.2-STABLE).

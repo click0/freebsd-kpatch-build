@@ -1,6 +1,6 @@
 PORTNAME=	kpatch-build
 DISTVERSIONPREFIX=	v
-DISTVERSION=	0.4.1
+DISTVERSION=	0.4.2
 CATEGORIES=	sysutils
 
 MAINTAINER=	admin@support.od.ua
