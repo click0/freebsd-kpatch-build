@@ -3119,6 +3119,27 @@ livepatch_busy(struct livepatch_rv *rv, const struct thread *td,
 #endif
 
 /*
+ * The frames of the switch itself, on the stack of the thread that makes
+ * it: from fp, where the innermost is, up to where its caller's begin.
+ * All their functions keep a frame pointer, and nothing is interrupted
+ * there: so the addresses that are returned to are those behind the links
+ * of the chain, and any other word is a variable of ours or a register
+ * that one of the functions saved.  It may hold the end of a range, which
+ * looks like a return address when the function there ends in a call, or
+ * what reading other stacks has left (livepatch_ahead()).
+ *
+ * Is w, not below the word asked about before, one of those addresses?
+ * True also where the chain is lost.
+ */
+static bool
+livepatch_own_ret(uintptr_t w, uintptr_t *fp, uintptr_t hi)
+{
+	while (*fp != 0 && w > *fp + sizeof(uintptr_t))
+		*fp = livepatch_md_frame_up(*fp, hi);
+	return (*fp == 0 || w == *fp + sizeof(uintptr_t));
+}
+
+/*
  * Is the thread outside the ranges?  0, EBUSY, or EAGAIN when its stack is
  * not there to be read; rv->busy then tells of the thread.
  */
@@ -3129,7 +3150,7 @@ livepatch_scan(struct livepatch_rv *rv, struct thread *td, uintptr_t sp,
 	const struct livepatch_range *r;
 	const uintptr_t *regs;
 	const char *what;
-	uintptr_t fp, lo, hi, own, swret, w, v;
+	uintptr_t fp, link, lo, hi, own, swret, w, v;
 	size_t i, n;
 	bool copies, ret;
 
@@ -3174,8 +3195,11 @@ livepatch_scan(struct livepatch_rv *rv, struct thread *td, uintptr_t sp,
 		fp = rv->cpu_fp[td->td_oncpu];
 	else
 		fp = 0;
+	link = fp;
 	copies = text_copies_any();
 	for (w = lo; w + sizeof(uintptr_t) <= hi; w += sizeof(uintptr_t)) {
+		if (w < own_below && !livepatch_own_ret(w, &link, hi))
+			continue;
 		v = LIVEPATCH_ADDR(*(const uintptr_t *)w);
 		if (rv->given != NULL && w >= own_below &&
 		    (what = livepatch_data_given(rv->given, v)) != NULL)

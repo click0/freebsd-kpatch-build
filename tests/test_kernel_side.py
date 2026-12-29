@@ -2228,6 +2228,103 @@ main(void)
         for (c, want), g in zip(cases, got):
             self.assertEqual(g, want, c)
 
+    # Real frames: f(n) calls itself and ends in walk(), as the functions
+    # of a switch do.  Each keeps DEAD in its variables and in a register
+    # that the next one has to save.
+    OWN_RET_HARNESS = r"""
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#undef KERNBASE
+#define KERNBASE 1
+#define DEAD 0x5ead5ead5eadUL
+%(code)s
+static uintptr_t top;
+static int depth;
+
+static __attribute__((noinline)) int
+walk(bool lose)
+{
+	uintptr_t link, w, base;
+	int rets, deads, taken;
+
+	base = link = (uintptr_t)__builtin_frame_address(0);
+	if (lose)
+		*(volatile uintptr_t *)*(uintptr_t *)link |= 1;
+	rets = deads = taken = 0;
+	for (w = base; w < top; w += sizeof(uintptr_t)) {
+		if (*(volatile uintptr_t *)w == DEAD)
+			deads++;
+		if (!livepatch_own_ret(w, &link, top + 4096))
+			continue;
+		rets++;
+		if (*(volatile uintptr_t *)w == DEAD)
+			taken++;
+	}
+	if (lose)
+		*(volatile uintptr_t *)*(uintptr_t *)base &= ~(uintptr_t)1;
+	printf("%%d %%d %%d\n", rets - depth, deads >= 3 * depth, taken != 0);
+	return (rets);
+}
+
+static __attribute__((noinline)) int
+f(int n, bool lose)
+{
+	register uintptr_t kept = DEAD;
+	volatile uintptr_t v[3] = { DEAD, DEAD, DEAD };
+	int got;
+
+	__asm__ volatile("" : "+r" (kept));
+	got = n == 0 ? walk(lose) : f(n - 1, lose);
+	__asm__ volatile("" : : "r" (kept));
+	return (got + (v[0] == DEAD));
+}
+
+int
+main(void)
+{
+	top = (uintptr_t)__builtin_frame_address(0);
+	/* walk() and five times f() return below the frame of main(). */
+	depth = 6;
+	(void)f(4, false);
+	(void)f(4, true);
+	return (0);
+}
+"""
+
+    @unittest.skipUnless(shutil.which(CC), "needs clang")
+    def test_frames_of_the_switch_itself(self):
+        # There only the words behind the links are return addresses,
+        # whatever the others hold; where the chain is lost, every word may
+        # be one.
+        tmp = tempfile.mkdtemp(prefix="kpb-own.")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        src = os.path.join(tmp, "own.c")
+        code = ""
+        for path, start in ((MD, "uintptr_t\nlivepatch_md_frame_up("),
+                            (MI, "static bool\nlivepatch_own_ret(")):
+            text = read(path)
+            i = text.index(start)
+            code += text[i:text.index("\n}\n", i) + 3]
+        with open(src, "w") as f:
+            f.write(self.OWN_RET_HARNESS % {"code": code})
+        for opt in ("-O0", "-O2"):
+            exe = os.path.join(tmp, "own" + opt)
+            p = subprocess.run([CC, "-std=gnu11", opt, "-Wall",
+                                "-fno-omit-frame-pointer",
+                                "-fno-optimize-sibling-calls",
+                                "-o", exe, src], stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT,
+                               universal_newlines=True)
+            self.assertEqual(p.returncode, 0, p.stdout)
+            q = subprocess.run([exe], stdout=subprocess.PIPE,
+                               universal_newlines=True, timeout=60)
+            self.assertEqual(q.returncode, 0)
+            first, lost = q.stdout.splitlines()
+            self.assertEqual(first, "0 1 0", opt)
+            self.assertRegex(lost, r"^[1-9]\d* 1 1$", opt)
+
     OWN_HARNESS = r"""
 #include <stdbool.h>
 #include <stddef.h>
