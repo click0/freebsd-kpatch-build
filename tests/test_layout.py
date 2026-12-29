@@ -4,7 +4,9 @@ Pairs of small files, compiled with debug information for amd64 and arm64
 and in the versions of DWARF that clang writes, that differ in what a
 structure holds.  The tests look at what the tool sees in them
 (kpb/dwarf.py, kpb/layout.py), at what it lets pass, and at the refusal of
-build and its option --layout-ok.
+build and its option --layout-ok; and at the warnings about constants of an
+enumeration with other numbers and about variables that the kernel links
+into its lists.
 
 Author: Vladyslav V. Prodan
 Contact: github.com/click0
@@ -347,9 +349,9 @@ int look(struct box *b) { return (other(b)%s); }
         read = []
 
         class Counted(layout.Types):
-            def __init__(self, path):
+            def __init__(self, path, *args):
                 read.append(os.path.basename(path))
-                super().__init__(path)
+                super().__init__(path, *args)
 
         with mock.patch.object(layout, "Types", Counted), \
                 mock.patch.object(layout, "KEEP", 2):
@@ -431,6 +433,144 @@ int f(struct a *a) { return (a->u.x + a->z); }
         with self.assertRaises(dwarf.DwarfError):
             layout.Types(new)
 
+    STATES = """
+enum state { ST_NEW, %sST_RUN, ST_DEAD, ST_COUNT };
+typedef enum { K_ONE = 1, %sK_TWO, K_FIXED = 40 } kind_t;
+enum { NO_NAME_A = -3, %sNO_NAME_B };
+struct job { enum state j_state; kind_t j_kind; int j_n; };
+int step(struct job *j) { enum { HERE = 7, %sTHERE } where = j->j_n ?
+	HERE : THERE;
+	return (j->j_state == ST_RUN && j->j_kind == K_TWO &&
+	    j->j_n != NO_NAME_B ? (int)where : ST_DEAD); }
+int same(struct job *j) { return (j->j_n); }
+"""
+
+    def warned(self, old, new, name="demo", **how):
+        """What check() warns of in one pair of files."""
+        pair = (self.compile("old/" + name, old, **how),
+                self.compile("new/" + name, new, **how))
+        diffs, found = self.check([pair])
+        self.assertEqual((found, diffs[0].errors), ([], []))
+        self.assertTrue(diffs[0].has_changes)
+        return diffs[0].warnings
+
+    def test_constants_with_other_numbers(self):
+        """A constant that a patch puts before others moves them."""
+        before = self.STATES % ("", "", "", "")
+        for how in ({}, {"arch": "arm64"}, {"flags": ("-gdwarf-4",)},
+                    {"flags": ("-gdwarf-2",)}, {"cc": shutil.which("gcc")}):
+            if "cc" in how and how["cc"] is None:
+                continue
+            said = self.warned(before, self.STATES % ("ST_IDLE, ", "", "",
+                                                      ""), **how)
+            self.assertEqual(len(said), 1, how)
+            self.assertIn("constants of enum state have other numbers in "
+                          "the new code of demo.c: ST_RUN 2 (was 1), "
+                          "ST_DEAD 3 (was 2), ST_COUNT 4 (was 3).  ",
+                          said[0])
+            said = self.warned(before, self.STATES % ("", "K_NEW, ", "", ""),
+                               **how)
+            self.assertEqual(len(said), 1, how)
+            self.assertIn("constants of kind_t have other numbers in the "
+                          "new code of demo.c: K_TWO 3 (was 2).  ", said[0])
+            said = self.warned(before, self.STATES % ("", "", "NO_NAME_N, ",
+                                                      ""), **how)
+            self.assertEqual(len(said), 1, how)
+            self.assertIn("constants of the enumeration of NO_NAME_A have "
+                          "other numbers in the new code of demo.c: "
+                          "NO_NAME_B -1 (was -2).  ", said[0])
+        # What only a function sees is in no object that is there, but its
+        # static variables may hold it.
+        said = self.warned(before, self.STATES % ("", "", "", "MID, "))
+        self.assertIn("the enumeration of HERE", "".join(said))
+
+    def test_constants_that_keep_their_numbers(self):
+        before = self.STATES % ("", "", "", "")
+        for old, new in (("ST_COUNT }", "ST_COUNT, ST_LATE }"),
+                         ("K_TWO, K_FIXED = 40", "K_TWO, K_NEW, K_FIXED = "
+                                                 "40"),
+                         ("ST_NEW", "ST_FRESH")):
+            self.assertIn(old, before)
+            after = before.replace(old, new).replace("(j->j_n); }",
+                                                     "(j->j_n + 1); }")
+            self.assertEqual(self.warned(before, after), [], new)
+
+    def test_constants_said_once(self):
+        """Files that have an enumeration from one header say it once, a
+        module says it for itself."""
+        pairs = [(self.compile("old/n%d" % i, self.STATES % ("", "", "", "")),
+                  self.compile("new/n%d" % i, self.STATES % ("ST_IDLE, ", "",
+                                                             "", "")))
+                 for i in range(3)]
+        diffs = [diff.diff_objects(diff.ObjInfo(o), diff.ObjInfo(p))
+                 for o, p in pairs]
+        for d, target in zip(diffs, ("kernel", "kernel", "foo.ko")):
+            d.target = target
+        layout.check(diffs)
+        self.assertEqual([len(d.warnings) for d in diffs], [1, 0, 1])
+        self.assertIn(" in the new code of n0.c, n1.c: ST_RUN ",
+                      diffs[0].warnings[0])
+        self.assertIn(" in the new code of n2.c: ST_RUN ",
+                      diffs[2].warnings[0])
+
+    LINKS = """
+struct callout; struct task;
+struct callout { union { struct { struct callout *le_next; } le;
+	struct { struct callout *tqe_next; } tqe; } c_links; void *c_arg; };
+struct task { struct { struct task *stqe_next; } ta_link; int ta_n; };
+struct node { struct { struct node *rbe_link[3]; } n_entry; };
+struct sysctl_oid { struct { struct sysctl_oid *sle_next; } oid_link; };
+struct head { struct callout *first; struct callout **last; };
+struct plain { int p_n; struct callout *p_to; };
+struct whole { int w_n; struct task w_task[2]; };
+void arm(void *);
+%s
+int start(int n) { %s return (n); }
+"""
+
+    def test_variables_that_the_kernel_links(self):
+        """A callout or a task of the patch's own."""
+        before = self.LINKS % ("static struct callout was_there;",
+                               "arm(&was_there);")
+        for how in ({}, {"arch": "arm64"}, {"cc": shutil.which("gcc")}):
+            if "cc" in how and how["cc"] is None:
+                continue
+            for var, what in (("struct callout", "struct callout"),
+                              ("struct whole", "struct task"),
+                              ("struct node", "struct node"),
+                              ("struct { int a; struct task t; }",
+                               "struct task"),
+                              ("struct { struct { void *tqe_next; } l; }",
+                               "it has a link")):
+                for text in (self.LINKS % (
+                        "static struct callout was_there; static %s fresh%s;"
+                        % (var, dim), "arm(&was_there); arm(&fresh);")
+                        for dim in ("", "[3]")):
+                    said = self.warned(before, text, **how)
+                    self.assertEqual(len(said), 1, (var, how))
+                    self.assertIn("the patch brings 'fresh', which the "
+                                  "kernel can link into a list of its own "
+                                  "(%s)" % what, said[0])
+            said = self.warned(before, self.LINKS % (
+                "static struct callout was_there;",
+                "static struct task once; arm(&was_there); arm(&once);"),
+                **how)
+            self.assertEqual(len(said), 1)
+            self.assertRegex(said[0], "brings '(start\\.)?once(\\.[0-9]+)?', "
+                                      "which .*\\(struct task\\)")
+
+    def test_variables_that_nothing_links(self):
+        """A number, the head of a list of the patch's own, a pointer to
+        something that is linked; and a sysctl, which goes with the
+        module."""
+        before = self.LINKS % ("static struct callout was_there;",
+                               "arm(&was_there);")
+        for var in ("int", "struct head", "struct plain", "struct callout *",
+                    "struct sysctl_oid"):
+            self.assertEqual(self.warned(before, self.LINKS % (
+                "static struct callout was_there; static %s fresh;" % var,
+                "arm(&was_there); arm(&fresh);")), [], var)
+
 
 class CommandTest(unittest.TestCase):
 
@@ -510,6 +650,42 @@ int boxes_size(struct boxes *b) { return (b->all[3].b_size); }
         self.assertEqual([(f["name"], f["allowed"], f["inside"]) for f in
                           unit["changed_structures"]],
                          [("struct box", True, ["struct boxes"])])
+
+    def test_warnings_in_the_report(self):
+        """Other numbers of constants and a variable that the kernel links
+        stop nothing."""
+        box = self.BOX + """
+enum lid { LID_OPEN, LID_SHUT };
+int box_lid(struct box *b) { return (b->b_size == LID_SHUT); }
+"""
+        more = box.replace("LID_SHUT }", "LID_AJAR, LID_SHUT }").replace(
+            "int box_lid(struct box *b) {",
+            "struct timer { struct { struct timer *sle_next; } t_link; };\n"
+            "static struct timer box_timer; void *volatile box_armed;\n"
+            "int box_lid(struct box *b) { box_armed = &box_timer;")
+        path = os.path.join(self.srcdir, self.rel)
+        with open(path, "w") as fh:
+            fh.write(self.text + box)
+        self.addCleanup(tp.sh, ["make", "kernel.full"], cwd=self.objdir)
+        self.addCleanup(self.write, path, self.text + self.BOX)
+        tp.sh(["make", "kernel.full"], cwd=self.objdir)
+        ko, _log = self.build(patches=[self.write_patch(
+            "lid.patch", self.rel, self.text + box, self.text + more)])
+        self.assertTrue(os.path.exists(ko))
+        unit = self.report()
+        self.assertEqual((unit["errors"], unit["changed_structures"]),
+                         ([], []))
+        said = sorted(w for w in unit["warnings"])
+        self.assertEqual(len(said), 2, said)
+        self.assertIn("constants of enum lid have other numbers in the new "
+                      "code of kern_other.c: LID_SHUT 2 (was 1).  ", said[0])
+        self.assertIn("the patch brings 'box_timer', which the kernel can "
+                      "link into a list of its own (struct timer)", said[1])
+
+    @staticmethod
+    def write(path, text):
+        with open(path, "w") as fh:
+            fh.write(text)
 
     def test_named_for_nothing(self):
         with self.assertRaises(build.BuildError) as cm:

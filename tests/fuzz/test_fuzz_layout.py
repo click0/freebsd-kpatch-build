@@ -166,6 +166,54 @@ class LayoutFuzzTest(fuzzlib.FuzzCase):
         self.campaign("random structures", generate, run, (),
                       n=max(10, fuzzlib.N // 15))
 
+    def test_random_enumerations(self):
+        """The number of every constant is what the compiler puts into a
+        table of them."""
+        def generate(rng):
+            text, want = [], []
+            for e in range(6):
+                items = []
+                # With a number below nothing none is above INT64_MAX.
+                low = rng.choice((0, 0, -5, -(1 << 31), -(1 << 40)))
+                high = rng.choice((9, 300, 70000, 1 << 32,
+                                   (1 << 63) + 5 if low == 0 else 1 << 50))
+                n, given = -1, set()
+                for i in range(rng.randrange(1, 12)):
+                    n += 1
+                    init = ""
+                    if n in given or rng.random() < 0.3:
+                        n = rng.randrange(low, high)
+                        init = " = %d%s" % (n, "ULL" if n >= 1 << 63 else "")
+                    given.add(n)
+                    items.append(("E%d_%d" % (e, i), init, n))
+                # A variable of each: neither compiler writes of what
+                # nothing uses.
+                tag, tail = rng.choice((
+                    ("tag%d " % e, " v%d" % e), ("", " v%d" % e),
+                    ("", " type%d; type%d v%d" % (e, e, e))))
+                text.append("%senum %s{ %s }%s;" % (
+                    "typedef " if "type" in tail else "", tag, ", ".join(
+                        c + init for c, init, _n in items), tail))
+                text.append("const unsigned long long t%d[] = { %s };" % (
+                    e, ", ".join("(unsigned long long)%s" % c
+                                 for c, _i, _n in items)))
+                want.append(("enum " + tag.strip() if tag else
+                             "type%d" % e if "type" in tail else None,
+                             {c: n for c, _i, n in items}))
+            return rng.choice(COMPILERS), rng.choice(FLAGS), \
+                "\n".join(text) + "\n", want
+
+        def run(item):
+            cc, flags, text, want = item
+            types = layout.Types(self.compile(cc, flags, text))
+            got = [(name, {c: n % (1 << 64) for c, n in constants.items()})
+                   for name, constants in types.enums()]
+            for name, constants in want:
+                self.assertIn((name, {c: n % (1 << 64)
+                                      for c, n in constants.items()}), got)
+        self.campaign("random enumerations", generate, run, (),
+                      n=max(10, fuzzlib.N // 15))
+
     def test_damaged_debug_information(self):
         """Every reader ends in one of the tool's errors, and none runs
         on: types can name each other in a circle."""
@@ -223,9 +271,15 @@ class LayoutFuzzTest(fuzzlib.FuzzCase):
             data, good = item
             with open(path, "wb") as fh:
                 fh.write(data)
-            types = layout.Types(path)
+            types = layout.Types(path, True)
             for name in types.by_name:
                 types.layouts(name)
+            for entries in types.variables().values():
+                for entry in entries:
+                    types.linked(entry)
+            for a, b in (good, types), (types, good):
+                for _name, moved in layout.renumbered(a, b).items():
+                    self.assertTrue(moved)
             for found in (layout.compare(good, types),
                           layout.compare(types, good)):
                 for _name, (_o, _n, what) in found.items():

@@ -213,6 +213,23 @@ the next page the program read after the patch was disabled panicked the
 kernel. For a fix that needs a member in existing objects there are the
 shadow variables (4.7).
 
+The same debug information shows two more things. They do harm in some
+patches and none in others, so `build` warns of them and goes on:
+
+- constants of an enumeration that have another number with the patch. A
+  constant that a patch puts before others moves all that follow, and the
+  diff has only the line of the new one. An object that holds the number
+  of the old `ST_DEAD` is an `ST_RUN` to the new code. The warning names
+  the constants with both numbers. It does not come when the new constant
+  is the last one, or when the others are given their numbers;
+- a variable that the patch brings and that the kernel links into a list
+  of its own: a callout, a task, an event handler, an `ifnet`, or a
+  structure or an array that holds one. It is told by the names that
+  `queue(3)`, `tree(3)` and `ck_queue.h` give to their links. When the
+  patch is disabled, it is in the list still, and a hook has to take it
+  out (`pre_unpatch`; section 6). Sysctls, the probes of SDT and fail
+  points are taken out by the kernel as the module goes.
+
 New data otherwise comes with the code that refers to it. A file can add
 a variable for another one to use, or a sysctl, and none of its own
 functions differs: the fix for AMD's erratum 1718 puts both into `pmap.c`,
@@ -2454,8 +2471,9 @@ open; the branch's form has neither.
   module without its objects cannot be a target.
 - **The tool compares layouts, not meanings.** A structure that gets
   another layout is refused (section 2), for the objects that are there
-  keep the old one. What the same bytes stand for no debug information
-  says: a constant or an enumerator with another value, a flag that is
+  keep the old one, and a constant of an enumeration that gets another
+  number is named in a warning. What else the same bytes stand for no
+  debug information says: a macro with another value, a flag that is
   used for something else, a lock that now protects one member more. New
   code reads what old code has written, and the other way round after the
   patch is disabled, so look for such changes in the diff. Of an object
@@ -2473,7 +2491,10 @@ open; the branch's form has neither.
   to it (a callout, a handler, an item of a list), disabling the set
   does not take it back; that is a hook's work (`pre_unpatch`), as in
   Linux. The tool warns about functions whose address the new code
-  takes, not about variables.
+  takes, and about variables that have a link of a list (section 2).
+  It says nothing of any other variable: new code takes the address of
+  almost every one, and seldom is it kept. The head of a list is one of
+  these: what the kernel's own objects are linked to is gone with it.
 - **An unload that is refused half way.** A module in a patch's file
   that refuses its unload leaves the patch as usable as before
   (`veto.vm`), but not when another module of the file has been unloaded

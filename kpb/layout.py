@@ -15,6 +15,12 @@ member of a union for example, does not.
 A structure that only holds a changed one, by value, is named with it and
 not by itself: an object of the one is there where one of the other is.
 
+Two more things that the debug information tells are worth a warning, for
+only the user can say whether they do harm: constants of an enumeration that
+have another number with the patch, because it puts one before them, and
+variables of the patch that the kernel links into its lists, a callout or a
+task for example.
+
 Author: Vladyslav V. Prodan
 Contact: github.com/click0
 Version: 0.4.1
@@ -23,13 +29,24 @@ Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 
 from . import dwarf, elf
 from .dwarf import (AT_BIT_LOCATION, AT_BIT_OFFSET, AT_BIT_SIZE,
-                    AT_BYTE_SIZE, AT_DECLARATION, AT_LOCATION, AT_TYPE)
+                    AT_BYTE_SIZE, AT_CONST_VALUE, AT_DECLARATION, AT_LOCATION,
+                    AT_TYPE)
 
 DEPTH = 12              # of types inside types
 STEPS = 200000          # for one structure; more is a damaged file
 LOOK_AT = 5             # definitions of one name, in other objects
 KEEP = 8                # objects whose types are kept in memory
 SAID = 4                # differences that a message lists
+
+# Members by which an object is linked into a list or a tree (queue(3),
+# tree(3), ck_queue.h), and the structures that have one and that the kernel
+# itself takes out again when a module goes.
+LINKS = frozenset(("le_next", "sle_next", "stqe_next", "tqe_next",
+                   "cle_next", "csle_next", "cstqe_next", "rbe_link",
+                   "rbe_left", "spe_left"))
+GO_WITH_MODULE = frozenset(("struct sysctl_oid", "struct sdt_provider",
+                            "struct sdt_probe", "struct sdt_argtype",
+                            "struct fail_point"))
 
 
 class Member:
@@ -99,8 +116,8 @@ class Types:
     """The structures of one object: by_name, {name: [Layout]}, more than
     one when functions have a type of that name for themselves."""
 
-    def __init__(self, path):
-        self.dw = dwarf.Dwarf(elf.ElfFile(path))
+    def __init__(self, path, variables=False):
+        self.dw = dwarf.Dwarf(elf.ElfFile(path), variables)
         self.known = bool(self.dw.info)
         self.by_name = {}
         self._names = {}
@@ -109,7 +126,8 @@ class Types:
         for off, e in self.dw.entries.items():
             if e.tag == dwarf.TAG_TYPEDEF and e.name:
                 to = self.dw.entries.get(e.attrs.get(AT_TYPE))
-                if to is not None and to.tag in dwarf.KINDS and not to.name:
+                if to is not None and not to.name and (
+                        to.tag in dwarf.KINDS or to.tag == dwarf.TAG_ENUM):
                     self._names.setdefault(to.offset, e.name)
         for off, e in self.dw.entries.items():
             if e.tag not in dwarf.KINDS or e.attrs.get(AT_DECLARATION):
@@ -124,6 +142,55 @@ class Types:
         if entry.name:
             return "%s %s" % (dwarf.KINDS[entry.tag], entry.name)
         return self._names.get(entry.offset)
+
+    def enums(self):
+        """[(name or None, {constant: number})] of the enumerations."""
+        out = []
+        for off, e in self.dw.entries.items():
+            if e.tag == dwarf.TAG_ENUM and e.children:
+                out.append(("enum " + e.name if e.name else
+                            self._names.get(off),
+                            {c.name: c.attrs[AT_CONST_VALUE]
+                             for c in e.children
+                             if c.name and AT_CONST_VALUE in c.attrs}))
+        return out
+
+    def variables(self):
+        """{name: [entry of the type]} (with variables): what functions
+        keep static has the name it has there."""
+        out = {}
+        for e in self.dw.entries.values():
+            if e.tag == dwarf.TAG_VARIABLE and e.name:
+                out.setdefault(e.name, []).append(
+                    self.dw.bare(e.attrs.get(AT_TYPE)))
+        return out
+
+    def linked(self, entry):
+        """The structure in an object of a type, or the type itself, that
+        the kernel links into a list ("": one without a name); None: there
+        is none."""
+        self._steps = 0
+        return self._linked(entry, 0)
+
+    def _linked(self, entry, depth):
+        while entry is not None and entry.tag == dwarf.TAG_ARRAY:
+            self.step()
+            entry = self.dw.bare(entry.attrs.get(AT_TYPE))
+        if entry is None or entry.tag not in dwarf.KINDS or depth > DEPTH:
+            return None
+        name = self.name(entry)
+        if name in GO_WITH_MODULE:
+            return None
+        for m in entry.children:
+            if m.tag != dwarf.TAG_MEMBER:
+                continue
+            if m.name in LINKS:
+                return name or ""
+            self.step()
+            got = self._linked(self.dw.bare(m.attrs.get(AT_TYPE)), depth + 1)
+            if got is not None:
+                return got or name or ""
+        return None
 
     def layouts(self, name):
         found = self.by_name.get(name, [])
@@ -355,6 +422,46 @@ def compare(old, new, elsewhere=None):
     return out
 
 
+def renumbered(old, new):
+    """{name of an enumeration: [(constant, number, number with the
+    patch)]} of what two Types have by one name and with other numbers."""
+    was = {}
+    for _name, constants in old.enums():
+        for c, n in constants.items():
+            was.setdefault(c, set()).add(n)
+    out = {}
+    for name, constants in new.enums():
+        got = [(c, min(was[c]), n) for c, n in constants.items()
+               if c in was and n not in was[c]]
+        if got:
+            out.setdefault(name or "the enumeration of %s" %
+                           next(iter(constants)), got)
+    return out
+
+
+def linked_variables(d, types):
+    """[(name, structure)] of the variables only the patch has that the
+    kernel links into a list."""
+    out = []
+    known = types.variables()
+    for sym in d.new_objects:
+        if sym in d.new_sysctls or sym in getattr(d, "constants", {}):
+            continue
+        # "func.name" is what a function keeps static, and a number behind
+        # that tells two of one name apart.
+        words = [w for w in sym.split(".") if not w.isdigit()]
+        for entry in known.get(sym) or known.get(words[-1] if words else "",
+                                                 ()):
+            try:
+                what = types.linked(entry)
+            except dwarf.DwarfError:
+                continue        # a damaged file; compare() is not for less
+            if what is not None:
+                out.append((sym, what))
+                break
+    return out
+
+
 class Elsewhere:
     """Definitions of a structure in the original objects of a build.  One
     that a file did not use before has no definition in its own."""
@@ -420,13 +527,18 @@ def check(diffs, allowed=()):
     others = Elsewhere([d.orig_path for d in diffs])
     found = {}                  # (target, name) -> Finding
     first = {}
+    numbers = {}                # (target, name) -> (TUDiff, numbers, files)
     for d in diffs:
         if not d.has_changes:
             continue
         try:
-            old, new = Types(d.orig_path), Types(d.patched_path)
+            old = Types(d.orig_path)
+            new = Types(d.patched_path, bool(d.new_objects))
             others.packed = old.dw.packed
             got = compare(old, new, others)
+            other_numbers = renumbered(old, new)
+            for sym, what in linked_variables(d, new):
+                d.warnings.append(kept_link(sym, what))
         except dwarf.DwarfError as e:
             d.warnings.append("the debug information cannot be read (%s): "
                               "whether the patch gives a structure another "
@@ -436,6 +548,9 @@ def check(diffs, allowed=()):
         if not d.typed:
             continue
         target = getattr(d, "target", None)
+        for name, got_numbers in other_numbers.items():
+            numbers.setdefault((target, name), (d, got_numbers, []))[
+                2].append(d.srcfile)
         through = {n: only_through(o, w, set(got) - {n})
                    for n, (o, w, _what) in got.items()}
         for name, (o, w, what) in got.items():
@@ -448,6 +563,8 @@ def check(diffs, allowed=()):
             f.allowed = plain(name) in allowed
             if f not in first.setdefault(target, (d, []))[1]:
                 first[target][1].append(f)
+    for (_target, name), (d, moved, files) in numbers.items():
+        d.warnings.append(other_meaning(name, moved, files))
     for d, findings in first.values():
         d.layouts = sorted(findings, key=lambda f: f.name)
         for f in d.layouts:
@@ -473,6 +590,22 @@ def named(names, most=3):
     names = list(names)
     return ", ".join(names[:most]) + (
         " and %d more" % (len(names) - most) if len(names) > most else "")
+
+
+def other_meaning(name, moved, files):
+    return ("constants of %s have other numbers in the new code of %s: %s.  "
+            "The objects that are there hold the old ones, which the new "
+            "code takes for something else, and the old code the new ones "
+            "once the patch is disabled" % (
+                name, named(files), named(["%s %d (was %d)" % (c, now, was)
+                                           for c, was, now in moved])))
+
+
+def kept_link(sym, what):
+    return ("the patch brings '%s', which the kernel can link into a list "
+            "of its own (%s): disabling the patch does not take it out of "
+            "there, and the patch must not be unloaded before it is.  That "
+            "is for a hook (--pre-unpatch)" % (sym, what or "it has a link"))
 
 
 def problem(f):
