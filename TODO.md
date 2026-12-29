@@ -481,6 +481,10 @@ not a plan to replace the author's subsystem.
       the debug information of both builds; `--layout-ok NAME` lets one
       pass (2026-12-28; `tests/test_layout.py`,
       `tests/fuzz/test_fuzz_layout.py`; docs/DESIGN.md 2).
+- [x] A warning for constants of an enumeration that the patch gives
+      other numbers, and for its variables that the kernel links into its
+      lists (2026-12-29; the same tests; docs/DESIGN.md 2). A macro with
+      another value shows nowhere but in the diff.
 - [ ] arm64, what is left: an arm64 machine that is not QEMU.
 
 ## Upstream items worth tracking

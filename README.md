@@ -383,7 +383,8 @@ kpatch-build inspect --kernel kernel.full fix.ko             # records, checked
 
 * structure layouts: the objects that are there keep the old one. `build`
   compares the structures of both builds and refuses the patch
-  ([docs/DESIGN.md](docs/DESIGN.md#2-pieces));
+  ([docs/DESIGN.md](docs/DESIGN.md#2-pieces)). It warns when constants of
+  an `enum` get other numbers, because the patch puts one before them;
 * static or global data that changes its size (a constant that only
   functions of its file read may); on the upstream kernel side no static
   data at all (see below);
@@ -459,7 +460,9 @@ matter: when the kernel keeps it, disabling the patch does not take it
 back, and unloading the module leaves a pointer to nothing. The report
 warns about each function whose address is taken so; have a
 `pre_unpatch` hook drain the callout or remove the handler, or leave
-the module loaded.
+the module loaded. The same goes for a variable of the patch that the
+kernel links into a list of its own (a callout, a task), and the report
+warns about it, too.
 
 DTrace and a live patch can want the same bytes: fbt and kinst put a
 breakpoint over an instruction, sdt a jump over a tracepoint. `kernel/`

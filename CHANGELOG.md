@@ -4,6 +4,13 @@
 
 - The port (`port/sysutils/kpatch-build`) follows release 0.4.1, and
   installs `docs/DESIGN.uk.md` and `docs/PUBLISHING.uk.md`.
+- `build` warns when constants of an enumeration have other numbers with
+  the patch, because it puts a new one before them: the diff does not
+  show it, and the objects that are there hold the old numbers. It also
+  warns of a variable of the patch that the kernel links into a list of
+  its own (a callout, a task, an event handler): disabling the patch
+  leaves it there. Both are read from the debug information;
+  docs/DESIGN.md 2.
 
 ## 0.4.1 (2026-12-29)
 

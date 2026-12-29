@@ -3716,3 +3716,42 @@ done with the version of the release (compiled with LLVM 21.1.8 for 15.2,
 The port follows the release and installs `docs/DESIGN.uk.md` and
 `docs/PUBLISHING.uk.md`, too. `tools/vmtest/port-check.sh` passed its 50
 checks in the amd64 VM and in the arm64 one (15.2-STABLE).
+
+### 2026-12-29: constants that get other numbers, and variables in a list
+
+Upstream not looked at; the change is in the tool. The debug information
+that tells the layouts of structures (2026-12-28) tells two more things
+that a diff does not show well: which constants of an enumeration have
+another number with the patch, because it puts one before them, and which
+of the patch's own variables the kernel links into a list. `build` warns
+of both (docs/DESIGN.md 2).
+
+A warning that comes with every other patch is not read. The 146 fixes of
+`stable/15` that were tried on 15.2-RELEASE were built again, for the
+amd64 `GENERIC` with modules: neither of the two came once, and each of
+the 146 ended as before, 127 of them as a patch. One fix adds a constant,
+behind the others (`fc497d31b`), and none brings a callout or a task.
+`d968370b5` gives a macro another number, `RTPROT_MRT` 10 instead of 1:
+that shows in the diff only.
+
+So a patch was made that has both. It puts `SPLICE_PAUSED` in the middle
+of `enum so_splice_state` of `sys/socketvar.h`, and a callout and a task
+into `uipc_socket.c`:
+
+```
+warning: the patch brings 'so_listen_callout', which the kernel can link
+  into a list of its own (struct callout): ...
+warning: the patch brings 'so_listen_task', which the kernel can link into
+  a list of its own (struct task): ...
+warning: constants of enum so_splice_state have other numbers in the new
+  code of uipc_socket.c: SPLICE_QUEUED 3 (was 2), SPLICE_RUNNING 4 (was 3),
+  SPLICE_CLOSING 5 (was 4) and 2 more.  ...
+```
+
+The patch reaches 304 objects, and the callout and the task are told by
+the names of their links only. `SPLICE_IDLE`, which stands before the new
+constant, is not named.
+
+The host's tests all pass (624); `test_layout.py` and
+`test_fuzz_layout.py` have the new ones, for both architectures, DWARF 2,
+4 and 5, and gcc.

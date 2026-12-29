@@ -2,9 +2,10 @@
 (kpatch-build)
 
 Reads DWARF 2 to 5 of a relocatable object, as clang and gcc write it with
--g, and of that only what says how structures and unions are laid out:
-.debug_info, .debug_abbrev and the strings.  layout.py compares what two
-objects say.
+-g, and of that only what says how structures and unions are laid out,
+which numbers the constants of an enumeration have and, when asked, what
+the variables are: .debug_info, .debug_abbrev and the strings.  layout.py
+compares what two objects say.
 
 The entries of .debug_info are a tree written one after the other.  Each
 starts with the number of an abbreviation, which says what kind of entry it
@@ -39,6 +40,8 @@ TAG_MORE = 0x18                 # DW_TAG_unspecified_parameters
 TAG_SUBRANGE = 0x21
 TAG_BASE = 0x24
 TAG_CONST = 0x26
+TAG_ENUMERATOR = 0x28
+TAG_VARIABLE = 0x34
 TAG_VOLATILE = 0x35
 TAG_RESTRICT = 0x37
 TAG_ATOMIC = 0x47
@@ -50,6 +53,7 @@ AT_NAME = 0x03
 AT_BYTE_SIZE = 0x0b
 AT_BIT_OFFSET = 0x0c
 AT_BIT_SIZE = 0x0d
+AT_CONST_VALUE = 0x1c
 AT_UPPER_BOUND = 0x2f
 AT_COUNT = 0x37
 AT_LOCATION = 0x38              # DW_AT_data_member_location
@@ -59,11 +63,13 @@ AT_BIT_LOCATION = 0x6b          # DW_AT_data_bit_offset
 AT_STR_OFFSETS = 0x72           # DW_AT_str_offsets_base
 WANTED = frozenset((AT_NAME, AT_BYTE_SIZE, AT_BIT_OFFSET, AT_BIT_SIZE,
                     AT_UPPER_BOUND, AT_COUNT, AT_LOCATION, AT_DECLARATION,
-                    AT_TYPE, AT_BIT_LOCATION, AT_STR_OFFSETS))
-READ_TAGS = frozenset((TAG_ARRAY, TAG_ENUM, TAG_MEMBER, TAG_POINTER,
-                       TAG_STRUCT, TAG_TYPEDEF, TAG_UNION, TAG_SUBRANGE,
-                       TAG_BASE, TAG_CONST, TAG_VOLATILE, TAG_RESTRICT,
-                       TAG_ATOMIC, TAG_FUNCTION, TAG_PARAMETER, TAG_MORE))
+                    AT_TYPE, AT_BIT_LOCATION, AT_STR_OFFSETS,
+                    AT_CONST_VALUE))
+READ_TAGS = frozenset((TAG_ARRAY, TAG_ENUM, TAG_ENUMERATOR, TAG_MEMBER,
+                       TAG_POINTER, TAG_STRUCT, TAG_TYPEDEF, TAG_UNION,
+                       TAG_SUBRANGE, TAG_BASE, TAG_CONST, TAG_VOLATILE,
+                       TAG_RESTRICT, TAG_ATOMIC, TAG_FUNCTION, TAG_PARAMETER,
+                       TAG_MORE))
 # Of these a function that is defined has many, and only those of the type
 # of a function say something here.
 OF_FUNCTIONS = (TAG_PARAMETER, TAG_MORE)
@@ -179,11 +185,13 @@ def contents(sec):
 
 
 class Dwarf:
-    """The entries of an object (elf.ElfFile) that say something of types:
-    entries, {offset in .debug_info: Entry}."""
+    """The entries of an object (elf.ElfFile) that say something of types,
+    with variables those of the variables too: entries, {offset in
+    .debug_info: Entry}."""
 
-    def __init__(self, obj):
+    def __init__(self, obj, variables=False):
         self.obj = obj
+        self.tags = READ_TAGS | {TAG_VARIABLE} if variables else READ_TAGS
         self.secs = {}
         for sec in obj.sections:
             if sec.name.startswith(".debug_") and sec.name not in self.secs:
@@ -308,7 +316,7 @@ class Dwarf:
             tag, has_children, attrs, size = abbrevs[code]
             entry = None
             first = len(stack) == 1
-            read = tag in READ_TAGS and (
+            read = tag in self.tags and (
                 tag not in OF_FUNCTIONS or stack[-1] is not None and
                 stack[-1].tag == TAG_FUNCTION)
             if size is not None and not read and not first:
