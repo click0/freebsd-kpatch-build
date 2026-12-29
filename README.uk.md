@@ -633,7 +633,7 @@ fbt, kinst і sdt на змінених функціях, спершу зонд 
 * Ідея та підсистема live patching ядра: **Federico Angelilli**
   ([проєкт FreeBSD GSoC 2026 «Live-patching for the FreeBSD kernel»](https://wiki.freebsd.org/SummerOfCode2026Projects),
   Phabricator [D59491](https://reviews.freebsd.org/D59491))
-* Версія: 0.4.0
+* Версія: 0.4.1
 * Ліцензія: BSD 3-Clause "New" or "Revised" License (див.
   [LICENSE](LICENSE)); ядерна частина в `kernel/` — BSD 2-Clause
   ([kernel/LICENSE](kernel/LICENSE)), ліцензія, якої FreeBSD просить для

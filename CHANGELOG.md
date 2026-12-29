@@ -1,7 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.4.1 (2026-12-29)
 
+The entries are in no order of time. `docs/releases/0.4.1.md` has the
+short version.
+
+- Version 0.4.1 (`kpb/__init__.py`, file headers, READMEs).
 - The port (`port/sysutils/kpatch-build`) follows release 0.4.0, and is
   for arm64 (`aarch64`) too. `tools/vmtest/port-check.sh --arch arm64`
   checks it in the arm64 VM.
