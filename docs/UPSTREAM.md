@@ -3835,3 +3835,49 @@ attempts.
 
 The port follows the release. `tools/vmtest/port-check.sh` passed its 50
 checks in the amd64 VM and in the arm64 one (15.2-STABLE).
+
+### 2026-12-30: the next fixes of stable/15 on 15.2-RELEASE
+
+`releng/15.2` still has no fix after the release. `stable/15` has 39 more
+commits under `sys/` since those of 2026-12-27. One corrects a commit that
+15.2 does not have; the other 38 were tried as before, each as one patch
+for a 15.2 kernel without debug options (`GENERIC`, `options LIVEPATCH`,
+its modules, amd64, LLVM 21.1.8), with the tool of 0.4.2:
+
+| Fixes | |
+|---|---|
+| 25 | build as they are: `ena`, `ipfw` and its NAT, `ng_ubt`, firmware(9), `ffs`, `msdosfs`, IPv6 routes of a socket, and 15 for LinuxKPI and its 802.11. One needs two older fixes in the same patch |
+| 10 | have no code in this kernel: headers that only drivers outside FreeBSD's tree use, a header of userland, arm64 |
+| 2 | move or remove a `SYSINIT` of LinuxKPI, which has run already; refused |
+| 1 | only adds a function, for a driver that comes later |
+
+**Names that mean the module.** That last one, of `lindebugfs`, brings a
+table with `.owner = THIS_MODULE`, and `build` said that the patch would
+not load, as `__this_linker_file` is in no symbol table. It does load: the
+linker of modules gives this name a value of its own in each file, and in
+the patch that is the patch. The ends of a linker set are such names, too,
+and there `build` said nothing. A patch for `linux64_elf_modevent()`, which
+registers the ioctl handlers of `linux64.ko` with `SET_FOREACH()`, would
+have registered none. Both kinds mean the module of the function now
+(docs/DESIGN.md 4.8). A set of the kernel in new code of the kernel was
+right, unless the patch brings a sysctl or a per-CPU or per-vnet variable,
+and so a set of that name: that is put right, too. No fix of this round or
+of the earlier ones had come to harm by any of it.
+`THIS_MODULE` in the *code* of a module is no pointer on amd64, patch or
+not: the instruction has 32 bits for it, the linker does not check them
+(`elf_machdep.c`), and a linker file is not in the upper 2 GB. LinuxKPI
+only passes it on.
+
+**What two of the fixes prevent.** Without the fix for the log of `ipfw`
+a rule with a comment of 70 characters and `logdst rtsock` panics the
+kernel at the first packet (`stack overflow detected`, in
+`rtsock_msg_mbuf()`); without the one for `msdosfs`, so does the mount of
+a file system whose root directory cannot be read (a page fault in
+`msdosfs_mount()`). With the patch enabled the comment is cut to 63
+characters, and mount(8) says what is wrong.
+
+**A module that cannot be unloaded.** `kldunload virtio_p9fs` panics 15.2
+without any patch: `VIRTIO_DRIVER_MODULE()` registers the driver for two
+buses, so its handler runs twice and destroys the UMA zones of `p9fs`
+twice. The runs leave that module alone.
+
