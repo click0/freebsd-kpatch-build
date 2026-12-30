@@ -81,6 +81,14 @@ def add_hook_args(p):
                    dest="replace_set",
                    help="a cumulative patch that replaces only the set "
                         "SET (repeatable); the other enabled sets stay")
+    p.add_argument("--state", action="append", metavar="NAME[=VERSION]",
+                   help="what the patch does to the system beside its "
+                        "functions, a value its hooks set for one, or the "
+                        "form of its shadow variables, by a name and a "
+                        "version (repeatable; 1 by default): a cumulative "
+                        "patch takes this one's place only when it has the "
+                        "same state in this version or a later one (kernel "
+                        "with 'options LIVEPATCH' of kernel/ only)")
     p.add_argument("--per-thread", action="store_true", dest="per_thread",
                    help="the kernel switches the set thread by thread, "
                         "each one when it is outside the changed code, "
@@ -287,6 +295,9 @@ def main(argv=None):
                    help="write to a new file instead of standard output")
     t.add_argument("--shadow", action="store_true",
                    help="also show a shadow variable (kernel/ only)")
+    t.add_argument("--state", metavar="NAME",
+                   help="also show how a state is made and taken over, for "
+                        "build --state NAME=VERSION (kernel/ only)")
     t.add_argument("--module", action="append", default=[],
                    metavar="MODULE.ko",
                    help="also write the hooks for a module the patch "
@@ -466,7 +477,8 @@ def cmd_extract(args):
             args.out, args.name, exs, kimg, hooks, None, args.srcdir, objdir,
             os.path.abspath(args.kernel), [args.hooks] if args.hooks else [],
             args.buildpatch, args.replace or bool(args.replace_set),
-            args.replace_set, build.obj_hooks_of(args), args.per_thread)
+            args.replace_set, build.obj_hooks_of(args), args.per_thread,
+            build.states_of(args))
     with open(os.path.join(args.out, "report.json"), "w") as fh:
         json.dump(build.report_json(diffs, exs, kimg), fh, indent=2)
     bad = [e for d in diffs for e in d.errors] + \
@@ -496,7 +508,8 @@ def cmd_inspect(args):
     res = {"module": args.module, "version": pm.version,
            "build_id": pm.build_id.hex(), "sets": pm.sets,
            "relocs": pm.relocs, "marked": pm.marked, "objs": pm.objs,
-           "replaces": pm.replaces, "objhooks": pm.objhooks,
+           "replaces": pm.replaces, "states": pm.states,
+           "objhooks": pm.objhooks,
            "objchecks": pm.objchecks,
            "data": pm.data, "stubs": pm.stubs}
     problems = module.set_problems(pm) + module.stub_problems(pm)
@@ -540,6 +553,19 @@ def cmd_inspect(args):
         elif r in pm.replaces[:i]:
             problems.append("replace record %d: %s listed twice" %
                             (i, r["old"]))
+    for i, r in enumerate(pm.states):
+        if r["set"] not in {st["name"] for st in pm.sets}:
+            problems.append("state record %d: %s is not a set of the patch" %
+                            (i, r["set"]))
+        if not r["name"] or not meta.SET_NAME_RE.match(r["name"]) or \
+                r["version"] < 1 or r["flags"]:
+            problems.append("state record %d: the kernel does not take it "
+                            "(%r, version %d, flags %#x)" % (
+                                i, r["name"], r["version"], r["flags"]))
+        elif (r["set"], r["name"]) in [(o["set"], o["name"])
+                                       for o in pm.states[:i]]:
+            problems.append("state record %d: %s listed twice" %
+                            (i, r["name"]))
     # What stands for each object of the records: the kernel, a module.
     images = {}
     if args.kernel:
@@ -638,6 +664,9 @@ def cmd_inspect(args):
                     ", a vnode operation" if r["flags"] & module.DATA_VOP
                     else ", the methods of a class"
                     if r["flags"] & module.DATA_KOBJ else ""))
+        for r in pm.states:
+            if r["set"] == st["name"]:
+                print("  state %s, version %d" % (r["name"], r["version"]))
         for r in pm.objchecks + pm.objhooks:
             if r["set"] == st["name"]:
                 print("  hooks %s:%s" % (r["obj"], "".join(
@@ -756,7 +785,7 @@ def cmd_index(args):
 
 
 def cmd_hooks_template(args):
-    text = hooks.render(args.name, args.shadow, args.module)
+    text = hooks.render(args.name, args.shadow, args.module, args.state)
     if args.output:
         with open(args.output, "x") as fh:
             fh.write(text)

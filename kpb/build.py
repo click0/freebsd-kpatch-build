@@ -1324,6 +1324,41 @@ def check_targets(kimg, buildpatch):
 _HAS_CHECKS = "livepatch_objhooks_check"
 
 
+# The hooks of a patch call this one of kernel/.
+_HAS_STATES = "livepatch_state_prev"
+
+
+def states_of(args):
+    """[(name, version)] of the --state options: NAME=VERSION, or NAME for
+    version 1."""
+    res = []
+    for given in getattr(args, "state", None) or ():
+        name, eq, version = given.partition("=")
+        if eq and not re.match(r"[0-9]+\Z", version):
+            raise BuildError("--state %s: not NAME=VERSION, a number from 1 "
+                             "on" % given)
+        res.append((name, int(version) if eq else 1))
+    try:
+        return module.check_states(res)
+    except module.ModuleError as e:
+        raise BuildError("--state: %s" % e)
+
+
+def check_state_side(kimg, buildpatch):
+    """Whether the kernel compares the states of a patch with those of the
+    patches it replaces."""
+    if buildpatch:
+        raise BuildError("--state cannot be used with --buildpatch: "
+                         "buildpatch(8) writes no such records")
+    if kimg.live_patch_side != "livepatch" or \
+            not kimg.matches(_HAS_STATES):
+        raise BuildError("--state needs a kernel with 'options LIVEPATCH' "
+                         "(kernel/ of kpatch-build); this one has %s" % (
+                             "an older version of it"
+                             if kimg.live_patch_side == "livepatch"
+                             else "none"))
+
+
 def check_module_hooks(kimg, obj_hooks):
     """Hooks for a module that can refuse, and the argument of all of them,
     came with one version of kernel/."""
@@ -1480,7 +1515,7 @@ def own_hooks(extractions, hooks, obj_hooks):
 def write_module_sources(kmoddir, name, extractions, kimg, hooks, sources,
                          srcdir, objdir, kpath, extra, buildpatch=None,
                          replace=False, replaces=None, obj_hooks=None,
-                         per_thread=False):
+                         per_thread=False, states=()):
     """kpb_meta.c and Makefile; the kernel's record format unless
     buildpatch names buildpatch(8) (then buildpatch.h records)."""
     objs = [x.out_path for x in extractions]
@@ -1491,6 +1526,8 @@ def write_module_sources(kmoddir, name, extractions, kimg, hooks, sources,
         check_per_thread(kimg, buildpatch, extractions)
     else:
         check_request_path(kimg, extractions)
+    if states:
+        check_state_side(kimg, buildpatch)
     if targets:
         check_targets(kimg, buildpatch)
     data = bool(module.data_order(extractions))
@@ -1516,7 +1553,7 @@ def write_module_sources(kmoddir, name, extractions, kimg, hooks, sources,
         fh.write(module.render_meta_c(name, extractions, kimg.build_id,
                                       hooks, sources, replace,
                                       replaces or (), obj_hooks,
-                                      per_thread, stubs))
+                                      per_thread, stubs, states))
     with open(os.path.join(kmoddir, module.RELOCS_LIST), "w") as fh:
         fh.write(module.render_relocs_list(extractions))
     with open(os.path.join(kmoddir, "Makefile"), "w") as fh:
@@ -1524,10 +1561,10 @@ def write_module_sources(kmoddir, name, extractions, kimg, hooks, sources,
                                         finalize_command(), extra, targets,
                                         bool(replaces),
                                         module.hook_kinds(obj_hooks),
-                                        stubs, data))
+                                        stubs, data, bool(states)))
 
 
-def check_module(ko, name, extractions, kimg, per_thread=False):
+def check_module(ko, name, extractions, kimg, per_thread=False, states=()):
     """Read the finished module back and compare it with what was meant."""
     try:
         pm = module.PatchModule(ko)
@@ -1558,6 +1595,9 @@ def check_module(ko, name, extractions, kimg, per_thread=False):
     got = [(o["name"], o["funcs"], o["id"]) for o in pm.objs]
     if got != module.targets_of(extractions):
         problems.append("module list %r" % got)
+    if [(r["set"], r["name"], r["version"], r["flags"])
+            for r in pm.states] != [(name, n, v, 0) for n, v in states]:
+        problems.append("states %r" % pm.states)
     want = {r.local_name: i for i, r in enumerate(relocs)}
     if pm.marked != want:
         problems.append("marked symbols %r, expected %r" % (pm.marked, want))
@@ -2029,6 +2069,9 @@ def build_locked(args, locks):
     if replace:
         check_replace(kimg, args.buildpatch)
         module.check_replaces(args.name, replaces)
+    states = states_of(args)
+    if states:
+        check_state_side(kimg, args.buildpatch)
     per_thread = bool(getattr(args, "per_thread", False))
     if per_thread:
         check_per_thread(kimg, args.buildpatch)
@@ -2375,7 +2418,7 @@ def build_locked(args, locks):
                          [p for sp in sps for p in sp.patches], srcdir,
                          objdir, kpath, extra,
                          None if native else args.buildpatch, replace,
-                         replaces, obj_hooks, per_thread)
+                         replaces, obj_hooks, per_thread, states)
     if args.no_module:
         log("module sources left in %s (--no-module)" % kmoddir)
         return kmoddir
@@ -2401,7 +2444,7 @@ def build_locked(args, locks):
             fh.write(data)
         log("note:   %d GOT reference(s) of the hooks file rewritten as "
             "direct ones" % relaxed)
-    check_module(ko, args.name, extractions, kimg, per_thread)
+    check_module(ko, args.name, extractions, kimg, per_thread, states)
     os.makedirs(args.output_dir, exist_ok=True)
     dest = os.path.join(args.output_dir, args.name + ".ko")
     shutil.copy(ko, dest)

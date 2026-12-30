@@ -1,0 +1,140 @@
+# state.vm — what one cumulative patch hands over to the next (kpatch-build)
+#
+# Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh on a tree
+# with kernel/ (also part of --suite).  The hooks of two patches
+# (state-hooks.c) set kern.maxprocperuid and keep what it was: the state
+# "proc_limit", in version 1 and in version 2.  The hooks of a set that is
+# replaced do not run, so the second takes the state over, and only it may
+# take the first one's place: a cumulative set that does not know the state,
+# or an older version of it, is refused, and so is a plain set that has the
+# same one.  Both are switched thread by thread: turned back, the second
+# leaves the first one's state as it was.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.4.2
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+
+@module state_one hostname.patch --replace --per-thread --hooks state-hooks.c --pre-patch kpbstate1_pre_patch --post-patch kpbstate1_post_patch --post-unpatch kpbstate1_post_unpatch --state proc_limit
+@module state_two nanosleep.patch --replace --per-thread --hooks state-hooks.c --pre-patch kpbstate2_pre_patch --post-patch kpbstate2_post_patch --post-unpatch kpbstate2_post_unpatch --state proc_limit=2 --state name_form=7
+@module state_not nanosleep.patch --replace
+@module state_dup nanosleep.patch --state proc_limit=3
+@include boot.vm
+# cron sleeps in nanosleep(2) between its minutes.
+service cron onestop
+pkill -x sleep; true
+kldload /mnt/state_one.ko && kldload /mnt/state_two.ko && kldload /mnt/state_not.ko && kldload /mnt/state_dup.ko
+@expect-rc 0
+sysctl -n kern.patch.state_one.states
+@expect (?m)^proc_limit=1\s*$
+sysctl -n kern.patch.state_two.states
+@expect (?m)^proc_limit=2 name_form=7\s*$
+sysctl -n kern.patch.state_not.states | wc -w
+@expect (?m)^\s*0\s*$
+sysctl -n kern.maxprocperuid > /tmp/kpb.limit && cat /tmp/kpb.limit
+@expect-rc 0
+sysctl kern.patch.transition_period=20
+@expect-rc 0
+
+# The first patch makes the state.
+sysctl kern.patch.state_one.enable=1
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n kern.patch.state_one.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n kern.patch.state_one.transition'
+@expect (?m)^0\s*$
+sysctl -n kern.maxprocperuid kern.hostname kern.patch.shadow_count
+@expect (?s)^4001\s+kpatched-freebsd\s+1\s*$
+
+# A set that does not know it cannot take its place, and nothing changes.
+sysctl kern.patch.state_not.enable=1
+@expect-rc 1
+@expect Invalid argument
+dmesg | grep 'livepatch: state_not:' | tail -1
+@expect livepatch: state_not: cannot replace state_one: the state proc_limit is there in version 1, and it knows none of that name
+# Nor can a plain set have it as well, in whatever version.
+sysctl kern.patch.state_dup.enable=1
+@expect-rc 1
+@expect Device busy
+dmesg | grep 'livepatch: state_dup:' | tail -1
+@expect livepatch: state_dup: state_one has the state proc_limit already
+sysctl -n kern.patch.state_one.enable kern.patch.state_not.enable kern.patch.state_dup.enable kern.maxprocperuid
+@expect (?s)^1\s+0\s+0\s+4001\s*$
+
+# The second patch, thread by thread, with a thread in the way; turned back
+# it leaves the first one and its state as they were.
+daemon -f sleep 300
+@expect-rc 0
+sleep 1
+sysctl kern.patch.state_two.enable=1
+@expect-rc 0
+sysctl -n kern.patch.state_two.transition kern.patch.state_one.enable kern.maxprocperuid kern.patch.shadow_count
+@expect (?s)^1\s+1\s+4001\s+2\s*$
+sysctl kern.patch.state_two.enable=0
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n kern.patch.state_two.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n kern.patch.state_two.transition kern.patch.state_two.enable kern.patch.state_one.enable kern.maxprocperuid kern.patch.shadow_count'
+@expect (?s)^0\s+0\s+1\s+4001\s+1\s*$
+dmesg | grep 'kpbstate:' | tail -1
+@expect kpbstate: version 2, there was 1, error [1-9]\d*
+sysctl -n kern.hostname
+@expect (?m)^kpatched-freebsd\s*$
+
+# With the sleeper gone it takes over: the value from before both patches
+# goes from the one to the other, whose module may then be unloaded.
+pkill -x sleep; true
+sysctl kern.patch.state_two.enable=1
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n kern.patch.state_two.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n kern.patch.state_two.transition kern.patch.state_two.enable kern.patch.state_one.enable kern.maxprocperuid kern.patch.shadow_count kern.hostname'
+@expect (?s)^0\s+1\s+0\s+4002\s+1\s+freebsd\s*$
+dmesg | grep 'kpbstate:' | tail -1
+@expect kpbstate: version 2, there was 1, error 0
+# The older patch cannot come back over the newer one.
+sysctl kern.patch.state_one.enable=1
+@expect-rc 1
+@expect Invalid argument
+dmesg | grep 'livepatch: state_one:' | tail -1
+@expect livepatch: state_one: cannot replace state_two: the state proc_limit is there in version 2, and it knows version 1
+kldunload state_one
+@expect-rc 0
+timeout 5 sleep 4242
+@expect-rc 1
+
+# Disabled, it gives back what the first patch had found.
+sysctl kern.patch.state_two.enable=0
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n kern.patch.state_two.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n kern.patch.state_two.transition kern.patch.state_two.enable kern.patch.shadow_count'
+@expect (?s)^0\s+0\s+0\s*$
+sysctl -n kern.maxprocperuid | cmp - /tmp/kpb.limit
+@expect-rc 0
+dmesg | grep 'kpbstate:' | tail -1
+@expect kpbstate: back to \d+, from version 1
+
+# With nothing to replace it makes the state itself, and the set that does
+# not know it is enabled like any other when nobody has it.
+sysctl kern.patch.state_two.enable=1
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n kern.patch.state_two.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n kern.patch.state_two.enable kern.maxprocperuid'
+@expect (?s)^1\s+4002\s*$
+dmesg | grep 'kpbstate:' | tail -1
+@expect kpbstate: version 2, there was 0, error 0
+sysctl kern.patch.state_two.enable=0
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n kern.patch.state_two.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n kern.patch.state_two.enable kern.patch.shadow_count'
+@expect (?s)^0\s+0\s*$
+sysctl -n kern.maxprocperuid | cmp - /tmp/kpb.limit
+@expect-rc 0
+sysctl kern.patch.state_not.enable=1 && sysctl kern.patch.state_not.enable=0
+@expect-rc 0
+sysctl kern.patch.state_dup.enable=1 && sysctl kern.patch.state_dup.enable=0
+@expect-rc 0
+dmesg | grep -c 'a state while the patch is disabled'
+@expect (?m)^0\s*$
+
+sysctl kern.patch.transition_period=1000
+kldunload state_two && kldunload state_not && kldunload state_dup
+@expect-rc 0
+rm -f /tmp/kpb.limit
+service cron onestart
+vmstat -m | awk '$1 == "livepatch" || $1 == "livepatch_shadow" { print $1 "=" $2 }'
+@expect (?m)^livepatch=0\s*$
+@expect (?m)^livepatch_shadow=0\s*$
+dmesg | grep -c -e 'livepatch_' -e 'kern_livepatch'
+@expect (?m)^0\s*$

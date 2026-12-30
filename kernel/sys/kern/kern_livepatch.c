@@ -109,6 +109,8 @@ _Static_assert(sizeof(struct livepatch_md_reloc) == 24, "livepatch_md_reloc");
 _Static_assert(sizeof(struct livepatch_md_obj) == 16, "livepatch_md_obj");
 _Static_assert(sizeof(struct livepatch_md_replace) == 16,
     "livepatch_md_replace");
+_Static_assert(sizeof(struct livepatch_md_state) == 24,
+    "livepatch_md_state");
 _Static_assert(sizeof(struct livepatch_md_objhook) == 32,
     "livepatch_md_objhook");
 _Static_assert(sizeof(struct livepatch_md_objcheck) == 32,
@@ -121,6 +123,7 @@ _Static_assert(sizeof(struct livepatch_md_data) == 64, "livepatch_md_data");
 #define	LIVEPATCH_MAX_RELOCS	4096
 #define	LIVEPATCH_MAX_OBJS	64	/* modules a patch changes */
 #define	LIVEPATCH_MAX_REPLACES	64	/* sets a patch names to replace */
+#define	LIVEPATCH_MAX_STATES	64	/* states of the sets of a patch */
 #define	LIVEPATCH_MAX_OBJHOOKS	64	/* hooks of sets for modules */
 #define	LIVEPATCH_MAX_DATA	1024	/* places of static data */
 #define	LIVEPATCH_MAX_DATUM	65536	/* bytes of one */
@@ -186,6 +189,17 @@ struct livepatch_data {
 	size_t			ntable;		/* with the entry at the end */
 };
 
+/*
+ * A state of a set (struct livepatch_md_state).  prev: the version in which
+ * a set that this one replaces had it when this one was last enabled, or 0
+ * (livepatch_state_prev()).
+ */
+struct livepatch_state {
+	const struct livepatch_md_state *md;	/* module memory */
+	struct livepatch_set	*set;
+	u_int			prev;
+};
+
 struct livepatch_set {
 	struct livepatch_file	*file;
 	struct livepatch_md_set	*md;
@@ -216,6 +230,8 @@ struct livepatch_file {
 	size_t			nobjhooks;
 	const struct livepatch_md_objcheck *objchecks;	/* module memory */
 	size_t			nobjchecks;
+	struct livepatch_state	*states;
+	size_t			nstates;
 	struct livepatch_data	*data;
 	size_t			ndata;
 	bool			given;		/* data has led into the patch */
@@ -254,6 +270,8 @@ static TAILQ_HEAD(, livepatch_mod) livepatch_mods =
     TAILQ_HEAD_INITIALIZER(livepatch_mods);
 static struct sx livepatch_lock;
 SX_SYSINIT(livepatch, &livepatch_lock, "livepatch");
+/* The set whose hooks run while it is enabled: livepatch_state_prev(). */
+static struct livepatch_set *livepatch_enabling;
 
 static int livepatch_tries = 20;
 static int livepatch_period = 1000;
@@ -834,6 +852,7 @@ livepatch_file_free(struct livepatch_file *f)
 			free(f->sets[i].funcs, M_LIVEPATCH);
 		free(f->sets, M_LIVEPATCH);
 	}
+	free(f->states, M_LIVEPATCH);
 	free(f->data, M_LIVEPATCH);
 	free(f->reloc_addr, M_LIVEPATCH);
 	free(f->reloc_target, M_LIVEPATCH);
@@ -963,6 +982,66 @@ livepatch_read_replaces(struct livepatch_file *f)
 	}
 	f->replaces = mr;
 	f->nreplaces = i;
+	return (0);
+}
+
+/* The states of the sets (LIVEPATCH_STATES_SYMBOL), read after the sets. */
+static int
+livepatch_read_states(struct livepatch_file *f)
+{
+	const struct livepatch_md_state *mt;
+	c_linker_sym_t sym;
+	linker_symval_t val;
+	linker_file_t lf;
+	size_t i, j, n;
+	bool ok;
+
+	lf = f->lf;
+	if (LINKER_LOOKUP_SYMBOL(lf, LIVEPATCH_STATES_SYMBOL, &sym) != 0 ||
+	    LINKER_DEBUG_SYMBOL_VALUES(lf, sym, &val) != 0)
+		return (0);
+	mt = (const struct livepatch_md_state *)val.value;
+	for (n = 0;; n++) {
+		if (n > LIVEPATCH_MAX_STATES ||
+		    !livepatch_in_file(lf, &mt[n], sizeof(*mt))) {
+			printf("livepatch: %s: bad list of states\n",
+			    lf->filename);
+			return (EINVAL);
+		}
+		if (mt[n].set == NULL)
+			break;
+	}
+	if (n == 0)
+		return (0);
+	f->states = mallocarray(n, sizeof(*f->states), M_LIVEPATCH,
+	    M_WAITOK | M_ZERO);
+	f->nstates = n;
+	for (i = 0; i < n; i++) {
+		ok = livepatch_set_name_ok(lf, mt[i].set) &&
+		    livepatch_set_name_ok(lf, mt[i].name) &&
+		    mt[i].version > 0 && mt[i].version <= INT_MAX &&
+		    mt[i].flags == 0;
+		for (j = 0; ok && j < f->nsets; j++) {
+			if (strcmp(f->sets[j].name, mt[i].set) == 0)
+				break;
+		}
+		if (!ok || j == f->nsets) {
+			printf("livepatch: %s: bad state record %zu\n",
+			    lf->filename, i);
+			return (EINVAL);
+		}
+		f->states[i].md = &mt[i];
+		f->states[i].set = &f->sets[j];
+		for (j = 0; j < i; j++) {
+			if (f->states[j].set == f->states[i].set &&
+			    strcmp(mt[j].name, mt[i].name) == 0) {
+				printf("livepatch: %s: set %s: state %s "
+				    "listed twice\n", lf->filename,
+				    mt[i].set, mt[i].name);
+				return (EINVAL);
+			}
+		}
+	}
 	return (0);
 }
 
@@ -2107,6 +2186,9 @@ livepatch_read(struct livepatch_file *f)
 	}
 
 	error = livepatch_read_replaces(f);
+	if (error != 0)
+		return (error);
+	error = livepatch_read_states(f);
 	if (error != 0)
 		return (error);
 	error = livepatch_read_objhooks(f, LIVEPATCH_OBJHOOKS_SYMBOL,
@@ -5555,6 +5637,7 @@ livepatch_tr_finish(struct livepatch_tr *tr)
 	}
 	s = tr->set;
 	ms = s->md;
+	livepatch_enabling = tr->enable ? s : NULL;
 	if (tr->back) {
 		printf("livepatch: %s: turned back, %s\n", s->name,
 		    tr->enable ? "not enabled" : "still enabled");
@@ -5587,6 +5670,7 @@ livepatch_tr_finish(struct livepatch_tr *tr)
 		if (ms->post_unpatch != NULL)
 			ms->post_unpatch(0);
 	}
+	livepatch_enabling = NULL;
 	livepatch_tr_free(tr);
 }
 
@@ -5758,6 +5842,83 @@ livepatch_conflict(struct livepatch_set *s, const char **name)
 	return (NULL);
 }
 
+static struct livepatch_state *
+livepatch_state_find(const struct livepatch_set *s, const char *name)
+{
+	struct livepatch_state *st;
+	size_t i;
+
+	for (i = 0; i < s->file->nstates; i++) {
+		st = &s->file->states[i];
+		if (st->set == s && strcmp(st->md->name, name) == 0)
+			return (st);
+	}
+	return (NULL);
+}
+
+/*
+ * Can s, which is about to be enabled, take over from the sets it replaces,
+ * and does it have no state that another set has?  Notes for
+ * livepatch_state_prev() in which versions it finds its states.
+ */
+static int
+livepatch_states_take(struct livepatch_set *s)
+{
+	const struct livepatch_state *st;
+	struct livepatch_file *f;
+	struct livepatch_state *mine;
+	size_t i;
+
+	for (i = 0; i < s->file->nstates; i++) {
+		if (s->file->states[i].set == s)
+			s->file->states[i].prev = 0;
+	}
+	TAILQ_FOREACH(f, &livepatch_files, link) {
+		for (i = 0; i < f->nstates; i++) {
+			st = &f->states[i];
+			if (st->set == s || !st->set->enabled)
+				continue;
+			mine = livepatch_state_find(s, st->md->name);
+			if (livepatch_replaces(s, st->set)) {
+				if (mine != NULL &&
+				    mine->md->version >= st->md->version) {
+					mine->prev = st->md->version;
+					continue;
+				}
+				printf("livepatch: %s: cannot replace %s: the "
+				    "state %s is there in version %u, and it "
+				    "knows ", s->name, st->set->name,
+				    st->md->name, st->md->version);
+				if (mine == NULL)
+					printf("none of that name\n");
+				else
+					printf("version %u\n",
+					    mine->md->version);
+				return (EINVAL);
+			}
+			if (mine != NULL) {
+				printf("livepatch: %s: %s has the state %s "
+				    "already\n", s->name, st->set->name,
+				    st->md->name);
+				return (EBUSY);
+			}
+		}
+	}
+	return (0);
+}
+
+int
+livepatch_state_prev(const char *name)
+{
+	const struct livepatch_state *st;
+
+	/* Only a hook that runs under the lock can ask. */
+	if (!sx_xlocked(&livepatch_lock) || livepatch_enabling == NULL)
+		return (-1);
+	st = livepatch_state_find(livepatch_enabling, name);
+	return (st == NULL ? -1 : (int)st->prev);
+}
+
 static int
 livepatch_set_enable(struct livepatch_set *s, bool enable, uintptr_t self_sp)
 {
@@ -5826,7 +5987,10 @@ livepatch_set_enable(struct livepatch_set *s, bool enable, uintptr_t self_sp)
 		error = EBUSY;
 		goto out;
 	}
+	if (enable && (error = livepatch_states_take(s)) != 0)
+		goto out;
 
+	livepatch_enabling = enable ? s : NULL;
 	if (enable && ms->pre_patch != NULL)
 		error = ms->pre_patch();
 	else if (!enable && ms->pre_unpatch != NULL)
@@ -5887,6 +6051,7 @@ livepatch_set_enable(struct livepatch_set *s, bool enable, uintptr_t self_sp)
 	if (error == 0 && enable)
 		livepatch_objhooks_run(s, NULL, true);
 out:
+	livepatch_enabling = NULL;
 	sx_xunlock(&livepatch_lock);
 	return (error);
 }
@@ -6055,6 +6220,31 @@ livepatch_sysctl_replaces(SYSCTL_HANDLER_ARGS)
 	return (error);
 }
 
+/* The states of the set and their versions. */
+static int
+livepatch_sysctl_states(SYSCTL_HANDLER_ARGS)
+{
+	const struct livepatch_state *st;
+	struct livepatch_set *s;
+	struct sbuf sb;
+	size_t i, n;
+	int error;
+
+	s = arg1;
+	sbuf_new_for_sysctl(&sb, NULL, 128, req);
+	sx_slock(&livepatch_lock);
+	for (i = n = 0; !s->file->dying && i < s->file->nstates; i++) {
+		st = &s->file->states[i];
+		if (st->set == s)
+			sbuf_printf(&sb, "%s%s=%u", n++ == 0 ? "" : " ",
+			    st->md->name, st->md->version);
+	}
+	sx_sunlock(&livepatch_lock);
+	error = sbuf_finish(&sb);
+	sbuf_delete(&sb);
+	return (error);
+}
+
 /* The static data that the set changes: object+offset, size, and how it is. */
 static int
 livepatch_sysctl_data(SYSCTL_HANDLER_ARGS)
@@ -6187,6 +6377,10 @@ livepatch_register(struct livepatch_file *f)
 		    "replaces", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE,
 		    s, 0, livepatch_sysctl_replaces, "A",
 		    "Sets that enabling the set disables (*: every one)");
+		SYSCTL_ADD_PROC(&f->ctx, SYSCTL_CHILDREN(node), OID_AUTO,
+		    "states", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE,
+		    s, 0, livepatch_sysctl_states, "A",
+		    "What the set does beside its functions: names and versions");
 		SYSCTL_ADD_INT(&f->ctx, SYSCTL_CHILDREN(node), OID_AUTO,
 		    "per_thread", CTLFLAG_RD | CTLFLAG_MPSAFE, &s->perthread,
 		    0, "The set is switched thread by thread");
@@ -7085,7 +7279,9 @@ void
 livepatch_shadow_object_freed(const void *obj)
 {
 
-	livepatch_shadow_gone(obj, false);
+	/* free(NULL): a variable of the whole kernel goes with nothing. */
+	if (obj != NULL)
+		livepatch_shadow_gone(obj, false);
 }
 
 /*

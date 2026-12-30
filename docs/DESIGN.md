@@ -426,9 +426,9 @@ by the test suite).
 A live patch is an ordinary `.ko` with a global symbol `kpatch_info` and
 four sections (a fifth for a patch that changes a module, a sixth for a
 cumulative patch that names the sets it replaces, a seventh for hooks
-for a module, an eighth for static data; a patch whose set is switched
-thread by thread, or that changes a module of arm64, also brings room for
-code, 4.9 and 4.13):
+for a module, an eighth for static data, a ninth for states; a patch
+whose set is switched thread by thread, or that changes a module of
+arm64, also brings room for code, 4.9 and 4.13):
 
 | Record | Section | Contents |
 |---|---|---|
@@ -438,6 +438,7 @@ code, 4.9 and 4.13):
 | `struct livepatch_md_reloc` (24) | `.kpatch.relocs` | symbol the patch uses by position: name, object, sympos, flags |
 | `struct livepatch_md_obj` (16) | `.kpatch.objs` | `kernel/` only, behind the global symbol `livepatch_objs`: a module the patch changes and what identifies its build (4.8) |
 | `struct livepatch_md_replace` (16) | `.kpatch.replaces` | `kernel/` only, behind the global symbol `livepatch_replaces`: a cumulative set of the patch and the name of a set it replaces (4.6) |
+| `struct livepatch_md_state` (24) | `.kpatch.states` | `kernel/` only, behind the global symbol `livepatch_states`: a set of the patch, and the name and the version of something it does beside its functions (4.6) |
 | `struct livepatch_md_objhook` (32) | `.kpatch.objhooks` | `kernel/` only, behind the global symbol `livepatch_objhooks`: a set of the patch, a module it changes, and two optional hooks for that module's coming and going (4.8) |
 | `struct livepatch_md_objcheck` (32) | `.kpatch.objchecks` | `kernel/` only, behind the global symbol `livepatch_objchecks`: the same with a hook that can refuse the module's coming, and one that undoes what that has done (4.8) |
 | `struct livepatch_md_data` (64) | `.kpatch.data` | `kernel/` only, behind the global symbol `livepatch_data`: a place in static data that a set changes, with the old bytes and the new ones, which are in `.kpatch.values` (4.14) |
@@ -533,6 +534,7 @@ kern.patch.<set>.file         module that holds the set
 kern.patch.<set>.data         static data it changes: name+offset:size=state (4.14)
 kern.patch.<set>.replace      1: a cumulative set (4.6), read-only
 kern.patch.<set>.replaces     the sets it replaces: their names, or "*"
+kern.patch.<set>.states       what it does beside its functions: name=version (4.6)
 kern.patch.shadow_count       shadow variables in use (4.7)
 kern.patch.shadow_chains      chains of their hash table
 kern.patch.shadow_followed    ids whose variables are freed with their objects
@@ -561,8 +563,8 @@ kern.patch.probe_follows      writes of such sites that followed one of the modu
 ```
 
 The names follow the upstream branch, so its tests and habits carry
-over; `replace`, `replaces`, `shadow_count`, the ones of 4.9 and 4.4
-and those of 4.10 are additions. A function
+over; `replace`, `replaces`, `states`, `shadow_count`, the ones of 4.9
+and 4.4 and those of 4.10 are additions. A function
 can be patched by one enabled set at a time; enabling a second one fails
 with `EBUSY` and names the first, unless the second is a cumulative set
 (4.6) that takes the place of the first.
@@ -862,6 +864,53 @@ upstream side does not look for the symbol. The reader refuses a list
 without an end or with more than 64 entries, an entry whose set is not
 a cumulative set of the patch, a set that names itself, and a pair
 listed twice.
+
+**States** (2026-12-30). The hooks of a set can do more than prepare for
+its code: set a variable of the kernel and keep the value to give back,
+turn something on, make memory for it. When a cumulative set takes its
+place, nothing undoes that, and the new set has to know that it is there
+and what it is like. So a set can say what it does beside its functions,
+by a name and a version (`build --state NAME=VERSION`, repeatable;
+version 1 when none is given): the global symbol `livepatch_states`
+points to an array of `struct livepatch_md_state` (a set of the patch,
+the name, the version, flags that must be 0), ended by an entry without
+a set, with 64 entries at most. Two rules hold when a set is enabled,
+before any of its hooks runs:
+
+- A cumulative set must have every state of every enabled set it
+  replaces, in the same version or a later one. Else the enable fails
+  with `EINVAL`, and the console names the state and the versions. A new
+  patch that does the same in another way gets a higher number; then
+  an older patch cannot come back over it.
+- Two enabled sets never have the same state: when an enabled set that
+  is not replaced has it, in whatever version, the enable fails with
+  `EBUSY`. The one disabled first would undo what the other still needs.
+
+The first is the rule of `klp_state` in Linux; the second is stricter
+than there. The hooks ask what they have found:
+
+```c
+int livepatch_state_prev(const char *name);
+```
+
+It returns the version in which a replaced set has the state, 0 when
+none has it, and -1 when the set has no state of that name or no set is
+being enabled. It answers the hooks of one enable from `pre_patch` to
+`post_patch`, also when the set is switched thread by thread and
+`post_patch` runs later or after the switch was turned back. Until
+`post_patch(0)` the older set is in effect and what it has made is its
+own: `pre_patch` only prepares, and `post_patch` takes over, or gives
+back what was prepared when the switch has failed. There is no pointer
+to data in the record, as there is in Linux: the module of the older
+set may be unloaded as soon as it is replaced. What has to be kept
+belongs in a shadow variable of the object `NULL` (4.7), one for the
+whole kernel, which goes with no memory that is freed; a new version
+takes the value out of the old variable and frees that. When the last of
+these sets is disabled, its `post_unpatch` undoes the state, whichever
+set has made it. `kpatch-build hooks-template --state NAME` writes the
+hooks to start from, and `tests/realkernel/state-hooks.c` has two
+versions of one state. The list is an extension like the others: the
+tool refuses `--state` for another kernel side.
 
 ### 4.7 Shadow variables
 
@@ -2681,8 +2730,10 @@ open; the branch's form has neither.
   the patch names the ones it means, 4.6), the more attempts it can
   take. The code of a module is checked as a whole, so replacing one
   set of a module with several waits for threads in the others too.
-  The hooks of the replaced sets do not run (4.6), so state they own
-  must be taken over by the new set or is left behind.
+  The hooks of the replaced sets do not run (4.6), so what they have
+  done beside their functions must be taken over by the new set. The
+  kernel refuses one that does not know it only when the older patch
+  names it as a state (`--state`); else it is left behind.
 - **Shadow variables go with their object only where it is given
   back** (4.7): by `free(9)`, `zfree(9)`, `uma_zfree(9)`,
   `uma_zfree_smr(9)` or `kmem_free(9)`, or as a page through
@@ -2897,6 +2948,13 @@ open; the branch's form has neither.
     leaves another enabled set alone; a set it does not name keeps a
     function they both change (`EBUSY`); with the named set disabled
     or unloaded it is enabled like a plain one;
+  - `tests/realkernel/state.vm`: two cumulative patches whose hooks set
+    the limit of processes per user and keep the old value, the state
+    `proc_limit` in version 1 and in version 2. A cumulative patch that
+    does not know the state, one with an older version and a plain patch
+    that has it too are refused; the second takes it over thread by
+    thread, leaves it alone when that is turned back, and gives back the
+    value from before the first, whose module is gone by then;
   - `tests/realkernel/sysctl.vm`: a patch that adds a node and a tunable
     (`new-sysctl.patch`). They are there while the patch is loaded, the
     new code reads the value, `kenv` sets it before the load; the same

@@ -82,6 +82,18 @@
 - README.md says how a patch is loaded and enabled when the system boots
   (`loader.conf`, `sysctl.conf`), and what happens to it under a new
   kernel. `tests/realkernel/preload.vm` does so.
+- `build --state NAME=VERSION` (repeatable; `kernel/` only) names what the
+  callbacks of a patch do to the system beside its functions, as
+  `klp_state` does in Linux. A cumulative patch that does not know a state
+  of the patch it is to replace, or only an older version of it, is
+  refused with `EINVAL`, and a plain patch with a state that an enabled
+  one has with `EBUSY`; before, what the callbacks had done was left
+  behind. The callbacks ask `livepatch_state_prev(name)` in which version
+  it is there; `kern.patch.<set>.states` shows them, `inspect` prints
+  them, and `hooks-template --state NAME` writes the callbacks to start
+  from. A shadow variable of the object NULL (one for the whole kernel)
+  no longer goes with `free(NULL)` when its id is followed. A kernel has
+  to be built with this `kernel/`. `state.vm`; docs/DESIGN.md 4.6.
 
 ## 0.4.2 (2026-12-29)
 

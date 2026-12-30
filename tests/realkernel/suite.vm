@@ -21,6 +21,7 @@
 @include veto.vm
 @include replace.vm
 @include replace-set.vm
+@include state.vm
 @include module.vm
 @include twomodules.vm
 @include extmod.vm

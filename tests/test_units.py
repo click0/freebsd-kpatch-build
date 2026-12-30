@@ -387,6 +387,49 @@ class ModuleWriterTest(TmpCase):
                                              "/usr/src", "py tool finalize",
                                              replaces=True))
 
+    def test_render_states(self):
+        text = module.render_meta_c("p", [fake_extraction()], bytes(20),
+                                    states=[("limit", 1), ("form_2", 7)])
+        self.assertRegex(text, r'struct kpb_state livepatch_states\[\] '
+                               r'.*"\.kpatch\.states".* = \{\n'
+                               r'\t\{ "p", "limit", 1, 0 \},\n'
+                               r'\t\{ "p", "form_2", 7, 0 \},\n'
+                               r'\t\{ 0, 0, 0, 0 \},\n\};\n')
+        self.assertNotIn(module.STATES_SYMBOL,
+                         module.render_meta_c("p", [fake_extraction()],
+                                              bytes(20)))
+        for states, why in (
+                ([("a-b", 1)], "invalid name of a state: 'a-b'"),
+                ([("a", 0)], "the version of the state a is not from 1 to "
+                             "2147483647: 0"),
+                ([("a", 1 << 31)], "is not from 1 to 2147483647"),
+                ([("a", 1), ("b", 1), ("a", 2)],
+                 "the state a is named twice"),
+                ([("s%d" % i, 1) for i in range(module.MAX_STATES + 1)],
+                 "the patch has 65 states; the kernel side takes 64")):
+            with self.assertRaisesRegex(module.ModuleError, why):
+                module.render_meta_c("p", [fake_extraction()], bytes(20),
+                                     states=states)
+        self.assertIn("EXPORT_SYMS=\tkpatch_info livepatch_states\n",
+                      module.render_makefile("p", ["/w/kpb_tu0.o"],
+                                             "/usr/src", "py tool finalize",
+                                             states=True))
+
+    def test_states_of_the_command_line(self):
+        args = types.SimpleNamespace(state=["limit", "form=12"])
+        self.assertEqual(build.states_of(args), [("limit", 1), ("form", 12)])
+        self.assertEqual(build.states_of(types.SimpleNamespace(state=None)),
+                         [])
+        for given, why in (
+                (["a="], "--state a=: not NAME=VERSION"),
+                (["a=x"], "--state a=x: not NAME=VERSION"),
+                (["a=-1"], "--state a=-1: not NAME=VERSION"),
+                (["a=0"], "--state: the version of the state a is not"),
+                (["=1"], "--state: invalid name of a state: ''"),
+                (["a", "a=2"], "--state: the state a is named twice")):
+            with self.assertRaisesRegex(build.BuildError, why):
+                build.states_of(types.SimpleNamespace(state=given))
+
     def test_render_per_thread(self):
         # The set flag, and room for one stub for each function; on arm64
         # with that for two veneers of 24 bytes.
@@ -1140,7 +1183,7 @@ class HooksTemplateTest(TmpCase):
         inc = self.path("inc")
         os.makedirs(os.path.join(inc, "sys"))
         for n, text in (
-                ("kernel.h", ""), ("linker.h", "struct linker_file;\n"),
+                ("kernel.h", "#define EINVAL 22\n"), ("linker.h", "struct linker_file;\n"),
                 ("malloc.h", "#define M_NOWAIT 1\n#define M_WAITOK 2\n")):
             with open(os.path.join(inc, "sys", n), "w") as fh:
                 fh.write(text)
@@ -1152,7 +1195,7 @@ class HooksTemplateTest(TmpCase):
         self.assertIn("livepatch_shadow_free_all(uintptr_t id", text[a:b])
         with open(os.path.join(inc, "sys", "livepatch.h"), "w") as fh:
             fh.write("typedef unsigned long uintptr_t, size_t;\n" +
-                     text[a:b])
+                     text[a:b] + "int\tlivepatch_state_prev(const char *);\n")
         return ["-I", inc, "-I", os.path.join(HERE, "stubs")]
 
     @unittest.skipUnless(tp.have(tp.CC), "needs clang")
@@ -1197,6 +1240,41 @@ class HooksTemplateTest(TmpCase):
             tp.sh([tp.CC] + tp.TARGET + [
                 "-fsyntax-only", "-ffreestanding", "-nostdinc", "-Wall",
                 "-Wextra", "-Wno-unused-parameter", "-Werror"] + inc + [src])
+
+    @unittest.skipUnless(tp.have(tp.CC), "needs clang")
+    def test_template_with_a_state(self):
+        inc = self.stubs()
+        for shadow, mods in ((False, ()), (True, ()), (True, ("a.ko",))):
+            text = hooks.render("fix", shadow, mods, "limit")
+            self.assertEqual(text.count("#include <sys/livepatch.h>\n"), 1)
+            # Asked before the switch, and only there and after it.
+            pre = text[text.index("\nfix_pre_patch("):
+                       text.index("\nfix_post_patch(")]
+            self.assertIn('switch (livepatch_state_prev("limit")) {', pre)
+            self.assertIn("--state limit=1;", pre)
+            post = text[text.index("\nfix_post_patch("):
+                        text.index("\nfix_pre_unpatch(")]
+            self.assertIn('Make the state "limit", or take it over', post)
+            self.assertIn("\t\treturn;\n\t}\n", post)
+            undo = text[text.index("\nfix_post_unpatch("):]
+            self.assertIn('Undo the state "limit"', undo)
+            self.assertNotIn("livepatch_state_prev", undo)
+            for line in text.splitlines():
+                self.assertEqual(line, line.rstrip(), "trailing space")
+                self.assertLessEqual(len(line.expandtabs(8)), 79, line)
+            src = self.path("state.c")
+            with open(src, "w") as fh:
+                fh.write(text)
+            tp.sh([tp.CC] + tp.TARGET + [
+                "-fsyntax-only", "-ffreestanding", "-nostdinc", "-Wall",
+                "-Wextra", "-Wno-unused-parameter", "-Werror"] + inc + [src])
+        for bad in ("", "a-b", "1st", 'x"'):
+            with self.assertRaisesRegex(ValueError, "cannot be the name of "
+                                        "a state"):
+                hooks.render("fix", state=bad)
+        rc, out, _err = main("hooks-template", "-n", "fix", "--state",
+                             "limit")
+        self.assertEqual((rc, out), (0, hooks.render("fix", state="limit")))
 
     def test_names_and_ids(self):
         self.assertEqual(hooks.shadow_id("kpbtest"), "0x05364f9d")
@@ -1619,6 +1697,60 @@ class BuildTest(BuildCase):
             [r["old"] for r in module.PatchModule(
                 os.path.join(w, "fix_demo.ko")).replaces],
             ["fix_a", "fix_b"])
+
+    def test_states_of_a_patch(self):
+        # --state: only a kernel whose sets hand their state over.
+        with self.assertRaisesRegex(build.BuildError, r"--state needs a "
+                                    r"kernel .*; this one has none$"):
+            self.build(state=["limit=2"])
+        side = mock.patch.object(KernelImage, "live_patch_side",
+                                 new_callable=mock.PropertyMock)
+        has = mock.patch.object(build, "_HAS_STATES", "_start")
+        with side as prop:
+            prop.return_value = "livepatch"
+            with self.assertRaisesRegex(build.BuildError, r"--state needs a "
+                                        r"kernel .*an older version of it$"):
+                self.build(state=["limit=2"])
+            with has, self.assertRaisesRegex(
+                    build.BuildError, "--state cannot be used with "
+                    "--buildpatch"):
+                self.build(state=["limit=2"], buildpatch="auto")
+            with has:
+                ko, _log = self.build(state=["limit=2", "form"])
+        want = [{"set": "fix_demo", "name": "limit", "version": 2,
+                 "flags": 0},
+                {"set": "fix_demo", "name": "form", "version": 1,
+                 "flags": 0}]
+        pm = module.PatchModule(ko)
+        self.assertEqual(pm.states, want)
+        with self.assertRaisesRegex(build.BuildError, "failed: .*states "):
+            build.check_module(ko, "fix_demo", [], self.kimg,
+                               states=[("limit", 1), ("form", 1)])
+        rc, out, _err = main("inspect", ko)
+        self.assertEqual(rc, 0)
+        self.assertIn("  state limit, version 2\n  state form, version 1\n",
+                      out)
+        rc, out, _err = main("inspect", "--json", ko)
+        self.assertEqual(json.loads(out)["states"], want)
+        # inspect names what the kernel side would refuse.
+        spans = [s for s in pm.spans if s[0] == "state"]
+        f = module.LAYOUT["state"][1]
+        at = [sec.offset + off for _kind, sec, off in spans]
+        pm.elf.close()
+        with open(ko, "rb") as fh:
+            good = fh.read()
+        for i, name, value, why in (
+                (0, "version", 0, "state record 0: the kernel does not take "
+                                  "it ('limit', version 0, flags 0x0)"),
+                (1, "flags", 4, "state record 1: the kernel does not take it "
+                                "('form', version 1, flags 0x4)")):
+            bad = bytearray(good)
+            struct.pack_into("<i", bad, at[i] + f[name], value)
+            with open(ko, "wb") as fh:
+                fh.write(bad)
+            rc, out, _err = main("inspect", ko)
+            self.assertEqual(rc, 1)
+            self.assertIn("problem: %s\n" % why, out)
 
     # -- a build that is ended ----------------------------------------------
 

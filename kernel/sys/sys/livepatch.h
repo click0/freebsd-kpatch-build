@@ -54,6 +54,11 @@
  * struct livepatch_md_replace that ends with an entry without a set.  A
  * set with entries there replaces the sets they name and no other.
  *
+ * What a set does to the system beside its functions, it can name, with a
+ * version, so that a set takes its place only if it knows of it: the
+ * global symbol LIVEPATCH_STATES_SYMBOL, an extension, points to an array
+ * of struct livepatch_md_state that ends with an entry without a set.
+ *
  * The hooks of a set run when the set is switched.  A module that the
  * patch changes may be loaded and unloaded while the set is enabled, with
  * none of them running; for that the patch can have hooks for a module:
@@ -113,6 +118,7 @@
 #define	LIVEPATCH_STUB_ROOM	(LIVEPATCH_STUB_SIZE + 2 * LIVEPATCH_VENEER_SIZE)
 #define	LIVEPATCH_OBJS_SYMBOL	"livepatch_objs"
 #define	LIVEPATCH_REPLACES_SYMBOL "livepatch_replaces"
+#define	LIVEPATCH_STATES_SYMBOL	"livepatch_states"
 #define	LIVEPATCH_OBJHOOKS_SYMBOL "livepatch_objhooks"
 #define	LIVEPATCH_OBJCHECKS_SYMBOL "livepatch_objchecks"
 #define	LIVEPATCH_DATA_SYMBOL	"livepatch_data"
@@ -178,6 +184,34 @@ struct livepatch_md_replace {
 	const char	*set;		/* a set of this patch */
 	const char	*old;		/* the set it replaces */
 };
+
+/*
+ * What a set does to the system beside its functions and its static data,
+ * so that a set which takes its place has to know of it: a value its hooks
+ * have set, the form of its shadow variables.  The hooks of a set that is
+ * replaced do not run, so the new one takes that over, and it must be one
+ * that can: a cumulative set is not enabled (EINVAL) unless it has every
+ * state of the sets it replaces, in the same version or a later one.  Two
+ * sets that are enabled at the same time never have the same state (EBUSY).
+ */
+struct livepatch_md_state {
+	const char	*set;		/* a set of this patch */
+	const char	*name;
+	unsigned int	version;	/* from 1 on */
+	int		flags;		/* 0 */
+};
+
+/*
+ * For the hooks that run while a set is being enabled (pre_patch,
+ * post_patch, and check, coming and cancel for a module then): the version
+ * in which a set that this one replaces has the state, 0 when none has it,
+ * and -1 when the set itself has no such state, or for any other caller.
+ * With 0 the hook makes the state, with a version it finds what the older
+ * set has made.  What belongs to the state and is no value of the kernel's
+ * can be a shadow variable of the object NULL: the older set's module may
+ * be unloaded once it is replaced.
+ */
+int	livepatch_state_prev(const char *name);
 
 /*
  * Hooks of a set for one of the modules it changes.  They run with the
@@ -337,6 +371,8 @@ uint32_t livepatch_crc(const void *buf, size_t size, uint32_t crc);
  * livepatch_shadow_get_or_alloc(): the existing variable, else a new one.
  * livepatch_shadow_free(): forget the variable of one object; dtor, if
  *	not NULL, sees it first.  Call it where the object dies.
+ *	The object may be NULL: one variable for the whole kernel, which
+ *	goes with no memory that is freed.
  * livepatch_shadow_free_all(): the same for every object's variable with
  *	this id, e.g. in a post_unpatch hook.  The id is no longer followed
  *	afterwards.

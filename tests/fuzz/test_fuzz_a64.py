@@ -76,7 +76,7 @@ class Arm64FuzzTest(fuzzlib.FuzzCase):
     def read(path):
         pm = module.PatchModule(path)
         repr((pm.version, pm.build_id, pm.sets, pm.relocs, pm.marked,
-              pm.objs, pm.replaces, pm.objhooks, pm.stubs,
+              pm.objs, pm.replaces, pm.states, pm.objhooks, pm.stubs,
               module.stub_problems(pm)))
         return pm
 
