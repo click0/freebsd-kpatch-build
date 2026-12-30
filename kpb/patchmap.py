@@ -170,15 +170,24 @@ class LineMap:
 DEF = re.compile(r"^(?:[A-Za-z_][\w \t\*]*[\s\*])?([A-Za-z_]\w*)\s*\(")
 NOT_FUNCS = frozenset(("if", "for", "while", "switch", "return", "sizeof",
                        "do", "else", "case", "typedef"))
+# Another name for a function from here on, as kernel/patches/ gives one to
+# a function of the kernel that it puts itself before.
+RENAME = re.compile(r"^#\s*define\s+([A-Za-z_]\w*)\((\w+)\)\s+"
+                    r"([A-Za-z_]\w*)\(\2\)\s*$")
 
 
 def function_extents(text):
     """{name: (first line, last line)} of the function definitions found
-    in C source text; lines count from 1."""
+    in C source text; lines count from 1.  The name is the one in the
+    object: a macro of the file may give a function another."""
     lines = split_lines(text)
     out = {}
+    names = {}
     i = 0
     while i < len(lines):
+        m = RENAME.match(lines[i])
+        if m:
+            names[m.group(1)] = m.group(3)
         m = DEF.match(lines[i])
         if not m or m.group(1) in NOT_FUNCS or \
                 lines[i].rstrip().endswith(";"):
@@ -198,7 +207,8 @@ def function_extents(text):
         while k < len(lines) and not lines[k].startswith("}"):
             k += 1
         if k < len(lines):
-            out.setdefault(m.group(1), (i + 1, k + 1))
+            name = m.group(1)
+            out.setdefault(names.get(name, name), (i + 1, k + 1))
         i = k + 1
     return out
 

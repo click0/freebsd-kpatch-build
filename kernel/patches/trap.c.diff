@@ -5,7 +5,8 @@
 # asks, for a kernel that takes its events by FRED: trap_fred_k() asks
 # the live-patching code about a breakpoint before anything else, while a
 # switch writes its jumps a breakpoint first (livepatch_md_bpt(),
-# sys/sys/livepatch.h).  All of it is inside #ifdef LIVEPATCH.
+# sys/sys/livepatch.h).  Only this function: what it needs is included by
+# trap-nmi.c.diff.  All of it is inside #ifdef LIVEPATCH.
 #
 # License: the changed file is under the 4-clause BSD license of the
 # University of California; these changes are contributed under the same
@@ -19,17 +20,7 @@
 #
 --- a/sys/amd64/amd64/trap.c
 +++ b/sys/amd64/amd64/trap.c
-@@ -49,2 +49,3 @@
- #include "opt_kdb.h"
-+#include "opt_livepatch.h"
- 
-@@ -59,2 +60,5 @@
- #include <sys/ktr.h>
-+#ifdef LIVEPATCH
-+#include <sys/livepatch.h>
-+#endif
- #include <sys/lock.h>
-@@ -1837,6 +1841,13 @@
+@@ -1837,6 +1837,13 @@
  
  	td = curthread;
  	vec = frame->tf_idt.tf_fred_evinfo2 & TF_FRED_EVINFO2_VECMASK;

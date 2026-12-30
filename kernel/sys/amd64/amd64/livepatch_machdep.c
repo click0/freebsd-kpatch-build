@@ -1737,9 +1737,11 @@ livepatch_md_step(const uint8_t *p, size_t n, size_t at, size_t *len,
 /*
  * The C code an NMI or a machine check runs before
  * livepatch_md_nmi_enter() or livepatch_md_mc_enter() has answered: the
- * trap handlers that the entry code calls and the functions that ask
- * (what answers is livepatch_*, which is never patched).  Names of the
- * kernel's own functions; the tool has the same list (kernel.NMI_PATH).
+ * functions of kernel/patches/ that ask, which have the names of those
+ * they stand before (FreeBSD's own bodies are trap1(), nmi_handle_intr1()
+ * and mca_intr1(), and can be patched), and the entries of FRED, which
+ * have no such function before them.  What answers is livepatch_*, which
+ * is never patched.  The tool has the same list (kernel.NMI_PATH).
  */
 const char *
 livepatch_md_untouchable(const char *name)

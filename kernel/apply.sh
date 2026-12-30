@@ -33,8 +33,9 @@
 # that must be there.  A tree without one of the providers' files is left
 # as it is for that provider.
 #
-# patches/cpu_machdep.c.diff: the handler of an NMI asks whether a switch
-# is being made (trap() in FreeBSD 14: patches/trap-nmi.c.diff);
+# patches/trap-nmi.c.diff, patches/cpu_machdep.c.diff: trap(), and from
+# FreeBSD 15 on nmi_handle_intr(), ask whether a switch is being made
+# before they handle an NMI;
 # patches/mca.c.diff: the handler of a machine check asks the same; and
 # patches/kern_malloc.c.diff, patches/uma_core.c.diff,
 # patches/vm_kern.c.diff and patches/vm_page.c.diff: free(9),
@@ -246,53 +247,56 @@ if [ "$FBTS" != none ] || [ "$FBT64S" != none ]; then
 fi
 FBTR=$FBTS
 [ "$FBTS$FBTN" != donetodo ] || FBTR=older
-# NMIs that come while a switch is made (livepatch_md_nmi_enter()).  In
-# FreeBSD 14 trap() hands them out itself, and nmi_handle_intr() gets what
-# is left.
+# hooked TREE FILE WORD: whether the file, which has the word when it has
+# been changed, has the change of patches/ as it is now ("done"), or can
+# take it ("todo").  With another form of it this version may do less than
+# it says, or something else.
+hooked() {
+	d=$(basename "$2").diff
+	[ "$2" != amd64/amd64/trap.c ] || d=trap-nmi.c.diff
+	[ -f "$SYS/$2" ] || die "no sys/$2 in $1"
+	if grep -Eq "$3" "$SYS/$2"; then
+		(cd "$1" && patch -p1 -R -s -F0 --dry-run \
+		    < "$HERE/patches/$d") > /dev/null ||
+			die "sys/$2 has the hooks of an older version;" \
+			    "restore the file (git checkout) and run this again"
+		HOOKED=done
+	else
+		(cd "$1" && patch -p1 -N -s -F0 --dry-run \
+		    < "$HERE/patches/$d") > /dev/null ||
+			die "patches/$d does not apply to $1"
+		HOOKED=todo
+	fi
+}
+# NMIs that come while a switch is made (livepatch_md_nmi_enter()): asked in
+# trap() and, where trap() is not all that calls it, in nmi_handle_intr().
+# In FreeBSD 14 trap() hands them out itself, and nmi_handle_intr() gets
+# what is left.  An older version changed only one of the two files.
+NMIS=done
+NMIF=
 NMI=$SYS/x86/x86/cpu_machdep.c
-NMIDIFF=$HERE/patches/cpu_machdep.c.diff
 [ -f "$NMI" ] || die "no sys/x86/x86/cpu_machdep.c in $1"
-if grep -q '^nmi_handle_intr(u_int type, struct trapframe \*frame)$' "$NMI"
-then
-	NMI=$SYS/amd64/amd64/trap.c
-	NMIDIFF=$HERE/patches/trap-nmi.c.diff
-	[ -f "$NMI" ] || die "no sys/amd64/amd64/trap.c in $1"
-fi
-if grep -q livepatch_md_nmi_enter "$NMI"; then
-	NMIS=done
-else
-	NMIS=todo
-	(cd "$1" && patch -p1 -N -s -F0 --dry-run < "$NMIDIFF") > /dev/null ||
-	    die "patches/$(basename "$NMIDIFF") does not apply to $1"
-fi
+for f in x86/x86/cpu_machdep.c amd64/amd64/trap.c; do
+	if [ "$f" = x86/x86/cpu_machdep.c ] && grep -q \
+	    '^nmi_handle_intr(u_int type, struct trapframe \*frame)$' "$NMI"
+	then
+		continue
+	fi
+	hooked "$1" "$f" 'livepatch_md_(nmi_enter|bpt)'
+	[ "$HOOKED" = done ] || {
+		NMIS=todo
+		NMIF="$NMIF $f"
+	}
+done
 # Machine checks that come while a switch is made (livepatch_md_mc_enter()).
-MC=$SYS/x86/x86/mca.c
-MCDIFF=$HERE/patches/mca.c.diff
-[ -f "$MC" ] || die "no sys/x86/x86/mca.c in $1"
-if grep -q livepatch_md_mc_enter "$MC"; then
-	MCS=done
-else
-	MCS=todo
-	(cd "$1" && patch -p1 -N -s -F0 --dry-run < "$MCDIFF") > /dev/null ||
-	    die "patches/mca.c.diff does not apply to $1"
-fi
+hooked "$1" x86/x86/mca.c livepatch_md_mc_enter
+MCS=$HOOKED
 # Memory that is freed (LIVEPATCH_OBJECT_FREED(), LIVEPATCH_PAGE_FREED(),
 # sys/sys/livepatch.h).
 FREES=
 for f in kern/kern_malloc.c vm/uma_core.c vm/vm_kern.c vm/vm_page.c; do
-	[ -f "$SYS/$f" ] || die "no sys/$f in $1"
-	if grep -Eq 'LIVEPATCH_(OBJECT|PAGE)_FREED' "$SYS/$f"; then
-		# An older one may not tell all that kern_livepatch.c asks for.
-		(cd "$1" && patch -p1 -R -s -F0 --dry-run \
-		    < "$HERE/patches/$(basename "$f").diff") > /dev/null ||
-			die "sys/$f has the hooks of an older version;" \
-			    "restore the file (git checkout) and run this again"
-		continue
-	fi
-	FREES="$FREES $f"
-	(cd "$1" && patch -p1 -N -s -F0 --dry-run \
-	    < "$HERE/patches/$(basename "$f").diff") > /dev/null ||
-	    die "patches/$(basename "$f").diff does not apply to $1"
+	hooked "$1" "$f" 'LIVEPATCH_(OBJECT|PAGE)_FREED'
+	[ "$HOOKED" = done ] || FREES="$FREES $f"
 done
 # Breakpoints of a switch that writes its jumps while the CPUs run
 # (livepatch_md_bpt()), and threads that are created while it marks every
@@ -393,14 +397,16 @@ if [ "$KLDS" = todo ]; then
 	say "patched sys/kern/kern_linker.c"
 fi
 
-if [ "$NMIS" = todo ]; then
-	(cd "$1" && patch -p1 -N -s -F0 < "$NMIDIFF")
-	rm -f "$NMI.orig"
-	say "patched sys/${NMI#"$SYS"/}"
-fi
+for f in $NMIF; do
+	d=$(basename "$f").diff
+	[ "$f" != amd64/amd64/trap.c ] || d=trap-nmi.c.diff
+	(cd "$1" && patch -p1 -N -s -F0 < "$HERE/patches/$d")
+	rm -f "$SYS/$f.orig"
+	say "patched sys/$f"
+done
 if [ "$MCS" = todo ]; then
-	(cd "$1" && patch -p1 -N -s -F0 < "$MCDIFF")
-	rm -f "$MC.orig"
+	(cd "$1" && patch -p1 -N -s -F0 < "$HERE/patches/mca.c.diff")
+	rm -f "$SYS/x86/x86/mca.c.orig"
 	say "patched sys/x86/x86/mca.c"
 fi
 

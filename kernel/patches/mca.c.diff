@@ -7,8 +7,10 @@
 # machine check exception comes through, now asks the live-patching code
 # first; during a switch a machine check that the kernel can go on after
 # is put off, and the CPU calls mca_intr() again when the switch is over
-# (livepatch_md_mc_enter(), sys/sys/livepatch.h).  All of it is inside
-# #ifdef LIVEPATCH.
+# (livepatch_md_mc_enter(), sys/sys/livepatch.h).  The function that asks
+# stands before the one of the file, which gets another name and stays a
+# function of its own: a live patch can change it, and a diff for it
+# applies as ever.  All of it is inside #ifdef LIVEPATCH.
 #
 # License: the changed file is BSD-2-Clause (Hudson River Trading LLC);
 # these changes are contributed under the same terms, as the FreeBSD
@@ -33,18 +35,19 @@
 +#include <sys/livepatch.h>
 +#endif
  #include <sys/lock.h>
-@@ -1708,9 +1713,32 @@
- }
- SYSINIT(mca_init_bsp, SI_SUB_CPU, SI_ORDER_ANY, mca_init_bsp, NULL);
+@@ -64,4 +69,26 @@
+ #include <machine/specialreg.h>
  
 +#ifdef LIVEPATCH
-+static void	mca_intr1(void);
++static void	mca_intr1(void) __noinline;
 +
 +/*
 + * A live patch is switched with the CPUs stopped, which a machine check
 + * does not respect.  One that comes meanwhile and can wait is put off:
 + * the live-patching code calls this function again after the switch, so
-+ * that the handler does not run code that is being replaced.
++ * that the handler does not run code that is being replaced.  The
++ * function below that has this name is mca_intr1(), which can be patched
++ * itself.
 + */
 +void
 +mca_intr(void)
@@ -54,15 +57,8 @@
 +	mca_intr1();
 +	livepatch_md_mc_exit();
 +}
-+
-+/* Called when a machine check exception fires. */
-+static void
-+mca_intr1(void)
-+#else
- /* Called when a machine check exception fires. */
- void
- mca_intr(void)
++#define	mca_intr(arg)	mca_intr1(arg)
 +#endif
- {
- 	uint64_t mcg_status;
- 	int count;
++
+ /* Modes for mca_scan() */
+ enum scan_mode {

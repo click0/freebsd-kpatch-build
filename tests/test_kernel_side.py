@@ -3069,7 +3069,7 @@ livepatch_md_branch(uintptr_t at)
         from kpb import kernel
         other = ["trap_pfault", "nmi_call_kdb", "trapx", "tra", "nmi",
                  "livepatch_md_nmi_enter", "sysctl_hostname", "mca_scan",
-                 "mca_intr1", "mca_int"]
+                 "trap1", "nmi_handle_intr1", "mca_intr1", "mca_int"]
         tmp = tempfile.mkdtemp(prefix="kpb-ks.")
         try:
             ask = self.md_harness(tmp)
@@ -3085,17 +3085,145 @@ livepatch_md_branch(uintptr_t at)
                          kernel.NMI_PATH)
         # The hook is where the kernel side says it is, and what it
         # calls is never patched.
-        diff = read(NMI_DIFF)
-        self.assertEqual(set(re.findall(r"^\+.*\b(livepatch_\w+)\(", diff,
-                                        re.M)),
-                         {"livepatch_md_nmi_enter", "livepatch_md_nmi_exit"})
-        self.assertIn("\n nmi_handle_intr(struct trapframe *frame)\n", diff)
-        diff = read(MC_DIFF)
-        self.assertEqual(set(re.findall(r"^\+.*\b(livepatch_\w+)\(", diff,
-                                        re.M)),
-                         {"livepatch_md_mc_enter", "livepatch_md_mc_exit"})
-        self.assertIn("\n mca_intr(void)\n", diff)
-        self.assertIn("mca_intr", kernel.NMI_PATH)
+        for diff, name, args, what in (
+                (NMI_DIFF, "nmi_handle_intr", "struct trapframe *frame",
+                 "nmi"),
+                (NMI14_DIFF, "trap", "struct trapframe *frame", "nmi"),
+                (MC_DIFF, "mca_intr", "void", "mc")):
+            diff = read(diff)
+            self.assertEqual(
+                set(re.findall(r"^\+.*\b(livepatch_\w+)\(", diff, re.M)),
+                {"livepatch_md_%s_enter" % what,
+                 "livepatch_md_%s_exit" % what})
+            self.assertIn(name, kernel.NMI_PATH)
+            # The body of the file stays as it is, but gets a name of
+            # its own, and is a function that a patch can redirect.
+            self.assertNotRegex(diff, r"(?m)^-(?!-- a/)")
+            self.assertNotIn("\n %s(" % name, diff)
+            self.assertRegex(diff, r"\n\+static void\s%s1\(%s\) "
+                             r"__noinline;\n" % (name, re.escape(args)))
+            self.assertIn("\n+void\n+%s(%s)\n+{\n" % (name, args), diff)
+            self.assertRegex(diff, r"\n\+}\n\+#define\t%s\((\w+)\)\t"
+                             r"%s1\(\1\)\n\+#endif\n" % (name, name))
+
+    @unittest.skipUnless(shutil.which(CC), "needs clang")
+    def test_bodies_behind_the_question(self):
+        # The four files' functions that ask, compiled before a file
+        # that has them as FreeBSD does: the bodies are functions of
+        # their own, the callers in the file go to the body, and what
+        # was held back does not get there.
+        from kpb import elf, patchmap
+
+        def added(diff, name):
+            text = read(diff)
+            text = text[text.index("+static void", text.index(
+                "\n+#include <sys/livepatch.h>\n")):]
+            return "\n".join(ln[1:] for ln in text[:text.index(
+                "\n+#endif\n")].split("\n")) + "\n"
+        src = """
+#include <stdbool.h>
+#include <stdio.h>
+#define __noinline __attribute__((__noinline__))
+#define __nosanitizeaddress
+#define __nosanitizememory
+#define T_NMI 19
+struct trapframe { int tf_trapno; };
+void trap(struct trapframe *frame);
+void trap_check(struct trapframe *frame);
+void nmi_handle_intr(struct trapframe *frame);
+void mca_intr(void);
+static int hold, in, asked;
+static bool livepatch_md_nmi_enter(void)
+{ asked++; if (hold == 1) return (true); in++; return (false); }
+static void livepatch_md_nmi_exit(void) { in--; }
+static bool livepatch_md_mc_enter(void) { return (livepatch_md_nmi_enter()); }
+static void livepatch_md_mc_exit(void) { in--; }
+""" + added(NMI_DIFF, "nmi_handle_intr") + added(NMI14_DIFF, "trap") + \
+            added(MC_DIFF, "mca_intr") + """
+void
+nmi_handle_intr(struct trapframe *frame)
+{
+	printf("nmi %d in %d\\n", frame->tf_trapno, in);
+}
+
+void
+trap(struct trapframe *frame)
+{
+	printf("trap %d in %d\\n", frame->tf_trapno, in);
+	if (hold == 2)
+		hold = 1;
+	if (frame->tf_trapno == T_NMI)
+		(nmi_handle_intr)(frame);
+}
+
+void
+trap_check(struct trapframe *frame)
+{
+	trap(frame);
+}
+
+/* Called when a machine check exception fires. */
+void
+mca_intr(void)
+{
+	printf("mc in %d\\n", in);
+}
+
+int
+main(void)
+{
+	struct trapframe nmi = { T_NMI }, pf = { 12 };
+
+	for (hold = 0; hold < 2; hold++) {
+		printf("hold %d\\n", hold);
+		(trap)(&nmi);
+		(trap)(&pf);
+		trap_check(&pf);
+		(nmi_handle_intr)(&nmi);
+		(mca_intr)();
+	}
+	/* Held back between the two questions. */
+	printf("later\\n");
+	hold = 2;
+	(trap)(&nmi);
+	printf("in %d asked %d\\n", in, asked);
+	return (0);
+}
+"""
+        tmp = tempfile.mkdtemp(prefix="kpb-ks.")
+        try:
+            path = os.path.join(tmp, "t.c")
+            with open(path, "w") as f:
+                f.write(src)
+            exe = os.path.join(tmp, "t")
+            subprocess.run([CC, "-O2", "-Wall", "-Wextra", "-Werror",
+                            "-Wmissing-prototypes", "-o", exe, path],
+                           check=True)
+            out = subprocess.run([exe], stdout=subprocess.PIPE, check=True,
+                                 universal_newlines=True).stdout
+            subprocess.run([CC, "-O2", "-c", "-o", exe + ".o", path],
+                           check=True)
+            funcs = {s.name for s in elf.ElfFile(exe + ".o").symbols
+                     if s.type == elf.STT_FUNC}
+        finally:
+            shutil.rmtree(tmp)
+        self.assertEqual(out.splitlines(), [
+            "hold 0", "trap 19 in 1", "nmi 19 in 2", "trap 12 in 0",
+            "trap 12 in 0", "nmi 19 in 1", "mc in 1",
+            "hold 1", "trap 12 in 0", "trap 12 in 0",
+            "later", "trap 19 in 1", "in 0 asked 9"])
+        names = {"trap", "nmi_handle_intr", "mca_intr"}
+        self.assertLessEqual(names | {n + "1" for n in names}, funcs)
+        # The tool knows the lines of a body by the name in the object.
+        ext = patchmap.function_extents(src)
+        lines = src.split("\n")
+        for n in names:
+            self.assertRegex(lines[ext[n][0] - 1], r"^%s\(" % n)
+            self.assertIn("livepatch_md_", "\n".join(
+                lines[ext[n][0]:ext[n][1]]))
+            self.assertRegex(lines[ext[n + "1"][0] - 1], r"^%s\(" % n)
+            self.assertIn("printf", "\n".join(
+                lines[ext[n + "1"][0]:ext[n + "1"][1]]))
 
     @unittest.skipUnless(shutil.which(CC), "needs clang")
     def test_entry_rule_is_the_tool_s(self):
@@ -4999,7 +5127,8 @@ fbt_unload(void)
             before = self.before(diff)
             if rel == POKE_DIFFS[1][0]:
                 # The function that is changed, by which apply.sh tells
-                # a kernel with FRED.
+                # a kernel with FRED; and trap(), with a diff of its own.
+                before = self.before(NMI14_DIFF) + before
                 before.append("trap_fred_k(struct trapframe_fred *frame)")
             elif rel == self.LINK64:
                 # The lookup with a diff of its own.
@@ -5164,6 +5293,9 @@ fbt_unload(void)
         self.assertIn("\tif (livepatch_md_nmi_enter())\n\t\treturn;\n"
                       "\tnmi_handle_intr1(frame);\n"
                       "\tlivepatch_md_nmi_exit();\n", nmi)
+        self.assertIn("\tif (nmi && livepatch_md_nmi_enter())\n"
+                      "\t\treturn;\n\ttrap1(frame);\n",
+                      self.get(POKE_DIFFS[1][0]))
         self.assertFalse(os.path.exists(
             os.path.join(self.tmp, self.NMI + ".orig")))
         mc = self.get(self.MC)
@@ -5310,12 +5442,27 @@ fbt_unload(void)
                 self.assertIn(rel + " has the hooks of an older version; "
                               "restore the file", out)
             self.put(rel, now)
+        # And the questions of an earlier version, which had the body of
+        # the function in them: a patch for it would be refused.
+        for rel, old, new in (
+                (self.NMI, "\n#define\tnmi_handle_intr(", "\n#define\tnhi("),
+                (self.MC, " __noinline;\n", ";\n"),
+                (POKE_DIFFS[1][0], "\tif (nmi && ", "\tif ("),
+                (POKE_DIFFS[1][0], "livepatch_md_nmi_e", "e")):
+            now = self.get(rel)
+            self.put(rel, now.replace(old, new))
+            self.assertNotEqual(self.get(rel), now)
+            rc, out = self.apply("-n")
+            self.assertEqual(rc, 1, out)
+            self.assertIn(rel + " has the hooks of an older version; "
+                          "restore the file", out)
+            self.put(rel, now)
         self.assertEqual(self.apply("-n")[0], 0)
 
     @unittest.skipUnless(shutil.which("patch"), "needs patch")
     def test_no_guess_and_no_fred(self):
-        # FreeBSD 15.1 has no trap_fred_k() in trap.c: that file is left
-        # as it is, and the rest is changed.
+        # FreeBSD 15.1 has no trap_fred_k() in trap.c: only trap() is
+        # changed there.
         trap = POKE_DIFFS[1][0]
         text = self.get(trap)
         self.assertRegex(text, r"(?m)^trap_fred_k\(")
@@ -5323,7 +5470,8 @@ fbt_unload(void)
         self.put(trap, old)
         rc, out = self.apply()
         self.assertEqual(rc, 0, out)
-        self.assertEqual(self.get(trap), old)
+        self.assertIn("\ttrap1(frame);\n", self.get(trap))
+        self.assertNotIn("livepatch_md_bpt", self.get(trap))
         self.assertIn("livepatch_md_bpt", self.get(POKE_DIFFS[0][0]))
         rc, out = self.apply("-n")
         self.assertIn("breakpoints and new threads: done)", out)
@@ -5332,8 +5480,8 @@ fbt_unload(void)
         mc = self.get(self.MC)
         os.unlink(os.path.join(self.tmp, self.MC))
         self.setUp()
-        changed = self.get(self.MC).replace("\tint count;\n",
-                                            "\tint n;\n")
+        changed = self.get(self.MC).replace("enum scan_mode {\n",
+                                            "enum scan_kind {\n")
         self.assertNotEqual(changed, self.get(self.MC))
         self.assertNotIn(changed, mc)
         self.put(self.MC, changed)
@@ -5379,6 +5527,7 @@ fbt_unload(void)
                       "\t\tlivepatch_md_nmi_exit();\n", text)
         self.assertIn("\n__nosanitizeaddress __nosanitizememory\nvoid\n"
                       "trap(struct trapframe *frame)\n", text)
+        self.assertIn("\n#define\ttrap(frame)\ttrap1(frame)\n", text)
         self.assertNotIn("livepatch_md_bpt", text)
         self.assertIn("(SHN_LOOS + 1)", self.get("sys/sys/elf_common.h"))
         for rel in (self.FBT64, self.KINST64):
@@ -5395,10 +5544,10 @@ fbt_unload(void)
         rc, out = self.apply()
         self.assertEqual(rc, 0, out)
         self.assertEqual([self.get(rel) for rel in files], first)
-        # trap() that is another: no guess is made.
+        # A file that is another: no guess is made.
         os.unlink(os.path.join(self.tmp, trap))
         self.put(trap, "\n".join(self.before(NMI14_DIFF)).replace(
-            "\nvoid\ntrap(", "\nint\ntrap(") + "\n")
+            "\nvoid dblfault_handler(", "\nint dblfault_handler(") + "\n")
         rc, out = self.apply("-n")
         self.assertEqual(rc, 1, out)
         self.assertIn("patches/trap-nmi.c.diff does not apply", out)

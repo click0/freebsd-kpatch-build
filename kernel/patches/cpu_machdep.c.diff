@@ -7,7 +7,10 @@
 # every NMI comes through, now asks the live-patching code first; during
 # a switch the NMI is put off, and the CPU sends it to itself again when
 # the switch is over (livepatch_md_nmi_enter(), sys/sys/livepatch.h).
-# All of it is inside #ifdef LIVEPATCH.
+# The function that asks stands before the one of the file, which gets
+# another name and stays a function of its own: a live patch can change
+# it, and a diff for it applies as ever.  All of it is inside
+# #ifdef LIVEPATCH.
 #
 # License: the changed file is under the 4-clause BSD license of the
 # University of California; these changes are contributed under the same
@@ -31,30 +34,29 @@
 +#include <sys/livepatch.h>
 +#endif
  #include <sys/lock.h>
-@@ -1075,5 +1079,26 @@
+@@ -99,4 +103,25 @@
+ #include <contrib/dev/acpica/include/acpi.h>
  
 +#ifdef LIVEPATCH
-+static void	nmi_handle_intr1(struct trapframe *frame);
++static void	nmi_handle_intr1(struct trapframe *frame) __noinline;
 +
 +/*
 + * A live patch is switched with the CPUs stopped, which an NMI does not
 + * respect.  One that comes meanwhile is put off and sent again after the
 + * switch, so that its handlers do not run code that is being replaced.
++ * The function below that has this name is nmi_handle_intr1(), which can
++ * be patched itself.
 + */
- void
- nmi_handle_intr(struct trapframe *frame)
- {
++void
++nmi_handle_intr(struct trapframe *frame)
++{
 +	if (livepatch_md_nmi_enter())
 +		return;
 +	nmi_handle_intr1(frame);
 +	livepatch_md_nmi_exit();
 +}
-+
-+static void
-+nmi_handle_intr1(struct trapframe *frame)
-+#else
-+void
-+nmi_handle_intr(struct trapframe *frame)
++#define	nmi_handle_intr(frame)	nmi_handle_intr1(frame)
 +#endif
-+{
- 	int (*func)(struct trapframe *);
++
+ #define	STATE_RUNNING	0x0
+ #define	STATE_MWAIT	0x1
