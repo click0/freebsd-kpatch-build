@@ -59,7 +59,8 @@
  * none of them running; for that the patch can have hooks for a module:
  * the global symbol LIVEPATCH_OBJHOOKS_SYMBOL, an extension too, points to
  * an array of struct livepatch_md_objhook that ends with an entry without
- * a set.
+ * a set.  Those that can refuse are in a list of their own, struct
+ * livepatch_md_objcheck behind LIVEPATCH_OBJCHECKS_SYMBOL.
  *
  * A set with LIVEPATCH_SET_PERTHREAD, the last extension, is switched
  * thread by thread (sys/kern/kern_livepatch.c).  While it is, each of its
@@ -113,8 +114,11 @@
 #define	LIVEPATCH_OBJS_SYMBOL	"livepatch_objs"
 #define	LIVEPATCH_REPLACES_SYMBOL "livepatch_replaces"
 #define	LIVEPATCH_OBJHOOKS_SYMBOL "livepatch_objhooks"
+#define	LIVEPATCH_OBJCHECKS_SYMBOL "livepatch_objchecks"
 #define	LIVEPATCH_DATA_SYMBOL	"livepatch_data"
 #define	LIVEPATCH_SITES_SET	"livepatch_sites"
+
+struct linker_file;
 
 struct livepatch_md_func {
 	void		*new_addr;	/* replacement, inside the module */
@@ -175,6 +179,7 @@ struct livepatch_md_replace {
  * Hooks of a set for one of the modules it changes.  They run with the
  * module loaded, under the lock of the subsystem (they may sleep; they
  * must not load or unload a module or switch a set), and cannot refuse.
+ * Each is given the module.
  *
  * coming(): the set's functions in the module have come into effect:
  *	the set was enabled with the module loaded (after post_patch), or
@@ -190,8 +195,28 @@ struct livepatch_md_replace {
 struct livepatch_md_objhook {
 	const char	*set;		/* a set of this patch */
 	const char	*obj;		/* "foo.ko", a module the patch lists */
-	void		(*coming)(void);
-	void		(*going)(void);
+	void		(*coming)(struct linker_file *);
+	void		(*going)(struct linker_file *);
+};
+
+/*
+ * Hooks of a set for one of its modules that run before its functions there
+ * come into effect, under the same rules, in a list of their own.
+ *
+ * check(): the set is being enabled with the module loaded (after
+ *	pre_patch), or the module is being loaded with the set enabled; then
+ *	none of its code has run.  A value other than 0 refuses: the set is
+ *	not enabled, or the module not loaded, with that error.
+ * cancel(): check() has said yes, and the functions do not come into effect
+ *	after all: something else refused, or a switch thread by thread was
+ *	turned back (before post_patch, which is given the error).  After
+ *	coming() it does not run; going() does then.
+ */
+struct livepatch_md_objcheck {
+	const char	*set;		/* a set of this patch */
+	const char	*obj;		/* "foo.ko", a module the patch lists */
+	int		(*check)(struct linker_file *);
+	void		(*cancel)(struct linker_file *);
 };
 
 /*

@@ -1139,10 +1139,11 @@ class HooksTemplateTest(TmpCase):
         part of the kernel's <sys/livepatch.h>."""
         inc = self.path("inc")
         os.makedirs(os.path.join(inc, "sys"))
-        for n in ("kernel.h", "malloc.h"):
+        for n, text in (
+                ("kernel.h", ""), ("linker.h", "struct linker_file;\n"),
+                ("malloc.h", "#define M_NOWAIT 1\n#define M_WAITOK 2\n")):
             with open(os.path.join(inc, "sys", n), "w") as fh:
-                fh.write("#define M_NOWAIT 1\n#define M_WAITOK 2\n"
-                         if n == "malloc.h" else "")
+                fh.write(text)
         with open(os.path.join(ROOT, "kernel", "sys", "sys",
                                "livepatch.h")) as fh:
             text = fh.read()
@@ -1169,10 +1170,14 @@ class HooksTemplateTest(TmpCase):
             # build to use.
             self.assertEqual(text.count("--obj-coming"), len(mods))
             for obj, stem in zip(mods, ("cc_dctcp", "if_x")):
-                for h in module.OBJHOOK_NAMES:
+                for h in module.OBJHOOK_NAMES + module.OBJCHECK_NAMES:
                     fn = "%s_%s_%s" % (name, stem, h)
                     self.assertIn("--obj-%s %s=%s" % (h, obj, fn), text)
-                    self.assertIn("\nvoid\n%s(void)\n{\n}\n" % fn, text)
+                    self.assertIn("\n%s\n%s(struct linker_file *lf)\n{\n%s}"
+                                  "\n" % (("int", fn, "\n\treturn (0);\n")
+                                         if h == "check" else
+                                         ("void", fn, "")), text)
+            self.assertEqual("#include <sys/linker.h>\n" in text, bool(mods))
             self.assertEqual("livepatch_shadow_free_all(" in text, shadow)
             # The variables go with their objects, from before the
             # switch; a switch that failed takes the request back.

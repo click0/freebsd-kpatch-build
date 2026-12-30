@@ -202,7 +202,7 @@ class VmScriptsTest(unittest.TestCase):
                           "re_probe", "mod_hold",
                           "hold_all", "mod_fault", "host_nano", "mod_data",
                           "mod_stale", "priv_note",
-                          "mod_objhook", "data_two",
+                          "mod_objhook", "pt_objcheck", "data_two",
                           "data_pt", "vop_short", "mod_methods",
                           "methods_two", "methods_pt", "pci_pnpinfo",
                           "mod_vars", "ip_vars",

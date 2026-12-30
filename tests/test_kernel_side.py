@@ -71,7 +71,8 @@ CC = os.environ.get("CC", "clang")
 STRUCTS = {"info": "livepatch_md", "set": "livepatch_md_set",
            "func": "livepatch_md_func", "reloc": "livepatch_md_reloc",
            "obj": "livepatch_md_obj", "replace": "livepatch_md_replace",
-           "objhook": "livepatch_md_objhook", "data": "livepatch_md_data"}
+           "objhook": "livepatch_md_objhook",
+           "objcheck": "livepatch_md_objcheck", "data": "livepatch_md_data"}
 
 
 def read(path):

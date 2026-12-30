@@ -1250,10 +1250,11 @@ def finalize_command():
 
 
 def obj_hooks_of(args):
-    """{module: {"coming": function, "going": function}} from the
-    --obj-coming and --obj-going arguments (MODULE.ko=FUNC)."""
+    """{module: {"coming": function, "going": function, "check": function,
+    "cancel": function}} from the --obj-coming, --obj-going, --obj-check and
+    --obj-cancel arguments (MODULE.ko=FUNC)."""
     res = {}
-    for h in module.OBJHOOK_NAMES:
+    for h in module.OBJHOOK_NAMES + module.OBJCHECK_NAMES:
         for item in getattr(args, "obj_" + h, None) or ():
             obj, sep, fn = item.partition("=")
             if not sep or not obj or not fn:
@@ -1317,6 +1318,27 @@ def check_targets(kimg, buildpatch):
                          "modules out)" % (
                              "the upstream code, which patches only the "
                              "kernel" if side else "no live-patching code"))
+
+
+# kern_livepatch.c: what asks the hooks for a module that can refuse.
+_HAS_CHECKS = "livepatch_objhooks_check"
+
+
+def check_module_hooks(kimg, obj_hooks):
+    """Hooks for a module that can refuse, and the argument of all of them,
+    came with one version of kernel/."""
+    if kimg.matches(_HAS_CHECKS):
+        return
+    for obj in sorted(obj_hooks):
+        for h in module.OBJCHECK_NAMES:
+            if obj_hooks[obj].get(h):
+                raise BuildError("--obj-%s for %s: the kernel has an older "
+                                 "version of kernel/ of kpatch-build, whose "
+                                 "hooks for a module cannot refuse" % (h,
+                                                                       obj))
+    log("warning: the kernel has an older version of kernel/ of "
+        "kpatch-build, which does not give the hooks for a module that "
+        "module: their argument is no pointer there")
 
 
 # kern_livepatch.c: what reads the list of static data of a patch, and what
@@ -1478,6 +1500,8 @@ def write_module_sources(kmoddir, name, extractions, kimg, hooks, sources,
     if obj_hooks and not targets:
         raise BuildError("hooks for %s, but the patch changes no module" %
                          ", ".join(sorted(obj_hooks)))
+    if obj_hooks:
+        check_module_hooks(kimg, obj_hooks)
     obj_hooks = own_hooks(extractions, hooks, obj_hooks)
     stubs = module.brings_stubs(extractions, kimg.elf.e_machine, per_thread)
     if buildpatch:
@@ -1498,7 +1522,8 @@ def write_module_sources(kmoddir, name, extractions, kimg, hooks, sources,
     with open(os.path.join(kmoddir, "Makefile"), "w") as fh:
         fh.write(module.render_makefile(name, objs, srcdir,
                                         finalize_command(), extra, targets,
-                                        bool(replaces), bool(obj_hooks),
+                                        bool(replaces),
+                                        module.hook_kinds(obj_hooks),
                                         stubs, data))
 
 

@@ -57,18 +57,22 @@ def add_hook_args(p):
     for h in meta.HOOK_NAMES:
         p.add_argument("--" + h.replace("_", "-"), dest=h, metavar="FUNC",
                        help="name of the %s callback in --hooks" % h)
-    for h in module.OBJHOOK_NAMES:
+    for h, when in (
+            ("coming", "when the patch's functions in that module have come "
+                       "into effect: the patch is enabled with the module "
+                       "loaded, or the module is loaded with the patch "
+                       "enabled"),
+            ("going", "when they go out of effect: the patch is disabled, "
+                      "or the module unloaded"),
+            ("check", "before they come into effect; a value other than 0 "
+                      "refuses: the patch is not enabled, or the module not "
+                      "loaded"),
+            ("cancel", "when the check has said yes, and they do not come "
+                       "into effect after all")):
         p.add_argument("--obj-" + h, action="append", dest="obj_" + h,
                        metavar="MODULE.ko=FUNC",
-                       help="function of --hooks to run when the patch's "
-                            "functions in that module %s (repeatable; "
-                            "kernel/ only)" % (
-                                "come into effect: the patch is enabled "
-                                "with the module loaded, or the module is "
-                                "loaded with the patch enabled"
-                                if h == "coming" else
-                                "go out of effect: the patch is disabled, "
-                                "or the module unloaded"))
+                       help="function of --hooks to run %s (repeatable; "
+                            "kernel/ only)" % when)
     p.add_argument("--replace", action="store_true",
                    help="a cumulative patch: enabling it disables every "
                         "other enabled set in the same transition (kernel "
@@ -285,9 +289,10 @@ def main(argv=None):
                    help="also show a shadow variable (kernel/ only)")
     t.add_argument("--module", action="append", default=[],
                    metavar="MODULE.ko",
-                   help="also write the two hooks for a module the patch "
-                        "changes, for build --obj-coming and --obj-going "
-                        "(repeatable; kernel/ only)")
+                   help="also write the hooks for a module the patch "
+                        "changes, for build --obj-check, --obj-cancel, "
+                        "--obj-coming and --obj-going (repeatable; kernel/ "
+                        "only)")
 
     s = sub.add_parser(
         "snapshot", help="save what later patches need of a kernel build "
@@ -491,6 +496,7 @@ def cmd_inspect(args):
            "build_id": pm.build_id.hex(), "sets": pm.sets,
            "relocs": pm.relocs, "marked": pm.marked, "objs": pm.objs,
            "replaces": pm.replaces, "objhooks": pm.objhooks,
+           "objchecks": pm.objchecks,
            "data": pm.data, "stubs": pm.stubs}
     problems = module.set_problems(pm) + module.stub_problems(pm)
     notes = []
@@ -504,15 +510,19 @@ def cmd_inspect(args):
             problems.append("data record %d: %s is not a set of the patch" %
                             (i, r["set"]))
     listed = {o["name"]: o for o in pm.objs}
-    for i, r in enumerate(pm.objhooks):
-        if r["set"] not in {st["name"] for st in pm.sets}:
-            problems.append("module hook record %d: %s is not a set of "
-                            "the patch" % (i, r["set"]))
-        if r["obj"] not in listed:
-            problems.append("module hook record %d: %s is not in the "
-                            "patch's list of modules" % (i, r["obj"]))
-        if not (r["coming"] or r["going"]):
-            problems.append("module hook record %d: no function" % i)
+    for kind, records, names in (
+            ("hook", pm.objhooks, module.OBJHOOK_NAMES),
+            ("check", pm.objchecks, module.OBJCHECK_NAMES)):
+        for i, r in enumerate(records):
+            what = "module %s record %d" % (kind, i)
+            if r["set"] not in {st["name"] for st in pm.sets}:
+                problems.append("%s: %s is not a set of the patch" %
+                                (what, r["set"]))
+            if r["obj"] not in listed:
+                problems.append("%s: %s is not in the patch's list of "
+                                "modules" % (what, r["obj"]))
+            if not any(r[h] for h in names):
+                problems.append("%s: no function" % what)
     # The kernel side refuses a list of replaced sets like these.
     cumulative = {st["name"] for st in pm.sets
                   if st["flags"] & module.SET_REPLACE}
@@ -623,11 +633,12 @@ def cmd_inspect(args):
                     ", a vnode operation" if r["flags"] & module.DATA_VOP
                     else ", the methods of a class"
                     if r["flags"] & module.DATA_KOBJ else ""))
-        for r in pm.objhooks:
+        for r in pm.objchecks + pm.objhooks:
             if r["set"] == st["name"]:
                 print("  hooks %s:%s" % (r["obj"], "".join(
-                    " %s=%s" % (h, r[h]) for h in module.OBJHOOK_NAMES
-                    if r[h])))
+                    " %s=%s" % (h, r[h]) for h in
+                    module.OBJCHECK_NAMES + module.OBJHOOK_NAMES
+                    if r.get(h))))
     for i, r in enumerate(pm.relocs):
         users = [n for n, v in pm.marked.items() if v == i]
         print("  reloc %d: %s #%d (%s) <- %s" % (i, r["sym"], r["sympos"],
