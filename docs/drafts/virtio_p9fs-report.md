@@ -1,22 +1,24 @@
 # Draft: FreeBSD bug report about virtio_p9fs
 
-**Status: draft, not sent.** The owner sends it; nobody else files it or
-posts it anywhere.
+**Status: sent.** The owner filed it on 2026-12-30 as
+[bug 302730](https://bugs.freebsd.org/bugzilla/show_bug.cgi?id=302730), with
+the text below word for word. Answers there are the owner's to give; nobody
+else posts anything on their behalf.
 
 - Where: <https://bugs.freebsd.org/bugzilla/enter_bug.cgi?product=Base%20System>
 - Fields: Component `kern`; Version `15.2-RELEASE`; Hardware `Any`;
   OS `Any`; Severity `Affects Some People`; Keywords `crash`;
   See Also `295453`.
 - Summary field: `virtio_p9fs: kldunload panics 15.2, 14.5 and 14.4; the fix in main (3fe5069ce2bf) was not merged`
-- Still needed? The report asks for a merge of two commits of `main`.
-  Before sending, look whether
+- Done when? The report asks for a merge of two commits of `main`: look
+  whether
   [stable/15](https://cgit.freebsd.org/src/log/sys/dev/virtio/p9fs/virtio_p9fs.c?h=stable/15)
   has "virtio_p9fs: Fix kernel panic on module unload" by now. On
   2026-12-30 it had not, `stable/14` neither, and no report of it was
   found in Bugzilla ([295453](https://bugs.freebsd.org/bugzilla/show_bug.cgi?id=295453)
   is the nearest one).
 - An AI assistant made the runs and wrote the text; the report does not
-  say so. The owner decides whether it should.
+  say so.
 - The runs: official BASIC-CI images, checked against their
   `CHECKSUM.SHA256`; the 14.3 kernel from `update.freebsd.org`, checked
   against the signed list of the release (the archive of old images could
