@@ -3915,3 +3915,36 @@ and `WITNESS`):
 | 15.2, amd64 and arm64: `fuzz.vm` on the same two | 2400 damaged modules on each: none bad, nothing left allocated |
 | `linux64.ko`, `ibcore.ko` and `lindebugfs.ko` of 15.2 with such patches | loaded and patched; the 17 handlers above |
 | the host's tests | all 634 pass |
+
+### 2026-12-30: the fix for virtio_p9fs.ko as a live patch
+
+The fix of `main` for the panic of bug 302730 (`3fe5069ce2bf`) changes the
+handler of the module's events: it counts how often it was called for a
+load, in a new static variable, and undoes the work once. It builds as it
+is for `virtio_p9fs.ko` of 15.2 (amd64, no debug options, LLVM 21.1.8). In a
+VM with a directory of the host as a virtio-9p device:
+
+| Order | Result |
+|---|---|
+| the patch, then the module | loaded, a file read through a mount and unloaded, twice in a row; then the patch disabled and unloaded; no panic |
+| the module, then the patch | the unload does not panic, but nothing is undone: the count goes from 0 to -2. The module loads again and cannot mount (`Invalid argument`), because the transport is not registered when the count is not 0 |
+| the module, then a patch that also answers `MOD_QUIESCE` with `EBUSY` while the count is 0 | `kldunload` says `Device busy`; the mount goes on working |
+| that patch, then the module | as in the first line, twice in a row |
+
+A hook that sets the count to 2 would not put the second case right: the old
+code has put the transport into its list twice, which makes the list a
+circle (by the macros of `queue(3)`), and has lost the first set of UMA
+zones. So a live patch for this panic is the third one: it keeps a module
+that the old code has loaded, and lets one that is loaded later come and
+go. `kldunload -f` does not heed the answer, and gets the second line. 14.5
+has the same code; the patches were not run there.
+
+The tool said nothing of this. `build` now warns of a changed function that
+the kernel calls once for what comes (docs/DESIGN.md 2). Over the 1649
+objects of 15.2 that the fixes so far were built from it knows 475 such
+functions by name, and of the 155 fixes that became a patch of their own
+three change one: the `probe` of `ng_ubt`, the handler of `sysvmsg` and
+those of `nfscommon` and `nfsd`. In that last fix the handler makes a UMA
+zone for reply pages, and the rest goes the old way without it (read in the
+fix, not measured): on a kernel with NFS in it the live patch is enabled and
+the pages come from where they came before, which the warning now hints at.

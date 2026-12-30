@@ -213,7 +213,7 @@ the next page the program read after the patch was disabled panicked the
 kernel. For a fix that needs a member in existing objects there are the
 shadow variables (4.7).
 
-The same debug information shows two more things. They do harm in some
+The same debug information shows three more things. They do harm in some
 patches and none in others, so `build` warns of them and goes on:
 
 - constants of an enumeration that have another number with the patch. A
@@ -228,7 +228,22 @@ patches and none in others, so `build` warns of them and goes on:
   `queue(3)`, `tree(3)` and `ck_queue.h` give to their links. When the
   patch is disabled, it is in the list still, and a hook has to take it
   out (`pre_unpatch`; section 6). Sysctls, the probes of SDT and fail
-  points are taken out by the kernel as the module goes.
+  points are taken out by the kernel as the module goes;
+- a changed function that the kernel calls once for what comes: the
+  handler of a module's events, the functions that a file system, a type
+  of netgraph node or a congestion control has for its load and unload,
+  and `identify`, `probe` and `attach` of a driver. It is told by the
+  member of the structure that holds its address (`moduledata.evhand`,
+  the `device_attach` of a table of methods), so what goes through another
+  function first is not seen. What is part of the kernel, or was loaded or
+  attached before the patch was enabled, has been through the old code, and
+  the new code does not see it come. For a module it sees only the unload.
+  The fix for `virtio_p9fs.ko` counts the loads in a new static variable to
+  undo them once. With the patch enabled first it does what it should.
+  Enabled when the module was there, it counts from 0 down, undoes nothing,
+  and the module does not work when it is loaded the next time
+  (`UPSTREAM.md`, 2026-12-30). A live patch of such a fix has to know which
+  code loaded the module, or refuse its unload (`MOD_QUIESCE`).
 
 New data otherwise comes with the code that refers to it. A file can add
 a variable for another one to use, or a sysctl, and none of its own

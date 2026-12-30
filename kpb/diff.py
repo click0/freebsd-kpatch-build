@@ -646,6 +646,7 @@ class TUDiff:
         self.data = []           # data.Change: what the kernel shall write
         self.constants = {}      # changed ones the patch brings -> readers
         self.copies = {}         # new object -> its set of COPIED_SETS
+        self.pointed = {}        # changed function -> held_by() of it
         self.layouts = []        # layout.Finding, of every object, in one
         self.typed = None        # is there debug information to compare
         self.errors = []
@@ -716,6 +717,34 @@ def sysinit_targets(obj):
             elif d[0] == "sym" and d[1] in obj.aliases:
                 result.add(obj.aliases[d[1]].name)
     return result
+
+
+def held_by(obj, names):
+    """{function: [(variable, offset, beside)]} of the static data that
+    holds the address of one of these functions; beside: what the pointer
+    before it names, as the entry of a table of methods has it, or None."""
+    out = {}
+    if not names:
+        return out
+    for sec in obj.elf.sections:
+        if not sec.is_alloc or sec.flags & elf.SHF_EXECINSTR or \
+                sec.name.startswith(LINKER_SET_PREFIX):
+            continue
+        before = {}
+        for r in sorted(obj.elf.relas_for(sec.index), key=lambda r: r.offset):
+            d = describe_target(obj, r)
+            name = d[1] if d[0] == "sym" and d[2] == 0 else None
+            before[r.offset] = name
+            alias = obj.aliases.get(name)
+            name = name if alias is None else alias.name
+            owner = obj.owner_of(sec.index, r.offset) if name in names \
+                else None
+            if owner is not None and owner.name in obj.objects:
+                off = r.offset - owner.value
+                out.setdefault(name, []).append((
+                    owner.name, off,
+                    before.get(r.offset - 8) if off >= 8 else None))
+    return out
 
 
 def pair_numbered(orig, patched, res, touched=None):
@@ -974,6 +1003,7 @@ def diff_objects(orig, patched, line_ctx=None, touched=None, chosen=()):
         if name.startswith("kpatch_"):
             res.errors.append("'%s': kpatch_* functions cannot be patched"
                               % name)
+    res.pointed = held_by(orig, set(res.changed))
     for name in res.changed + res.new_funcs + sorted(res.parts):
         sec = patched.sec(patched.funcs[name].shndx)
         for r in patched.elf.relas_for(sec.index):

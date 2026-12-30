@@ -5,8 +5,8 @@ and in the versions of DWARF that clang writes, that differ in what a
 structure holds.  The tests look at what the tool sees in them
 (kpb/dwarf.py, kpb/layout.py), at what it lets pass, and at the refusal of
 build and its option --layout-ok; and at the warnings about constants of an
-enumeration with other numbers and about variables that the kernel links
-into its lists.
+enumeration with other numbers, about variables that the kernel links into
+its lists and about functions that it has called already.
 
 Author: Vladyslav V. Prodan
 Contact: github.com/click0
@@ -570,6 +570,100 @@ int start(int n) { %s return (n); }
             self.assertEqual(self.warned(before, self.LINKS % (
                 "static struct callout was_there; static %s fresh;" % var,
                 "arm(&was_there); arm(&fresh);")), [], var)
+
+    CALLS = """
+struct module;
+typedef int (*modeventhand_t)(struct module *, int, void *);
+typedef struct moduledata { const char *name; modeventhand_t evhand;
+	void *priv; } moduledata_t;
+struct driver_module_data { modeventhand_t dmd_chainevh; void *dmd_arg; };
+struct vfsops { int (*vfs_mount)(void *); int (*vfs_init)(void *); };
+struct ng_type { unsigned version; const char *name;
+	modeventhand_t mod_event; };
+struct nest { int n_x; union { int u_a; struct ng_type u_type; } n_u[2]; };
+struct mine { int (*evhand)(void *); };
+struct kobjop_desc { int id; };
+extern struct kobjop_desc device_attach_desc, device_detach_desc;
+typedef struct kobj_method { struct kobjop_desc *desc;
+	int (*func)(void *); } device_method_t;
+void arm(const void *); int more(int *);
+%s int call(void *a) { %s return (more(a) %s); }
+%s
+void keep(void) { arm(&data); }
+"""
+
+    def calls(self, data, target="foo.ko", decl="", **how):
+        before = self.compile("old", self.CALLS % ("static", "", "", data),
+                              **how)
+        after = self.compile("new", self.CALLS % ("static", decl, "+ 1",
+                                                  data), **how)
+        d = diff.diff_objects(diff.ObjInfo(before), diff.ObjInfo(after))
+        self.assertIn("call", d.changed)
+        if target is not None:
+            d.target = target
+        layout.check([d])
+        self.assertEqual(d.errors, [])
+        return d.warnings
+
+    def test_functions_called_when_a_module_comes(self):
+        cast = "(modeventhand_t)(void *)call"
+        for how in ({}, {"arch": "arm64"}, {"cc": shutil.which("gcc")}):
+            if "cc" in how and how["cc"] is None:
+                continue
+            for what, data in (
+                    ("moduledata.evhand",
+                     "static moduledata_t data = { \"x\", %s, 0 };" % cast),
+                    ("driver_module_data.dmd_chainevh",
+                     "static struct driver_module_data data = { %s };" % cast),
+                    ("vfsops.vfs_init",
+                     "static struct vfsops data = { .vfs_init = call };"),
+                    ("ng_type.mod_event",
+                     "static const struct ng_type data[2] = { [1] = "
+                     "{ .mod_event = %s } };" % cast),
+                    ("ng_type.mod_event",
+                     "static struct nest data = { .n_u[1].u_type = "
+                     "{ .mod_event = %s } };" % cast)):
+                said = self.calls(data, **how)
+                self.assertEqual(len(said), 1, (what, how))
+                self.assertIn("'call' is called when the module is loaded and "
+                              "unloaded (struct %s): one that is there" % what,
+                              said[0])
+                self.assertTrue(said[0].endswith("is unloaded by the new"))
+
+    def test_what_such_a_function_counts(self):
+        """The count of the fix for virtio_p9fs.ko (bug 302730)."""
+        data = "static struct vfsops data = { .vfs_init = call };"
+        said = self.calls(data, decl="static int loaded; loaded++; "
+                                     "more(&loaded);")
+        self.assertEqual(len(said), 1)
+        self.assertRegex(said[0], "unloaded by the new, for which "
+                                  "'call\\.loaded' has its first value$")
+        said = self.calls(data, "kernel")
+        self.assertEqual(len(said), 1)
+        self.assertIn("'call' is called when the kernel starts "
+                      "(struct vfsops.vfs_init)", said[0])
+        self.assertEqual(len(self.calls(data, None)), 1)
+
+    def test_functions_called_when_a_device_comes(self):
+        method = "static device_method_t data[] = { { &device_%s_desc, " \
+                 "more }, { &device_%s_desc, call }, { 0, 0 } };"
+        for how in ({}, {"arch": "arm64"}):
+            for target in ("foo.ko", "kernel"):
+                said = self.calls(method % ("detach", "attach"), target,
+                                  **how)
+                self.assertEqual(len(said), 1)
+                self.assertIn("'call' is called when a device comes "
+                              "(device_attach): ", said[0])
+                self.assertEqual(self.calls(method % ("attach", "detach"),
+                                            target, **how), [])
+
+    def test_functions_called_again_and_again(self):
+        for data in ("static struct vfsops data = { call };",
+                     "static struct mine data = { call };",
+                     "static struct mine data[3] = { [2] = { call } };",
+                     "static int (*data)(void *) = call;",
+                     "static int (*data[3])(void *) = { [1] = call };"):
+            self.assertEqual(self.calls(data), [], data)
 
 
 class CommandTest(unittest.TestCase):

@@ -140,6 +140,7 @@ class LayoutFuzzTest(fuzzlib.FuzzCase):
             obj = elf.ElfFile(path)
             nums = {s.name: s for s in obj.symbols if s.name[:2] == "n_"}
             for name, members in paths:
+                entry = types.dw.entries[types.by_name["struct " + name][0]]
                 sym = nums["n_" + name]
                 sec = obj.sec(sym.shndx)
                 want = list(struct.unpack_from("<%dQ" % (sym.size // 8),
@@ -154,6 +155,15 @@ class LayoutFuzzTest(fuzzlib.FuzzCase):
                     self.assertEqual(have[p].off, off * 8, (name, p))
                     if sized:
                         self.assertEqual(have[p].size, size * 8, (name, p))
+                        # The innermost one there: itself, one of a union
+                        # with it, or one of the structure it is.
+                        at = types.member_at(entry, off + size - 1)
+                        self.assertIsNotNone(at, (name, p))
+                        if at[0] == "struct " + name:
+                            self.assertIn(at[1], [
+                                m.name.split(".")[-1] for m in got.members
+                                if m.size is not None and m.off <=
+                                (off + size) * 8 - 8 < m.off + m.size + 7])
             # Bit-fields have no address to compare with, and every version
             # of DWARF says where they are in its own way.
             again = layout.Types(self.compile(cc, other, text))
@@ -277,6 +287,10 @@ class LayoutFuzzTest(fuzzlib.FuzzCase):
             for entries in types.variables().values():
                 for entry in entries:
                     types.linked(entry)
+            for entry in list(types.dw.entries.values()):
+                if entry.tag in dwarf.KINDS or entry.tag == dwarf.TAG_ARRAY:
+                    for off in (0, 8, 100):
+                        types.member_at(entry, off)
             for a, b in (good, types), (types, good):
                 for _name, moved in layout.renumbered(a, b).items():
                     self.assertTrue(moved)
