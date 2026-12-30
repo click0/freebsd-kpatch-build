@@ -494,6 +494,9 @@ not a plan to replace the author's subsystem.
       other numbers, and for its variables that the kernel links into its
       lists (2026-12-29; the same tests; docs/DESIGN.md 2). A macro with
       another value shows nowhere but in the diff.
+- [x] A warning for a changed function that the kernel has called already
+      for what is there: the handler of a module's events, the `attach` of
+      a driver (2026-12-30; the same tests; docs/DESIGN.md 2).
 - [ ] arm64, what is left: an arm64 machine that is not QEMU.
 
 ## Upstream items worth tracking
