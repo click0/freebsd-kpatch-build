@@ -3856,9 +3856,10 @@ table with `.owner = THIS_MODULE`, and `build` said that the patch would
 not load, as `__this_linker_file` is in no symbol table. It does load: the
 linker of modules gives this name a value of its own in each file, and in
 the patch that is the patch. The ends of a linker set are such names, too,
-and there `build` said nothing. A patch for `linux64_elf_modevent()`, which
-registers the ioctl handlers of `linux64.ko` with `SET_FOREACH()`, would
-have registered none. Both kinds mean the module of the function now
+and there `build` said nothing. With a patch for `linux64_elf_modevent()`,
+which registers the ioctl handlers of `linux64.ko` with `SET_FOREACH()`,
+the module registered none of its 17 when it was loaded; with this change
+it registers all. Both kinds mean the module of the function now
 (docs/DESIGN.md 4.8). A set of the kernel in new code of the kernel was
 right, unless the patch brings a sysctl or a per-CPU or per-vnet variable,
 and so a set of that name: that is put right, too. No fix of this round or
