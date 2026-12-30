@@ -86,10 +86,11 @@ SET_PROMPT = "PS1='KPB''> '; export PS1; stty -echoctl cols 300 2>/dev/null"
 PANIC = re.compile(r"((?<!reboot after )panic: .*|Fatal trap \d+.*|\bdb> )")
 # Typed behind every command.
 ASK_RC = "; echo __KPB_RC=$?"
-# The status with the end of its line: the console may hand over
-# "__KPB_RC=12" before the "4" of 124.  The guest's console ends a line
-# with "\r\r\n".
-RC = re.compile(r"__KPB_RC=(\d+)[\r\n]")
+# The status with what follows it: the console may hand over
+# "__KPB_RC=12" before the "4" of 124.  That is the end of the line
+# ("\r\r\n" on the guest's console) or a message of the kernel that came
+# before it.
+RC = re.compile(r"__KPB_RC=(\d+)(?=\D)")
 # After a command that did not end: what the guest is asked, if it still
 # answers, and what ddb is asked when it does not.
 HANG_COMMANDS = (

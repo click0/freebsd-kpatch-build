@@ -469,6 +469,10 @@ class VmConsoleTest(unittest.TestCase):
         # What the guest's console sends.
         m = vm.RC.search("__KPB_RC=0\r\r\nKPB> ")
         self.assertEqual(m.group(1), "0")
+        # A message of the kernel before that (a suite waited in vain
+        # for the end of a command that had one, 2026-12-30).
+        m = vm.RC.search("__KPB_RC=0livepatch: pt_two: enabled\r\r\n\r\r\n")
+        self.assertEqual(m.group(1), "0")
 
     def test_output_without_the_echo(self):
         ask = "sysctl -n a b; echo __KPB_RC=$?"
