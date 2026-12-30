@@ -457,7 +457,8 @@ applies to FreeBSD's branches, and opens an issue.
   sysctl, nanosleep, callout, shadow, follow, veto, replace,
   replace-set, module,
   twomodules, extmod, port (which fetches the source of a port once),
-  busy, ahead, stale, objhooks, data, methods, vars, own, keep, perthread, dtrace, nmi, mce, nmi-bodies and stress in one
+  busy, ahead, stale, objhooks, data, methods, vars, own, keep,
+  perthread, dtrace, nmi, mce, nmi-bodies and stress in one
   boot, then preload with two more. After a
   change to what it reads from a module (`livepatch_read()`, the link
   hooks), also run
@@ -888,8 +889,8 @@ applies to FreeBSD's branches, and opens an issue.
   looked for when the relocations have been applied
   (`livepatch_kobj_table()`, from `livepatch_pointers_ok()`), never at
   the bind: every entry looks like the end there, and the unload then let
-  a patch go whose entry a thread still had (`methods.vm`). The data can have led a
-  thread into the patch which is in none of its code, so `kldunload`
+  a patch go whose entry a thread still had (`methods.vm`). The data can
+  have led a thread into the patch which is in none of its code, so `kldunload`
   looks for those addresses in every stack and saved register
   (`livepatch_left()`, only when a value led there: `f->given`); a word
   left over counts there. A swap that is refused, or only tried

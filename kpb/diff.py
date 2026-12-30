@@ -882,8 +882,9 @@ def diff_data(orig, osym, patched, psym, name, chosen):
                       (said, DATA_CHANGED, "give the new table of methods to "
                        "what has the old one" if table else
                        "write the new values into it", name))
-    return table or data.Change(name, psym.name, places, data.contents(orig, osym),
-                       sorted(data.pointers(orig, osym)), vop), None
+    return table or data.Change(name, psym.name, places,
+                                data.contents(orig, osym),
+                                sorted(data.pointers(orig, osym)), vop), None
 
 
 def diff_objects(orig, patched, line_ctx=None, touched=None, chosen=()):
