@@ -3880,7 +3880,11 @@ characters, and the mount fails with an error.
 **A module that cannot be unloaded.** `kldunload virtio_p9fs` panics 15.2
 without any patch: `VIRTIO_DRIVER_MODULE()` registers the driver for two
 buses, so its handler runs twice and destroys the UMA zones of `p9fs`
-twice. The runs leave that module alone.
+twice. The runs leave that module alone. `main` has the fix since
+2026-05-07 (`3fe5069ce2bf`, `1ed2ef42e017`); `stable/15` and `stable/14` do
+not. The release images of 15.2, 14.5 and 14.4 panic; 14.3 has no such
+module. A report for the owner to send is in
+[drafts/virtio_p9fs-report.md](drafts/virtio_p9fs-report.md).
 
 The runs (in QEMU), with the work of the rounds before and `ena`, `ng_ubt`,
 the modules of LinuxKPI, NAT with redirects, rule logs and `ffs` reloads
