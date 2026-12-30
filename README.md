@@ -134,7 +134,8 @@ Checks before anything is built:
   is not named so or changes its size, linker sets (SYSINIT, MODULE, a
   sysctl that changes), assembly sources (a header that they include may
   change, as long as their code stays the same). A changed SYSINIT
-  callback gets a warning.
+  callback gets a warning, and so does a function that has run already for
+  what is there: the event handler of a module, the `attach` of a driver.
   The DTrace SDT probe sites of a changed function go into the patch
   with it, so its probes fire in the new code as well; those of a probe
   that another module than the patched one defines stay out, and the

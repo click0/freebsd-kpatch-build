@@ -11,6 +11,13 @@
   (`build` said nothing). For `THIS_MODULE` the kernel needs this
   `kernel/`, and `build` says so when it has an older one. `own.vm`;
   docs/DESIGN.md 4.8.
+- `build` warns of a changed function that the kernel calls once for what
+  comes: the event handler of a module, `vfs_init` and the like, the
+  `probe` and `attach` of a driver. A module or a device that is there
+  when the patch is enabled has been through the old code. The warning
+  names a new static variable of such a handler, which has its first value
+  then. It comes for three of the 155 fixes built for 15.2 as patches of
+  their own; docs/DESIGN.md 2.
 - New code of the kernel that goes through one of its linker sets, or
   uses `VNET_START` or `DPCPU_START`, got the patch's own set instead
   when the same patch brings a sysctl or a new `VNET_DEFINE()` or

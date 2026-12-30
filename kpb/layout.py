@@ -15,11 +15,12 @@ member of a union for example, does not.
 A structure that only holds a changed one, by value, is named with it and
 not by itself: an object of the one is there where one of the other is.
 
-Two more things that the debug information tells are worth a warning, for
+Three more things that the debug information tells are worth a warning, for
 only the user can say whether they do harm: constants of an enumeration that
-have another number with the patch, because it puts one before them, and
+have another number with the patch, because it puts one before them;
 variables of the patch that the kernel links into its lists, a callout or a
-task for example.
+task for example; and changed functions that the kernel has called already
+for what is there, when a module was loaded or a device attached.
 
 Author: Vladyslav V. Prodan
 Contact: github.com/click0
@@ -31,6 +32,7 @@ from . import dwarf, elf
 from .dwarf import (AT_BIT_LOCATION, AT_BIT_OFFSET, AT_BIT_SIZE,
                     AT_BYTE_SIZE, AT_CONST_VALUE, AT_DECLARATION, AT_LOCATION,
                     AT_TYPE)
+from .module import KERNEL
 
 DEPTH = 12              # of types inside types
 STEPS = 200000          # for one structure; more is a damaged file
@@ -47,6 +49,21 @@ LINKS = frozenset(("le_next", "sle_next", "stqe_next", "tqe_next",
 GO_WITH_MODULE = frozenset(("struct sysctl_oid", "struct sdt_provider",
                             "struct sdt_probe", "struct sdt_argtype",
                             "struct fail_point"))
+
+# Members with what the kernel calls when a module is loaded and unloaded,
+# and the methods of a driver for a device that comes.
+MODULE_CALLS = frozenset((("struct moduledata", "evhand"),
+                          ("struct driver_module_data", "dmd_chainevh"),
+                          ("struct syscall_module_data", "chainevh"),
+                          ("struct ng_type", "mod_event"),
+                          ("struct vfsops", "vfs_init"),
+                          ("struct vfsops", "vfs_uninit"),
+                          ("struct cc_algo", "mod_init"),
+                          ("struct cc_algo", "mod_destroy"),
+                          ("struct helper", "mod_init"),
+                          ("struct helper", "mod_destroy")))
+DEVICE_CALLS = frozenset(("device_identify", "device_probe",
+                          "device_attach"))
 
 
 class Member:
@@ -192,6 +209,33 @@ class Types:
                 return got or name or ""
         return None
 
+    def member_at(self, entry, off):
+        """(structure, member) for a byte of an object of a type, in the
+        innermost structure there; None: it is in none."""
+        out = None
+        off *= 8
+        for _ in range(DEPTH):
+            if entry is not None and entry.tag == dwarf.TAG_ARRAY:
+                one = self.dw.size(entry.attrs.get(AT_TYPE))
+                if one:
+                    off %= one * 8
+                entry = self.dw.bare(entry.attrs.get(AT_TYPE))
+                continue
+            if entry is None or entry.tag not in dwarf.KINDS:
+                break
+            for m in entry.children:
+                if m.tag != dwarf.TAG_MEMBER:
+                    continue
+                at = self.bit_place(m)
+                if at <= off < at + (self.bits(m) or 0):
+                    break
+            else:
+                break
+            out = (self.name(entry), m.name)
+            off -= at
+            entry = self.dw.bare(m.attrs.get(AT_TYPE))
+        return out
+
     def layouts(self, name):
         found = self.by_name.get(name, [])
         for i, off in enumerate(found):
@@ -221,13 +265,17 @@ class Types:
                 out += self.members(bare, off, prefix + (
                     m.name + "." if m.name else ""), depth + 1)
                 continue
-            size = m.attrs.get(AT_BIT_SIZE)
-            if size is None:
-                size = self.dw.size(to)
-                size = None if size is None else size * 8
-            out.append(Member(prefix + (m.name or "?"), off, size,
+            out.append(Member(prefix + (m.name or "?"), off, self.bits(m),
                               self.key(to)))
         return out
+
+    def bits(self, m):
+        """The size of a member; None: it is not known, or has none."""
+        size = m.attrs.get(AT_BIT_SIZE)
+        if size is None:
+            size = self.dw.size(m.attrs.get(AT_TYPE))
+            size = None if size is None else size * 8
+        return size
 
     def step(self):
         """Types that name each other in a circle would never end."""
@@ -439,6 +487,28 @@ def renumbered(old, new):
     return out
 
 
+def called_before(d, types):
+    """[(name, structure.member or method, is it a device's)] of the
+    changed functions that the kernel calls once for what comes."""
+    out = []
+    known = types.variables()
+    for func in sorted(d.pointed):
+        found = set()
+        for var, off, beside in d.pointed[func]:
+            words = [w for w in var.split(".") if not w.isdigit()]
+            for entry in known.get(var) or \
+                    known.get(words[-1] if words else "", ()):
+                at = types.member_at(entry, off)
+                if at in MODULE_CALLS:
+                    found.add((False, "%s.%s" % at))
+                elif at == ("struct kobj_method", "func") and beside and \
+                        beside.endswith("_desc") and \
+                        beside[:-5] in DEVICE_CALLS:
+                    found.add((True, beside[:-5]))
+        out += [(func, what, device) for device, what in sorted(found)[:1]]
+    return out
+
+
 def linked_variables(d, types):
     """[(name, structure)] of the variables only the patch has that the
     kernel links into a list."""
@@ -532,13 +602,15 @@ def check(diffs, allowed=()):
         if not d.has_changes:
             continue
         try:
-            old = Types(d.orig_path)
+            old = Types(d.orig_path, bool(d.pointed))
             new = Types(d.patched_path, bool(d.new_objects))
             others.packed = old.dw.packed
             got = compare(old, new, others)
             other_numbers = renumbered(old, new)
             for sym, what in linked_variables(d, new):
                 d.warnings.append(kept_link(sym, what))
+            for func, what, device in called_before(d, old):
+                d.warnings.append(has_run(d, func, what, device))
         except dwarf.DwarfError as e:
             d.warnings.append("the debug information cannot be read (%s): "
                               "whether the patch gives a structure another "
@@ -606,6 +678,23 @@ def kept_link(sym, what):
             "of its own (%s): disabling the patch does not take it out of "
             "there, and the patch must not be unloaded before it is.  That "
             "is for a hook (--pre-unpatch)" % (sym, what or "it has a link"))
+
+
+def has_run(d, func, what, device):
+    if device:
+        return ("'%s' is called when a device comes (%s): those that are "
+                "there have been through the old code, and enabling the "
+                "patch does not call the new for them" % (func, what))
+    if getattr(d, "target", None) == KERNEL:
+        return ("'%s' is called when the kernel starts (%s): enabling the "
+                "patch does not do that again" % (func, what))
+    news = sorted(n for n in d.new_objects if n.startswith(func + "."))
+    return ("'%s' is called when the module is loaded and unloaded (%s): "
+            "one that is there when the patch is enabled has been loaded by "
+            "the old code, and is unloaded by the new%s" % (
+                func, what, "" if not news else
+                ", for which %s has its first value" % named(
+                    "'%s'" % n for n in news)))
 
 
 def problem(f):
