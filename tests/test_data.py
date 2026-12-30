@@ -150,7 +150,9 @@ extern long pcpu_entry_shown;
 long pcpu_entry_shown SET("set_pcpu") = 4;
 STATIC_SET int vnet_entry_old SET("set_vnet") = 5;
 /* NEW DATA */
-long count(char *, char *), other(char *);
+extern char __attribute__((weak)) __start_set_pcpu, __stop_set_pcpu;
+long count(char *, char *), other(char *), share(void);
+long share(void) { return (&__stop_set_pcpu - &__start_set_pcpu); }
 long count(char *p, char *v)
 {
 	return (AT(p, pcpu_entry_old) + AT(p, pcpu_entry_shown) +
@@ -751,6 +753,37 @@ int *vnet_pointer = (int *)&vnet_entry_new[1];
         self.assertLessEqual(set(want), set(data))
         ptr = [a for a, v in ld.mem.items() if v == vnet + 8]
         self.assertEqual(len(ptr), 1)       # vnet_pointer
+
+    def test_ends_of_a_set_that_the_patch_has_too(self):
+        # As DPCPU_START and VNET_START: the linker of modules would take
+        # them for the ends of the patch's own set.
+        ends = ["__start_set_pcpu", "__stop_set_pcpu"]
+        for name, target in (("kern_vars.c", None),
+                             ("mod_vars.c", ModuleImage(self.vars))):
+            new = self.new_vars(name).replace("return (&__stop",
+                                              "return (2 + &__stop")
+            d, ex = self.analyze(name, new, target=target)
+            self.assertEqual((d.errors, ex.errors), ([], []))
+            self.assertEqual(ex.warnings, [])
+            self.assertEqual(sorted(f.name for f in ex.funcs),
+                             ["count", "share"])
+            obj = "kernel" if target is None else "vars.ko"
+            self.assertEqual(sorted(
+                (r.real_name, r.sympos, r.obj) for r in ex.relocs
+                if r.real_name in ends), [(n, 0, obj) for n in ends])
+            pm = self.finish(ex, stubs=self.ARM64 and target is not None)
+            self.assertEqual(len(self.contents(pm, "set_pcpu")), 16)
+            self.assertFalse({s.name for s in elf.ElfFile(
+                ex.out_path).symbols if s.name in ends and
+                s.bind != elf.STB_WEAK})
+            if self.ARM64:
+                ld = ta.Loaded(os.path.join(self.kmod, "demo.ko"), self.kimg,
+                               target, self.MOVED)
+                there = {f.name: f.new_name for f in ex.funcs}
+                data, _calls = ld.reached(there["share"])
+                image = target or self.kimg
+                self.assertLessEqual({image.matches(n)[0].value
+                                      for n in ends}, set(data))
 
     def test_new_variables_of_another_file(self):
         """What one file of the patch adds and another uses: a variable

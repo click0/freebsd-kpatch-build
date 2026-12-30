@@ -4,11 +4,17 @@
 
 - The port (`port/sysutils/kpatch-build`) follows release 0.4.2.
 - New code for a function of a module may use `THIS_MODULE` of LinuxKPI
-  and go through the module's own linker sets (`SET_FOREACH()`). `build`
-  warned that such a patch would not load; with `THIS_MODULE` it did
-  load, and the new code took the patch for the module. A kernel with an
-  older `kernel/` needs the new one for `THIS_MODULE`, and `build` says
-  so. `own.vm`; docs/DESIGN.md 4.8.
+  and go through the module's own linker sets (`SET_FOREACH()`). Such a
+  patch loaded before and did something else: `THIS_MODULE` was the
+  patch (`build` warned that it would not load), a set was empty, and one
+  that the kernel has too, like that of the sysctls, was the kernel's
+  (`build` said nothing). For `THIS_MODULE` the kernel needs this
+  `kernel/`, and `build` says so when it has an older one. `own.vm`;
+  docs/DESIGN.md 4.8.
+- New code of the kernel that goes through one of its linker sets, or
+  uses `VNET_START` or `DPCPU_START`, got the patch's own set instead
+  when the same patch brings a sysctl or a new `VNET_DEFINE()` or
+  `DPCPU_DEFINE()` variable. It is the kernel's now, with any `kernel/`.
 
 ## 0.4.2 (2026-12-29)
 

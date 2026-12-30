@@ -865,9 +865,10 @@ applies to FreeBSD's branches, and opens an issue.
   when another file of the patch defines it (`extract.added_globals()`).
   `vars.vm`, `tests/test_data.py`.
 - Names that the linker of modules resolves for each file on its own
-  (`Extractor.module_own()`): `__this_linker_file` (`THIS_MODULE`) and the
+  (`Extractor.own_name()`): `__this_linker_file` (`THIS_MODULE`) and the
   ends of a module's linker sets are relocs with the module as their
-  object, never undefined symbols of the patch (docs/DESIGN.md 4.8). The
+  object, those of a set of the kernel with the kernel, never undefined
+  symbols of the patch, which may have such a set (docs/DESIGN.md 4.8). The
   tool knows by the function `livepatch_sym_file()` whether `kernel/` can
   give the first. `own.vm`.
 - A patch that gives a structure another layout is refused, by the debug

@@ -1030,7 +1030,10 @@ only `kernel`. What is different about a module:
   back. On amd64 the code of a module has 32 bits for an address and
   the linker file is not near it: there `THIS_MODULE` is cut to its
   lower half, in the new code as in the old, and only a pointer in data
-  is whole. (`own.vm`)
+  is whole. The sets of the kernel have the same trouble the other way
+  round: a patch that brings a sysctl or a per-vnet variable has a set of
+  that name itself, and the linker would take its ends in the new code of
+  `vnet_alloc()`. So these are relocs to the kernel. (`own.vm`)
 - **Which build.** The kernel keeps no build-id of a module. The patch
   lists the modules it changes or refers to: `livepatch_objs`, an array
   of `struct livepatch_md_obj` that ends with an entry without a name.
@@ -2784,7 +2787,8 @@ open; the branch's form has neither.
     shows the module's linker file and counts two of its linker sets, one
     of which the kernel has too. The new code sees what the old one saw,
     also after the module has gone and come back and when the patch was
-    there first;
+    there first. A second patch brings a sysctl and counts those of the
+    kernel in a function of the kernel;
   - `tests/realkernel/perthread.vm`: the patches of `busy.vm` built
     with `--per-thread`. With a thread asleep in the old function the
     enable returns and the switch stays open: other threads run the

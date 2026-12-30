@@ -1,0 +1,28 @@
+--- a/sys/kern/kern_mib.c
++++ b/sys/kern/kern_mib.c
+@@ -309,16 +309,24 @@
+ 	return (MACHINE_ARCH);
+ }
+ 
++/* kpatch-build test: with this the patch has a set of sysctls, too. */
++static int kpb_set = 1;
++SYSCTL_INT(_debug, OID_AUTO, kpb_set, CTLFLAG_RD, &kpb_set, 0, "one");
++SET_DECLARE(sysctl_set, struct sysctl_oid);
++
+ static int
+ sysctl_hw_machine_arch(SYSCTL_HANDLER_ARGS)
+ {
++	char buf[64];
+ 	const char *machine_arch;
+ 
+ 	if (adaptive_machine_arch)
+ 		machine_arch = proc_machine_arch(curproc);
+ 	else
+ 		machine_arch = MACHINE_ARCH;
+-	return (SYSCTL_OUT(req, machine_arch, strlen(machine_arch) + 1));
++	snprintf(buf, sizeof(buf), "%s sysctls %d", machine_arch,
++	    (int)SET_COUNT(sysctl_set));
++	return (SYSCTL_OUT(req, buf, strlen(buf) + 1));
+ }
+ SYSCTL_PROC(_hw, HW_MACHINE_ARCH, machine_arch, CTLTYPE_STRING | CTLFLAG_RD |
+     CTLFLAG_CAPRD | CTLFLAG_MPSAFE, NULL, 0, sysctl_hw_machine_arch, "A",

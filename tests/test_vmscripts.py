@@ -204,7 +204,7 @@ class VmScriptsTest(unittest.TestCase):
                           "mod_stale", "priv_note",
                           "mod_objhook", "data_two",
                           "data_pt", "vop_short", "mod_vars", "ip_vars",
-                          "mod_own", "pt_hold", "pt_all",
+                          "mod_own", "kern_set", "pt_hold", "pt_all",
                           "pt_two", "pt_back", "pt_forms", "pt_call",
                           "host_pt", "nano_pt", "pt_entry", "req_all", "req_pt",
                           "purge_null", "priv_veto", "own_probes",

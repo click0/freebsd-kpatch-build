@@ -16,12 +16,19 @@
 # N is the number of sysctls of the module; "same" counts the code and the
 # data of the patch that agree with the pointer in the module's data.
 #
+# kernel-set.patch is for the kernel: it brings a sysctl, so the patch has
+# a set of that name, and counts those of the kernel in the new code.
+#
+#	hw.machine_arch		amd64
+#	  kernel-set.patch	amd64 sysctls N (N: those in the kernel)
+#
 # Author: Vladyslav V. Prodan
 # Contact: github.com/click0
 # Version: 0.4.2
 # Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 
 @module mod_own module-own.patch
+@module kern_set kernel-set.patch
 @include boot.vm
 kldstat -q -n kpbmod.ko
 @expect-rc 1
@@ -56,3 +63,15 @@ sysctl kern.patch.mod_own.enable=0 && kldunload mod_own && sysctl -n debug.kpbmo
 @expect (?m)^file kpbmod\.ko same 1 set 3 sum 111 oids [1-9]\d?\s*$
 kldunload kpbmod && rm /tmp/own
 @expect-rc 0
+
+# A set of the kernel is the kernel's, though the patch has one of the name.
+sysctl -n hw.machine_arch | grep sysctls
+@expect-rc 1
+kldload /mnt/kern_set.ko && sysctl kern.patch.kern_set.enable=1
+@expect-rc 0
+sysctl -n debug.kpb_set hw.machine_arch
+@expect (?s)^1\s+(amd64|aarch64) sysctls \d{3,5}\s*$
+sysctl kern.patch.kern_set.enable=0 && kldunload kern_set
+@expect-rc 0
+sysctl -n hw.machine_arch
+@expect (?m)^(amd64|aarch64)\s*$

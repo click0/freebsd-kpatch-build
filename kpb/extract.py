@@ -475,10 +475,9 @@ class _Extractor:
                 return wsym
             if name in self.shared:
                 return self.added_global(name, self.shared_global(name))
-            if self.t is not self.k:
-                wsym = self.module_own(name)
-                if wsym is not None:
-                    return wsym
+            wsym = self.own_name(name)
+            if wsym is not None:
+                return wsym
             if self.t is not self.k and self.module_has_global(name):
                 return self.module_global(name)
             if self.t is not self.k and self.others is not None and \
@@ -576,17 +575,18 @@ class _Extractor:
             return False
         return True
 
-    def module_own(self, name):
+    def own_name(self, name):
         """The symbol for a name that means the module whose code it is
-        in, or an end of a linker set of that module.  The linker of the
-        kernel would take it for the patch's, or for one of the kernel;
-        and the ends of a set are weak symbols: with none of them the new
-        code finds the set empty.  None for another name."""
+        in, or an end of a linker set of that module or of the kernel.
+        The linker of modules would take it for the patch's, where that
+        has such a set, and else for the kernel's; and the ends of a set
+        are weak symbols: with none of them the new code finds the set
+        empty.  None for another name."""
         key = ("own", name)
         if key in self.symmap:
             return self.symmap[key]
         try:
-            if name != THIS_FILE:
+            if name != THIS_FILE or self.t is self.k:
                 there = self.t.set_end(name)
                 if there is None:
                     return None
@@ -802,7 +802,7 @@ class _Extractor:
         """Writer symbol for what a pointer in the kernel or the module
         leads to (data.old_pointer())."""
         if isinstance(to, str):
-            own = self.t is not self.k and self.module_own(to)
+            own = self.own_name(to)
             if own:
                 return own
             if self.k.matches(to):

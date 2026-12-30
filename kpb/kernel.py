@@ -169,6 +169,14 @@ class KernelImage:
         """All symbols the kernel counts for this name, in kernel order."""
         return self._by_name.get(name, [])
 
+    def set_end(self, name):
+        """(sympos, Symbol) of the start or the end of a linker set of the
+        kernel (SET_FOREACH()); None for another name, and for a set that
+        the kernel does not have."""
+        if not name.startswith(SET_ENDS) or not self.matches(name):
+            return None
+        return self.find(name)
+
     def find(self, name, srcfile=None, want_local=None):
         """Locate the symbol that a patch means.
 
