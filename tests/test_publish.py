@@ -37,7 +37,8 @@ import test_bmeta as tb  # noqa: E402
 import test_modules as tm  # noqa: E402
 import test_pipeline as tp  # noqa: E402
 import test_units as tu  # noqa: E402
-from kpb import build, cli, index, module, snapshot  # noqa: E402
+from kpb import (build, cli, index, module, snapshot,  # noqa: E402
+                 toolchain)
 
 
 def run(*argv):
@@ -88,9 +89,100 @@ def keypair(where, name, algorithm="EC", option="ec_paramgen_curve:P-256"):
     return key, pub
 
 
+NOT_IT = """#!/bin/sh
+# Another compiler: what a host has some years later.
+case " $* " in
+*" --version "*) echo "clang version 99.0.0"; exit 0;;
+esac
+echo "this is not the compiler of the kernel" >&2
+exit 1
+"""
+
+
+class CompilerSnapshotMixin:
+    """A snapshot with the compiler of the build (snapshot --compiler),
+    used on a host that has another one."""
+
+    snap_args = ()
+
+    def setUp(self):
+        super().setUp()
+        self.host = tempfile.mkdtemp(prefix="kpb-host.")
+        self.addCleanup(shutil.rmtree, self.host, True)
+        self.cc = os.path.join(self.host, os.path.basename(tp.CC))
+        tb.write(self.cc, NOT_IT)
+        os.chmod(self.cc, 0o755)
+
+    def later(self):
+        """The environment of that host."""
+        return mock.patch.dict(os.environ, {
+            "PATH": os.pathsep.join([self.host, os.environ["PATH"]]),
+            "CC": self.cc + " -DHOST=1"})
+
+    def test_a_host_with_another_compiler(self):
+        whole, _log = self.build()
+        tar = os.path.join(self.host, "GENERIC.tar")
+        rc, out, err = run("snapshot", "-s", self.srcdir, "-d", self.objdir,
+                           "-o", tar, "--compiler", *self.snap_args)
+        self.assertEqual((rc, err), (0, ""))
+        self.assertRegex(out, r"\nwith the compiler of the build \(\S*%s\): "
+                              r"\d+ file\(s\) in kpb-compiler\nunpack: " %
+                         os.path.basename(tp.CC))
+        # Nothing of it is left beside the archive or in the build.
+        self.assertEqual(sorted(os.listdir(self.host)),
+                         sorted([os.path.basename(tar),
+                                 os.path.basename(tp.CC)]))
+        self.assertFalse(os.path.exists(os.path.join(
+            self.objdir, toolchain.DIR)))
+        with unpacked(tar, self.objdir):
+            man = snapshot.load(self.objdir)
+            cc = man["compiler"]
+            self.assertEqual(cc["command"], tp.CC)
+            self.assertEqual(cc["run"], "bin/" + os.path.basename(tp.CC))
+            self.assertTrue([n for n in cc["files"]
+                             if n.endswith("/include/stddef.h")])
+            top = os.path.join(self.objdir, toolchain.DIR)
+            wrapper = os.path.join(top, cc["run"])
+            with self.later():
+                ko, log = self.plain()
+                self.assertIn("compiler of the snapshot: %s\n" % wrapper,
+                              log)
+                self.assertEqual(read(ko), read(whole))
+                # Left out when the archive was unpacked: the host's own
+                # is taken, and is not the one of the kernel.
+                aside = top + ".aside"
+                os.rename(top, aside)
+                try:
+                    with self.assertRaisesRegex(build.BuildError,
+                                                "compiler mismatch"):
+                        self.plain()
+                finally:
+                    os.rename(aside, top)
+                # Damaged, or without its modes.
+                os.chmod(wrapper, 0o644)
+                with self.assertRaisesRegex(snapshot.SnapshotError,
+                                            "a tar that keeps the modes"):
+                    self.plain()
+                os.chmod(wrapper, 0o755)
+                with open(wrapper, "a") as fh:
+                    fh.write("# more\n")
+                with self.assertRaisesRegex(
+                        snapshot.SnapshotError, "bin/%s is not the file of "
+                        "the snapshot" % re.escape(os.path.basename(tp.CC))):
+                    self.plain()
+        # Not the compiler of the kernel: nothing is written.
+        with self.later():
+            rc, _out, err = run("snapshot", "-s", self.srcdir, "-d",
+                                self.objdir, "-o", tar + ".gz", "--compiler",
+                                *self.snap_args)
+        self.assertEqual(rc, 1)
+        self.assertIn("is no program that can be taken along", err)
+        self.assertEqual(len(os.listdir(self.host)), 2)
+
+
 @unittest.skipUnless(tp.have(tp.CC) and tp.have(tp.LD),
                      "needs clang and ld.lld")
-class SnapshotTest(tu.BuildCase):
+class SnapshotTest(CompilerSnapshotMixin, tu.BuildCase):
     """A kernel built in meta mode, its snapshot, a build from that."""
 
     @classmethod
@@ -378,6 +470,86 @@ class SnapshotTest(tu.BuildCase):
         self.assertEqual(err.count("\n"), 1)
 
 
+class ToolchainTest(tu.TmpCase):
+    """What can be taken along as a compiler (kpb/toolchain.py)."""
+
+    def program(self, name, text):
+        p = self.path(name)
+        with open(p, "w") as fh:
+            fh.write("#!/bin/sh\n" + text)
+        os.chmod(p, 0o755)
+        return p
+
+    def refused(self, argv, why):
+        where = tempfile.mkdtemp(dir=self.tmp)
+        with self.assertRaisesRegex(toolchain.ToolchainError, why):
+            toolchain.take(argv, dict(os.environ), where)
+
+    def test_refused(self):
+        self.refused(["kpb-no-such-cc"], "compiler kpb-no-such-cc is not "
+                                         "there")
+        gcc = self.program("gcc", "echo 'gcc (FreeBSD Ports) 13.3.0'\n")
+        self.refused([gcc, "-c"], "gcc is not clang: only clang can be "
+                                  "taken along")
+        bad = self.program("cc", "echo no such luck >&2; exit 3\n")
+        self.refused(["ccache", bad], "cannot tell its version: no such luck")
+        script = self.program("clang", "echo clang version 1\n")
+        self.refused([script], "clang is no program that can be taken along")
+
+    def test_word(self):
+        self.assertEqual(toolchain.word_at(["cc", "-c"]), 0)
+        self.assertEqual(toolchain.word_at(["/usr/local/bin/ccache", "cc"]),
+                         1)
+        self.assertEqual(toolchain.word_at(["ccache"]), 0)
+        cmds = [build.CompileCmd("a.c", "a.o", argv) for argv in (
+            ["cc", "-c", "a.c"], ["ccache", "cc", "-c", "a.c"],
+            ["/usr/bin/cc", "-c", "a.c"])]
+        build.with_compiler(cmds, "cc", "/o/bin/cc")
+        self.assertEqual([c.argv for c in cmds], [
+            ["/o/bin/cc", "-c", "a.c"], ["/o/bin/cc", "-c", "a.c"],
+            ["/usr/bin/cc", "-c", "a.c"]])
+
+    def test_environment(self):
+        def env(**kw):
+            return build.compiler_env(dict(kw, PATH="/bin"), "/o/bin/cc")
+        self.assertEqual(env(), {"PATH": "/o/bin:/bin",
+                                 "CCACHE_DISABLE": "1"})
+        self.assertEqual(env(CC="/usr/bin/cc -target a --sysroot='/x y'"
+                             )["CC"], "/o/bin/cc -target a '--sysroot=/x y'")
+        self.assertEqual(env(CC="ccache cc -m64")["CC"], "/o/bin/cc -m64")
+        with self.assertRaisesRegex(build.BuildError,
+                                    "CC in the environment: "):
+            env(CC="cc 'x")
+
+    def libraries(self, text):
+        """libraries() of a program for which ldd says text."""
+        with mock.patch.object(toolchain, "_ask", return_value=text):
+            return toolchain.libraries(sys.executable, {})
+
+    def test_libraries(self):
+        a, b = self.path("libLLVM.so.18.1"), self.path("libprivateclang.so.19")
+        for p in (a, b):
+            tb.write(p, "")
+        # As FreeBSD's ldd says it, and as glibc's.
+        self.assertEqual(self.libraries(
+            "/usr/bin/cc:\n\tlibprivateclang.so.19 => %s (0x82d1c1000)\n"
+            "\tlibc.so.7 => /lib/libc.so.7 (0x1)\n\tlibsys.so.7 => "
+            "/lib/libsys.so.7 (0x2)\n\t[vdso] (0x82c9e4000)\n" % b),
+            {"libprivateclang.so.19": b})
+        self.assertEqual(self.libraries(
+            "\tlinux-vdso.so.1 (0x00007ffd)\n\tlibLLVM.so.18.1 => %s "
+            "(0x7f)\n\tlibm.so.6 => /lib/x86_64-linux-gnu/libm.so.6 (0x7e)\n"
+            "\t/lib64/ld-linux-x86-64.so.2 (0x7d)\n" % a),
+            {"libLLVM.so.18.1": a})
+        for text in ("\tlibz.so.6 => not found\n",
+                     "\tlibz.so.6 => not found (0x0)\n",
+                     "\tlibz.so.6 => /no/such/libz.so.6 (0x1)\n"):
+            with self.assertRaisesRegex(toolchain.ToolchainError,
+                                        "needs libz.so.6, which is not "
+                                        "there"):
+                self.libraries(text)
+
+
 class SelectDependTest(unittest.TestCase):
     """build.select_depend() on its own: what no build of the test tree
     gets to."""
@@ -423,10 +595,12 @@ class SelectDependTest(unittest.TestCase):
 
 @unittest.skipUnless(tp.have(tp.CC) and tp.have(tp.LD),
                      "needs clang and ld.lld")
-class DependSnapshotTest(tu.BuildCase):
+class DependSnapshotTest(CompilerSnapshotMixin, tu.BuildCase):
     """A kernel built without meta mode: the sources its .depend files
     and its makefiles name, and a build from the snapshot that takes the
     commands from make."""
+
+    snap_args = ("--make", tu.FAKEMAKE)
 
     @classmethod
     def setUpClass(cls):
@@ -768,7 +942,10 @@ class ManifestTest(tu.TmpCase):
 
     def test_good(self):
         self.assertEqual(self.load(self.GOOD),
-                         dict(self.GOOD, commands="meta"))
+                         dict(self.GOOD, commands="meta", compiler=None))
+        cc = {"command": "cc", "run": "bin/cc", "files": {"bin/cc": "1" * 64}}
+        self.assertEqual(self.load(dict(self.GOOD, compiler=cc))["compiler"],
+                         cc)
         # A kernel built without meta mode: make tells the commands.
         self.assertEqual(self.load(dict(self.GOOD, format=2,
                                         commands="make"))["commands"],
@@ -826,7 +1003,23 @@ class ManifestTest(tu.TmpCase):
                 (dict(self.GOOD, sources={"a.c": "0" * 63}),
                  "bad digest of a.c"),
                 (dict(self.GOOD, sources={"a.c": None}),
-                 "bad digest of a.c")):
+                 "bad digest of a.c"),
+                (dict(self.GOOD, compiler="cc"), "bad record of the compiler"),
+                (dict(self.GOOD, compiler={"command": "cc"}),
+                 "bad record of the compiler"),
+                (dict(self.GOOD, compiler={
+                    "command": "", "run": "a", "files": {"a": "0" * 64}}),
+                 "bad record of the compiler"),
+                (dict(self.GOOD, compiler={
+                    "command": "cc", "run": "b", "files": {"a": "0" * 64}}),
+                 "bad record of the compiler"),
+                (dict(self.GOOD, compiler={
+                    "command": "cc", "run": "../a",
+                    "files": {"../a": "0" * 64}}),
+                 "bad compiler path '../a'"),
+                (dict(self.GOOD, compiler={
+                    "command": "cc", "run": "a", "files": {"a": "0"}}),
+                 "bad digest of a")):
             with self.assertRaisesRegex(snapshot.SnapshotError, what):
                 self.load(doc)
         for raw in (b"", b"{", b"\xff\xfe", b"[" * 100000):

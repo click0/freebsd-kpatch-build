@@ -3,6 +3,13 @@
 ## Unreleased
 
 - The port (`port/sysutils/kpatch-build`) follows release 0.4.2.
+- `snapshot --compiler` takes the compiler of the build along: clang, its
+  headers and the shared libraries it loads, in a directory of the
+  archive. `build` in a directory unpacked from it compiles with that one,
+  whatever the host has by then. The copy is started and has to write the
+  kernel's `.comment` string before the archive is made, and `build`
+  compares every file of it with the manifest first
+  (`kpb/toolchain.py`; docs/PUBLISHING.md).
 - `build --keep-layout NAME`: a patch that adds members to a structure is
   built against the structure as it is, and the kernel keeps the new
   members beside the objects. The diff stays as it is: the tool finds each

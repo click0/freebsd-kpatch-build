@@ -50,11 +50,13 @@ make buildkernel KERNCONF=GENERIC WITH_META_MODE=yes
   directory by their full paths. A patch can only be built with both
   where they were: build releases in `/usr/src` and `/usr/obj`, or in
   a jail or image that always has them in the same place.
-- **The compiler** is not in the snapshot, but `kernel.full` names it:
-  `build` compiles an empty object with the compiler of the commands
-  and refuses one whose `.comment` string is not the kernel's, another
-  build of the same version included. Keep the build host, or its
-  image, as it was for as long as the kernel is patched. A kernel
+- **The compiler** has to be the one that built the kernel, and
+  `kernel.full` names it: `build` compiles an empty object with the
+  compiler of the commands and refuses one whose `.comment` string is
+  not the kernel's, another build of the same version included. Either
+  take it along in the snapshot (`snapshot --compiler`, section 2), or
+  keep the build host, or its image, as it was for as long as the
+  kernel is patched. A kernel
   built after `buildworld` or `kernel-toolchain` was compiled by the
   compiler in the `tmp` directory next to the kernel's build directory
   (`/usr/obj/usr/src/amd64.amd64/tmp`, where `make buildenv` finds it):
@@ -99,12 +101,33 @@ generated (`opt_*.h`, `vnode_if.h`,
 (`--no-modules` leaves them out, for patches of the kernel itself
 only). Not in it: the kernel's own objects and the split debug files.
 
+`--compiler` takes the compiler along, too: a host that is kept for
+years gets another one with an update. Run it where the kernel was
+built, in `make buildenv` of the tree if that is where its compiler is.
+The archive then has a directory `kpb-compiler` with
+
+- the compiler that the commands of the build name (without meta mode:
+  that `make -V CC` names), the shared libraries it loads, and the
+  headers that belong to it;
+- a script under the compiler's name that starts it with these
+  libraries.
+
+`snapshot` starts the copy before it writes the archive, and refuses it
+when it does not find its headers in the copy or does not write the
+kernel's `.comment` string. It can take clang only (gcc is many programs
+that find each other by fixed paths). The C library and the loader of
+programs are not taken: they belong to the host, and a FreeBSD release
+runs the programs of older ones. So the archive needs a host of the same
+architecture that is not older than the one of the build. The linker,
+`make` and `patch` are the host's as well.
+
 First in the archive is `kpb-snapshot.json`, the manifest: the two
 directories, the kernel's build-id, the revision of the sources when
 the tree is a git checkout, where the commands come from (`"commands"`:
 `"meta"`, format 1, or `"make"`, format 2), and the SHA-256 of every
 source file the build read, with the makefiles of the tree when make
-is to tell the commands. `snapshot` refuses
+is to tell the commands; and that of every file of the compiler.
+`snapshot` refuses
 
 - a directory with neither meta files nor `.depend` files: keep such
   a directory whole, and the source tree with its timestamps, instead;
@@ -145,7 +168,14 @@ touches anything, checks that
 - every source file of the list is there with the content the build
   read (`... is not the source tree this kernel was built from:
   sys/kern/kern_mib.c differs from what the build read; check out
-  revision ...`).
+  revision ...`);
+- every file of the compiler, when the snapshot has it, is the one that
+  was put there. `build` then uses this compiler and says so (`compiler
+  of the snapshot: ...`), also for the `make` that builds the patch
+  module. It runs a program out of the archive: take one only from
+  where you would take a compiler. Without the directory `kpb-compiler`
+  (`tar --exclude kpb-compiler`) the host's compiler is asked, and has to
+  be the kernel's.
 
 Then it takes the compile commands from the meta files; make is not
 asked about the kernel (`--commands make` is refused there, since a
@@ -295,7 +325,9 @@ from it.
   a header and that no object reads by its `.depend` file (a file the
   build makes others from, a makefile) cannot be built from a
   snapshot.
-- The compiler and the source tree are not in the archive.
+- The source tree is not in the archive, and the compiler only with
+  `--compiler`: not the linker, and nothing for a host of another
+  architecture.
 - Modules built outside the kernel build (`build --module-dir`) have
   directories of their own, which a snapshot does not reach.
 - A snapshot is as large as `kernel.full` and the modules' directories

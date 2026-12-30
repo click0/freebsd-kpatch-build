@@ -15,6 +15,7 @@ snapshot is a tar archive of the rest:
     generated sources, headers   opt_*.h, vnode_if.h, assym.inc, ...
     modules/                     the modules built with the kernel: their
                                  files, objects and meta files
+    kpb-compiler/                the compiler, when asked for (toolchain.py)
 
 and a manifest, kpb-snapshot.json, first in the archive:
 
@@ -36,6 +37,10 @@ and a manifest, kpb-snapshot.json, first in the archive:
                 make reads in the build directory and in those of the
                 modules (make -V .MAKE.MAKEFILES), since the commands
                 come from those makefiles then
+    compiler    only when the compiler of the build was taken along
+                (toolchain.py): {"command": its word in the compile
+                commands, "run": what to start instead, "files": {path:
+                SHA-256}}, the paths in objdir/kpb-compiler
 
 Left out: the kernel's own objects (*.o in the build directory itself)
 and the split debug files (*.debug).  'build' finds the manifest in a
@@ -60,7 +65,7 @@ import re
 import subprocess
 import tarfile
 
-from . import __version__, bmeta
+from . import __version__, bmeta, toolchain
 from .kernel import KernelImage
 
 FORMAT = 1              # a kernel built in meta mode
@@ -96,6 +101,8 @@ def kept(objdir, modules=True):
         top = d == objdir
         if top and not modules and MODULES_DIR in subdirs:
             subdirs.remove(MODULES_DIR)
+        if top and toolchain.DIR in subdirs:
+            subdirs.remove(toolchain.DIR)       # of another snapshot
         for n in list(subdirs):
             if os.path.islink(os.path.join(d, n)):
                 subdirs.remove(n)
@@ -342,10 +349,12 @@ def revision(srcdir):
 
 
 def save(srcdir, objdir, out, moddirs=(), modules=True, make=("make",),
-         env=None):
+         env=None, compiler=None):
     """Write the snapshot of objdir to the archive out; returns the
     manifest and the numbers of kept().  make and env: for a kernel built
-    without meta mode, how to ask make which makefiles it reads."""
+    without meta mode, how to ask make which makefiles it reads.
+    compiler: (the directory, what toolchain.take() has said of it) to
+    take that along."""
     mode = [m for suffix, m in MODES if out.endswith(suffix)]
     if not mode:
         raise SnapshotError("%s: name the archive .tar, .tar.gz or .tar.xz"
@@ -378,6 +387,18 @@ def save(srcdir, objdir, out, moddirs=(), modules=True, make=("make",),
                         if os.path.islink(os.path.join(objdir, n))}
     except OSError as e:
         raise SnapshotError("%s: %s" % (e.filename, e.strerror or e))
+    own = []
+    if compiler is not None:
+        where, (word, script, files) = compiler
+        own = [(os.path.join(where, n), os.path.join(toolchain.DIR, n))
+               for n in files]
+        try:
+            man["compiler"] = {
+                "command": word, "run": script,
+                "files": {n: sha256(os.path.join(where, n)) for n in files}}
+            size += sum(os.path.getsize(p) for p, _n in own)
+        except OSError as e:
+            raise SnapshotError("%s: %s" % (e.filename, e.strerror or e))
     text = json.dumps(man, indent=1, sort_keys=True).encode() + b"\n"
     tmp = out + ".part"
     try:
@@ -389,13 +410,15 @@ def save(srcdir, objdir, out, moddirs=(), modules=True, make=("make",),
             tar.addfile(info, io.BytesIO(text))
             for n in names:
                 tar.add(os.path.join(objdir, n), arcname=n, recursive=False)
+            for p, n in own:
+                tar.add(p, arcname=n, recursive=False)
         os.replace(tmp, out)
     except (OSError, tarfile.TarError) as e:
         raise SnapshotError("%s: %s" % (out, e))
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
-    return man, len(names), size, left
+    return man, len(names) + len(own), size, left
 
 
 def load(objdir):
@@ -451,16 +474,54 @@ def load(objdir):
             raise bad("bad path of a link %r" % (rel,))
         if not isinstance(target, str) or not target or "\0" in target:
             raise bad("bad target of the link %s" % rel)
+
+    def digests(files, what):
+        for rel, digest in files.items():
+            if not inside(rel):
+                raise bad("bad %s path %r" % (what, rel))
+            if not isinstance(digest, str) or len(digest) != 64 or \
+                    not _HEX.match(digest):
+                raise bad("bad digest of %s" % rel)
     srcs = man.get("sources")
     if not isinstance(srcs, dict) or not srcs:
         raise bad("no list of sources")
-    for rel, digest in srcs.items():
-        if not inside(rel):
-            raise bad("bad source path %r" % (rel,))
-        if not isinstance(digest, str) or len(digest) != 64 or \
-                not _HEX.match(digest):
-            raise bad("bad digest of %s" % rel)
+    digests(srcs, "source")
+    cc = man.setdefault("compiler", None)
+    if cc is not None:
+        if not isinstance(cc, dict) or \
+                not isinstance(cc.get("command"), str) or \
+                not cc["command"] or "\0" in cc["command"] or \
+                not isinstance(cc.get("files"), dict) or \
+                not isinstance(cc.get("run"), str) or \
+                cc["run"] not in cc["files"]:
+            raise bad("bad record of the compiler")
+        digests(cc["files"], "compiler")
     return man
+
+
+def own_compiler(man, objdir):
+    """(the word of the compile commands that names the compiler, what to
+    start instead) when the snapshot has the compiler of the build, as it
+    was put there; None when it has none, or when the directory was left
+    out as the snapshot was unpacked."""
+    cc = man["compiler"]
+    where = os.path.join(objdir, toolchain.DIR)
+    if cc is None or not os.path.isdir(where):
+        return None
+    for rel in sorted(cc["files"]):
+        p = os.path.join(where, rel)
+        try:
+            same = os.path.isfile(p) and sha256(p) == cc["files"][rel]
+        except OSError:
+            same = False
+        if not same:
+            raise SnapshotError("%s is not the file of the snapshot: unpack "
+                                "the compiler again" % p)
+    run = os.path.join(where, cc["run"])
+    if not os.access(run, os.X_OK):
+        raise SnapshotError("%s cannot be started: unpack the snapshot with "
+                            "a tar that keeps the modes" % run)
+    return cc["command"], run
 
 
 def check(man, srcdir, objdir, build_id):

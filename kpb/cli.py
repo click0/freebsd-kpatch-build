@@ -18,11 +18,12 @@ import argparse
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
 
 from . import (__version__, build, diff, elf, extract, hooks, index, layout,
-               meta, module, patchmap, snapshot)
+               meta, module, patchmap, snapshot, toolchain)
 from .kernel import (SIDES, THIS_FILE, KernelError, KernelImage,
                      ModuleImage)
 
@@ -323,6 +324,10 @@ def main(argv=None):
     s.add_argument("--no-modules", action="store_true",
                    help="leave the modules out: for patches of the kernel "
                         "itself only")
+    s.add_argument("--compiler", action="store_true",
+                   help="take the compiler of the build along (clang, with "
+                        "its headers and shared libraries): build then uses "
+                        "that one, whatever the host has by then")
     s.add_argument("--make", default="make",
                    help="make command, for a kernel built without meta "
                         "mode (asked which makefiles it reads; default: "
@@ -696,9 +701,21 @@ def cmd_snapshot(args):
     if args.objdir is None:
         args.objdir = default_objdir(args.srcdir, args.kernconf)
     moddirs = [] if args.no_modules else build.module_dirs(args.objdir)
-    man, count, size, left = snapshot.save(
-        args.srcdir, args.objdir, args.output, moddirs,
-        not args.no_modules, build.make_argv(args))
+    tmp = compiler = None
+    try:
+        if args.compiler:
+            # Next to the archive: on one file system with the compiler it
+            # takes no room, and there is room for the archive there.
+            tmp = tempfile.mkdtemp(prefix=".kpb-compiler.", dir=os.path.
+                                   dirname(os.path.abspath(args.output)))
+            compiler = build.take_compiler(os.path.abspath(args.objdir),
+                                           build.make_argv(args), tmp)
+        man, count, size, left = snapshot.save(
+            args.srcdir, args.objdir, args.output, moddirs,
+            not args.no_modules, build.make_argv(args), compiler=compiler)
+    finally:
+        if tmp is not None:
+            shutil.rmtree(tmp, ignore_errors=True)
     print("%s: kernel %s%s, %d file(s), %.1f MB (%.1f MB left out), "
           "%d source file(s) listed%s" % (
               args.output, man["build_id"],
@@ -707,6 +724,10 @@ def cmd_snapshot(args):
               "" if man.get("commands", "meta") == "meta" else
               " (no meta files: the commands will come from make, the "
               "objects that read a patch from the .depend files)"))
+    if compiler is not None:
+        print("with the compiler of the build (%s): %d file(s) in %s" % (
+            man["compiler"]["command"], len(man["compiler"]["files"]),
+            toolchain.DIR))
     print("unpack: mkdir -p %s && tar -xf %s -C %s" % (
         man["objdir"], os.path.basename(args.output), man["objdir"]))
     return 0

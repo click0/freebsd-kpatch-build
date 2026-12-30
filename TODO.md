@@ -191,7 +191,7 @@ here; the work on this repository's own kernel side has a section below.
       file) needs meta mode.
 - [ ] Published kernels, what is left: a run in a real `make release`
       on a FreeBSD host (with the toolchain that `kernel-toolchain`
-      makes again); the compiler itself is not in the snapshot.
+      makes again, and with `snapshot --compiler`).
 - [x] FreeBSD port (`sysutils/kpatch-build`): in the repository,
       `port/sysutils/kpatch-build`, for the last release (2026-12-09;
       `tools/vmtest/port-check.sh`, `tests/test_port.py`). In the VM:
@@ -241,9 +241,10 @@ In the order in which they are to be done, each in a PR of its own:
   - gcc's `foo.cold` as a second range of the old function (`cold.vm`);
   - a patch that is loaded and enabled at boot (README.md, "At boot";
     `preload.vm`).
-- [ ] 4. State that one cumulative patch hands over to the next, with a
-      version, as `klp_state` of Linux; and the compiler in the
-      snapshot, when asked for.
+- [x] 4. State that one cumulative patch hands over to the next, with a
+      version, as `klp_state` of Linux (`build --state`, `state.vm`;
+      docs/DESIGN.md 4.6); and the compiler in the snapshot, when asked
+      for (`snapshot --compiler`, docs/PUBLISHING.md).
 
 What stays, by what it is:
 

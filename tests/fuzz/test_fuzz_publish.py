@@ -23,7 +23,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 import fuzzlib  # noqa: E402
-from kpb import index, snapshot  # noqa: E402
+from kpb import index, snapshot, toolchain  # noqa: E402
 
 JUNK = (None, True, False, 0, -1, 1 << 70, 1.5, "", "x", "../x", "/x",
         "a b", "\0", "0" * 64, "zz", [], {}, [[]], {"a": {}}, ["x"],
@@ -108,9 +108,19 @@ class PublishFuzzTest(fuzzlib.FuzzCase):
 
         # The manifest of a kernel built without meta mode, too.
         made = dict(good, format=2, commands="make")
+        # One with the compiler of the build.
+        cc = os.path.join(obj, toolchain.DIR, "bin", "cc")
+        os.makedirs(os.path.dirname(cc))
+        with open(cc, "w") as fh:
+            fh.write("#!/bin/sh\n")
+        os.chmod(cc, 0o755)
+        with_cc = dict(good, compiler={
+            "command": "cc", "run": "bin/cc",
+            "files": {"bin/cc": snapshot.sha256(cc)}})
 
         def generate(rng):
-            return text_of(damage(rng.choice((good, made)), rng), rng)
+            return text_of(damage(rng.choice((good, made, with_cc)), rng),
+                           rng)
 
         def run(data):
             with open(path, "wb") as fh:
@@ -119,6 +129,9 @@ class PublishFuzzTest(fuzzlib.FuzzCase):
             self.assertIsInstance(man["sources"], dict)
             self.assertEqual(man["commands"],
                              snapshot.COMMANDS[man["format"]])
+            own = snapshot.own_compiler(man, obj)
+            if own is not None:
+                self.assertEqual(own[1], cc)
             snapshot.check(man, src, obj, "ab" * 20)
         self.campaign("snapshot manifest", generate, run,
                       (snapshot.SnapshotError,))

@@ -397,7 +397,8 @@ kernel's objects and debug files, with a list of the sources the build
 read: from the meta files of a kernel built in meta mode
 (`WITH_META_MODE=yes`, best), else from the compiler's `.depend` files
 and the makefiles make reads (then later builds take the commands
-from `make -n`).
+from `make -n`). With `--compiler` the archive has the compiler of the
+build as well, for a host that has another one by then.
 A `build` in the directory unpacked from it gives the same patch
 module, and first checks that the directory, the kernel and every
 source file are those of the build. `index` writes a list of patch

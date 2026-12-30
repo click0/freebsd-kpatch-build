@@ -75,6 +75,7 @@ kpb/snapshot.py       what later patches need of a kernel build directory:
                       read, from the meta files or, without meta mode,
                       the .depend files and the makefiles make reads);
                       build checks a directory unpacked from one
+kpb/toolchain.py      the compiler of the build in a snapshot (--compiler)
 kpb/index.py          a list of published patch modules by the kernel's
                       build-id, signed and checked by openssl(1)
 kpb/build.py          FreeBSD pipeline: patch, meta files or make -n
@@ -1088,7 +1089,13 @@ applies to FreeBSD's branches, and opens an issue.
   file that no object reads must be a C source or header, and an
   object without a `.depend` file refuses a patched file it may
   read); never the one way for the kernel and the other for its
-  modules. The manifest and the index are read from
+  modules. `snapshot --compiler` puts clang, its headers and its
+  shared libraries (not the C library's) into `kpb-compiler/`
+  (`toolchain.take()`), and starts the copy before it is written:
+  `build.check_compiler()` has the word on it, there and in every
+  `build`, which also compares the SHA-256 of each of its files first
+  (`snapshot.own_compiler()`) and never falls back to the host's for a
+  damaged one. The manifest and the index are read from
   outside (`SnapshotError`, `IndexFileError`, both `ValueError`;
   `tests/fuzz/test_fuzz_publish.py`). Neither command uploads
   anything. `index --sign-key` signs the bytes of the list by

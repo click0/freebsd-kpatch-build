@@ -38,7 +38,7 @@ import threading
 import time
 
 from . import (a64, bmeta, diff, elf, extract, layout, macros, members, meta,
-               module, patchmap, snapshot)
+               module, patchmap, snapshot, toolchain)
 from .kernel import (KernelError, KernelImage, ModuleImage, OtherModules,
                      REQUEST_PATH, comment_strings)
 
@@ -786,6 +786,66 @@ def compiler_argv(cmd):
             cc.append(a)
         k += 1
     return cc
+
+
+def with_compiler(cmds, word, run):
+    """Have the compile commands that name their compiler with word start
+    run instead."""
+    for c in cmds:
+        i = toolchain.word_at(c.argv)
+        if c.argv[i] == word:
+            c.argv = [run] + c.argv[i + 1:]
+
+
+def compiler_env(env, run):
+    """The environment in which make takes run for the compiler: by its
+    name, or in place of the one that buildenv has put into CC."""
+    env = dict(env, CCACHE_DISABLE="1", PATH=os.pathsep.join(
+        [os.path.dirname(run), env.get("PATH", os.defpath)]))
+    try:
+        argv = shlex.split(env.get("CC", ""))
+    except ValueError as e:
+        raise BuildError("CC in the environment: %s" % e)
+    if argv:
+        env["CC"] = " ".join(shlex.quote(a) for a in [run] + argv[
+            toolchain.word_at(argv) + 1:])
+    return env
+
+
+def compiler_of_build(objdir, how, make, env):
+    """The compile command that says which compiler built the kernel in
+    objdir: one of its meta files, or what make has for CC."""
+    if how == "meta":
+        try:
+            for m in bmeta.scan(objdir):
+                for c in parse_make_n("\n".join(m.shell_commands()), objdir,
+                                      objdir).values():
+                    if c.src.endswith(".c"):
+                        return c
+        except bmeta.MetaError as e:
+            raise BuildError(str(e))
+        raise BuildError("no meta file of %s has a compile command" % objdir)
+    argv = shlex.split(run(list(make) + ["-V", "CC"], cwd=objdir, env=env,
+                           capture=True))
+    if not argv:
+        raise BuildError("%s -V CC says nothing in %s" % (" ".join(make),
+                                                          objdir))
+    return CompileCmd("", "", argv, objdir)
+
+
+def take_compiler(objdir, make, where):
+    """Copy the compiler of the kernel in objdir into the directory where
+    and make sure that the copy is that compiler; what snapshot.save()
+    wants to know of it."""
+    env = dict(os.environ, CCACHE_DISABLE="1")
+    kimg = KernelImage(kernel_image_path(objdir))
+    cmd = compiler_of_build(objdir, snapshot.commands_of(objdir), make, env)
+    tree = os.path.join(where, toolchain.DIR)
+    os.mkdir(tree)
+    taken = toolchain.take(cmd.argv, env, tree)
+    with_compiler([cmd], taken[0], os.path.join(tree, taken[1]))
+    check_compiler(kimg, cmd, env, os.path.join(where, "ident"))
+    return tree, taken
 
 
 IDENT_SOURCE = "int kpb_ident;\n"
@@ -2128,6 +2188,7 @@ def build_locked(args, locks):
     # kernel's objects are not there for make to look at, and nothing
     # but the manifest says whether these are the sources of the build.
     snap = snapshot.load(objdir)
+    own, kenv = None, env
     if snap is not None:
         n = snapshot.check(snap, srcdir, objdir, kimg.build_id_hex)
         log("build directory from a snapshot%s: %d source file(s) are as "
@@ -2135,6 +2196,16 @@ def build_locked(args, locks):
                 " of revision %s" % snap["revision"]
                 if snap["revision"] else "", n,
                 "" if snap["modules"] else "; the modules are not in it"))
+        own = snapshot.own_compiler(snap, objdir)
+        if own is not None:
+            # For what the kernel's build compiled, and for make, whose
+            # makefiles ask the compiler what it can do.  A module that
+            # was built outside it has a compiler of its own.
+            log("compiler of the snapshot: %s" % own[1])
+            kenv = compiler_env(env, own[1])
+        elif snap["compiler"] is not None:
+            log("note: the compiler of the snapshot is not in %s; taking "
+                "that of the host" % objdir)
         if ksp is not None and snap["commands"] == "make":
             # A kernel built without meta mode: make, which finds no
             # object, tells the commands of all of them, and the
@@ -2168,9 +2239,9 @@ def build_locked(args, locks):
                 if os.path.basename(v.src) not in ALWAYS_REBUILT}
 
     def kernel_make():
-        found = kept(discover(objdir, target, env, make_argv(args)))
+        found = kept(discover(objdir, target, kenv, make_argv(args)))
         if intree:
-            found.update(discover_modules(objdir, env, make_argv(args)))
+            found.update(discover_modules(objdir, kenv, make_argv(args)))
         if depend:
             log("compile commands from make, of the objects whose .depend "
                 "files name a patched file")
@@ -2242,6 +2313,8 @@ def build_locked(args, locks):
                 if not part.cmds and len(parts) > 1:
                     log("note: the patches change no object of %s (%s)" %
                         (part.name, part.where))
+                if own is not None and part is kpart:
+                    with_compiler(part.cmds.values(), *own)
                 cmds.update(part.cmds)
             if mpart is not None:
                 for c in mpart.cmds.values():
@@ -2429,7 +2502,7 @@ def build_locked(args, locks):
                                           kpath, bp, extra))
     log("building module (%s)" % ("kernel format, no buildpatch(8)"
                                   if native else "buildpatch(8)"))
-    menv = dict(env, MAKEOBJDIR=kmoddir)
+    menv = dict(kenv, MAKEOBJDIR=kmoddir)
     run(make_argv(args) + ["-m", os.path.join(srcdir, "share", "mk"),
                            "-C", kmoddir], env=menv, capture=True)
     ko = os.path.join(kmoddir, args.name + ".ko")
