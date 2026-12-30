@@ -7,6 +7,8 @@
 # now report the item they are given while such a request stands: one read
 # of a variable otherwise.  The items of the malloc(9) zones come this way
 # a second time, after free(9) reported them, and nothing is found then.
+# The members a patch adds to a structure (LIVEPATCH_ITEM_FREED()) are
+# looked for in the whole item, in those of every CPU for a per-CPU zone.
 # All of it is inside #ifdef LIVEPATCH.
 #
 # License: the changed file is BSD-2-Clause (Jeffrey Roberson and others);
@@ -31,24 +33,28 @@
 +#include <sys/livepatch.h>
 +#endif
  #include <sys/queue.h>
-@@ -4583,6 +4587,10 @@
+@@ -4583,6 +4587,12 @@
  	CTR3(KTR_UMA, "uma_zfree_smr zone %s(%p) item %p",
  	    zone->uz_name, zone, item);
  
 +#ifdef LIVEPATCH
 +	/* The shadow variables of a live patch that go with this item. */
 +	LIVEPATCH_OBJECT_FREED(item);
++	LIVEPATCH_ITEM_FREED(item, zone->uz_size,
++	    (zone->uz_flags & UMA_ZONE_PCPU) != 0, true);
 +#endif
  #ifdef UMA_ZALLOC_DEBUG
  	KASSERT((zone->uz_flags & UMA_ZONE_SMR) != 0,
  	    ("uma_zfree_smr: called with non-SMR zone."));
-@@ -4614,6 +4622,10 @@
+@@ -4614,6 +4624,12 @@
  	CTR3(KTR_UMA, "uma_zfree_arg zone %s(%p) item %p",
  	    zone->uz_name, zone, item);
  
 +#ifdef LIVEPATCH
 +	/* The shadow variables of a live patch that go with this item. */
 +	LIVEPATCH_OBJECT_FREED(item);
++	LIVEPATCH_ITEM_FREED(item, zone->uz_size,
++	    (zone->uz_flags & UMA_ZONE_PCPU) != 0, false);
 +#endif
  #ifdef UMA_ZALLOC_DEBUG
  	KASSERT((zone->uz_flags & UMA_ZONE_SMR) == 0,

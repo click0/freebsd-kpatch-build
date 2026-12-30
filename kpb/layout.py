@@ -414,6 +414,15 @@ def in_holes(old, new):
         for m in old.members)
 
 
+def more_members(old, new):
+    """Whether the new layout has members that the old one does not, and
+    every member of both means the same: what --keep-layout can do."""
+    was = {m.name: m for m in old.members}
+    both = [(was[m.name], m) for m in new.members if m.name in was]
+    return len(both) < len(new.members) and all(
+        o.size == m.size and same_type(o.type, m.type) for o, m in both)
+
+
 def only_through(old, new, changed):
     """The changed structures that two layouts of one name differ by, when
     they have the same members otherwise."""
@@ -427,12 +436,14 @@ def only_through(old, new, changed):
 class Finding:
     """One structure with another layout: name; what, phrases;
     files, the sources in whose code it is; holders, the names of those that
-    have it inside; holes, whether it is about in_holes() only."""
+    have it inside; holes, whether it is about in_holes() only; more, about
+    more_members() only."""
 
-    def __init__(self, name, what, holes=False):
+    def __init__(self, name, what, holes=False, more=False):
         self.name = name
         self.what = what
         self.holes = holes
+        self.more = more
         self.files = []
         self.holders = set()
         self.allowed = False
@@ -629,7 +640,8 @@ def check(diffs, allowed=()):
             if through[name]:
                 continue
             f = found.setdefault((target, name),
-                                 Finding(name, what, in_holes(o, w)))
+                                 Finding(name, what, in_holes(o, w),
+                                         more_members(o, w)))
             f.files.append(d.srcfile)
             f.holders |= holders(name, through)
             f.allowed = plain(name) in allowed
@@ -710,5 +722,9 @@ def problem(f):
                "the old one (code of %s uses it); --layout-ok %s if none "
                "of them gets to the new code, and none that is made with "
                "the patch to the old code when it is disabled")
-    return "%s has another layout with the patch: %s%s.  %s" % (
-        f.name, f.text(), inside, why % (named(f.files), plain(f.name)))
+    name = plain(f.name)
+    beside = ".  --keep-layout %s builds the patch for the old one and " \
+        "keeps what is new beside each object" % name \
+        if f.more and f.name.startswith("struct ") else ""
+    return "%s has another layout with the patch: %s%s.  %s%s" % (
+        f.name, f.text(), inside, why % (named(f.files), name), beside)

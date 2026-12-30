@@ -108,6 +108,17 @@ def add_layout_arg(p):
                         "only you can know that")
 
 
+def add_keep_arg(p):
+    p.add_argument("--keep-layout", action="append", metavar="NAME",
+                   dest="keep_layout",
+                   help="a structure that keeps the layout it has: the "
+                        "members that the patch adds to it are kept beside "
+                        "its objects, as shadow variables, which begin with "
+                        "zeros for an object that is there already "
+                        "(repeatable; kernel with 'options LIVEPATCH' of "
+                        "kernel/ only)")
+
+
 def add_patch_args(p):
     add_data_arg(p)
     add_layout_arg(p)
@@ -215,6 +226,7 @@ def main(argv=None):
                         "build-id")
     add_data_arg(b)
     add_layout_arg(b)
+    add_keep_arg(b)
     b.add_argument("--keep-line-only", action="store_true",
                    help="also patch functions whose code differs only in "
                         "__LINE__ values (left out by default)")

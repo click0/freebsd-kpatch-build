@@ -32,7 +32,7 @@
 | `patches/sdt_machdep.c.diff`, `patches/sdt_machdep-arm64.c.diff` | `sys/x86/x86/sdt_machdep.c`, `sys/arm64/arm64/sdt_machdep.c` | це запитання ставить sdt із DTrace |
 | `patches/cpu_machdep.c.diff` або, у FreeBSD 14, `patches/trap-nmi.c.diff` | `sys/x86/x86/cpu_machdep.c`, `sys/amd64/amd64/trap.c` | обробник NMI спершу питає, чи не триває перемикання |
 | `patches/mca.c.diff` | `sys/x86/x86/mca.c` | те саме питає обробник machine check |
-| `patches/kern_malloc.c.diff`, `patches/uma_core.c.diff`, `patches/vm_kern.c.diff`, `patches/vm_page.c.diff` | `sys/kern/kern_malloc.c`, `sys/vm/uma_core.c`, `sys/vm/vm_kern.c`, `sys/vm/vm_page.c` | `free(9)`, `uma_zfree(9)` і `kmem_free(9)` повідомляють, що їм дали, а сторінка, яку звільняють, — свою `struct vm_page`, поки якийсь патч просить, щоб його тіньові змінні зникали разом з об'єктами |
+| `patches/kern_malloc.c.diff`, `patches/uma_core.c.diff`, `patches/vm_kern.c.diff`, `patches/vm_page.c.diff` | `sys/kern/kern_malloc.c`, `sys/vm/uma_core.c`, `sys/vm/vm_kern.c`, `sys/vm/vm_page.c` | `free(9)`, `uma_zfree(9)` і `kmem_free(9)` повідомляють, що їм дали (два останні також розмір), а сторінка, яку звільняють, — свою `struct vm_page`, поки якийсь патч просить, щоб його тіньові змінні зникали разом з об'єктами, або тримає поруч з ними нові поля |
 | `patches/exception.S.diff`, `patches/trap.c.diff` | `sys/amd64/amd64/exception.S`, `sys/amd64/amd64/trap.c` | точка зупину в режимі ядра спершу потрапляє до коду live patching, поки той пише переходи, не зупиняючи інших процесорів (`trap.c`: з FRED) |
 | `patches/kern_thread.c.diff`, `patches/kern_fork.c.diff` | `sys/kern/kern_thread.c`, `sys/kern/kern_fork.c` | потік, створений, поки перемикання позначає потоки, позначає себе сам |
 | `patches/kern_linker.c.diff` | `sys/kern/kern_linker.c` | вивантаження, від якого модуль чи обробник відмовився вже після початку: патч знову можна використовувати |
@@ -397,6 +397,14 @@ livepatch_shadow_free_all(FIX_ID, NULL);        /* хук post_unpatch */
 `kern.patch.shadow_freed` — за чим стежать і що зникло таким шляхом,
 `kern.patch.shadow_within` — скільки змінних зникає з іншою пам'яттю.
 Подробиці: ../docs/DESIGN.uk.md, 4.6 і 4.7.
+
+Патч, який додає поля структурі, так писати не треба: `kpatch-build build
+--keep-layout NAME` сам тримає нові поля поруч з об'єктами, у тій самій таблиці
+(`livepatch_member_ref()`), і вони зникають разом із пам'яттю, у якій лежить
+об'єкт, хоч би яка вона була. `sysctl kern.patch.members` показує, скільки таких
+полів мають увімкнені патчі, а `kern.patch.member_lost` — скільки разів
+використали поле, яке не вдалося зберегти (немає пам'яті там, де чекати не
+можна; об'єкт на стеку; патч уже вимкнено).
 
 ## Ліцензія
 

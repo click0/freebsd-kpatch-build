@@ -211,7 +211,52 @@ objects of the device pager, and its code takes any object. The old code
 does not: a mapping of `/dev/mem` made with that patch had no list, and
 the next page the program read after the patch was disabled panicked the
 kernel. For a fix that needs a member in existing objects there are the
-shadow variables (4.7).
+shadow variables (4.7), and `--keep-layout` makes them of it.
+
+`--keep-layout NAME` (2026-12-30, for `kernel/` only) builds the patch
+against the structure as the kernel knows it, and each new member becomes
+a variable that the kernel keeps beside its object. The diff stays as it
+is; `kpb/members.py` rewrites the patched sources while they are in the
+tree:
+
+- the structure has its old body again, and behind it stands, for each new
+  member, a structure of its own with nothing else in it;
+- each use of a new member is an error now, and clang says where: "no
+  member named 'b_free' in 'struct box'". There `p->b_free` becomes a call
+  that gives the member of the object `p`, or, where the value is only
+  read, one that makes no record for an object that has none. Then the
+  compiler is asked again, for a use inside a use, until it finds none;
+- every line keeps its number, and the compiler checks that `p` points to
+  this structure and to no other. Whether the structure has its old layout
+  then says the debug information, as for every patch.
+
+The option is the user's to give, as `--layout-ok` is: what the refusal
+says when it would help is its name. These things are to be known about
+such a patch:
+
+- **An object that is there begins with zeros** in its new members, like
+  one from memory that was cleared. Where zero is not what the new code
+  expects, a callback sets them (`--post-patch`): `build` writes
+  `kpb_members.h` with a number for each member, which the file of
+  `--hooks` can include. `a70e38ecb` of `stable/15` needs that for the
+  devices that are there: their driver has asked them for a key once.
+- A copy or a clear of the whole object (`*a = *b`, `bzero(p,
+  sizeof(*p))`) does not reach what is kept beside it, and a `realloc(9)`
+  that moves an object leaves it behind.
+- A member that the patch takes out stays in the structure. Nothing sets
+  it in an object made while the patch is enabled, and the old code reads
+  it once the patch is disabled; `build` names it.
+- The values go when the patch is disabled. A pointer to a new member that
+  the kernel has kept by then points to memory that is free.
+
+Refused are a member that a call has to make ready (a lock, a callout, a
+task, the head of a `TAILQ`), one of more than 4096 bytes, an object of
+the structure on the stack of a file that uses the member, a use that is
+not `p->m` or `s.m` (`offsetof()`, an initializer, the name as an argument
+of a macro), a member that is declared in another way under the same name,
+and a build with a compiler other than clang. Of the 13 fixes that were
+refused for a structure, of the 326 that were tried on 15.1, 15.2, 14.5
+and `stable/15`, eight are patches with this option (`UPSTREAM.md`).
 
 The same debug information shows three more things. They do harm in some
 patches and none in others, so `build` warns of them and goes on:
@@ -991,6 +1036,68 @@ how many ids are followed and `kern.patch.shadow_freed` how many
 variables went with their objects; variables left behind by an
 unloaded patch stay allocated, and a later patch that uses the same
 id finds them.
+
+#### Members kept beside their objects
+
+The members that `build --keep-layout` takes out of a structure (section
+2) are variables of a second kind in the same table (2026-12-30):
+
+```c
+struct livepatch_member {
+	const char	*name;		/* for messages */
+	uintptr_t	id;
+	size_t		size;
+};
+int   livepatch_members_add(const struct livepatch_member *m, size_t n);
+void  livepatch_members_remove(const struct livepatch_member *m, size_t n);
+void *livepatch_member_ref(const void *obj, uintptr_t id, size_t size);
+const void *livepatch_member_peek(const void *obj, uintptr_t id);
+```
+
+The code that uses them was written for a member that is simply there, so
+two things are different from the variables above:
+
+- **`livepatch_member_ref()` cannot fail**, wherever the code runs: with a
+  spin lock held, in an interrupt, not in an NMI. It takes memory without
+  waiting, with the reserves of the allocator (`M_NOWAIT |
+  M_USE_RESERVE`), or, where `malloc(9)` must not be called, one of the
+  64 records that are kept ready for each member. When there is none left
+  it gives out memory that nobody keeps, zeroed for each call, counts that
+  in `kern.patch.member_lost` and says so once in the log: the value is
+  lost, the kernel goes on. The same is given to code that runs when the
+  patch is disabled already, because something has kept the address of a
+  function that only the patch has.
+- **Nobody says what the object is inside of.** The new code has a pointer
+  to a structure, which may be the member of another one, the item of an
+  array, a part of a page. So a free asks for every member that lies in
+  the memory that goes. A member is in the chain of the 1024 bytes its
+  object begins in, not of the object's address; a free of a small object
+  looks at one chain or two, one of a page at four, each with the read
+  without a lock of above. The allocators report the size for it, and a
+  page that is freed is looked for by the address the kernel reaches it
+  at, too. That costs the frees of the kernel something only while a patch
+  with such members is enabled (`kern.patch.members`).
+
+An object on the stack of the running thread has no free that would take
+its members away, so it gets the memory that nobody keeps. The tool
+refuses the ones it can see (section 2). An object that is freed under SMR
+keeps the memory of its members for the readers that are still there: it
+becomes one of the 64, not free memory.
+
+`livepatch_members_add()` runs in the patch's `pre_patch` hook, which
+`build` writes, before that of the user, and `livepatch_members_remove()`
+in `post_unpatch`, or in `post_patch` when the switch failed. A member has
+the number that its name gives, and is kept as long as one patch that has
+it is enabled: a cumulative patch finds the values of the one it
+replaces, and one with another size under the same name is refused. The
+module of a replaced patch, whose hooks do not run, gives its members up
+when it is unloaded. The last one that goes takes the values with it.
+
+`keep.vm` has a structure in the data of a module, inside another one from
+`malloc(9)`, in an array there and from a UMA zone, frees and makes them
+again hundreds of times, also while the patch is switched thread by
+thread; and `struct loginclass` of the kernel, whose uses are in two
+files.
 
 ### 4.8 Modules as targets
 
@@ -2498,6 +2605,13 @@ open; the branch's form has neither.
   `vm_page_free_prep()`, and only while the patch follows their id.
   An object that a subsystem keeps and hands out again without
   freeing it keeps its variables; the patch has to free those itself.
+  The same goes for the members of `--keep-layout`: the next user of such
+  an object finds what the last one has left in them, unless the code
+  that hands it out sets each member.
+- **A member beside its object is not in it** (section 2, 4.7). A copy or
+  a clear of the whole object does not reach it, an object that is there
+  begins with zeros, and each use is a call that takes a lock. In code
+  that runs for every packet that is to be measured.
 - **A module of another build keeps the patch out, or is kept out by
   it** (4.8): there is no way to load both and leave that module
   unpatched. A patch for a file that is part of the kernel and of
@@ -2518,8 +2632,9 @@ open; the branch's form has neither.
   files of both, because they have no directory in common. A binary
   module without its objects cannot be a target.
 - **The tool compares layouts, not meanings.** A structure that gets
-  another layout is refused (section 2), for the objects that are there
-  keep the old one, and a constant of an enumeration that gets another
+  another layout is refused, or keeps the old one with its new members
+  beside it (section 2), for the objects that are there have no room for
+  them, and a constant of an enumeration that gets another
   number is named in a warning. What else the same bytes stand for no
   debug information says: a macro with another value, a flag that is
   used for something else, a lock that now protects one member more. New
@@ -2530,8 +2645,7 @@ open; the branch's form has neither.
   replaces the first value of an object that still holds it. What the
   kernel has made of the old values since (a sum of a table, a copy in
   an allocated structure, an entry in a list) is not touched; that is a
-  hook's work. An object that grows cannot be changed, nor can a
-  structure get a field: that is for a shadow variable (4.7). A table of
+  hook's work. An object that grows cannot be changed. A table of
   vnode operations of a module that was not built with the kernel does
   not follow the one it takes its operations from.
 - **Pointers to what only the patch has.** A function or variable that a
@@ -2599,7 +2713,8 @@ open; the branch's form has neither.
 6. Atomic replace (a cumulative patch replaces all earlier ones), shadow
    variables for new data, freed with their objects when the patch
    asks, in a table that grows and shrinks with their number, also
-   for objects inside other memory and for pages (done: 4.6, 4.7);
+   for objects inside other memory and for pages, and the new members of
+   a structure as such variables (done: 4.6, 4.7);
    what is left: objects a subsystem keeps and hands out again
    without freeing them.
 7. Functions of modules as targets (done: 4.8); arm64 (done: 4.13; what
@@ -2670,6 +2785,16 @@ open; the branch's form has neither.
     table gets its 65536 chains, half freed with their objects and
     half with `free_all`, after which it has 1024 again and the
     tables done with are freed;
+  - `tests/realkernel/keep.vm`: patches that add members to a structure,
+    built with `--keep-layout` (4.7). Five objects of the test module,
+    in its data, inside others, in an array and from a zone, begin with
+    zeros, keep what the new code puts into the members, and lose it with
+    their memory, when they are freed or the module goes; a cumulative
+    patch with one member more finds the values of the first; 100
+    switches with all threads at once and 40 thread by thread under a
+    loop that frees the objects and makes them again leave nothing
+    behind. For `struct loginclass` of the kernel a callback sets the new
+    member of an object that is there;
   - `tests/realkernel/replace.vm`: a cumulative patch takes the place of
     two enabled sets (one function redirected anew with its shadow
     variable taken over, one given back its code), the replaced modules

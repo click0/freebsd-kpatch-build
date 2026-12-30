@@ -1,0 +1,46 @@
+--- a/sys/kern/kern_loginclass.c
++++ b/sys/kern/kern_loginclass.c
+@@ -134,14 +134,17 @@
+ 	lc = curthread->td_ucred->cr_loginclass;
+ 	if (strcmp(name, lc->lc_name) == 0) {
+ 		loginclass_hold(lc);
++		atomic_add_int(&lc->lc_finds, 1);
+ 		return (lc);
+ 	}
+ 
+ 	rw_rlock(&loginclasses_lock);
+ 	lc = loginclass_lookup(name);
+ 	rw_runlock(&loginclasses_lock);
+-	if (lc != NULL)
++	if (lc != NULL) {
++		atomic_add_int(&lc->lc_finds, 1);
+ 		return (lc);
++	}
+ 
+ 	new_lc = malloc(sizeof(*new_lc), M_LOGINCLASS, M_ZERO | M_WAITOK);
+ 	racct_create(&new_lc->lc_racct);
+--- a/sys/kern/kern_proc.c
++++ b/sys/kern/kern_proc.c
+@@ -1129,8 +1129,10 @@
+ 			if (cred->cr_prison != curthread->td_ucred->cr_prison)
+ 				kp->ki_jid = cred->cr_prison->pr_id;
+ 		}
+-		strlcpy(kp->ki_loginclass, cred->cr_loginclass->lc_name,
+-		    sizeof(kp->ki_loginclass));
++		/* kpatch-build test: how often it was looked for */
++		snprintf(kp->ki_loginclass, sizeof(kp->ki_loginclass), "%s.%u",
++		    cred->cr_loginclass->lc_name,
++		    cred->cr_loginclass->lc_finds);
+ 	}
+ 	ps = p->p_sigacts;
+ 	if (ps) {
+--- a/sys/sys/loginclass.h
++++ b/sys/sys/loginclass.h
+@@ -40,6 +40,7 @@
+ 	LIST_ENTRY(loginclass)	lc_next;
+ 	char			lc_name[MAXLOGNAME];
+ 	u_int			lc_refcount;
++	u_int			lc_finds;
+ 	struct racct		*lc_racct;
+ };
+ 

@@ -73,6 +73,7 @@
 #include <sys/malloc.h>
 #include <sys/module.h>
 #include <sys/mutex.h>
+#include <sys/pcpu.h>
 #include <sys/proc.h>
 #include <sys/queue.h>
 #include <sys/sbuf.h>
@@ -91,9 +92,11 @@
 #include <vm/pmap.h>
 #include <vm/vm_map.h>
 #include <vm/vm_kern.h>
+#include <vm/vm_page.h>
 
 #include <machine/cpu.h>
 #include <machine/elf.h>
+#include <machine/stack.h>
 
 #include "linker_if.h"
 
@@ -3342,6 +3345,8 @@ livepatch_set_func(struct livepatch_set *s, uintptr_t old_addr)
 	return (NULL);
 }
 
+static void	livepatch_members_left(linker_file_t lf);
+
 /* The function of one of the sets that are being replaced, by its old one. */
 static struct livepatch_func *
 livepatch_replaced_func(struct livepatch_set **replaced, size_t nreplaced,
@@ -4246,6 +4251,7 @@ livepatch_transition(struct livepatch_set *s, bool enable, bool replace,
 		printf("livepatch: %s: replaced by %s\n",
 		    rv->replaced[i]->name, s->name);
 		livepatch_data_told(rv->replaced[i]);
+		livepatch_members_left(rv->replaced[i]->file->lf);
 	}
 	if (error == 0 && !enable)
 		livepatch_data_told(s);
@@ -5149,6 +5155,7 @@ livepatch_tr_finish(struct livepatch_tr *tr)
 			tr->replaced[i]->enabled = false;
 			printf("livepatch: %s: replaced by %s\n",
 			    tr->replaced[i]->name, s->name);
+			livepatch_members_left(tr->replaced[i]->file->lf);
 		}
 		s->enabled = true;
 		printf("livepatch: %s: enabled\n", s->name);
@@ -5970,7 +5977,10 @@ livepatch_link_unload(linker_file_t lf)
 	/* Nothing waits to be written into text that is going away. */
 	text_deferred_forget((uintptr_t)lf->address,
 	    (uintptr_t)lf->address + lf->size);
+	/* The objects in the file's own data go with it. */
+	LIVEPATCH_MEMORY_FREED(lf->address, lf->size);
 	sx_xlock(&livepatch_lock);
+	livepatch_members_left(lf);
 	m = livepatch_mod_find(lf);
 	if (m != NULL)
 		TAILQ_REMOVE(&livepatch_mods, m, link);
@@ -6058,6 +6068,13 @@ SYSINIT(livepatch, SI_SUB_KLD, SI_ORDER_ANY, livepatch_init, NULL);
  *   free that read the pointer before the table was done with may still
  *   read one of its heads, and all of them say "moved".  The calls that
  *   may sleep free such tables; the others leave them on a list.
+ *
+ * The members that a patch adds to a structure (livepatch_member_ref())
+ * are variables of a second kind, in the same table: a member's object
+ * can lie anywhere inside the memory that is freed, so its chain is that
+ * of the LIVEPATCH_MEMBER_GRAIN bytes its object begins in, and a free
+ * looks at the chains of all the memory it is given
+ * (livepatch_members_gone()).
  */
 static MALLOC_DEFINE(M_LIVEPATCH_SHADOW, "livepatch_shadow",
     "Shadow variables of kernel live patches");
@@ -6072,6 +6089,9 @@ static MALLOC_DEFINE(M_LIVEPATCH_SHTAB, "livepatch_shtab",
 #define	LIVEPATCH_SHADOW_SPARSE	32	/* chains a variable that ask for fewer */
 #define	LIVEPATCH_SHADOW_STEP	8	/* chains a call moves on its way */
 #define	LIVEPATCH_SHADOW_PIECE	4096	/* chains in one hold of the mutex */
+#define	LIVEPATCH_MEMBER_GRAIN	1024UL	/* bytes whose objects share one */
+#define	LIVEPATCH_MEMBER_BATCH	64	/* chains a free reads at a time */
+#define	LIVEPATCH_MEMBER_SPARES	64	/* records kept for each member */
 
 /* An id whose variables are freed with their objects. */
 struct livepatch_shadow_follow {
@@ -6086,7 +6106,8 @@ struct livepatch_shadow_follow {
  * that begins elsewhere (livepatch_shadow_within()): the link is in the
  * chain of that address, which is what a free reports, and has no data.
  * A variable and its link point at each other, and leave the table
- * together (livepatch_shadow_take()).
+ * together (livepatch_shadow_take()).  A member has no link: it is in
+ * the chain of the place its object begins in.
  */
 struct livepatch_shadow {
 	LIST_ENTRY(livepatch_shadow) link;
@@ -6095,10 +6116,10 @@ struct livepatch_shadow {
 	struct livepatch_shadow *other;	/* its link; of a link, its variable */
 	struct livepatch_shadow_follow *fl;	/* once its object is freed */
 	bool		islink;
+	bool		member;		/* livepatch_member_ref() */
 	char		data[] __aligned(sizeof(uintmax_t) * 2);
 };
 LIST_HEAD(livepatch_shadow_head, livepatch_shadow);
-
 
 struct livepatch_shadow_table {
 	struct livepatch_shadow_head *heads;
@@ -6171,6 +6192,20 @@ livepatch_shadow_hash(const void *obj)
 	return (((uintptr_t)obj * 0x9e3779b97f4a7c15UL) >> 32);
 }
 
+/* The address whose chain a member of an object is in. */
+static const void *
+livepatch_member_place(const void *obj)
+{
+	return ((const void *)((uintptr_t)obj & ~(LIVEPATCH_MEMBER_GRAIN - 1)));
+}
+
+/* The same for any record. */
+static const void *
+livepatch_shadow_place(const struct livepatch_shadow *sh)
+{
+	return (sh->member ? livepatch_member_place(sh->obj) : sh->obj);
+}
+
 /* The chain of an object's variables: where they are, and where one goes. */
 static struct livepatch_shadow_head *
 livepatch_shadow_chain(const void *obj)
@@ -6214,7 +6249,7 @@ livepatch_shadow_step(u_long n)
 		for (; sh != NULL; sh = next) {
 			next = LIST_NEXT(sh, link);
 			LIST_INSERT_HEAD(&nt->heads[livepatch_shadow_hash(
-			    sh->obj) & nt->mask], sh, link);
+			    livepatch_shadow_place(sh)) & nt->mask], sh, link);
 		}
 	}
 	if (livepatch_shadow_moved <= t->mask)
@@ -6394,7 +6429,8 @@ livepatch_shadow_find(const void *obj, uintptr_t id)
 
 	mtx_assert(&livepatch_shadow_mtx, MA_OWNED);
 	LIST_FOREACH(sh, livepatch_shadow_chain(obj), link) {
-		if (sh->obj == obj && sh->id == id && !sh->islink)
+		if (sh->obj == obj && sh->id == id && !sh->islink &&
+		    !sh->member)
 			return (sh);
 	}
 	return (NULL);
@@ -6581,7 +6617,7 @@ livepatch_shadow_gone(const void *obj, bool late)
 	head = livepatch_shadow_chain(obj);
 	for (sh = LIST_FIRST(head); sh != NULL; sh = next) {
 		next = LIST_NEXT(sh, link);
-		if (sh->obj != obj)
+		if (sh->obj != obj || sh->member)
 			continue;
 		fl = livepatch_shadow_follow_find(sh->id);
 		if (fl == NULL)
@@ -6768,17 +6804,18 @@ livepatch_shadow_free(const void *obj, uintptr_t id,
 	(void)livepatch_shadow_try(M_NOWAIT);
 }
 
-void
-livepatch_shadow_free_all(uintptr_t id, livepatch_shadow_dtor_t *dtor)
+/*
+ * Take the variables with an id, or a member's, out of the table, into
+ * gone.  Called and left with the mutex held.
+ */
+static void
+livepatch_shadow_sweep(uintptr_t id, bool member,
+    struct livepatch_shadow_head *gone)
 {
 	struct livepatch_shadow_table *t;
-	struct livepatch_shadow_head gone;
 	struct livepatch_shadow *sh, *next;
-	struct livepatch_shadow_follow *fl;
 	u_long chains, end, gen, i;
 
-	LIST_INIT(&gone);
-	mtx_lock_spin(&livepatch_shadow_mtx);
 	/*
 	 * Every chain of one table, a piece at a time: between two pieces
 	 * the mutex is given up, for the interrupts and for whoever waits
@@ -6786,9 +6823,9 @@ livepatch_shadow_free_all(uintptr_t id, livepatch_shadow_dtor_t *dtor)
 	 * that is begun between two pieces means another walk: a variable
 	 * may have gone from a chain ahead to one that seems done, and the
 	 * table walked may be freed once that one is filled.  That happens
-	 * a few times in the life of a system.  The id is followed until
-	 * the walk is over, so that an object freed meanwhile takes its
-	 * variable along as before.
+	 * a few times in the life of a system.  The id is followed (a
+	 * member kept) until the walk is over, so that an object freed
+	 * meanwhile takes its variable along as before.
 	 */
 	for (;;) {
 		while (livepatch_shadow_next != NULL) {
@@ -6805,11 +6842,12 @@ livepatch_shadow_free_all(uintptr_t id, livepatch_shadow_dtor_t *dtor)
 				for (sh = LIST_FIRST(&t->heads[i]); sh != NULL;
 				    sh = next) {
 					next = LIST_NEXT(sh, link);
-					if (sh->id != id)
+					if (sh->id != id ||
+					    sh->member != member)
 						continue;
 					next = livepatch_shadow_after(sh);
 					sh = livepatch_shadow_take(sh);
-					LIST_INSERT_HEAD(&gone, sh, link);
+					LIST_INSERT_HEAD(gone, sh, link);
 				}
 			}
 			mtx_unlock_spin(&livepatch_shadow_mtx);
@@ -6818,6 +6856,18 @@ livepatch_shadow_free_all(uintptr_t id, livepatch_shadow_dtor_t *dtor)
 		if (i == chains)
 			break;
 	}
+}
+
+void
+livepatch_shadow_free_all(uintptr_t id, livepatch_shadow_dtor_t *dtor)
+{
+	struct livepatch_shadow_head gone;
+	struct livepatch_shadow *sh, *next;
+	struct livepatch_shadow_follow *fl;
+
+	LIST_INIT(&gone);
+	mtx_lock_spin(&livepatch_shadow_mtx);
+	livepatch_shadow_sweep(id, false, &gone);
 	/* The id is done with: nothing of it is left to follow. */
 	fl = livepatch_shadow_follow_find(id);
 	if (fl != NULL) {
@@ -6833,4 +6883,457 @@ livepatch_shadow_free_all(uintptr_t id, livepatch_shadow_dtor_t *dtor)
 	if (fl != NULL)
 		livepatch_shadow_follow_end(fl);
 	livepatch_shadow_settle();
+}
+
+/*
+ * Members that a patch adds to a structure (kpatch-build build
+ * --keep-layout): the structure keeps its layout, and the new code asks
+ * for each new member of an object here.  An object may be anywhere, in
+ * the middle of an allocation too, and the code may run anywhere but in
+ * an NMI; livepatch_member_ref() never fails.  It takes a record from the
+ * spares of the member where malloc(9) must not be called, and hands out
+ * memory that nobody keeps (kern.patch.member_lost) when there is none.
+ * It does so too when no patch has the member any more: the kernel may
+ * have kept the address of a function that a patch had brought, and call it
+ * after the patch was disabled.
+ *
+ * A member is kept as long as a patch that is enabled, or being enabled,
+ * asks for it: a cumulative patch finds the values of the patch it
+ * replaces.  livepatch_lock guards the owners, the mutex of the shadow
+ * variables the rest.
+ */
+struct livepatch_member_owner {
+	LIST_ENTRY(livepatch_member_owner) link;
+	const struct livepatch_member *m;	/* in the patch */
+};
+
+struct livepatch_member_kept {
+	LIST_ENTRY(livepatch_member_kept) link;
+	uintptr_t	id;
+	size_t		size;
+	LIST_HEAD(, livepatch_member_owner) owners;
+	struct livepatch_shadow_head spares;
+	u_int		nspares;
+	u_long		lost;
+	bool		told;
+	void		*scratch;	/* what is handed out when lost */
+	char		name[64];
+};
+
+static LIST_HEAD(, livepatch_member_kept) livepatch_members =
+    LIST_HEAD_INITIALIZER(livepatch_members);
+u_int __read_mostly livepatch_members_kept;
+static u_long livepatch_member_lost;
+/* What is handed out for a member that no patch has any more. */
+static long livepatch_member_nobody[howmany(LIVEPATCH_MEMBER_MAX,
+    sizeof(long))];
+static bool livepatch_member_nobody_told;
+
+SYSCTL_UINT(_kern_patch, OID_AUTO, members, CTLFLAG_RD,
+    &livepatch_members_kept, 0,
+    "Members of structures that patches keep beside the objects");
+SYSCTL_ULONG(_kern_patch, OID_AUTO, member_lost, CTLFLAG_RD,
+    &livepatch_member_lost, 0,
+    "Uses of such members that found no memory, no patch, or an object on "
+    "the stack");
+
+static struct livepatch_member_kept *
+livepatch_member_find(uintptr_t id)
+{
+	struct livepatch_member_kept *k;
+
+	mtx_assert(&livepatch_shadow_mtx, MA_OWNED);
+	LIST_FOREACH(k, &livepatch_members, link) {
+		if (k->id == id)
+			return (k);
+	}
+	return (NULL);
+}
+
+static struct livepatch_shadow *
+livepatch_member_get(const void *obj, uintptr_t id)
+{
+	struct livepatch_shadow *sh;
+
+	mtx_assert(&livepatch_shadow_mtx, MA_OWNED);
+	LIST_FOREACH(sh, livepatch_shadow_chain(livepatch_member_place(obj)),
+	    link) {
+		if (sh->obj == obj && sh->id == id && sh->member)
+			return (sh);
+	}
+	return (NULL);
+}
+
+static void
+livepatch_member_spare(struct livepatch_member_kept *k,
+    struct livepatch_shadow *sh)
+{
+	mtx_assert(&livepatch_shadow_mtx, MA_OWNED);
+	LIST_INSERT_HEAD(&k->spares, sh, link);
+	k->nspares++;
+}
+
+/*
+ * The memory at start is given back, with the objects in it, and their
+ * members go.  As in livepatch_shadow_gone(), a free that finds nothing
+ * takes no lock.  When late the record's memory must stay: it becomes a
+ * spare of its member.
+ */
+static void
+livepatch_members_gone(uintptr_t start, size_t size, bool late)
+{
+	struct livepatch_shadow_table *t;
+	struct livepatch_shadow_head *head, gone;
+	struct livepatch_shadow *sh, *next;
+	struct livepatch_member_kept *k;
+	uintptr_t end, p;
+	u_long i, n, left;
+	bool any;
+
+	if (size == 0)
+		return;
+	LIST_INIT(&gone);
+	p = start & ~(LIVEPATCH_MEMBER_GRAIN - 1);
+	left = (start + size - 1) / LIVEPATCH_MEMBER_GRAIN -
+	    p / LIVEPATCH_MEMBER_GRAIN + 1;
+	end = start + size - 1;
+	for (; left != 0; left -= n, p += n * LIVEPATCH_MEMBER_GRAIN) {
+		n = MIN(left, LIVEPATCH_MEMBER_BATCH);
+		/* livepatch_shadow_reap() frees no table under these reads. */
+		critical_enter();
+		t = (struct livepatch_shadow_table *)atomic_load_ptr(
+		    &livepatch_shadow_tab);
+		for (any = false, i = 0; i < n && !any; i++)
+			any = atomic_load_ptr(&LIST_FIRST(&t->heads[
+			    livepatch_shadow_hash((const void *)(p +
+			    i * LIVEPATCH_MEMBER_GRAIN)) & t->mask])) != NULL;
+		atomic_thread_fence_rel();
+		critical_exit();
+		if (!any)
+			continue;
+		livepatch_shadow_lock();
+		for (i = 0; i < n; i++) {
+			head = livepatch_shadow_chain((const void *)(p +
+			    i * LIVEPATCH_MEMBER_GRAIN));
+			for (sh = LIST_FIRST(head); sh != NULL; sh = next) {
+				next = LIST_NEXT(sh, link);
+				if (!sh->member || (uintptr_t)sh->obj < start ||
+				    (uintptr_t)sh->obj > end)
+					continue;
+				(void)livepatch_shadow_take(sh);
+				livepatch_shadow_freed++;
+				k = late ? livepatch_member_find(sh->id) : NULL;
+				if (k != NULL)
+					livepatch_member_spare(k, sh);
+				else
+					LIST_INSERT_HEAD(&gone, sh, link);
+			}
+		}
+		mtx_unlock_spin(&livepatch_shadow_mtx);
+	}
+	LIST_FOREACH_SAFE(sh, &gone, link, next) {
+		if (!late) {
+			/* Comes back here, and finds nothing. */
+			livepatch_shadow_release(sh);
+			continue;
+		}
+		/* The member is being given up: livepatch_member_drop(). */
+		mtx_lock_spin(&livepatch_shadow_mtx);
+		LIST_INSERT_HEAD(&livepatch_shadow_late, sh, link);
+		livepatch_shadow_nlate++;
+		mtx_unlock_spin(&livepatch_shadow_mtx);
+	}
+}
+
+/*
+ * What the allocators report: memory; an item of uma(9), of a per-CPU zone
+ * with those of every CPU; and a page, with its struct vm_page and the
+ * objects in the page itself, which the kernel reaches by the direct map.
+ */
+void
+livepatch_shadow_memory_freed(const void *addr, size_t size)
+{
+
+	livepatch_members_gone((uintptr_t)addr, size, false);
+}
+
+void
+livepatch_shadow_item_freed(const void *item, size_t size, bool pcpu,
+    bool smr)
+{
+	int cpu;
+
+	/*
+	 * A reader under SMR may still be at an item that is freed, and
+	 * hold what livepatch_member_peek() has given it: the record keeps
+	 * its memory, as the item does.
+	 */
+	if (!pcpu) {
+		livepatch_members_gone((uintptr_t)item, size, smr);
+		return;
+	}
+	CPU_FOREACH(cpu)
+		livepatch_members_gone((uintptr_t)item +
+		    (uintptr_t)UMA_PCPU_ALLOC_SIZE * cpu, size, smr);
+}
+
+void
+livepatch_shadow_vmpage_freed(const struct vm_page *m)
+{
+
+	livepatch_members_gone((uintptr_t)m, sizeof(*m), true);
+	livepatch_members_gone((uintptr_t)PHYS_TO_DMAP(VM_PAGE_TO_PHYS(m)),
+	    PAGE_SIZE, true);
+}
+
+/* More spares, where malloc(9) may be called; what cannot be had waits. */
+static void
+livepatch_member_refill(struct livepatch_member_kept *k, u_int want, int max,
+    int mflags)
+{
+	struct livepatch_shadow *sh;
+
+	for (; max > 0 && atomic_load_int(&k->nspares) < want; max--) {
+		sh = malloc(sizeof(*sh) + k->size, M_LIVEPATCH_SHADOW,
+		    mflags | M_ZERO);
+		if (sh == NULL)
+			break;
+		mtx_lock_spin(&livepatch_shadow_mtx);
+		livepatch_member_spare(k, sh);
+		mtx_unlock_spin(&livepatch_shadow_mtx);
+	}
+}
+
+const void *
+livepatch_member_peek(const void *obj, uintptr_t id)
+{
+	struct livepatch_shadow *sh;
+
+	livepatch_shadow_lock();
+	sh = livepatch_member_get(obj, id);
+	mtx_unlock_spin(&livepatch_shadow_mtx);
+	return (sh != NULL ? sh->data : zero_region);
+}
+
+void *
+livepatch_member_ref(const void *obj, uintptr_t id, size_t size)
+{
+	struct livepatch_shadow_table *nt;
+	struct livepatch_member_kept *k;
+	struct livepatch_shadow *sh, *new;
+	u_long lost;
+	void *data;
+	bool may, stack, tell;
+
+	livepatch_shadow_lock();
+	sh = livepatch_member_get(obj, id);
+	mtx_unlock_spin(&livepatch_shadow_mtx);
+	if (sh != NULL)
+		return (sh->data);
+	/*
+	 * An object on this thread's stack: nothing would tell when it goes,
+	 * and the next one at its place would find what it has left.
+	 */
+	stack = kstack_contains(curthread, (vm_offset_t)obj, 1);
+	may = curthread->td_critnest == 0 && !SCHEDULER_STOPPED();
+	new = NULL;
+	nt = NULL;
+	if (may && !stack) {
+		new = malloc(sizeof(*new) + size, M_LIVEPATCH_SHADOW,
+		    M_NOWAIT | M_USE_RESERVE | M_ZERO);
+		nt = livepatch_shadow_resized(M_NOWAIT);
+	}
+	livepatch_shadow_lock();
+	if (livepatch_shadow_begin(nt))
+		nt = NULL;
+	k = livepatch_member_find(id);
+	if (k == NULL || k->size != size) {
+		livepatch_member_lost++;
+		data = livepatch_member_nobody;
+		memset(data, 0, MIN(size, sizeof(livepatch_member_nobody)));
+		tell = may && !livepatch_member_nobody_told;
+		if (tell)
+			livepatch_member_nobody_told = true;
+		mtx_unlock_spin(&livepatch_shadow_mtx);
+		if (may) {
+			free(new, M_LIVEPATCH_SHADOW);
+			free(nt, M_LIVEPATCH_SHTAB);
+		}
+		if (tell)
+			printf("livepatch: code of a patch that is disabled "
+			    "uses the member %#jx; what it writes there is "
+			    "lost (kern.patch.member_lost)\n", (uintmax_t)id);
+		return (data);
+	}
+	sh = livepatch_member_get(obj, id);
+	if (sh == NULL && !stack) {
+		if ((sh = new) != NULL)
+			new = NULL;
+		else if ((sh = LIST_FIRST(&k->spares)) != NULL) {
+			LIST_REMOVE(sh, link);
+			k->nspares--;
+			/* One that was in use before (livepatch_members_gone()). */
+			memset(sh->data, 0, size);
+		}
+		if (sh != NULL) {
+			sh->obj = obj;
+			sh->id = id;
+			sh->member = true;
+			LIST_INSERT_HEAD(livepatch_shadow_chain(
+			    livepatch_member_place(obj)), sh, link);
+			livepatch_shadow_count++;
+		}
+	}
+	if (sh != NULL)
+		data = sh->data;
+	else {
+		k->lost++;
+		livepatch_member_lost++;
+		data = k->scratch;
+		memset(data, 0, size);
+	}
+	/* Somebody else was first. */
+	if (new != NULL)
+		livepatch_member_spare(k, new);
+	lost = may && !k->told ? k->lost : 0;
+	if (lost != 0)
+		k->told = true;
+	mtx_unlock_spin(&livepatch_shadow_mtx);
+	if (!may)
+		return (data);
+	free(nt, M_LIVEPATCH_SHTAB);
+	if (lost != 0)
+		printf("livepatch: %lu uses of the member %s are lost: no "
+		    "memory, or an object on the stack "
+		    "(kern.patch.member_lost)\n", lost, k->name);
+	livepatch_member_refill(k, LIVEPATCH_MEMBER_SPARES / 2, 4, M_NOWAIT);
+	return (data);
+}
+
+/* The last patch that has asked for the member is gone: so are its values. */
+static void
+livepatch_member_drop(struct livepatch_member_kept *k)
+{
+	struct livepatch_shadow_head gone;
+	struct livepatch_shadow *sh, *next;
+
+	sx_assert(&livepatch_lock, SA_XLOCKED);
+	LIST_INIT(&gone);
+	mtx_lock_spin(&livepatch_shadow_mtx);
+	livepatch_shadow_sweep(k->id, true, &gone);
+	LIST_REMOVE(k, link);
+	livepatch_members_kept--;
+	mtx_unlock_spin(&livepatch_shadow_mtx);
+	LIST_FOREACH_SAFE(sh, &gone, link, next)
+		livepatch_shadow_release(sh);
+	LIST_FOREACH_SAFE(sh, &k->spares, link, next)
+		livepatch_shadow_release(sh);
+	free(k->scratch, M_LIVEPATCH_SHADOW);
+	free(k, M_LIVEPATCH_SHADOW);
+	livepatch_shadow_settle();
+}
+
+static int
+livepatch_member_add(const struct livepatch_member *m)
+{
+	struct livepatch_member_kept *k, *old;
+	struct livepatch_member_owner *o;
+
+	if (m->size == 0 || m->size > LIVEPATCH_MEMBER_MAX) {
+		printf("livepatch: member %s of %zu bytes: at most %d are "
+		    "kept\n", m->name, m->size, LIVEPATCH_MEMBER_MAX);
+		return (EINVAL);
+	}
+	mtx_lock_spin(&livepatch_shadow_mtx);
+	old = livepatch_member_find(m->id);
+	mtx_unlock_spin(&livepatch_shadow_mtx);
+	if (old != NULL && old->size != m->size) {
+		printf("livepatch: member %s has %zu bytes here, %zu (%s) in "
+		    "the patch that is enabled\n", m->name, m->size, old->size,
+		    old->name);
+		return (EEXIST);
+	}
+	if (old != NULL) {
+		LIST_FOREACH(o, &old->owners, link) {
+			if (o->m == m)
+				return (0);
+		}
+	}
+	o = malloc(sizeof(*o), M_LIVEPATCH_SHADOW, M_WAITOK | M_ZERO);
+	o->m = m;
+	if (old != NULL) {
+		LIST_INSERT_HEAD(&old->owners, o, link);
+		return (0);
+	}
+	k = malloc(sizeof(*k), M_LIVEPATCH_SHADOW, M_WAITOK | M_ZERO);
+	k->id = m->id;
+	k->size = m->size;
+	LIST_INIT(&k->owners);
+	LIST_INIT(&k->spares);
+	LIST_INSERT_HEAD(&k->owners, o, link);
+	k->scratch = malloc(m->size, M_LIVEPATCH_SHADOW, M_WAITOK | M_ZERO);
+	strlcpy(k->name, m->name, sizeof(k->name));
+	livepatch_member_refill(k, LIVEPATCH_MEMBER_SPARES,
+	    LIVEPATCH_MEMBER_SPARES, M_WAITOK);
+	mtx_lock_spin(&livepatch_shadow_mtx);
+	LIST_INSERT_HEAD(&livepatch_members, k, link);
+	livepatch_members_kept++;
+	mtx_unlock_spin(&livepatch_shadow_mtx);
+	return (0);
+}
+
+int
+livepatch_members_add(const struct livepatch_member *m, size_t n)
+{
+	size_t i;
+	int error;
+
+	sx_assert(&livepatch_lock, SA_XLOCKED);
+	for (i = 0; i < n; i++) {
+		error = livepatch_member_add(&m[i]);
+		if (error != 0) {
+			livepatch_members_remove(m, i);
+			return (error);
+		}
+	}
+	return (0);
+}
+
+/* The owners in [lo, hi) want their members no longer. */
+static void
+livepatch_members_disown(uintptr_t lo, uintptr_t hi)
+{
+	struct livepatch_member_kept *k, *next;
+	struct livepatch_member_owner *o, *onext;
+
+	sx_assert(&livepatch_lock, SA_XLOCKED);
+	LIST_FOREACH_SAFE(k, &livepatch_members, link, next) {
+		LIST_FOREACH_SAFE(o, &k->owners, link, onext) {
+			if ((uintptr_t)o->m < lo || (uintptr_t)o->m >= hi)
+				continue;
+			LIST_REMOVE(o, link);
+			free(o, M_LIVEPATCH_SHADOW);
+		}
+		if (LIST_EMPTY(&k->owners))
+			livepatch_member_drop(k);
+	}
+}
+
+void
+livepatch_members_remove(const struct livepatch_member *m, size_t n)
+{
+
+	livepatch_members_disown((uintptr_t)m, (uintptr_t)(m + n));
+}
+
+/*
+ * A patch was replaced, whose hooks do not run then, or its file is
+ * unloaded.
+ */
+static void
+livepatch_members_left(linker_file_t lf)
+{
+
+	livepatch_members_disown((uintptr_t)lf->address,
+	    (uintptr_t)lf->address + lf->size);
 }

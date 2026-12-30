@@ -459,12 +459,17 @@ of the sets it names only.</p>
   </div>
   <figcaption><span lang="en">A fix cannot add a field to a structure of a running kernel; it keeps the data beside the
   object, and can ask the kernel to free them when the object's memory is freed (for an object inside other
-  memory, a member of a structure or an item of a per-CPU zone, when that memory is: <code>livepatch_shadow_within()</code>). A set can also have four optional hooks: <code>pre_patch</code> and <code>pre_unpatch</code> may refuse a
+  memory, a member of a structure or an item of a per-CPU zone, when that memory is: <code>livepatch_shadow_within()</code>).
+  When the fix is a diff that adds a field, <code>build --keep-layout NAME</code> does this by itself: the structure
+  stays as it is, each use of the new field becomes such a lookup, and an object that is there begins with zeros in
+  it. A set can also have four optional hooks: <code>pre_patch</code> and <code>pre_unpatch</code> may refuse a
   switch, <code>post_patch</code> and <code>post_unpatch</code> get its result. <code>kpatch-build hooks-template
   [--shadow]</code> writes the file to start from.</span><span lang="uk">Виправлення не може додати поле в структуру
   працюючого ядра; воно тримає дані поруч з об'єктом і може доручити ядру звільняти їх, коли звільняється пам'ять об'єкта
   (для об'єкта всередині іншої пам'яті, поля структури чи елемента per-CPU зони, — коли звільняється та пам'ять:
-  <code>livepatch_shadow_within()</code>). Набір також може мати чотири необов'язкові хуки:
+  <code>livepatch_shadow_within()</code>). Коли виправлення — це діф, який додає поле, <code>build --keep-layout
+  NAME</code> робить це сам: структура лишається такою, як є, кожне використання нового поля стає таким пошуком, а
+  наявний об'єкт починає з нулів у ньому. Набір також може мати чотири необов'язкові хуки:
   <code>pre_patch</code> і <code>pre_unpatch</code> можуть заборонити перемикання, <code>post_patch</code> і
   <code>post_unpatch</code> отримують його результат. Початковий файл пише <code>kpatch-build hooks-template
   [--shadow]</code>.</span></figcaption>
@@ -529,14 +534,14 @@ kldunload fix_foo</pre>
 
 <h2 id="s13">13. <span lang="en">What it cannot do</span><span lang="uk">Чого воно не вміє</span></h2>
 <ul lang="en">
-  <li>Change a structure's layout (the tool compares the structures of both builds and refuses the patch; shadow variables are the way around) or the size of static data, or a value that the running kernel has changed since it started.</li>
+  <li>Change a structure's layout (the tool compares the structures of both builds and refuses the patch; new fields can be kept beside the objects: <code>--keep-layout</code>, shadow variables) or the size of static data, or a value that the running kernel has changed since it started.</li>
   <li>Patch assembly sources, or what the build generates other files from.</li>
   <li>Patch a function that some thread never leaves: the switch gives <code>EBUSY</code> and names the thread, or, thread by thread, stays open until it is turned round (a thread whose sleep a signal could end can be woken: <code>kern.patch.transition_wake</code>).</li>
   <li>Other architectures than amd64 and, with less of it, arm64: there a
     switch thread by thread stops the CPUs for a moment when it starts.</li>
 </ul>
 <ul lang="uk">
-  <li>Змінювати розкладку структури (інструмент порівнює структури обох збірок і відхиляє такий патч; натомість є тіньові змінні) чи розмір статичних даних або значення, яке запущене ядро змінило від свого старту.</li>
+  <li>Змінювати розкладку структури (інструмент порівнює структури обох збірок і відхиляє такий патч; нові поля можна тримати поруч з об'єктами: <code>--keep-layout</code>, тіньові змінні) чи розмір статичних даних або значення, яке запущене ядро змінило від свого старту.</li>
   <li>Патчити асемблерні файли або те, з чого збирання генерує інші файли.</li>
   <li>Патчити функцію, з якої якийсь потік ніколи не виходить: перемикання повертає <code>EBUSY</code> і називає потік, а потік за потоком лишається відкритим, доки його не розвернуть назад (потік, сон якого міг би перервати сигнал, можна розбудити: <code>kern.patch.transition_wake</code>).</li>
   <li>Інші архітектури, крім amd64 і, з меншими можливостями, arm64: там

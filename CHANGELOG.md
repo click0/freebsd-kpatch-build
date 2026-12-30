@@ -3,6 +3,21 @@
 ## Unreleased
 
 - The port (`port/sysutils/kpatch-build`) follows release 0.4.2.
+- `build --keep-layout NAME`: a patch that adds members to a structure is
+  built against the structure as it is, and the kernel keeps the new
+  members beside the objects. The diff stays as it is: the tool finds each
+  use of a new member by the messages of clang and rewrites it
+  (`kpb/members.py`). The members begin with zeros for an object that is
+  there, go with the memory the object lies in, and a cumulative patch
+  takes them over. Eight of the 13 fixes that were refused for a structure
+  so far are live patches with it. `kernel/` has two functions for it
+  (`livepatch_member_ref()`, `livepatch_member_peek()`) and the sysctls
+  `kern.patch.members` and `kern.patch.member_lost`; `uma_zfree(9)` and
+  `kmem_free(9)` report how much memory goes, so a kernel has to be built
+  with this `kernel/`. `keep.vm`, `tests/test_members.py`,
+  `tests/fuzz/test_fuzz_members.py`; docs/DESIGN.md 2 and 4.7.
+- `kernel/apply.sh` refuses a tree whose allocators have the hooks of an
+  older version. It took them for the new ones.
 - New code for a function of a module may use `THIS_MODULE` of LinuxKPI
   and go through the module's own linker sets (`SET_FOREACH()`). Such a
   patch loaded before and did something else: `THIS_MODULE` was the

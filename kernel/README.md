@@ -30,7 +30,7 @@ leave any idea from it.
 | `patches/sdt_machdep.c.diff`, `patches/sdt_machdep-arm64.c.diff` | `sys/x86/x86/sdt_machdep.c`, `sys/arm64/arm64/sdt_machdep.c` | DTrace's sdt asks that question |
 | `patches/cpu_machdep.c.diff`, or `patches/trap-nmi.c.diff` in FreeBSD 14 | `sys/x86/x86/cpu_machdep.c`, `sys/amd64/amd64/trap.c` | the handler of an NMI asks first whether a switch is being made |
 | `patches/mca.c.diff` | `sys/x86/x86/mca.c` | the handler of a machine check asks the same |
-| `patches/kern_malloc.c.diff`, `patches/uma_core.c.diff`, `patches/vm_kern.c.diff`, `patches/vm_page.c.diff` | `sys/kern/kern_malloc.c`, `sys/vm/uma_core.c`, `sys/vm/vm_kern.c`, `sys/vm/vm_page.c` | `free(9)`, `uma_zfree(9)` and `kmem_free(9)` report what they are given, and a page that is freed its `struct vm_page`, while a patch has asked for its shadow variables to go with their objects |
+| `patches/kern_malloc.c.diff`, `patches/uma_core.c.diff`, `patches/vm_kern.c.diff`, `patches/vm_page.c.diff` | `sys/kern/kern_malloc.c`, `sys/vm/uma_core.c`, `sys/vm/vm_kern.c`, `sys/vm/vm_page.c` | `free(9)`, `uma_zfree(9)` and `kmem_free(9)` report what they are given (the last two also how large it is), and a page that is freed its `struct vm_page`, while a patch has asked for its shadow variables to go with their objects, or keeps new members beside them |
 | `patches/exception.S.diff`, `patches/trap.c.diff` | `sys/amd64/amd64/exception.S`, `sys/amd64/amd64/trap.c` | a breakpoint in kernel mode goes to the live-patching code first while it writes jumps with the other CPUs running (`trap.c`: with FRED) |
 | `patches/kern_thread.c.diff`, `patches/kern_fork.c.diff` | `sys/kern/kern_thread.c`, `sys/kern/kern_fork.c` | a thread that is made while a switch marks the threads marks itself |
 | `patches/kern_linker.c.diff` | `sys/kern/kern_linker.c` | an unload that a module or a handler refuses after it has begun: the patch can be used again |
@@ -398,6 +398,15 @@ with the variables and gets smaller again when they are gone),
 followed and what went that way, `kern.patch.shadow_within` how many
 variables go with other memory. Details: ../docs/DESIGN.md, 4.6 and
 4.7.
+
+A patch that adds members to a structure need not be written so:
+`kpatch-build build --keep-layout NAME` keeps the new members beside the
+objects by itself, in the same table (`livepatch_member_ref()`), and they
+go with the memory the object lies in, whatever that is. `sysctl
+kern.patch.members` shows how many such members the enabled patches have,
+and `kern.patch.member_lost` how often one was used that could not be kept
+(no memory in a place that cannot wait, an object on the stack, a patch
+that is disabled).
 
 ## License
 

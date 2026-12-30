@@ -9,8 +9,9 @@
 # kmem_alloc_contig(9) goes with its variables too.  An allocation of
 # malloc(9) larger than its zones comes this way a second time, after
 # free(9) reported it, and so do the slabs uma(9) gives back after
-# uma_zfree(9) reported their items: nothing is found then.  All of it is
-# inside #ifdef LIVEPATCH.
+# uma_zfree(9) reported their items: nothing is found then.  The members a
+# patch adds to a structure (LIVEPATCH_MEMORY_FREED()) are looked for in all
+# of the memory.  All of it is inside #ifdef LIVEPATCH.
 #
 # License: the changed file is BSD-3-Clause AND MIT-CMU (the University of
 # California and Carnegie-Mellon University); these changes are
@@ -34,13 +35,14 @@
 +#include <sys/livepatch.h>
 +#endif
  #include <sys/lock.h>
-@@ -717,6 +721,10 @@
+@@ -717,6 +721,11 @@
  {
  	struct vmem *arena;
  
 +#ifdef LIVEPATCH
 +	/* The shadow variables of a live patch that go with this memory. */
 +	LIVEPATCH_OBJECT_FREED(addr);
++	LIVEPATCH_MEMORY_FREED(addr, size);
 +#endif
  	size = round_page(size);
  	kasan_mark(addr, size, size, 0);

@@ -282,6 +282,11 @@ FREES=
 for f in kern/kern_malloc.c vm/uma_core.c vm/vm_kern.c vm/vm_page.c; do
 	[ -f "$SYS/$f" ] || die "no sys/$f in $1"
 	if grep -Eq 'LIVEPATCH_(OBJECT|PAGE)_FREED' "$SYS/$f"; then
+		# An older one may not tell all that kern_livepatch.c asks for.
+		(cd "$1" && patch -p1 -R -s -F0 --dry-run \
+		    < "$HERE/patches/$(basename "$f").diff") > /dev/null ||
+			die "sys/$f has the hooks of an older version;" \
+			    "restore the file (git checkout) and run this again"
 		continue
 	fi
 	FREES="$FREES $f"

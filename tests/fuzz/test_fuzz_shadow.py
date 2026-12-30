@@ -9,7 +9,8 @@ and no longer followed, allocations that fail when they may not wait,
 and at every unlock, now and then, what another CPU does meanwhile.  No
 variable may be lost, kept or freed twice, no destructor called wrongly,
 no table read after it was freed, and no free that reads without the
-mutex may miss a variable.
+mutex may miss a variable.  The members that patches add to structures
+are held to the same, with objects anywhere in the memory that is freed.
 
 Author: Vladyslav V. Prodan
 Contact: github.com/click0
@@ -39,7 +40,9 @@ HARNESS = os.path.join(HERE, "shadow-harness.c")
 SMALL = (("LIVEPATCH_SHADOW_HASH", "16"),
          ("LIVEPATCH_SHADOW_HASH_MAX", "(1UL << 10)"),
          ("LIVEPATCH_SHADOW_STEP", "2"),
-         ("LIVEPATCH_SHADOW_PIECE", "8"))
+         ("LIVEPATCH_SHADOW_PIECE", "8"),
+         ("LIVEPATCH_MEMBER_BATCH", "3"),
+         ("LIVEPATCH_MEMBER_SPARES", "4"))
 
 # Mistakes the harness must find: the code as it is, and with the mistake.
 KNOWN = (
@@ -56,12 +59,14 @@ KNOWN = (
       "\t\tfor (; sh != NULL; sh = next) {\n"
       "\t\t\tnext = LIST_NEXT(sh, link);\n"
       "\t\t\tLIST_INSERT_HEAD(&nt->heads[livepatch_shadow_hash(\n"
-      "\t\t\t    sh->obj) & nt->mask], sh, link);\n\t\t}",
+      "\t\t\t    livepatch_shadow_place(sh)) & nt->mask], sh, link);\n"
+      "\t\t}",
       "\t\tLIST_FIRST(head) = NULL;\n"
       "\t\tfor (; sh != NULL; sh = next) {\n"
       "\t\t\tnext = LIST_NEXT(sh, link);\n"
       "\t\t\tLIST_INSERT_HEAD(&nt->heads[livepatch_shadow_hash(\n"
-      "\t\t\t    sh->obj) & nt->mask], sh, link);\n\t\t}\n"
+      "\t\t\t    livepatch_shadow_place(sh)) & nt->mask], sh, link);\n"
+      "\t\t}\n"
       "\t\tatomic_store_ptr(&LIST_FIRST(head), LIVEPATCH_SHADOW_MOVED);")),
     ("a new variable in the next table while its chain in the old one "
      "is not moved",
@@ -82,11 +87,32 @@ KNOWN = (
       "\t\tnext = LIST_NEXT(next, link);\n",
       "")),
     ("a link taken for a variable of the object it is in",
-     ("if (sh->obj == obj && sh->id == id && !sh->islink)",
-      "if (sh->obj == obj && sh->id == id)")),
+     ("if (sh->obj == obj && sh->id == id && !sh->islink &&\n"
+      "\t\t    !sh->member)",
+      "if (sh->obj == obj && sh->id == id && !sh->member)")),
     ("the record of a variable that went with a page given back at once",
      ("\tlivepatch_shadow_gone(m, true);",
       "\tlivepatch_shadow_gone(m, false);")),
+    ("a member moved to the chain of its object, not of the place",
+     ("\t\t\t    livepatch_shadow_place(sh)) & nt->mask], sh, link);",
+      "\t\t\t    sh->obj) & nt->mask], sh, link);")),
+    ("a free that looks for members in the first place only",
+     ("\tfor (; left != 0; left -= n, p += n * LIVEPATCH_MEMBER_GRAIN) {",
+      "\tfor (left = 1; left != 0; left -= n) {")),
+    ("a spare handed out with what the last object left in it",
+     ("\t\t\tmemset(sh->data, 0, size);\n", "")),
+    ("a member taken for a variable of its object",
+     ("if (sh->obj == obj && sh->id == id && !sh->islink &&\n"
+      "\t\t    !sh->member)",
+      "if (sh->obj == obj && sh->id == id && !sh->islink)")),
+    ("a variable of an object freed as if it were a member",
+     ("if (!sh->member || (uintptr_t)sh->obj < start ||",
+      "if (sh->islink || (uintptr_t)sh->obj < start ||")),
+    ("memory for a member asked for where none may be",
+     ("\tmay = curthread->td_critnest == 0 && !SCHEDULER_STOPPED();",
+      "\tmay = !SCHEDULER_STOPPED();")),
+    ("the values of a member that another patch still wants",
+     ("\t\tif (LIST_EMPTY(&k->owners))\n", "")),
 )
 
 def body(mutate=None):
@@ -154,11 +180,15 @@ class ShadowFuzzTest(fuzzlib.FuzzCase):
         # and freed, another CPU in the middle of a walk that begins a
         # table, frees on other CPUs that found their variables,
         # allocations that failed, variables put inside other objects
-        # and freed with them, and records that waited because their
-        # variables went with a page.
+        # and freed with them, records that waited because their
+        # variables went with a page, and members: made, freed with a
+        # part of the memory, made of a spare, and lost, which is told,
+        # and asked for when no patch has them any more.
         self.assertEqual(most["chains"], 1 << 10, total)
         for key in ("nested", "dtors", "readers", "kept", "grew", "shrank",
-                    "gone", "walks", "fails", "within", "inside", "late"):
+                    "gone", "walks", "fails", "within", "inside", "late",
+                    "made", "went", "part", "lost", "spare", "peek",
+                    "told", "nobody"):
             self.assertGreater(total[key], 0, (key, total))
 
     def test_known_mistakes(self):

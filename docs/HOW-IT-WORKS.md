@@ -382,6 +382,12 @@ is freed, and `_within()` names that memory for an object inside it
 (a member of a structure, an item of a per-CPU zone).
 `kpatch-build hooks-template --shadow` writes an example.
 
+When the fix is a diff that adds a field, nobody has to write this:
+`build --keep-layout NAME` leaves the structure as it is, turns each use
+of the new field into such a lookup, and the kernel frees the field with
+the memory the object lies in. An object that is there begins with zeros
+in it.
+
 ### Hooks
 
 A set can have four optional callbacks: `pre_patch` and `pre_unpatch`
@@ -493,8 +499,8 @@ flowchart TD
 ## 13. What it cannot do
 
 - Change a structure's layout (the tool compares the structures of both
-  builds and refuses the patch; shadow variables are the way around) or
-  the size of static data, or a value that the running kernel has changed
+  builds and refuses the patch; new fields can be kept beside the
+  objects: `--keep-layout`, shadow variables) or the size of static data, or a value that the running kernel has changed
   since it started.
 - Patch assembly sources, or what the build generates other files from.
 - Patch a function that some thread never leaves: the switch gives
