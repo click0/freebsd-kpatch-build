@@ -35,7 +35,7 @@ import struct
 from . import a64, data, elf
 from .diff import (COPIED_SETS, DiffError, POSSIBLE_BIASES, SDT_TRACEPOINT_PLACE,
                    SDT_TRACEPOINT_SET, SDT_TRACEPOINT_SIZE, SYSCTL_SET)
-from .kernel import KernelError
+from .kernel import THIS_FILE, KernelError
 from .module import SET_ENDS
 
 
@@ -51,6 +51,8 @@ LIVEPATCH_SITES_SET = "set_livepatch_sites"
 # What dpcpu_alloc() and vnet_data_alloc() align the variables of a module
 # to, whatever they ask for.
 COPY_ALIGN = {"set_pcpu": 8, "set_vnet": 16}
+# kern_livepatch.c: what gives a patch the linker file of a module.
+_HAS_FILES = "livepatch_sym_file"
 # The old and new values of the static data that the kernel shall change.
 VALUES_SECTION = ".kpatch.values"
 
@@ -473,6 +475,9 @@ class _Extractor:
                 return wsym
             if name in self.shared:
                 return self.added_global(name, self.shared_global(name))
+            wsym = self.own_name(name)
+            if wsym is not None:
+                return wsym
             if self.t is not self.k and self.module_has_global(name):
                 return self.module_global(name)
             if self.t is not self.k and self.others is not None and \
@@ -569,6 +574,44 @@ class _Extractor:
         except KernelError:
             return False
         return True
+
+    def own_name(self, name):
+        """The symbol for a name that means the module whose code it is
+        in, or an end of a linker set of that module or of the kernel.
+        The linker of modules would take it for the patch's, where that
+        has such a set, and else for the kernel's; and the ends of a set
+        are weak symbols: with none of them the new code finds the set
+        empty.  None for another name."""
+        key = ("own", name)
+        if key in self.symmap:
+            return self.symmap[key]
+        try:
+            if name != THIS_FILE or self.t is self.k:
+                there = self.t.set_end(name)
+                if there is None:
+                    return None
+                pos, address = there[0], there[1].value
+            elif self.k.matches(_HAS_FILES):
+                # Where the kernel has that is not known, so an arm64
+                # patch reads the whole address.
+                pos = address = 0
+            else:
+                raise KernelError(
+                    "it is THIS_MODULE and has to be %s, not the patch, and "
+                    "this kernel has an older version of kernel/ of "
+                    "kpatch-build, which does not know that" % self.objname)
+        except KernelError as e:
+            self.res.errors.append(
+                "reference to '%s' cannot be satisfied: %s" % (name, e))
+            self.symmap[key] = self.undef(name)
+            return self.symmap[key]
+        lname = self.made_name(self.prefix, name)
+        self.symmap[key] = wsym = self.undef(lname)
+        if self.arm64:
+            self.address[wsym] = address
+        self.res.relocs.append(LocalReloc(
+            lname, name, pos, self.obj.srcfile, self.objname))
+        return wsym
 
     def module_global(self, name, other=None):
         """A global symbol of the module the object is part of, or of the
@@ -759,6 +802,9 @@ class _Extractor:
         """Writer symbol for what a pointer in the kernel or the module
         leads to (data.old_pointer())."""
         if isinstance(to, str):
+            own = self.own_name(to)
+            if own:
+                return own
             if self.k.matches(to):
                 return self.undef(to)
             other = self.others and self.others.provider(self.t, to, self.k)

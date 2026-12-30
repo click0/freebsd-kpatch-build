@@ -1,0 +1,77 @@
+# own.vm — names that mean the module in the new code of one (kpatch-build)
+#
+# Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh on a tree
+# with kernel/ (also part of --suite).  The linker of modules gives some
+# names a value of its own for each file it links: __this_linker_file is
+# the file (THIS_MODULE of LinuxKPI), and __start_set_NAME and
+# __stop_set_NAME are the ends of its linker set.  In the new code of a
+# module's function they are those of the module: of the patch the file is
+# another one, the set is empty, and a set the kernel has too would be the
+# kernel's.  module-own.patch changes the function of kpbmod_own.c in the
+# test module that shows all three.
+#
+#	debug.kpbmod.own	file kpbmod.ko same 1 set 3 sum 111 oids N
+#	  module-own.patch	new file kpbmod.ko same 2 set 3 sum 111 oids N
+#
+# N is the number of sysctls of the module; "same" counts the code and the
+# data of the patch that agree with the pointer in the module's data.
+#
+# kernel-set.patch is for the kernel: it brings a sysctl, so the patch has
+# a set of that name, and counts those of the kernel in the new code.
+#
+#	hw.machine_arch		amd64
+#	  kernel-set.patch	amd64 sysctls N (N: those in the kernel)
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.4.2
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+
+@module mod_own module-own.patch
+@module kern_set kernel-set.patch
+@include boot.vm
+kldstat -q -n kpbmod.ko
+@expect-rc 1
+
+kldload kpbmod && sysctl -n debug.kpbmod.own | tee /tmp/own
+@expect-rc 0
+@expect (?m)^file kpbmod\.ko same 1 set 3 sum 111 oids [1-9]\d?\s*$
+kldload /mnt/mod_own.ko && sysctl kern.patch.mod_own.enable=1
+@expect-rc 0
+sysctl -n debug.kpbmod.own
+@expect (?m)^new file kpbmod\.ko same 2 set 3 sum 111 oids [1-9]\d?\s*$
+# As many sysctls as before.
+test "$(sysctl -n debug.kpbmod.own | sed 's/.* oids//')" = "$(sed 's/.* oids//' /tmp/own)"
+@expect-rc 0
+
+# The module goes and comes back: another file, sets in another place.
+kldunload kpbmod && kldload cc_htcp && kldload kpbmod
+@expect-rc 0
+sysctl -n debug.kpbmod.own
+@expect (?m)^new file kpbmod\.ko same 2 set 3 sum 111 oids [1-9]\d?\s*$
+sysctl kern.patch.mod_own.enable=0 && sysctl -n debug.kpbmod.own
+@expect (?m)^file kpbmod\.ko same 1 set 3 sum 111 oids [1-9]\d?\s*$
+kldunload mod_own && kldunload kpbmod && kldunload cc_htcp
+@expect-rc 0
+
+# The patch is there before the module.
+kldload /mnt/mod_own.ko && sysctl kern.patch.mod_own.enable=1 && kldload kpbmod
+@expect-rc 0
+sysctl -n debug.kpbmod.own
+@expect (?m)^new file kpbmod\.ko same 2 set 3 sum 111 oids [1-9]\d?\s*$
+sysctl kern.patch.mod_own.enable=0 && kldunload mod_own && sysctl -n debug.kpbmod.own
+@expect (?m)^file kpbmod\.ko same 1 set 3 sum 111 oids [1-9]\d?\s*$
+kldunload kpbmod && rm /tmp/own
+@expect-rc 0
+
+# A set of the kernel is the kernel's, though the patch has one of the name.
+sysctl -n hw.machine_arch | grep sysctls
+@expect-rc 1
+kldload /mnt/kern_set.ko && sysctl kern.patch.kern_set.enable=1
+@expect-rc 0
+sysctl -n debug.kpb_set hw.machine_arch
+@expect (?s)^1\s+(amd64|aarch64) sysctls \d{3,5}\s*$
+sysctl kern.patch.kern_set.enable=0 && kldunload kern_set
+@expect-rc 0
+sysctl -n hw.machine_arch
+@expect (?m)^(amd64|aarch64)\s*$

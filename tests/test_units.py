@@ -2961,6 +2961,7 @@ os.execv(sys.executable, [sys.executable, %(fakemake)r] + sys.argv[1:])
             check_patchable = staticmethod(lambda sym: [])
             per_thread_problem = staticmethod(lambda sym: None)
             endless = staticmethod(lambda sym: False)
+            set_end = staticmethod(lambda name: None)
             has = ("limit", "check", "deep")
 
             def matches(self, name):
@@ -3256,6 +3257,7 @@ os.execv(sys.executable, [sys.executable, %(fakemake)r] + sys.argv[1:])
         module.check_patchable.return_value = []
         module.per_thread_problem.return_value = None
         module.endless.return_value = False
+        module.set_end.return_value = None
         for name, target in (("addr", None), ("addrmod", module)):
             d, ex, relas = self.extract_pair(name, orig, patched, target)
             self.assertEqual(d.changed, ["again", "table", "tick"])

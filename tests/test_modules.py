@@ -1094,6 +1094,96 @@ class OtherModulesTest(ModuleCase):
             "'added' is new in one.ko and in two.ko; which of them third.ko "
             "means cannot be told"])
 
+    # What <sys/linker.h>, <sys/linker_set.h> and LinuxKPI have.
+    OWN = ("extern char __this_linker_file;\n"
+           "extern int *__attribute__((weak)) __start_set_own;\n"
+           "extern int *__attribute__((weak)) __stop_set_own;\n"
+           "%s\n"
+           "static void *const owner[] = { &__this_linker_file, 0 };\n"
+           "void *__attribute__((noinline)) own_file(int x)\n"
+           "{ return x == %d ? owner[x & 1] : &__this_linker_file; }\n"
+           "int __attribute__((noinline)) own_count(int x)\n"
+           "{ return &__stop_set_own - &__start_set_own + x + %d; }\n")
+    ENTRY = ("static int one = 1;\nstatic int *const in_set\n"
+             "__attribute__((used, section(\"set_own\"))) = &one;")
+
+    def own_names(self, entry, new=(3, 5), kernel_knows=True):
+        """(the module, the extraction) of a patch for both functions of
+        OWN in own.ko, the module that has them."""
+        w = self.work()
+        ko = self.kld(w, "own", self.OWN % (entry, 2, 4))
+        old, pat = (diff.ObjInfo(self.compile(
+            os.path.join(w, d), "own", self.OWN % ((entry,) + n)))
+            for d, n in (("o", (2, 4)), ("p", new)))
+        m = ModuleImage(ko)
+        knows = mock.patch.object(extract, "_HAS_FILES", "_start") \
+            if kernel_knows else contextlib.nullcontext()
+        with knows:
+            return m, w, extract.extract(
+                diff.diff_objects(old, pat), pat, KernelImage(self.kernel), 0,
+                os.path.join(w, "tu.o"), m, OtherModules([w]))
+
+    def test_names_that_mean_the_module(self):
+        # The linker of the kernel gives these to every file on its own:
+        # in a patch they would be the patch and an empty set.
+        m, w, ex = self.own_names(self.ENTRY)
+        self.assertEqual((ex.errors, ex.warnings), ([], []))
+        names = ["__start_set_own", "__stop_set_own", "__this_linker_file"]
+        self.assertEqual(sorted((r.real_name, r.sympos, r.obj)
+                                for r in ex.relocs),
+                         [(n, 0, "own.ko") for n in names])
+        syms = {s.name: s for s in elf.ElfFile(ex.out_path).symbols}
+        self.assertFalse(set(names) & set(syms))
+        for r in ex.relocs:
+            self.assertFalse(syms[r.local_name].defined)
+        # inspect finds them, too.
+        cfile = os.path.join(w, "meta.c")
+        with open(cfile, "w") as fh:
+            fh.write(module.render_meta_c(
+                "fix_own", [ex], KernelImage(self.kernel).build_id))
+        tp.sh([tp.CC, "-c"] + tp.KFLAGS + [cfile, "-o", cfile[:-2] + ".o"])
+        ko = os.path.join(w, "fix_own.ko")
+        tp.sh([tp.LD, "-r", "-o", ko, cfile[:-2] + ".o", ex.out_path])
+        rc, out, err = main("inspect", "--kernel", self.kernel,
+                            "--target", m.path, ko)
+        self.assertEqual(rc, 0, out + err)
+        self.assertRegex(out, r"reloc __stop_set_own #0 = own\.ko\+0x")
+        self.assertRegex(out, r"reloc \d: __this_linker_file #0 \(own\.ko\)")
+
+    def test_a_set_that_the_module_does_not_have(self):
+        # The kernel looks for one of its own then, as it does when it
+        # links the module, and the symbols are weak.
+        m, _w, ex = self.own_names("")
+        self.assertEqual((ex.errors, ex.warnings), ([], []))
+        self.assertEqual([r.real_name for r in ex.relocs],
+                         ["__this_linker_file"])
+        self.assertIsNone(m.set_end("__start_set_own"))
+        self.assertIsNone(m.set_end("own_count"))
+        syms = {s.name: s for s in elf.ElfFile(ex.out_path).symbols}
+        self.assertEqual(syms["__start_set_own"].bind, elf.STB_WEAK)
+
+    def test_a_set_nobody_goes_through(self):
+        # Nothing in the module asks for the ends, so the kernel's linker
+        # does not work them out.
+        w = self.work()
+        m = ModuleImage(self.kld(w, "quiet", self.ENTRY + "\nint x;\n"))
+        with self.assertRaisesRegex(KernelError, "quiet.ko has the linker "
+                                    "set set_own, but no code"):
+            m.set_end("__start_set_own")
+
+    def test_a_kernel_that_does_not_know_the_file(self):
+        _m, _w, ex = self.own_names(self.ENTRY, kernel_knows=False)
+        self.assertEqual(ex.warnings, [])
+        self.assertEqual(len(ex.errors), 1, ex.errors)
+        self.assertRegex(ex.errors[0], "'__this_linker_file' cannot be "
+                         "satisfied: it is THIS_MODULE and has to be own.ko, "
+                         "not the patch, and this kernel has an older version")
+        # The name is that of the function in kernel/.
+        with open(os.path.join(os.path.dirname(HERE), "kernel", "sys", "kern",
+                               "kern_livepatch.c")) as fh:
+            self.assertIn("\nstatic __noinline bool\n%s(" %
+                          extract._HAS_FILES, fh.read())
+
 
 def write_module_metas(moddir, makefile):
     """Meta files for the build directory of the module of

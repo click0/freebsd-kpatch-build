@@ -1,0 +1,23 @@
+--- a/sys/modules/kpbmod/kpbmod_own.c
++++ b/sys/modules/kpbmod/kpbmod_own.c
+@@ -44,6 +44,10 @@
+ SET_DECLARE(kpbmod_own_set, int);
+ SET_DECLARE(sysctl_set, struct sysctl_oid);
+ 
++/* A pointer in the data of the patch, too. */
++static struct linker_file *const volatile kpbmod_own_new =
++    (struct linker_file *)&__this_linker_file;
++
+ static int
+ kpbmod_own_show(SYSCTL_HANDLER_ARGS)
+ {
+@@ -61,7 +65,8 @@
+ 	code = (uintptr_t)&__this_linker_file;
+ 	__asm __volatile("" : "+r" (code));
+ 	same = (uint32_t)code == (uint32_t)(uintptr_t)lf;
+-	snprintf(buf, sizeof(buf), "file %s same %d set %d sum %d oids %d",
++	same += kpbmod_own_new == lf;
++	snprintf(buf, sizeof(buf), "new file %s same %d set %d sum %d oids %d",
+ 	    lf->filename, same, n, sum, (int)SET_COUNT(sysctl_set));
+ 	return (sysctl_handle_string(oidp, buf, sizeof(buf), req));
+ }

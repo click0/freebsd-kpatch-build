@@ -3835,3 +3835,78 @@ attempts.
 
 The port follows the release. `tools/vmtest/port-check.sh` passed its 50
 checks in the amd64 VM and in the arm64 one (15.2-STABLE).
+
+### 2026-12-30: the next fixes of stable/15 on 15.2-RELEASE
+
+`releng/15.2` still has no fix after the release. `stable/15` has 39 more
+commits under `sys/` since those of 2026-12-27. One corrects a commit that
+15.2 does not have; the other 38 were tried as before, each as one patch
+for a 15.2 kernel without debug options (`GENERIC`, `options LIVEPATCH`,
+its modules, amd64, LLVM 21.1.8), with the tool of 0.4.2:
+
+| Fixes | |
+|---|---|
+| 25 | build as they are: `ena`, `ipfw` and its NAT, `ng_ubt`, firmware(9), `ffs`, `msdosfs`, IPv6 routes of a socket, and 15 for LinuxKPI and its 802.11. One needs two older fixes in the same patch |
+| 10 | have no code in this kernel: headers that only drivers outside FreeBSD's tree use, a header of userland, arm64 |
+| 2 | move or remove a `SYSINIT` of LinuxKPI, which has run already; refused |
+| 1 | only adds a function, for a driver that comes later |
+
+**Names that mean the module.** That last one, of `lindebugfs`, brings a
+table with `.owner = THIS_MODULE`, and `build` said that the patch would
+not load, as `__this_linker_file` is in no symbol table. It does load: the
+linker of modules gives this name a value of its own in each file, and in
+the patch that is the patch. The ends of a linker set are such names, too,
+and there `build` said nothing. With a patch for `linux64_elf_modevent()`,
+which registers the ioctl handlers of `linux64.ko` with `SET_FOREACH()`,
+the module registered none of its 17 when it was loaded; with this change
+it registers all. Both kinds mean the module of the function now
+(docs/DESIGN.md 4.8). A set of the kernel in new code of the kernel was
+right, unless the patch brings a sysctl or a per-CPU or per-vnet variable,
+and so a set of that name: that is put right, too. No fix of this round or
+of the earlier ones had come to harm by any of it.
+`THIS_MODULE` in the *code* of a module is no pointer on amd64, patch or
+not: the instruction has 32 bits for it, the linker does not check them
+(`elf_machdep.c`), and a linker file is not in the upper 2 GB. LinuxKPI
+only passes it on.
+
+**What two of the fixes prevent.** Without the fix for the log of `ipfw`
+a rule with a comment of 70 characters and `logdst rtsock` panics the
+kernel at the first packet (`stack buffer overflow detected`, in
+`rtsock_msg_mbuf()`); without the one for `msdosfs`, so does the mount of
+a file system whose root directory cannot be read (a page fault in
+`msdosfs_mount()`). With the patch enabled the comment is cut to 63
+characters, and the mount fails with an error.
+
+**A module that cannot be unloaded.** `kldunload virtio_p9fs` panics 15.2
+without any patch: `VIRTIO_DRIVER_MODULE()` registers the driver for two
+buses, so its handler runs twice and destroys the UMA zones of `p9fs`
+twice. The runs leave that module alone.
+
+The runs (in QEMU), with the work of the rounds before and `ena`, `ng_ubt`,
+the modules of LinuxKPI, NAT with redirects, rule logs and `ffs` reloads
+added to it. QEMU has no `ena`, Wi-Fi or Bluetooth device for these
+drivers and no PCI device that one of LinuxKPI takes, and nothing there
+asks for a firmware file. So the fixes for them were loaded, enabled and
+carried over reloads of their modules, but not executed. The cumulative
+patch of the third line is by the tool and for the `kernel/` of this
+change, the others by the tool of 0.4.2:
+
+| Run (15.2 for amd64, without debug options) | Result |
+|---|---|
+| each fix alone | 25 good |
+| fixes that do not change the same functions, together | 16 enabled at the same time under work; 9 refused with the name of a function that was patched already |
+| one cumulative patch, 150 patches, 226 functions, 29 modules | replaced eight patches in one switch; the modules of Linux unloaded and loaded again under it; disabled and unloaded. Without the two for `kqueue_scan()`, as before |
+| the same thread by thread, 152 patches, 228 functions | the same, with those two |
+
+And those of the changed `kernel/` and tool (the kernels with `INVARIANTS`
+and `WITNESS`):
+
+| Run | Result |
+|---|---|
+| 14.5, amd64: `own.vm` with the tool of 0.4.2 | fails, as it must: the module's sets are empty and its file is another one; the kernel has 1 sysctl instead of 2040 |
+| 14.5, amd64: `--suite` on `LIVEPATCH-DEBUG14`, with `own.vm` | 841 checks, passed; no report of `WITNESS` |
+| 15.2, amd64: `--suite` on `LIVEPATCH-DEBUG14` | 839 checks, passed, with `own.vm` before the kernel's sets were in it; then the whole `own.vm`, passed; no report of `WITNESS` |
+| 15.2, arm64: `--suite` on `LIVEPATCH-ARM64-DEBUG14` | 801 checks, passed; no report of `WITNESS` |
+| 15.2, amd64 and arm64: `fuzz.vm` on the same two | 2400 damaged modules on each: none bad, nothing left allocated |
+| `linux64.ko`, `ibcore.ko` and `lindebugfs.ko` of 15.2 with such patches | loaded and patched; the 17 handlers above |
+| the host's tests | all 634 pass |
