@@ -90,8 +90,8 @@ kernel/               kernel side: sys/ overlay, link_elf_obj.c.diff
                       into fbt and kinst, and into fbt.c what makes
                       the probes fbt left out; patches/cpu_machdep.c.diff:
                       the handler of an NMI asks whether a switch is
-                      being made (trap-nmi.c.diff: trap() does, in
-                      FreeBSD 14), and patches/mca.c.diff: the handler
+                      being made (trap-nmi.c.diff: trap() does, on
+                      every branch), and patches/mca.c.diff: the handler
                       of a machine check does; patches/kern_malloc.c.diff,
                       uma_core.c.diff and vm_kern.c.diff: free(9),
                       uma_zfree(9) and kmem_free(9) report what they
@@ -257,6 +257,11 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       that QEMU sends, one a patch for mca_scan()
                       (mca-scan.patch, made for mca.c with kernel/
                       applied);
+                      nmi-bodies.vm: a patch for trap(),
+                      nmi_handle_intr() and mca_intr() themselves,
+                      switched under both (nmi-bodies.patch;
+                      nmi-bodies-14.patch for FreeBSD 14: run-cycle.sh
+                      takes NAME-14.patch there when there is one);
                       preload.vm: the
                       patch loaded by the boot loader;
                       stress.vm: switching and load cycles under load;
@@ -445,7 +450,7 @@ applies to FreeBSD's branches, and opens an issue.
   sysctl, nanosleep, callout, shadow, follow, veto, replace,
   replace-set, module,
   twomodules, extmod, port (which fetches the source of a port once),
-  busy, ahead, stale, objhooks, data, vars, own, keep, perthread, dtrace, nmi, mce and stress in one
+  busy, ahead, stale, objhooks, data, vars, own, keep, perthread, dtrace, nmi, mce, nmi-bodies and stress in one
   boot, then preload with two more. After a
   change to what it reads from a module (`livepatch_read()`, the link
   hooks), also run
@@ -526,7 +531,8 @@ applies to FreeBSD's branches, and opens an issue.
 - `kernel/` is one set of files for all branches from 14 on
   (docs/DESIGN.md 4.10, 4.11; `kernel/README.md`). Where the branches
   differ, a diff puts a frame around a function whose body differs
-  (`kern_linker.c.diff`, `trap-nmi.c.diff`) or stands alone and is
+  (`kern_linker.c.diff`) or a function before it that has its name
+  (`trap-nmi.c.diff`), or stands alone and is
   applied when its function is there (`link_elf-ctf.c.diff`,
   `trap.c.diff`), and `sys/livepatch.h` asks `__FreeBSD_version`. After
   a change to `kernel/` run `sh tools/check-trees.sh`; after one to a
@@ -683,14 +689,20 @@ applies to FreeBSD's branches, and opens an issue.
   stays a stop (owner's decision, 2026-12-17). `perthread.vm` and
   `nop.vm` check it.
 - An NMI does not wait for stopped CPUs (docs/DESIGN.md 4.11).
-  `nmi_handle_intr()` calls `livepatch_md_nmi_enter()` first
-  (`kernel/patches/cpu_machdep.c.diff`; in FreeBSD 14 a frame around
-  `trap()` does, `trap-nmi.c.diff`): while the CPUs are stopped
+  `trap()` and, from 15 on, `nmi_handle_intr()` call
+  `livepatch_md_nmi_enter()` first (`kernel/patches/trap-nmi.c.diff`,
+  `cpu_machdep.c.diff`): while the CPUs are stopped
   for a switch (`livepatch_md_nmi_hold()` in `livepatch_rv_action()`,
   which also waits for the handlers that had begun) an NMI is put off,
   and its CPU sends itself one after the release
   (`livepatch_md_nmi_resend()`; `kern.patch.nmi_held`,
-  `kern.patch.nmi_resent`). What runs before that question cannot be
+  `kern.patch.nmi_resent`). The functions that ask do nothing else, stand
+  before FreeBSD's own and have their names; a macro of the file calls the
+  bodies below `trap1()`, `nmi_handle_intr1()` and `mca_intr1()`, which are
+  `__noinline` and can be patched, and the sources of the bodies stay as
+  they are, so that fixes apply (`patchmap.RENAME` reads the macro;
+  `nmi-bodies.vm`, `test_bodies_behind_the_question`). What runs before the
+  question (those that ask, and the entries of FRED) cannot be
   patched: the names are listed twice, `livepatch_md_untouchable()` in
   the kernel (refused at the load) and `kernel.NMI_PATH` in the tool
   (`problems()`, side `livepatch` only); a test compares the lists.

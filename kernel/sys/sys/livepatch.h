@@ -668,12 +668,13 @@ int	livepatch_md_bpt(struct trapframe *frame);
  * the work has the NMIs held back first: livepatch_md_nmi_hold() returns
  * when no other CPU is in an NMI handler, and from then on the handler of
  * an NMI does nothing but note it (livepatch_md_nmi_enter() returns true
- * to nmi_handle_intr(), which is all the machine-dependent trap code
- * needs to know).  After livepatch_md_nmi_release() each CPU sends itself
- * the NMI it has put off (livepatch_md_nmi_resend()), and the handlers
- * find its source as they would have: they ask the sources.  The code an
- * NMI runs before it gets to this question cannot be held back and is
- * not to be patched: livepatch_md_untouchable() names it.
+ * to trap() and nmi_handle_intr(), which is all the machine-dependent
+ * trap code needs to know; an NMI that the first lets go on may still be
+ * put off by the second).  After livepatch_md_nmi_release() each CPU
+ * sends itself the NMI it has put off (livepatch_md_nmi_resend()), and
+ * the handlers find its source as they would have: they ask the sources.
+ * The code an NMI runs before it gets to this question cannot be held
+ * back and is not to be patched: livepatch_md_untouchable() names it.
  *
  * The same holds for a machine check, with one difference: nothing can
  * send it again.  Its handler asks livepatch_md_mc_enter(), and after the

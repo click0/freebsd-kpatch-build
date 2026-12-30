@@ -1,0 +1,58 @@
+--- a/sys/amd64/amd64/trap.c
++++ b/sys/amd64/amd64/trap.c
+@@ -117,4 +117,12 @@
+ #endif
+ 
++/* kpatch-build test: how often the new code has run. */
++static u_long kpb_traps;
++SYSCTL_ULONG(_debug, OID_AUTO, kpb_traps, CTLFLAG_RD, &kpb_traps, 0,
++    "traps that are no NMIs");
++static u_long kpb_nmi_traps;
++SYSCTL_ULONG(_debug, OID_AUTO, kpb_nmi_traps, CTLFLAG_RD, &kpb_nmi_traps, 0,
++    "NMIs that trap() has seen");
++
+ static const char UNKNOWN[] = "unknown";
+ static const char *const trap_msg[] = {
+@@ -391,4 +399,6 @@
+ 	kmsan_mark(frame, sizeof(*frame), KMSAN_STATE_INITED);
+ 
++	atomic_add_long(frame->tf_trapno == T_NMI ? &kpb_nmi_traps :
++	    &kpb_traps, 1);
+ 	VM_CNT_INC(v_trap);
+ 	type = frame->tf_trapno;
+--- a/sys/x86/x86/cpu_machdep.c
++++ b/sys/x86/x86/cpu_machdep.c
+@@ -1106,4 +1106,9 @@
+ }
+ 
++/* kpatch-build test: how often the new code has run. */
++static u_long kpb_nmis;
++SYSCTL_ULONG(_debug, OID_AUTO, kpb_nmis, CTLFLAG_RD, &kpb_nmis, 0,
++    "NMIs that nmi_handle_intr() has seen");
++
+ void
+ nmi_handle_intr(struct trapframe *frame)
+@@ -1114,4 +1119,5 @@
+ 	bool handled;
+ 
++	atomic_add_long(&kpb_nmis, 1);
+ #ifdef SMP
+ 	/* Handler for NMI IPIs used for stopping CPUs. */
+--- a/sys/x86/x86/mca.c
++++ b/sys/x86/x86/mca.c
+@@ -1682,4 +1682,9 @@
+ SYSINIT(mca_init_bsp, SI_SUB_CPU, SI_ORDER_ANY, mca_init_bsp, NULL);
+ 
++/* kpatch-build test: how often the new code has run. */
++static u_long kpb_mcs;
++SYSCTL_ULONG(_debug, OID_AUTO, kpb_mcs, CTLFLAG_RD, &kpb_mcs, 0,
++    "machine checks that mca_intr() has seen");
++
+ /* Called when a machine check exception fires. */
+ void
+@@ -1690,4 +1695,5 @@
+ 	bool lmcs, recoverable;
+ 
++	atomic_add_long(&kpb_mcs, 1);
+ 	if (!(cpu_feature & CPUID_MCA)) {
+ 		/*

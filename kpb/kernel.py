@@ -41,7 +41,9 @@ SIDES = ("kpatch", "kpatch-jmp", "livepatch")
 # Functions of the kernel that kernel/ refuses by name: an NMI or a
 # machine check runs them before it can be held back for a switch
 # (livepatch_md_untouchable() in kernel/sys/amd64/amd64/livepatch_machdep.c
-# has the same list).
+# has the same list).  Three of them only ask; the bodies they have in
+# FreeBSD's sources are trap1(), nmi_handle_intr1() and mca_intr1(), which
+# can be patched (kernel/patches/).
 NMI_PATH = ("trap", "trap_fred_k", "trap_fred_u", "nmi_handle_intr",
             "mca_intr")
 # And on arm64 those that write the kernel's text: the switch itself calls

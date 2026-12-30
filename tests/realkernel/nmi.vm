@@ -5,8 +5,8 @@
 # NMI does not wait for that: its handlers could run a function whose
 # entry is being written.  The kernel side holds the NMIs of that time
 # back and sends them again after the switch (kern.patch.nmi_held,
-# kern.patch.nmi_resent).  (The few functions an NMI runs before it can
-# be held back are refused by the tool already: tests/test_units.py.)
+# kern.patch.nmi_resent).  (nmi-bodies.vm patches the first functions an
+# NMI runs.)
 #
 # The NMIs come from QEMU (@nmi: inject-nmi, to every CPU), some hundreds
 # a second, while the guest switches a set in a loop.  The test module

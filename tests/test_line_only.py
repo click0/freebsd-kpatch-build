@@ -280,6 +280,14 @@ class LineMapTest(unittest.TestCase):
         self.assertNotIn("lockfn", ext)          # a prototype
         one = "static int f(int a) {\n\treturn (a);\n}\nint g(void);\n"
         self.assertEqual(patchmap.function_extents(one), {"f": (1, 3)})
+        # A macro of the file gives a function the name it has in the
+        # object, from there on and only when it passes its argument on.
+        two = ("void\ntrap(int a)\n{\n\ttrap1(a);\n}\n"
+               "#define\ttrap(frame)\ttrap1(frame)\n"
+               "#define\tf(a)\tg(a, 1)\n\n"
+               "void\ntrap(int a)\n{\n}\n\nvoid\nf(void)\n{\n}\n")
+        self.assertEqual(patchmap.function_extents(two),
+                         {"trap": (2, 5), "trap1": (10, 12), "f": (15, 17)})
 
     def test_context(self):
         ctx = patchmap.LineContext(ORIG, PATCHED)

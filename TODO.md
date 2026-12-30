@@ -210,10 +210,10 @@ step 1, some with `--change-data` or `--per-thread`. The 18 others:
 
 | Why | Fixes | Can it be solved |
 |---|---|---|
-| a structure gets another layout | 13 | 8 with step 1; 2 are for the user (`--layout-ok`: the structure is on the stack only); 3 change what the data mean |
+| a structure gets another layout | 13 | 8 yes (step 1); 2 are for the user (`--layout-ok`: the structure is on the stack only); 3 change what the data mean |
 | a changed `SYSINIT` that has run | 2 | no |
 | a table of methods with another size | 1 | step 2 |
-| a function that an NMI runs before `kernel/` can hold it back | 1 | step 2 |
+| a function that an NMI runs before `kernel/` can hold it back | 1 | yes (step 2) |
 | a function that a kernel thread never leaves | 1 | no; it builds, and works when the module comes after the patch |
 
 In the order in which they are to be done, each in a PR of its own:
@@ -221,12 +221,12 @@ In the order in which they are to be done, each in a PR of its own:
 - [x] 1. Structures that get members: `build --keep-layout NAME` keeps
       the old layout and the new members beside the objects
       (2026-12-30; `keep.vm`, docs/DESIGN.md 2 and 4.7).
-- [ ] 2. The functions that an NMI or a machine check runs before the
+- [x] 2. The functions that an NMI or a machine check runs before the
       question of `kernel/` (4.11): `trap()`, `nmi_handle_intr()`,
-      `mca_intr()`. The wrappers are there, but the compiler puts the
-      old body into them; made `__noinline`, the body can be patched,
-      and `trap()` needs such a wrapper on 15 and later, too
-      (`ea5714dd3`).
+      `mca_intr()`. What asks is a function of its own before each of
+      them, and the bodies can be patched (2026-12-30; `nmi-bodies.vm`;
+      `ea5714dd3`). Left: the two entries of FRED, for want of a
+      processor or an emulator that has it.
 - [ ] Tables of methods with another size (`snd_uaudio` in 14.5 and
       15.1): a shorter one can be written in place; for a longer one
       each pointer to it has to be found and turned.
@@ -385,8 +385,8 @@ not a plan to replace the author's subsystem.
 - [x] Scan NMI/IST stacks, or refuse functions reachable from them:
       neither; the NMIs that come while the CPUs are stopped for a
       switch are put off and sent again after it, so their stacks have
-      nothing to scan, and the four functions an NMI runs before that
-      question are refused by the tool and by the kernel (2026-12-10;
+      nothing to scan, and what an NMI runs before that question is
+      refused by the tool and by the kernel (2026-12-10;
       `patches/cpu_machdep.c.diff`, `kern.patch.nmi_held`;
       `tests/realkernel/nmi.vm`; docs/DESIGN.md 4.11).
 - [x] Machine checks during a switch: put off like the NMIs when the
