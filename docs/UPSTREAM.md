@@ -3948,3 +3948,20 @@ those of `nfscommon` and `nfsd`. In that last fix the handler makes a UMA
 zone for reply pages, and the rest goes the old way without it (read in the
 fix, not measured): on a kernel with NFS in it the live patch is enabled and
 the pages come from where they came before, which the warning now hints at.
+
+### 2026-12-30: the suites on today's `main` of FreeBSD
+
+`kernel/` has changed since the last run on `main` (docs/DESIGN.md 4.8,
+4.12), and so has `main`: `c0995eeb0`, whose compiler is LLVM 21.1.8. The
+tool and `kernel/` are those of the entries above, the kernels have
+`INVARIANTS` and `WITNESS`, all in QEMU:
+
+| Run | Result |
+|---|---|
+| amd64: `--suite` on `LIVEPATCH-DEBUG` | 842 checks, passed |
+| arm64: `--suite` on `LIVEPATCH-ARM64-DEBUG` | 802 checks, passed |
+| amd64: `fuzz.vm` on `LIVEPATCH-DEBUG` | 2400 damaged modules: none bad, nothing left allocated |
+
+Nothing had to be changed for it. `WITNESS` reports only what vtnet(4) does
+under its locks, as before: when it starts, and on arm64 also when a router
+advertisement of IPv6 comes in.
