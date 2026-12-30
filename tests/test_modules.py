@@ -32,7 +32,7 @@ sys.path.insert(0, os.path.dirname(HERE))
 
 import test_bmeta as tb  # noqa: E402
 import test_pipeline as tp  # noqa: E402
-from kpb import build, cli, diff, elf, extract, module  # noqa: E402
+from kpb import build, cli, diff, elf, extract, kernel, module  # noqa: E402
 from kpb.kernel import (KernelError, KernelImage, ModuleImage,  # noqa: E402
                         OtherModules)
 
@@ -114,6 +114,18 @@ def main(*argv):
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         rc = cli.main(list(argv))
     return rc, out.getvalue(), err.getvalue()
+
+
+# The test kernel has nothing of kernel/, which sums up a module's data.
+SUMS = mock.patch.object(kernel, "_HAS_SUM", "_start")
+
+
+def setUpModule():
+    SUMS.start()
+
+
+def tearDownModule():
+    SUMS.stop()
 
 
 class ModuleCase(unittest.TestCase):
@@ -228,11 +240,15 @@ class ModuleImageTest(ModuleCase):
 
         # The same source, built in another directory.
         self.assertEqual(rebuild("mod_util.c", util), (n, crc))
-        # One function grew; one has another constant, and its old size.
+        # One function grew; one has another constant, and its old size;
+        # a variable starts with another value.
+        self.assertEqual(util.count("mod_state = 40;"), 1)
         other = [rebuild("mod_main.c", grown),
-                 rebuild("mod_util.c", util.replace("x * 10", "x * 12"))]
-        self.assertEqual([o[0] for o in other], [n, n])
-        self.assertEqual(len({crc} | {o[1] for o in other}), 3)
+                 rebuild("mod_util.c", util.replace("x * 10", "x * 12")),
+                 rebuild("mod_util.c", util.replace("mod_state = 40;",
+                                                    "mod_state = 41;"))]
+        self.assertEqual([o[0] for o in other], [n, n, n])
+        self.assertEqual(len({crc} | {o[1] for o in other}), 4)
 
     def test_patchable(self):
         m = ModuleImage(self.ko)
@@ -561,6 +577,26 @@ class ModuleBuildTest(ModuleCase):
         self.assertEqual(rc, 0)
         self.assertNotIn("demo.ko+", out)
         self.assertIn("func  mod_run #0 (demo.ko) ->", out)
+
+    def test_a_kernel_that_sums_the_code_alone(self):
+        # What kernel/ had before livepatch_md_module_sum().
+        both = [ModuleImage(self.ko).func_id(d) for d in (True, False)]
+        self.assertNotEqual(both[0], both[1])
+        self.assertEqual(ModuleImage(self.ko, False).func_id(), both[1])
+        with mock.patch.object(kernel, "_HAS_SUM", "no_such_function"):
+            ko, log = self.build()
+            self.assertIn("id %08x" % both[1][1], log)
+            self.assertEqual(module.PatchModule(ko).objs[0]["id"],
+                             both[1][1])
+            rc, out, _err = main("inspect", "--kernel", self.kernel, ko)
+            self.assertEqual(rc, 0, out)
+        # The other kernel refuses it, and without one nobody can tell.
+        rc, out, _err = main("inspect", "--kernel", self.kernel, ko)
+        self.assertEqual(rc, 1)
+        self.assertIn("id %08x; %s has 8, %08x)" % (
+            both[1][1], self.ko, both[0][1]), out)
+        rc, out, _err = main("inspect", "--target", self.ko, ko)
+        self.assertEqual(rc, 0, out)
 
     def test_inspect_with_another_build_of_the_module(self):
         ko, _log = self.build()

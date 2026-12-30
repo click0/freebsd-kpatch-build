@@ -491,7 +491,7 @@ linker, and two functions that the live-patching code calls, all under
 | `livepatch_link_finish()` | after all relocations, before constructors and SYSINITs | checks that every new function and hook is the start of a function of the module (a function symbol with that address), builds the `jmp` for each function (range check); for any other module: binds the records of the loaded patches that name it, checks their new functions and hooks again (the relocations are applied again then, 4.8), and redirects what an enabled set patches, before the module's code runs (4.8) |
 | `livepatch_link_unload()` | start of `link_elf_unload_file()` | removes the sysctls and frees the state; for any other module: unbinds the records that name it |
 | `link_elf_obj_livepatch_relocate()` (called by this code) | when a module comes that a loaded patch names | applies once more the relocations of the patch against `SHN_FREEBSD_KPATCH` symbols, with the text made writable for it |
-| `link_elf_obj_livepatch_crc()` (called by this code) | in finish, for every module | goes on with the checksum that tells the module's build over its code (4.8) |
+| `link_elf_obj_livepatch_sum()` (called by this code) | in finish, for every module | goes on with the checksum that tells the module's build over its code and data (4.8) |
 
 On arm64 the modules are shared objects, and `link_elf.c` has the same
 hooks (`kernel/patches/link_elf.c.diff`, 4.13).
@@ -1172,19 +1172,27 @@ only `kernel`. What is different about a module:
   lists the modules it changes or refers to: `livepatch_objs`, an array
   of `struct livepatch_md_obj` that ends with an entry without a name.
   Each entry holds the file name, the number of function symbols the
-  module defines and a CRC-32 over their names and sizes in symbol table
-  order and then over the module's code. The code is that of the file:
-  for every executable section its relocations (place, type, addend and
-  the name of the symbol), then its bytes, with those that a relocation
-  fills in as 0. So a rebuild with another constant, another call or
-  another layout of a structure is another build, also where no function
-  has changed its size; data that only another value starts with is not
-  in the sum. An arm64 module is a linked file with no relocation in its
-  code: there it is all its relocations, then the bytes of the functions.
+  module defines and a CRC-32 over the names and sizes of these and of
+  its variables in symbol table order and then over the module's code and
+  data. They are those of the file: for every section that is loaded its
+  relocations (place, type, addend and the name of the symbol), then its
+  bytes, with those that a relocation fills in as 0. So a rebuild with
+  another constant, another call, another layout of a structure or
+  another first value of a variable is another build, also where nothing
+  has changed its size. The strings that the compiler keeps in sections
+  of their own are not in the sum: some of them are the names of source
+  files, and the module may be built again in another directory. (A name
+  of another length moves the strings behind it, and what refers to them
+  is in the sum: build in the same place.) An arm64 module is a linked
+  file: there it is all its relocations, then the bytes that each symbol
+  of a function or a variable names, where a string without a name is not.
   The kernel side computes the same when the module is linked, once,
-  before the jumps of a set or the probes of DTrace are in that code
+  before the jumps of a set or the probes of DTrace are in that code and
+  before any of it has run and written to its data
   (`livepatch_obj_id()`; `tests/fuzz/test_fuzz_modid.py` runs it on the
-  host next to the tool's `ModuleImage.func_id()`). It takes
+  host next to the tool's `ModuleImage.func_id()`). A kernel with an
+  older `kernel/` sums up the code alone, and the tool tells it by the
+  name of `livepatch_md_module_sum()`. The kernel takes
   only the two together that fit: a patch is refused next to a loaded
   module of another build (`EFTYPE`: `built for another cc_dctcp.ko`),
   and a module of another build is refused next to a loaded patch
@@ -2692,14 +2700,12 @@ open; the branch's form has neither.
   it** (4.8): there is no way to load both and leave that module
   unpatched. A patch for a file that is part of the kernel and of
   modules names all of them unless `build --only` limits it.
-- **The hooks for a module cannot refuse and get no argument.** Linux
-  livepatch runs four callbacks for each object, and its pre-patch one
-  can keep a module from loading; here the four hooks belong to the
-  set, and a module has the pair of 4.8, which run after the fact.
-- **The build of a module is told by its code, not by its data** (4.8): a
-  rebuild in which only the first value of a variable or a string differs
-  passes the check, unless something in it moves. The patch refers to
-  both by symbol.
+- **A module that is built again is the same only in the same place**
+  (4.8). In another directory the names of its source files, which
+  assertions and locks of a debug kernel have in their messages, can have
+  another length, and then the module does not fit the patch. A rebuild
+  in which only the text of a string differs, and not its length, passes
+  the check.
 - **A module built on its own is not found, it is named** (`build
   --module-dir`, 4.8), with the arguments its make was given; the
   tool needs its build directory as that make left it (`foo.ko`, the

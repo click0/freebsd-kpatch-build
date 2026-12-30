@@ -102,6 +102,18 @@ def problems_arm64(sym, code, far=False):
     return problems
 
 
+# The function of kernel/ that sums up a module's code and data
+# (livepatch_md_module_sum() of the two livepatch_machdep.c); without it
+# the kernel sums up the code alone.
+_HAS_SUM = "livepatch_md_module_sum"
+# The sections of a relocatable module that the kernel loads.
+LOADED = (elf.SHT_PROGBITS, elf.SHT_NOBITS, elf.SHT_INIT_ARRAY,
+          elf.SHT_FINI_ARRAY, elf.SHT_X86_64_UNWIND)
+# No module has more in memory than this: the kernel has 2 GB for its
+# code and for all of them.
+MODULE_ROOM = 1 << 30
+
+
 def comment_strings(ef):
     """The strings of the .comment section of an ELF file, each once, in
     their order: the compiler's ident, the linker's."""
@@ -239,6 +251,12 @@ class KernelImage:
             return "kpatch-jmp"
         return None
 
+    @property
+    def by_data(self):
+        """Whether kernel/ in this image tells the build of a module by its
+        data too (ModuleImage.func_id())."""
+        return bool(self.matches(_HAS_SUM))
+
     def check_patchable(self, sym, side=None):
         """Return a list of problems that the kernel would reject.
 
@@ -375,9 +393,11 @@ class ModuleImage:
     which file a local symbol is from and which names were global.
     """
 
-    def __init__(self, path):
+    def __init__(self, path, by_data=True):
+        """by_data: KernelImage.by_data of the kernel it is for."""
         self.path = path
         self.name = os.path.basename(path)
+        self.by_data = by_data
         self.elf = elf.ElfFile(path)
         self.insns = insns_of(self.elf)
         self.linked = self.insns is a64
@@ -391,7 +411,7 @@ class ModuleImage:
             self._by_name.setdefault(sym.name, []).append(sym)
         self._globals = None
         self._probes = None
-        self._id = None
+        self._id = {}
         self._dynrelas = None
         self._files = self._file_names()
 
@@ -517,30 +537,64 @@ class ModuleImage:
             self._dynrelas = self.elf.dyn_relas()
         return self._dynrelas
 
-    def func_id(self):
-        """(count, CRC-32) of the function symbols the module defines:
-        the number of them, and the checksum of their names, each with
-        its NUL, and sizes, in symbol table order, and of the module's
-        code (struct livepatch_md_obj of kernel/)."""
-        if self._id is None:
-            funcs = [s for s in self._defined(self.elf)
-                     if s.type == elf.STT_FUNC]
+    def func_id(self, data=None):
+        """(count, CRC-32): the number of the function symbols the module
+        defines, and the checksum of the names, each with its NUL, and the
+        sizes of these and of its variables, in symbol table order, and of
+        the module's code and data (struct livepatch_md_obj of kernel/).
+        Without data, that of the functions and the code alone: what a
+        kernel with an older kernel/ compares (self.by_data)."""
+        data = self.by_data if data is None else data
+        if data not in self._id:
+            types = (elf.STT_FUNC, elf.STT_OBJECT) if data else \
+                (elf.STT_FUNC,)
+            syms = [s for s in self._defined(self.elf) if s.type in types]
             crc = 0
-            for s in funcs:
+            for s in syms:
                 crc = zlib.crc32(s.name.encode("utf-8", "replace") + b"\0" +
                                  struct.pack("<Q", s.size), crc)
             if self.linked:
-                # The relocations are all in the data.
-                for r in self.elf.dyn_relas():
-                    crc = self._rela_crc(crc, r.offset, r.type, r.addend,
-                                         r.sym, self.elf.dynsymbols)
-                for s in funcs:
-                    crc = zlib.crc32(self.elf.read_vaddr(s.value, s.size) or
-                                     b"", crc)
+                crc = self._linked_crc(crc, syms, data)
             else:
-                crc = self._code_crc(crc)
-            self._id = len(funcs), crc & 0xFFFFFFFF
-        return self._id
+                crc = self._sections_crc(crc, data)
+            self._id[data] = (sum(s.type == elf.STT_FUNC for s in syms),
+                              crc & 0xFFFFFFFF)
+        return self._id[data]
+
+    def _linked_crc(self, crc, syms, data):
+        """crc continued over the relocations of a shared module, then
+        over the bytes that each of these symbols names."""
+        relas = self.elf.dyn_relas()
+        for r in relas:
+            crc = self._rela_crc(crc, r.offset, r.type, r.addend, r.sym,
+                                 self.elf.dynsymbols)
+        if not data:
+            for s in syms:
+                crc = zlib.crc32(self.elf.read_vaddr(s.value, s.size) or
+                                 b"", crc)
+            return crc
+        loaded = [s for s in self.elf.sections if s.is_alloc and s.size]
+        image = bytearray(self._room(max([s.addr + s.size for s in loaded] or
+                                         [0])))
+        for s in loaded:
+            if s.type != elf.SHT_NOBITS:
+                image[s.addr:s.addr + s.size] = s.data
+        for r in relas:
+            if r.offset < len(image):
+                end = min(r.offset + 8, len(image))
+                image[r.offset:end] = bytes(end - r.offset)
+        for s in syms:
+            if s.value < len(image) and s.size <= len(image) - s.value:
+                crc = zlib.crc32(image[s.value:s.value + s.size], crc)
+        return crc
+
+    def _room(self, size):
+        """size, unless a module cannot need that much memory: the
+        checksum goes over it."""
+        if size > MODULE_ROOM:
+            raise KernelError("%s: a module of %d bytes in memory" % (
+                self.path, size))
+        return size
 
     @staticmethod
     def _rela_crc(crc, off, rtype, addend, sym, syms):
@@ -548,10 +602,12 @@ class ModuleImage:
         return zlib.crc32(struct.pack("<QQq", off, rtype, addend) +
                           name.encode("utf-8", "replace") + b"\0", crc)
 
-    def _code_crc(self, crc):
-        """crc continued over the executable sections of a relocatable
-        module: each one's relocations, as the file has them, then its
-        bytes, with those that the relocations fill in as 0."""
+    def _sections_crc(self, crc, with_data):
+        """crc continued over the sections of a relocatable module that are
+        loaded, or over the executable ones alone: each one's relocations,
+        as the file has them, then its bytes, with those that the
+        relocations fill in as 0.  Not over the strings of the compiler,
+        some of which name the directory of the sources."""
         syms = self.elf.symbols
         tables = {}
         for sec in self.elf.sections:
@@ -559,14 +615,17 @@ class ModuleImage:
                     sec.link == self.elf.symtab.index:
                 tables.setdefault(sec.info, []).append(sec.data)
         for sec in self.elf.sections:
-            if not sec.is_alloc or not sec.flags & elf.SHF_EXECINSTR:
+            code = sec.flags & elf.SHF_EXECINSTR
+            if not sec.is_alloc or not (code or with_data):
                 continue
-            if sec.type == elf.SHT_NOBITS:
+            if code and sec.type == elf.SHT_NOBITS:
                 raise KernelError("%s: section %s holds code that the file "
                                   "has not" % (self.path, sec.name))
-            if sec.type != elf.SHT_PROGBITS or not sec.size:
+            if sec.type not in LOADED or not sec.size or \
+                    (with_data and sec.flags & elf.SHF_STRINGS):
                 continue
-            code = bytearray(sec.data)
+            code = bytearray(self._room(sec.size)
+                             if sec.type == elf.SHT_NOBITS else sec.data)
             for data in tables.get(sec.index, []):
                 for off, info, addend in struct.iter_unpack(
                         "<QQq", data[:len(data) // 24 * 24]):
@@ -754,10 +813,12 @@ class OtherModules:
     """The modules that the module of a patch takes symbols from
     (alias_smedia.ko from libalias.ko).  They are there whenever it is:
     the kernel loads them before it, and unloads none of them under it.
-    dirs: where modules are looked for, with all that is below."""
+    dirs: where modules are looked for, with all that is below; by_data:
+    KernelImage.by_data of the kernel they are for."""
 
-    def __init__(self, dirs):
+    def __init__(self, dirs, by_data=True):
         self.dirs = dirs
+        self.by_data = by_data
         self._paths = None
         self._images = {}
 
@@ -779,7 +840,7 @@ class OtherModules:
                 if name.encode() + b"\0" not in fh.read():
                     return None
             try:
-                self._images[path] = ModuleImage(path)
+                self._images[path] = ModuleImage(path, self.by_data)
             except (elf.ElfError, KernelError):
                 self._images[path] = None
         return self._images[path]

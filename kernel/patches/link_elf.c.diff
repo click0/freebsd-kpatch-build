@@ -6,7 +6,7 @@
 # local relocations, for SHN_FREEBSD_KPATCH symbols, when the module is
 # linked and at unload, and two functions: one that applies the relocations
 # against those symbols once more, and one that makes a checksum of a
-# module's code.  Everything is under #ifdef LIVEPATCH and left out on
+# module's code and data.  Everything is under #ifdef LIVEPATCH and left out on
 # amd64, except that a SHN_FREEBSD_KPATCH symbol never resolves to its
 # index.
 #
@@ -100,7 +100,7 @@ index d7aeefa25..b947a50f0 100644
  	if (ef->pcpu_base != 0) {
  		dpcpu_free((void *)ef->pcpu_base,
  		    ef->pcpu_stop - ef->pcpu_start);
-@@ -1530,6 +1564,96 @@
+@@ -1530,6 +1564,113 @@
  	return (error);
  }
  
@@ -147,20 +147,24 @@ index d7aeefa25..b947a50f0 100644
 +}
 +
 +/*
-+ * Go on with the CRC of a module over its code, as its file has it
-+ * (struct livepatch_md_obj): its relocations, none of which is in the code
-+ * of a shared object, and the bytes of its functions.
++ * Go on with the CRC of a module over what it has loaded, as its file has
++ * it (struct livepatch_md_obj): its relocations, and the bytes of its
++ * functions and variables without what the relocations have filled in.
 + */
 +uint32_t
-+link_elf_livepatch_crc(linker_file_t lf, uint32_t crc)
++link_elf_livepatch_sum(linker_file_t lf, uint32_t crc)
 +{
 +	elf_file_t ef = (elf_file_t)lf;
 +	const Elf_Rela *rela;
 +	const Elf_Sym *sym;
 +	const char *name;
++	uint8_t *filled, buf[128];
 +	uint64_t val[3];
++	size_t at, len, k;
 +	long i, n;
 +
++	/* A bit for each byte that a relocation has written. */
++	filled = malloc(howmany(lf->size, NBBY), M_LINKER, M_WAITOK | M_ZERO);
 +	for (i = 0; i < 2; i++) {
 +		rela = i == 0 ? ef->rela : ef->pltrela;
 +		if (rela == NULL)
@@ -178,18 +182,31 @@ index d7aeefa25..b947a50f0 100644
 +					name = ef->strtab + sym->st_name;
 +			}
 +			crc = livepatch_crc(name, strlen(name) + 1, crc);
++			for (k = 0; k < sizeof(Elf_Addr) && val[0] < lf->size &&
++			    k < lf->size - val[0]; k++)
++				setbit(filled, val[0] + k);
 +		}
 +	}
 +	for (i = 0; i < ef->ddbsymcnt; i++) {
 +		sym = &ef->ddbsymtab[i];
-+		if (ELF_ST_TYPE(sym->st_info) != STT_FUNC ||
++		if ((ELF_ST_TYPE(sym->st_info) != STT_FUNC &&
++		    ELF_ST_TYPE(sym->st_info) != STT_OBJECT) ||
 +		    sym->st_shndx == SHN_UNDEF ||
 +		    sym->st_shndx >= SHN_LORESERVE ||
 +		    sym->st_value >= lf->size ||
 +		    sym->st_size > lf->size - sym->st_value)
 +			continue;
-+		crc = livepatch_crc(ef->address + sym->st_value, sym->st_size, crc);
++		for (at = 0; at < sym->st_size; at += len) {
++			len = MIN(sizeof(buf), sym->st_size - at);
++			memcpy(buf, ef->address + sym->st_value + at, len);
++			for (k = 0; k < len; k++) {
++				if (isset(filled, sym->st_value + at + k))
++					buf[k] = 0;
++			}
++			crc = livepatch_crc(buf, len, crc);
++		}
 +	}
++	free(filled, M_LINKER);
 +	return (crc);
 +}
 +#endif
@@ -197,7 +214,7 @@ index d7aeefa25..b947a50f0 100644
  /*
   * SysV hash function for symbol table lookup.  It is specified by the
   * System V ABI.
-@@ -1582,7 +1706,8 @@
+@@ -1582,7 +1723,8 @@
  		strp = ef->strtab + symp->st_name;
  
  		if (strcmp(name, strp) == 0) {
@@ -207,7 +224,7 @@ index d7aeefa25..b947a50f0 100644
  			    (symp->st_value != 0 &&
  			    (ELF_ST_TYPE(symp->st_info) == STT_FUNC ||
  			    ELF_ST_TYPE(symp->st_info) == STT_GNU_IFUNC))) {
-@@ -1624,7 +1749,8 @@
+@@ -1624,7 +1766,8 @@
  	for (i = 0, symp = ef->ddbsymtab; i < ef->ddbsymcnt; i++, symp++) {
  		strp = ef->ddbstrtab + symp->st_name;
  		if (strcmp(name, strp) == 0) {
@@ -217,7 +234,7 @@ index d7aeefa25..b947a50f0 100644
  			    (symp->st_value != 0 &&
  			    (ELF_ST_TYPE(symp->st_info) == STT_FUNC ||
  			    ELF_ST_TYPE(symp->st_info) == STT_GNU_IFUNC))) {
-@@ -1937,6 +2063,29 @@
+@@ -1937,6 +2080,29 @@
  
  	sym = ef->symtab + symidx;
  

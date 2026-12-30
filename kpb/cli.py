@@ -446,7 +446,7 @@ def cmd_extract(args):
     target = None
     if args.target:
         build.check_targets(kimg, args.buildpatch)
-        target = ModuleImage(args.target)
+        target = ModuleImage(args.target, kimg.by_data)
     diffs, exs = build.analyze(args.pairs and
                                [(s, o, p, target) for s, o, p in args.pairs],
                                kimg, args.out, pair_line_maps(args),
@@ -455,7 +455,8 @@ def cmd_extract(args):
                                build.other_modules(
                                    os.path.dirname(os.path.abspath(
                                        args.kernel)),
-                                   [args.target] if args.target else []),
+                                   [args.target] if args.target else [],
+                                   kimg.by_data),
                                args.change_data or (), args.layout_ok or ())
     build.print_report(diffs, exs, fh=sys.stdout)
     hooks = {h: getattr(args, h) for h in meta.HOOK_NAMES}
@@ -560,8 +561,12 @@ def cmd_inspect(args):
                 images[name] = ModuleImage(path)
         if name in images and name != module.KERNEL:
             want = (listed[name]["funcs"], listed[name]["id"])
-            got = images[name].func_id()
-            if got != want:
+            # Which of the two a patch names, the kernel tells; without
+            # that image either is right.
+            ids = [images[name].func_id(data) for data in (True, False)
+                   if not args.kernel or data == kimg.by_data]
+            got = ids[0]
+            if want not in ids:
                 problems.append(
                     "built for another %s (%d functions, id %08x; %s has "
                     "%d, %08x)" % ((name,) + want + (images[name].path,) +

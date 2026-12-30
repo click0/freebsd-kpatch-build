@@ -186,9 +186,9 @@ livepatch_md_relocate(linker_file_t lf)
 }
 
 uint32_t
-livepatch_md_code_crc(linker_file_t lf, uint32_t crc)
+livepatch_md_module_sum(linker_file_t lf, uint32_t crc)
 {
-	return (link_elf_obj_livepatch_crc(lf, crc));
+	return (link_elf_obj_livepatch_sum(lf, crc));
 }
 
 /*

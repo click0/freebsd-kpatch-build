@@ -995,17 +995,20 @@ applies to FreeBSD's branches, and opens an issue.
   (`PATCH_RELOC` with the module as object; the module's build makes
   its globals local, and such a symbol is the last local one of its
   name), and the patch lists the module with the number of its function
-  symbols and a CRC-32 of their names and sizes and of the module's
-  code (`livepatch_objs`, `struct livepatch_md_obj`;
+  symbols and a CRC-32 of the names and sizes of these and of its
+  variables and of the module's code and data, the strings of the compiler
+  left out (`livepatch_objs`, `struct livepatch_md_obj`;
   `ModuleImage.func_id()` and `livepatch_obj_id()` must agree:
-  `tests/fuzz/test_fuzz_modid.py`). The kernel makes it when the module
-  is linked: later its code has jumps and probes in it. So `foo.ko` in
+  `tests/fuzz/test_fuzz_modid.py`; `KernelImage.by_data`: an older
+  `kernel/` sums up the code alone). The kernel makes it when the module
+  is linked: later its code has jumps and probes in it, and its data is in
+  use. So `foo.ko` in
   the build directory must be the file that is loaded, byte for byte. The module may come and go while
   the patch is loaded: its records are unbound (`old_addr` 0, every
   loop over functions skips them) until `livepatch_link_finish()` runs
   for the module, before the module's code; then the patch's
   relocations are applied again (`link_elf_obj_livepatch_relocate()`
-  in the diff for `link_elf_obj.c`: with `link_elf_obj_livepatch_crc()`
+  in the diff for `link_elf_obj.c`: with `link_elf_obj_livepatch_sum()`
   the two functions the linker has for this code, next to the four hooks) and the functions of enabled
   sets are redirected without a transition. Of a module and a patch of
   different builds the one loaded second is refused. The tool needs

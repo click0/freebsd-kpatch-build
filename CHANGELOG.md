@@ -74,6 +74,11 @@
   elsewhere (`foo.cold`): `kernel/` looks for the part when it binds the
   function. `build` warned of it before, and still does for a kernel that
   does not look. `tests/realkernel/cold.vm`; docs/DESIGN.md 2.
+- The build of a module is told by its data too, not by its code alone: a
+  module that was built with another first value of a variable no longer
+  passes for the one that a patch was made for. The text of strings does
+  not count. A kernel has to be built with this `kernel/`; for one with an
+  older one the tool goes on as before. docs/DESIGN.md 4.8.
 
 ## 0.4.2 (2026-12-29)
 

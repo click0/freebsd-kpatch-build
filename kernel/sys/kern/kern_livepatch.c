@@ -669,10 +669,11 @@ livepatch_crc(const void *buf, size_t size, uint32_t crc)
 
 /*
  * What tells one build of a module from another (struct
- * livepatch_md_obj): the function symbols it defines, by name and size,
- * and its code.  Asked when the module is linked and nothing but its
- * relocations has been written there: later the jumps of the sets and the
- * probes of DTrace are in it.
+ * livepatch_md_obj): the functions and the variables it defines, by name
+ * and size, and what they hold.  Asked when the module is linked and
+ * nothing but its relocations has been written there: later the jumps of
+ * the sets and the probes of DTrace are in its code, and its data is in
+ * use.
  */
 static void
 livepatch_obj_id(struct livepatch_mod *m)
@@ -683,6 +684,7 @@ livepatch_obj_id(struct livepatch_mod *m)
 	uint64_t size;
 	uint32_t crc;
 	long nsyms, nstr, i;
+	int type;
 
 	nsyms = LINKER_SYMTAB_GET(m->lf, &symtab);
 	nstr = LINKER_STRTAB_GET(m->lf, &strtab);
@@ -690,7 +692,8 @@ livepatch_obj_id(struct livepatch_mod *m)
 	crc = ~0U;
 	for (i = 0; i < nsyms && nstr > 0; i++) {
 		s = &symtab[i];
-		if (ELF_ST_TYPE(s->st_info) != STT_FUNC ||
+		type = ELF_ST_TYPE(s->st_info);
+		if ((type != STT_FUNC && type != STT_OBJECT) ||
 		    !livepatch_sym_defined(s) || s->st_name >= (u_long)nstr)
 			continue;
 		name = strtab + s->st_name;
@@ -698,9 +701,10 @@ livepatch_obj_id(struct livepatch_mod *m)
 		    crc);
 		size = htole64(s->st_size);
 		crc = livepatch_crc(&size, sizeof(size), crc);
-		m->funcs++;
+		if (type == STT_FUNC)
+			m->funcs++;
 	}
-	m->id = livepatch_md_code_crc(m->lf, crc) ^ ~0U;
+	m->id = livepatch_md_module_sum(m->lf, crc) ^ ~0U;
 }
 
 static struct livepatch_mod *

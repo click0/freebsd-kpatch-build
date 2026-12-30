@@ -490,8 +490,8 @@ not a plan to replace the author's subsystem.
 - [x] Hooks for a module that comes and goes: `build --obj-coming
       MODULE.ko=FUNC`, `--obj-going MODULE.ko=FUNC`,
       `livepatch_objhooks` in the module (2026-12-09;
-      `tests/realkernel/objhooks.vm`; docs/DESIGN.md 4.8). They
-      cannot refuse a module's load (docs/DESIGN.md 6).
+      `tests/realkernel/objhooks.vm`; docs/DESIGN.md 4.8). Those that
+      can refuse a module's load came on 2026-12-30 (`--obj-check`).
 - [x] arm64, functions of the kernel and of modules (see above).
 - [x] arm64: the patch loaded by the boot loader (`preload.vm`),
       `dtrace.vm`, `fuzz.vm`, switches thread by thread of functions of

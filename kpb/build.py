@@ -1604,11 +1604,11 @@ def kernel_image_path(objdir):
                      "first" % objdir)
 
 
-def other_modules(objdir, images):
+def other_modules(objdir, images, by_data=True):
     """Where the modules are that one of images (their files) may depend
     on: built with the kernel, or next to it."""
     return OtherModules([os.path.join(objdir, MODULES_DIR)] + sorted(
-        {os.path.dirname(os.path.abspath(p)) for p in images}))
+        {os.path.dirname(os.path.abspath(p)) for p in images}), by_data)
 
 
 MEMBERS_H = "kpb_members.h"
@@ -2259,7 +2259,8 @@ def build_locked(args, locks):
                 if c.module and c.module not in images:
                     check_targets(kimg, args.buildpatch)
                     try:
-                        images[c.module] = ModuleImage(c.module)
+                        images[c.module] = ModuleImage(c.module,
+                                                       kimg.by_data)
                     except (KernelError, elf.ElfError) as e:
                         raise BuildError("module %s: %s" % (c.module, e))
                     log("module %s: %d function(s), id %08x" % ((
@@ -2322,7 +2323,8 @@ def build_locked(args, locks):
                                  getattr(args, "keep_line_only", False),
                                  patchmap.touched([p for sp in sps
                                                    for p in sp.patches]),
-                                 other_modules(objdir, images), chosen,
+                                 other_modules(objdir, images,
+                                               kimg.by_data), chosen,
                                  layouts)
     warn_of_macros(diffs, clist, old_values, new_values)
     log("results:")
