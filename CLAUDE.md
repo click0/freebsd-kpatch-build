@@ -564,7 +564,10 @@ applies to FreeBSD's branches, and opens an issue.
   (`build --obj-coming MODULE.ko=FUNC`, `--obj-going`:
   `livepatch_objhooks`, `struct livepatch_md_objhook`; they run when
   the set's functions in that module come into effect and go, by a
-  switch or by the module's load and unload, cannot refuse, and
+  switch or by the module's load and unload, and cannot refuse;
+  `--obj-check` and `--obj-cancel`, `livepatch_objchecks`, `struct
+  livepatch_md_objcheck`: one that runs before that and can, and one that
+  undoes it when something else refuses. All are given the module, and
   `hooks-template --module MODULE.ko` writes them),
   a set switched thread by thread (`build --per-thread`,
   `LIVEPATCH_SET_PERTHREAD` = `module.SET_PERTHREAD`, bit 1 of the set

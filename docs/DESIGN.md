@@ -434,6 +434,7 @@ code, 4.9 and 4.13):
 | `struct livepatch_md_obj` (16) | `.kpatch.objs` | `kernel/` only, behind the global symbol `livepatch_objs`: a module the patch changes and what identifies its build (4.8) |
 | `struct livepatch_md_replace` (16) | `.kpatch.replaces` | `kernel/` only, behind the global symbol `livepatch_replaces`: a cumulative set of the patch and the name of a set it replaces (4.6) |
 | `struct livepatch_md_objhook` (32) | `.kpatch.objhooks` | `kernel/` only, behind the global symbol `livepatch_objhooks`: a set of the patch, a module it changes, and two optional hooks for that module's coming and going (4.8) |
+| `struct livepatch_md_objcheck` (32) | `.kpatch.objchecks` | `kernel/` only, behind the global symbol `livepatch_objchecks`: the same with a hook that can refuse the module's coming, and one that undoes what that has done (4.8) |
 | `struct livepatch_md_data` (64) | `.kpatch.data` | `kernel/` only, behind the global symbol `livepatch_data`: a place in static data that a set changes, with the old bytes and the new ones, which are in `.kpatch.values` (4.14) |
 | 48 bytes for each function record, filled with `int3` | `.text.livepatch_stubs` | `kernel/` only, behind the global symbol `livepatch_stubs`: executable room in which the kernel writes the stubs of a switch thread by thread (4.9); the records are not changed. On arm64 96 bytes, filled with `brk #0`: the stub and two veneers (4.13) |
 
@@ -1238,15 +1239,33 @@ only `kernel`. What is different about a module:
   is unloaded under the enabled set, after its last code and before
   its records are unbound. Neither runs for a failed switch, for a
   module that is absent, or for a set that a cumulative set replaces
-  (4.6: the new set takes the state over). They take no argument and
-  cannot refuse: a module's load is not something a patch should
-  veto after its relocations are done, and the build of the module
-  was checked before. They run under the lock of the subsystem, as
-  the hooks of a set do. The list is read with the module's records:
-  a set that is not of the patch, a module the patch does not list, a
-  record without a function or a pair listed twice refuses the patch,
-  and so does a hook that is not the start of a function of the patch
-  module.
+  (4.6: the new set takes the state over). Neither can refuse: they
+  tell of something that has happened.
+- What has to be there first is for `check()` (`--obj-check`), as
+  Linux's `pre_patch()` of a `klp_object` can keep a module out:
+  memory for the module's objects, or a look at what the module
+  finds. It runs before the functions come into effect, on an enable
+  after `pre_patch` and before anything is switched, on a load before
+  the module's functions are redirected, and a value other than 0
+  refuses the enable, or the load. `cancel()` (`--obj-cancel`) is
+  called for a module whose `check()` has returned 0 when the
+  functions do not come into effect after all: the check for another
+  module, or of another set of the patch, has refused, a thread was in
+  the way (`EBUSY`), a switch thread by thread was turned back; the
+  last one asked is told first. After `coming()` it is `going()` that
+  runs. The two are a list of their own (`livepatch_objchecks`,
+  `struct livepatch_md_objcheck`), of the same form as the other and
+  read by the same code; a kernel that does not know it would
+  overlook it, so the tool refuses such a patch for a kernel without
+  `livepatch_objhooks_check()`.
+- All of them are given the module, its `linker_file_t`: one function can
+  serve several modules, and find their symbols with
+  `linker_file_lookup_symbol()`. They run under the lock of the
+  subsystem, as the hooks of a set do. The lists are read with the
+  module's records: a set that is not of the patch, a module the patch
+  does not list, a record without a function or a pair listed twice
+  refuses the patch, and so does a hook that is not the start of a
+  function of the patch module.
 - A live patch is not a target itself.
 
 The transition is the one of 4.3: the old functions are ranges of text
@@ -2967,7 +2986,11 @@ open; the branch's form has neither.
     redirected first, and after an enable with the module loaded;
     `going` before the unload under the enabled set and after a
     disable; neither under a disabled set, nor when a cumulative set
-    replaces theirs;
+    replaces theirs. Then a patch for the same modules, switched thread
+    by thread, with all four hooks for both: a check that refuses keeps
+    the set from being enabled, and the module out under the enabled
+    set, and the one that had said yes is told, as both are when an
+    enable is turned round;
   - `tests/realkernel/data.vm`: patches that change static data (4.14):
     a function in a table and a limit in `kpbmod.ko`, switched on and off
     100 times; data that holds something else keeps the set from being

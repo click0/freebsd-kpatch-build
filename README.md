@@ -217,6 +217,7 @@ kldunload fix_foo
 | `--buildpatch PATH\|auto` | pack the module with `buildpatch(8)` of the author's branch (`auto`: from `$PATH` or built from the tree) instead of writing the records itself |
 | `--hooks FILE.c` + `--pre-patch/--post-patch/--pre-unpatch/--post-unpatch FUNC` | callbacks run around enabling and disabling (`hooks-template` writes a file to start from) |
 | `--obj-coming MODULE.ko=FUNC`, `--obj-going MODULE.ko=FUNC` | functions of `--hooks` to run when the patch's functions in that module come into effect and when they go out of it: around a switch with the module loaded, and when the module is loaded or unloaded under the enabled patch; can be repeated (`kernel/` only) |
+| `--obj-check MODULE.ko=FUNC`, `--obj-cancel MODULE.ko=FUNC` | a function of `--hooks` to run before they come into effect, which can refuse the enable of the patch or the load of the module, and one to undo what it has done when something else refuses; can be repeated (`kernel/` only) |
 | `--replace` | a cumulative patch: enabling it disables every other enabled patch in the same switch (`kernel/` only) |
 | `--replace-set SET` | a cumulative patch that takes the place of the patch `SET` only and leaves the other enabled ones alone; can be repeated (`kernel/` only) |
 | `--per-thread` | a patch that is switched thread by thread: enabling and disabling do not fail while threads are in the functions, each thread moves to the other code when it has left them (`kernel/` only) |
@@ -306,8 +307,11 @@ gets hooks of its own: `--obj-coming foo.ko=FUNC` runs when the patch's
 functions in `foo.ko` come into effect (the patch is enabled with the
 module loaded, or the module is loaded under the enabled patch, before
 any of its code runs), `--obj-going foo.ko=FUNC` when they go (the
-patch is disabled, or the module is unloaded). `hooks-template --module
-foo.ko` writes both to start from.
+patch is disabled, or the module is unloaded). `--obj-check foo.ko=FUNC`
+runs before the first of them and can refuse: the patch is not enabled
+then, or the module not loaded; `--obj-cancel foo.ko=FUNC` when something
+else refuses after it. Each is given the module, a `struct linker_file *`.
+`hooks-template --module foo.ko` writes all four to start from.
 
 A module that was built on its own (a port, a driver outside the tree)
 is named by the directory of its `Makefile`, where it was built:
@@ -594,7 +598,7 @@ that has left the function, with the return address of its call still
 on its stack, no longer keeps a set from being switched;
 `objhooks.vm` counts the calls of a
 patch's hooks for a module as the module comes and goes and the patch
-is switched; `data.vm` changes static data of a module and an operation
+is switched, and has one refuse each; `data.vm` changes static data of a module and an operation
 of the file system the VM runs from (`--change-data`); `methods.vm`
 gives drivers of a module and the PCI buses of the kernel other methods;
 `vars.vm` adds

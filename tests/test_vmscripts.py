@@ -225,7 +225,8 @@ class VmScriptsTest(unittest.TestCase):
                           "nmi_step", "mca_quiet", "nmi_bodies",
                           "bodies_pt"])
         self.assertEqual([m[0] for m in mods if "--per-thread" in m],
-                         ["host_nano", "data_pt", "methods_pt", "keep_pt",
+                         ["host_nano", "pt_objcheck", "data_pt",
+                          "methods_pt", "keep_pt",
                           "pt_hold", "pt_all", "pt_two", "pt_first",
                           "host_pt", "nano_pt", "pt_entry", "req_pt"])
         items, mods = vm.parse_script(os.path.join(RK, "suite-upstream.vm"))

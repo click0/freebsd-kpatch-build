@@ -60,6 +60,16 @@
   that are there hold the old one. It asks the preprocessor of the build,
   and only when a patched file defines a macro in another way.
   `kpb/macros.py`, `tests/test_macros.py`; docs/DESIGN.md 2.
+- Hooks for a module that can refuse (`kernel/` only): `build --obj-check
+  MODULE.ko=FUNC` runs before the functions of a patch in that module come
+  into effect; a value other than 0 keeps the patch from being enabled, or
+  the module from being loaded under the enabled patch. `--obj-cancel`
+  undoes what it has done when something else refuses. All hooks for a
+  module are given that module now (`struct linker_file *`): a hooks file
+  written for `--obj-coming` or `--obj-going` before has to take the
+  argument, and `build` says so for a kernel that does not give it.
+  `struct livepatch_md_objcheck`, `tests/realkernel/objhooks.vm`;
+  docs/DESIGN.md 4.8.
 
 ## 0.4.2 (2026-12-29)
 

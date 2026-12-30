@@ -161,18 +161,21 @@ one loaded second is refused. The boot loader may load the patch, with
 its modules or without. Details: ../docs/DESIGN.md, 4.8.
 
 The hooks of a set run when the set is switched. For what the new code
-needs done as a module comes and goes, a set can have two hooks for a
-module (`kpatch-build build --obj-coming cc_dctcp.ko=FUNC --obj-going
-cc_dctcp.ko=FUNC`, functions of the `--hooks` file):
+needs done as a module comes and goes, a set can have four hooks for a
+module (`kpatch-build build --obj-coming cc_dctcp.ko=FUNC`,
+`--obj-going`, `--obj-check`, `--obj-cancel`, functions of the `--hooks`
+file):
 
 | Hook | Runs |
 |---|---|
+| check | before the set's functions in the module come into effect: as the set is enabled with the module loaded (after `pre_patch`), or as the module is loaded with the set enabled; a value other than 0 refuses, and the set is not enabled, or the module not loaded |
+| cancel | after `check` returned 0 for the module, when something else refuses or a switch thread by thread is turned back |
 | coming | after the set is enabled with the module loaded (after `post_patch`); after the module is loaded with the set enabled: its functions are redirected, none of its code has run |
 | going | after the set is disabled with the module loaded (before `post_unpatch`); when the module is unloaded with the set enabled, after its last code |
 
-They take no argument and cannot refuse; they run under the lock of the
-subsystem, so they may sleep but must not load or unload a module or
-switch a set. Like the hooks of a set they do not run for a set that a
+Each is given the module (`struct linker_file *`), and only `check` can
+refuse. They run under the lock of the subsystem, so they may sleep but
+must not load or unload a module or switch a set. Like the hooks of a set they do not run for a set that a
 cumulative set replaces.
 
 ### Static data
