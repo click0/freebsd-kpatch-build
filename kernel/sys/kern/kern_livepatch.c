@@ -69,6 +69,7 @@
 #include <sys/kernel.h>
 #include <sys/kobj.h>
 #include <sys/kthread.h>
+#include <sys/limits.h>
 #include <sys/linker.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
