@@ -4011,3 +4011,40 @@ The suites with `keep.vm`, all in QEMU, the kernels with `INVARIANTS` and
 | `main`, arm64: `--suite` on `LIVEPATCH-ARM64-DEBUG`, with the last change | 823 checks, passed |
 | `main`, amd64: `fuzz.vm` on `LIVEPATCH-DEBUG`, with the last change | 3600 damaged modules: none that should have been refused was taken, none stayed loaded, no panic; the checks after them passed |
 | the host's tests | 597 tests and 74 fuzz tests, passed |
+
+### 2026-12-30: `trap()`, `nmi_handle_intr()` and `mca_intr()` can be patched
+
+What asks whether a switch is being made was in these functions, so a patch
+for one of them was refused: an NMI would have gone through its entry while
+the CPUs were stopped and the jump was written. The question is a function
+of its own now, before each of them (docs/DESIGN.md 4.11).
+`nmi-bodies.patch` changes all three, and `nmi-bodies.vm` switches it under
+the NMIs and machine checks that QEMU sends, up to 400 and 200 a second. On
+14.5 (`LIVEPATCH-DEBUG14`), where an NMI comes through `trap()`:
+
+| | |
+|---|---|
+| NMIs that went through the new code while the patch was enabled | all 200 |
+| on and off 100 times, programs starting all the time | 28705 traps and 4381 NMIs in the new code, 33 NMIs put off and sent again |
+| disabled | the new code sees no trap and no NMI any more |
+| 400 switches under machine checks | 94 in the new code, 4 put off and handled after the switch |
+| thread by thread, on and off 50 times | 31264 traps and 4995 NMIs in the new code |
+
+`ea5714dd3` of `stable/15` was the only one of the 184 fixes built for 15.2
+that was refused for this reason. It is a live patch now, from its diff as
+it is: `nmi_handle_intr()` with new per-CPU variables and a sysctl,
+`cpuctl_do_msr()` and the handler of the module's events in `cpuctl.ko`. In
+the VM NMIs and reads and writes of MSRs went through it, `cpuctl.ko` came
+and went under it, and it was switched 120 times under NMIs. What the fix is
+for, the NMIs of a processor's instruction sampling, QEMU does not have.
+
+The suites with `nmi-bodies.vm`, both in QEMU, the kernels with `INVARIANTS`
+and `WITNESS`:
+
+| Run | Result |
+|---|---|
+| `main`, amd64: `--suite` on `LIVEPATCH-DEBUG` | 882 checks, passed |
+| 14.5, amd64: `--suite` on `LIVEPATCH-DEBUG14` | 882 checks, passed |
+
+15.2 got the new diffs, too, for the fix above. arm64 has no such functions
+and was not run again.
