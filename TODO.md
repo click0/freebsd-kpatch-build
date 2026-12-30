@@ -201,6 +201,66 @@ here; the work on this repository's own kernel side has a section below.
       the ports tree, by the owner's decision (2026-12-09). Before it
       could be: a build in poudriere, on a FreeBSD host.
 
+## Limits: the plan (2026-12-30)
+
+326 kernel fixes of FreeBSD have been tried as live patches (97 of
+15.1, 45 of 14.5, 184 of `stable/15` on 15.2). 300 of them change code
+that was in the kernel built for the test. 282 of those worked before
+step 1, some with `--change-data` or `--per-thread`. The 18 others:
+
+| Why | Fixes | Can it be solved |
+|---|---|---|
+| a structure gets another layout | 13 | 8 with step 1; 2 are for the user (`--layout-ok`: the structure is on the stack only); 3 change what the data mean |
+| a changed `SYSINIT` that has run | 2 | no |
+| a table of methods with another size | 1 | step 2 |
+| a function that an NMI runs before `kernel/` can hold it back | 1 | step 2 |
+| a function that a kernel thread never leaves | 1 | no; it builds, and works when the module comes after the patch |
+
+In the order in which they are to be done, each in a PR of its own:
+
+- [x] 1. Structures that get members: `build --keep-layout NAME` keeps
+      the old layout and the new members beside the objects
+      (2026-12-30; `keep.vm`, docs/DESIGN.md 2 and 4.7).
+- [ ] 2. The functions that an NMI or a machine check runs before the
+      question of `kernel/` (4.11): `trap()`, `nmi_handle_intr()`,
+      `mca_intr()`. The wrappers are there, but the compiler puts the
+      old body into them; made `__noinline`, the body can be patched,
+      and `trap()` needs such a wrapper on 15 and later, too
+      (`ea5714dd3`).
+- [ ] Tables of methods with another size (`snd_uaudio` in 14.5 and
+      15.1): a shorter one can be written in place; for a longer one
+      each pointer to it has to be found and turned.
+- [ ] 3. Small things, in one PR:
+  - a warning for a macro that has another value with the patch (the
+    difference of `clang -E -dM`), like that for enumerations;
+  - the build of a module told by its data, too (the price: a module
+    built again in another directory may not fit);
+  - hooks of a module that can refuse, and get an argument, as in Linux;
+  - gcc's `foo.cold` as a second range of the old function;
+  - a patch that is loaded and enabled at boot: try and describe it
+    (`<name>_load="YES"` in `loader.conf`,
+    `kern.patch.<name>.enable=1` in `sysctl.conf`).
+- [ ] 4. State that one cumulative patch hands over to the next, with a
+      version, as `klp_state` of Linux; and the compiler in the
+      snapshot, when asked for.
+
+What stays, by what it is:
+
+- a function that a thread never leaves, a `SYSINIT` that has run, data
+  whose meaning changes (the values that are there are the old ones), a
+  machine check that says nothing can go on, the 20 functions of the
+  kernel's lowest code, a module of which there are no objects;
+- a kernel thread in a sleep that no signal ends keeps a switch thread
+  by thread open; about 0.5% (arm64: 0.2%) of the functions that call
+  others are not known to make their frame first, so a return address
+  that such a call has left over counts (docs/DESIGN.md 4.12);
+- objects that a subsystem hands out again without freeing them keep
+  their shadow variables, and DTrace cannot have a probe in the bytes of
+  a patch's jump: both would need changes in code of FreeBSD that is not
+  about live patches;
+- by the owner's decision (2026-12-17): the stop of all CPUs for a switch
+  with all threads at once, and one switch thread by thread at a time.
+
 ## Kernel side (`kernel/`)
 
 `kernel/` is an experimental reference implementation: the items here

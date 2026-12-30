@@ -221,6 +221,7 @@ kldunload fix_foo
 | `--per-thread` | a patch that is switched thread by thread: enabling and disabling do not fail while threads are in the functions, each thread moves to the other code when it has left them (`kernel/` only) |
 | `--change-data NAME` | the patch changes the first value of this static data (a function in a table of methods, a limit): the kernel writes the new values when the patch is enabled and the old ones when it is disabled, and refuses to enable it when the data holds something else by then; can be repeated (`kernel/` only) |
 | `--layout-ok NAME` | the patch gives the structure `NAME` another layout (a member more, a member elsewhere), and no object of it that is there when the patch is enabled or disabled gets to code that expects the other layout, or that code can do with it (a new member in a hole of memory that was cleared is zero); can be repeated. Only you can know that; without the option `build` refuses the patch |
+| `--keep-layout NAME` | the patch adds members to the structure `NAME`: it keeps the layout it has, and the kernel keeps the new members beside its objects. They begin with zeros for an object that is there when the patch is enabled ([docs/DESIGN.md](docs/DESIGN.md#2-pieces)); can be repeated (`kernel/` and clang only) |
 | `--only OBJECT` | patch only this object: `kernel`, or a module by its file name (`cc_dctcp.ko`); can be repeated (default: the kernel and every module built with it that the patch changes) |
 | `--module-dir DIR` | a module built outside the kernel build (a port, a driver of your own): the directory of its `Makefile`, with the module built there. The patches are then for its sources and apply in `DIR`, not in `SRCDIR`; can be repeated (`kernel/` only) |
 | `--module-src DIR` | with several `--module-dir`: the directory the patches apply in |
@@ -240,7 +241,9 @@ comment on when it runs and what it may do; keep the ones the fix needs
 and name them with `--hooks` and `--pre-patch` etc. With `--shadow` the
 file also shows a *shadow variable*: data the fix keeps for an existing
 kernel object (found by the object's address and an id) instead of a new
-structure field, which a live patch cannot add. Its `pre_patch`
+structure field, which a live patch cannot add. (When the fix is a diff
+that adds a field, `--keep-layout` does the same without a change to it.)
+Its `pre_patch`
 callback has the kernel free each of them when the memory of its
 object is freed, so the fix needs no patched destructor, and the
 `post_unpatch` callback frees the rest. Shadow variables need `kernel/`
@@ -384,7 +387,9 @@ kpatch-build inspect --kernel kernel.full fix.ko             # records, checked
 
 * structure layouts: the objects that are there keep the old one. `build`
   compares the structures of both builds and refuses the patch
-  ([docs/DESIGN.md](docs/DESIGN.md#2-pieces)). It warns when constants of
+  ([docs/DESIGN.md](docs/DESIGN.md#2-pieces)). A patch that only adds
+  members can be built with `--keep-layout` on `kernel/`; one that gives
+  a member another type or meaning cannot. `build` warns when constants of
   an `enum` get other numbers, because the patch puts one before them;
 * static or global data that changes its size (a constant that only
   functions of its file read may); on the upstream kernel side no static
@@ -591,7 +596,9 @@ is switched; `data.vm` changes static data of a module and an operation
 of the file system the VM runs from (`--change-data`); `vars.vm` adds
 per-CPU and per-vnet variables to `ip_input()` and to a module and counts
 packets in two jails; `own.vm` has a patch whose code asks for the
-module's own linker file and linker sets;
+module's own linker file and linker sets; `keep.vm` adds members to
+structures of a module and of the kernel (`--keep-layout`), whose objects
+come and go, and shows one of them in `ps`;
 `perthread.vm` switches the same patches thread by thread
 (`--per-thread`): over a sleeping thread the switch starts, stays open
 until the thread has left, and can be turned round, and nothing is

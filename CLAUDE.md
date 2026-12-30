@@ -60,6 +60,9 @@ kpb/data.py           static data that a patch changes (--change-data):
 kpb/dwarf.py          the types in an object's debug information (DWARF
                       2 to 5, stdlib only)
 kpb/layout.py         structures to which a patch gives another layout
+kpb/members.py        members that a patch adds, kept beside their objects
+                      (--keep-layout): rewrites the patched sources in
+                      the tree by the messages of clang
 kpb/module.py         module records (kpatch_info), Makefile, finalize, reader
 kpb/meta.py           kpb_meta.c + Makefile for buildpatch.mk (--buildpatch)
 kpb/bmeta.py          bmake meta files (META_MODE): commands, files read
@@ -114,7 +117,8 @@ tests/                unittest suite, fixtures (filemon/: meta files
                       test_publish: snapshots of build directories,
                       lists of patches; test_data: static data that a
                       patch changes, for both architectures;
-                      test_layout: structures with another layout)
+                      test_layout: structures with another layout;
+                      test_members: new members beside their objects)
 tests/fuzz/           fuzz tests (README.md there): test_fuzz_*.py, one
                       per reader, with fuzzlib.py; C code of kernel/
                       on the host under ASan and UBSan
@@ -175,7 +179,10 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       and an eleventh with a per-CPU and a per-vnet
                       variable (kpbmod_vars.c, module-vars) and a
                       twelfth that shows its linker file and linker
-                      sets (kpbmod_own.c, module-own), which
+                      sets (kpbmod_own.c, module-own) and a
+                      thirteenth with five objects of one structure in
+                      memory of each kind (kpbmod_keep.c, kpbmod_keep.h,
+                      module-keep, module-keep-two), which
                       run-cycle.sh copies to sys/modules/kpbmod of the
                       tree, as it does kpbuse/, a module that takes a
                       function from kpbmod.ko (module-use)
@@ -222,6 +229,10 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       own.vm: what the linker gives a module for
                       itself: its linker file (THIS_MODULE), the
                       ends of its linker sets;
+                      keep.vm: members that patches add to a structure
+                      of the test module and to struct loginclass
+                      (loginclass.patch, keep-hooks.c), beside their
+                      objects;
                       perthread.vm: sets switched thread by thread,
                       over sleeping threads and turned round, and
                       perthread-module.vm (a module's functions) and
@@ -434,7 +445,7 @@ applies to FreeBSD's branches, and opens an issue.
   sysctl, nanosleep, callout, shadow, follow, veto, replace,
   replace-set, module,
   twomodules, extmod, port (which fetches the source of a port once),
-  busy, ahead, stale, objhooks, data, vars, perthread, dtrace, nmi, mce and stress in one
+  busy, ahead, stale, objhooks, data, vars, own, keep, perthread, dtrace, nmi, mce and stress in one
   boot, then preload with two more. After a
   change to what it reads from a module (`livepatch_read()`, the link
   hooks), also run
@@ -884,6 +895,28 @@ applies to FreeBSD's branches, and opens an issue.
   Debug information that cannot be read is a warning, not an error.
   `tests/test_layout.py`, `tests/fuzz/test_fuzz_layout.py` (against
   `offsetof` and `sizeof` of both compilers).
+- `build --keep-layout NAME` (docs/DESIGN.md 2 and 4.7) builds such a
+  patch against the old layout: `members.Keeper` writes the old body of
+  the structure back into the patched tree, the new members into
+  structures of their own behind it, and each use of a new member as a
+  call. It finds the uses by clang's messages ("no member named"), reads of
+  the C only the expression before the arrow, and changes no line's
+  number (`__LINE__`). A use that only reads is a peek, which makes no
+  record (it gives zeros where there is none); all uses are a `ref`,
+  which makes one, when the compiler refuses the sources with peeks. `layout.check()` runs after it as
+  always, so what the option cannot keep (a member that is gone or has
+  another type or place) is refused as before. `NAME` is the user's
+  word, like that of `--layout-ok`: the objects that are there begin
+  with zeros. In `kernel/` the members are records of the shadow table
+  with `member` set, hashed by the 1024-byte place of the object and freed
+  by the range of the memory that goes (`LIVEPATCH_ITEM_FREED()`,
+  `LIVEPATCH_MEMORY_FREED()`): the allocator that frees must say the
+  size, which `apply.sh` therefore asks a tree with hooks for. A member
+  is made where nothing may sleep, from spare records; without one, and for an
+  object on the stack, the caller gets memory that nobody keeps
+  (`kern.patch.member_lost`).
+  `keep.vm`, `tests/test_members.py`,
+  `tests/fuzz/test_fuzz_members.py`.
 - The address of a changed function is the original's in the patch's
   code and data, its new code is only branched to
   (`extract.takes_address()`, `func_at()`): the kernel keeps such
