@@ -476,7 +476,7 @@ flowchart TD
     U["unit tests<br/>synthetic kernel, real compiler,<br/>upstream buildpatch(8) as reference"]
     F["fuzz tests<br/>damaged objects, images, modules,<br/>diffs, meta files; C code of kernel/<br/>on random input, under sanitizers"]
     V["VM tests, QEMU<br/>real kernels: MINI, DEBUG, GENERIC"]
-    VF["VM fuzz<br/>2400 damaged modules given to kldload"]
+    VF["VM fuzz<br/>2700 damaged modules given to kldload"]
     CI["CI on every push<br/>unit and fuzz tests"]
 
     U --> CI
@@ -500,8 +500,9 @@ flowchart TD
 
 - Change a structure's layout (the tool compares the structures of both
   builds and refuses the patch; new fields can be kept beside the
-  objects: `--keep-layout`, shadow variables) or the size of static data, or a value that the running kernel has changed
-  since it started.
+  objects: `--keep-layout`, shadow variables), or make static data larger
+  (but a driver may get more methods), or change a value that the running
+  kernel has changed since it started.
 - Patch assembly sources, or what the build generates other files from.
 - Patch a function that some thread never leaves: the switch gives
   `EBUSY` and names the thread, or, thread by thread, stays open until

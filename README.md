@@ -627,7 +627,7 @@ with the CPUs stopped, and then runs `perthread.vm`;
 `run-cycle.sh --suite` runs all of them in one run of the VM (one boot,
 and two more for `preload.vm`); they also
 pass on `LIVEPATCH-GENERIC` (`GENERIC` with `options LIVEPATCH`).
-`tests/fuzz/fuzz.vm` gives 2400 damaged copies of the test modules
+`tests/fuzz/fuzz.vm` gives 2700 damaged copies of the test modules
 to `kldload` on the debug kernel: none may panic it, stay loaded or leak,
 and those that must be refused are.
 

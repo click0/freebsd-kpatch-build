@@ -3122,13 +3122,13 @@ open; the branch's form has neither.
     (one boot, then two more for `preload.vm`); also
     on `LIVEPATCH-GENERIC` (`GENERIC`: every driver, DTrace hooks);
   - `tests/fuzz/fuzz.vm` on `LIVEPATCH-DEBUG`: 300 damaged copies
-    of each of eight modules, one of them the patch for `cc_dctcp.ko`
+    of each of nine modules, one of them the patch for `cc_dctcp.ko`
     with its list of modules, tried with the module loaded before it
     and after it, one a patch that is switched thread by thread (4.9),
     one with SDT probe sites in its code, one with those of probes
     that a module defines, one that switches a function of a module
-    thread by thread and one that changes static data of a module, these
-    three tried twice as well
+    thread by thread, one that changes static data of a module and one that
+    gives a class there other methods, these four tried twice as well
     (`tests/fuzz/fuzzmod.py`: record fields, counters, build-id, the
     relocations and symbols of the records, the symbol of the room for
     stubs, strings; the file stays a well-formed object, so the checks

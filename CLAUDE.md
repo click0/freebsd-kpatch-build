@@ -461,7 +461,7 @@ applies to FreeBSD's branches, and opens an issue.
   boot, then preload with two more. After a
   change to what it reads from a module (`livepatch_read()`, the link
   hooks), also run
-  `-s tests/fuzz/fuzz.vm`: 2400 damaged modules (those of the four
+  `-s tests/fuzz/fuzz.vm`: 2700 damaged modules (those of the five
   module patches twice, the module loaded before and after them; those of
   the two patches built with `--per-thread`, enabled through stubs), none
   may panic, stay loaded or leak, and one whose replacement or hook is not the

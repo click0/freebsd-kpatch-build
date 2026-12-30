@@ -47,7 +47,7 @@ new reader of the tool gets a target here.
 
 ## In a VM: the kernel side
 
-`fuzz.vm` gives damaged copies of eight test modules to `kldload` on a
+`fuzz.vm` gives damaged copies of nine test modules to `kldload` on a
 kernel with `kernel/` of this repository (best a debug kernel); one of
 them is a cumulative patch that names the sets it replaces, so
 that list is damaged too; another patches a kernel module
@@ -72,7 +72,8 @@ the seventh, a patch for that module that is switched thread by thread:
 on arm64 the kernel writes the ways out of the module's function into
 the room for stubs when patch and module meet. The eighth, tried twice as
 well, changes static data of that module: its list of places, sizes and
-values is damaged:
+values is damaged. The ninth, tried twice too, gives a class of drivers in
+that module a table of other methods, the pointers to which are damaged:
 
 ```sh
 SRC=$WORK/src-lp SMP=4 tools/vmtest/run-cycle.sh --overlay \
