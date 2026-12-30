@@ -65,10 +65,9 @@ h=$(( $(mc held) - h0 )); a=$(( $(mc again) - a0 )); echo "held=$h again=$a seen
 kldunload hostname_tag
 @expect-rc 0
 
-# The handler itself is refused by the tool already (tests/test_units.py);
-# a function that it runs can be patched.  Machine checks run the new code
-# while the set is enabled (no records are left), and the old code again
-# after.
+# A function that the handler runs can be patched (the handler itself, too:
+# nmi-bodies.vm).  Machine checks run the new code while the set is enabled
+# (no records are left), and the old code again after.
 kldload /mnt/mca_quiet.ko && sysctl kern.patch.mca_quiet.enable=1
 @expect-rc 0
 sysctl kern.patch.trampolines

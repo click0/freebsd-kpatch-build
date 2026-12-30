@@ -1,0 +1,139 @@
+# nmi-bodies.vm — patches for trap(), nmi_handle_intr(), mca_intr() (kpatch-build)
+#
+# Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh on a tree
+# with kernel/ (also part of --suite).  An NMI or a machine check that
+# comes while a live patch is switched is held back by the functions it
+# comes through (nmi.vm, mce.vm).  Those that ask are kernel/'s; the bodies
+# that trap(), nmi_handle_intr() and mca_intr() have in FreeBSD's sources
+# are functions of their own behind them, and can be patched.
+#
+# nmi-bodies.patch, a diff against FreeBSD's files as they are, makes the
+# three count (debug.kpb_*).  FreeBSD 14 has nmi-bodies-14.patch: there
+# trap() hands the NMIs out, and nmi_handle_intr() is not in the way.
+#
+# As in mce.vm, a set is switched under machine checks by one sysctl(8)
+# that is given all the values, and the test module takes the NMIs.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.4.2
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+
+@module nmi_bodies nmi-bodies.patch
+@module bodies_pt nmi-bodies.patch --per-thread
+@include boot.vm
+
+nmi_old=$(sysctl -n machdep.panic_on_nmi); sysctl machdep.panic_on_nmi=0
+@expect-rc 0
+kldload kpbmod && sysctl debug.kpbmod.nmi=1
+@expect-rc 0
+# 15 and later: nmi_handle_intr() is one of the three.
+own=$(($(sysctl -n kern.osreldate) >= 1500000)); echo "own=$own"
+@expect own=[01]
+n() { sysctl -n debug.kpb_$1; }
+nmis() { if [ $own = 1 ]; then n nmis; else n nmi_traps; fi; }
+p() { echo kern.patch.$1; }
+# A thread that is asleep in a page fault is in trap(): then again.
+on() { i=0; until sysctl kern.patch.$1.enable=$2 > /dev/null 2>&1; do i=$((i + 1)); [ $i -lt 100 ] || return 1; sleep 0.05; done; }
+
+kldload /mnt/nmi_bodies.ko && on nmi_bodies 1
+@expect-rc 0
+sysctl kern.patch.trampolines
+@expect \btrap1:0 0x[0-9a-f]+ -> 0x[0-9a-f]+ \(nmi_bodies\)
+@expect \bmca_intr1:0 0x[0-9a-f]+ -> 0x[0-9a-f]+ \(nmi_bodies\)
+sysctl kern.patch.trampolines | grep -c nmi_handle_intr1
+@expect ^[01]\s*$
+[ "$(sysctl kern.patch.trampolines | grep -c 'nmi_handle_intr1:0 ')" = $own ]
+@expect-rc 0
+
+# Page faults, NMIs and machine checks run the new code.
+t0=$(n traps); /usr/bin/true; /usr/bin/true; echo "some=$(( $(n traps) > t0 )) nmis=$(n nmi_traps) $(nmis) mcs=$(n mcs)"
+@expect some=1 nmis=0 0 mcs=0\b
+@nmi 50
+sleep 2
+@expect-rc 0
+echo "nmis=$(n nmi_traps) $(nmis) some=$(( $(n nmi_traps) > 0 && $(nmis) > 0 ))"
+@expect some=1\b
+@mce 50
+sleep 2
+@expect-rc 0
+echo "mcs=$(n mcs) some=$(( $(n mcs) > 0 ))"
+@expect some=1\b
+
+# Switched under NMIs while programs start and fault all the time, 100
+# times each way.
+load() { rm -f /tmp/load.off; while [ ! -f /tmp/load.off ]; do /usr/bin/true; done; }
+load & :
+h0=$(sysctl -n kern.patch.nmi_held); m0=$(nmis); t0=$(n traps); r=0
+@nmi 400
+@timeout 900
+k=0; while [ $k -lt 100 ]; do on nmi_bodies 0 || break; r=$((r + i)); on nmi_bodies 1 || break; r=$((r + i)); k=$((k + 1)); done; echo "switched=$k again=$r"
+@expect switched=100\b
+echo "held=$(( $(sysctl -n kern.patch.nmi_held) - h0 )) nmis=$(( $(nmis) - m0 )) traps=$(( $(n traps) - t0 )) some=$(( $(nmis) > m0 && $(n traps) > t0 ))"
+@expect some=1\b
+# Old code: the counters stand still.
+on nmi_bodies 0
+@expect-rc 0
+sleep 1; m1=$(nmis); t1=$(n traps)
+@nmi 50
+sleep 2
+@expect-rc 0
+echo "nmis=$(( $(nmis) - m1 )) traps=$(( $(n traps) - t1 ))"
+@expect nmis=0 traps=0\b
+touch /tmp/load.off; sleep 1
+
+# Under machine checks, 200 times each way.  A switch that finds a thread
+# in trap() fails, and sysctl(8) goes on with the next value.
+w=""; k=0; while [ $k -lt 200 ]; do w="$w kern.patch.nmi_bodies.enable=1 kern.patch.nmi_bodies.enable=0"; k=$((k + 1)); done
+h1=$(sysctl -n kern.patch.mc_held); m1=$(n mcs)
+@mce 200
+@timeout 900
+s=$(sysctl $w 2> /dev/null | grep -c -e '->'); echo "switched=$s some=$((s >= 300))"
+@expect some=1\b
+echo "held=$(( $(sysctl -n kern.patch.mc_held) - h1 )) mcs=$(( $(n mcs) - m1 )) some=$(( $(n mcs) > m1 ))"
+@expect some=1\b
+on nmi_bodies 0 && kldunload nmi_bodies
+@expect-rc 0
+
+# Thread by thread: every fault of a program goes through a stub, and so
+# does an NMI, by the thread it interrupts.
+settled() { i=0; while [ "$(sysctl -n kern.patch.$1.transition)" != 0 ]; do i=$((i + 1)); [ $i -lt 300 ] || return 1; sleep 0.1; done; }
+kldload /mnt/bodies_pt.ko && sysctl kern.patch.bodies_pt.enable=1 && settled bodies_pt
+@expect-rc 0
+sysctl kern.patch.bodies_pt.enable
+@expect enable: 1\b
+load & :
+m2=$(nmis); t2=$(n traps)
+@nmi 400
+@timeout 900
+k=0; while [ $k -lt 50 ]; do for v in 0 1; do sysctl kern.patch.bodies_pt.enable=$v > /dev/null && settled bodies_pt || break 2; done; k=$((k + 1)); done; echo "switched=$k"
+@expect switched=50\b
+echo "nmis=$(( $(nmis) - m2 )) traps=$(( $(n traps) - t2 )) some=$(( $(nmis) > m2 && $(n traps) > t2 ))"
+@expect some=1\b
+m3=$(n mcs)
+touch /tmp/load.off; sleep 1
+@mce 50
+sleep 2
+@expect-rc 0
+echo "some=$(( $(n mcs) > m3 ))"
+@expect some=1\b
+sysctl kern.patch.bodies_pt.enable=0 > /dev/null && settled bodies_pt
+@expect-rc 0
+m4=$(nmis); t4=$(n traps)
+@nmi 50
+sleep 2
+@expect-rc 0
+echo "nmis=$(( $(nmis) - m4 )) traps=$(( $(n traps) - t4 ))"
+@expect nmis=0 traps=0\b
+kldunload bodies_pt
+@expect-rc 0
+
+# Nothing is left in the banks of machine checks, nor of the patches.
+sleep 1; sysctl debug.kpbmod.nmi=0 && kldunload kpbmod
+@expect-rc 0
+c1=$(sysctl hw.mca.force_scan=1 > /dev/null; sleep 2; sysctl -n hw.mca.count); sysctl hw.mca.force_scan=1 > /dev/null; sleep 2; echo "records=$(( $(sysctl -n hw.mca.count) - c1 ))"
+@expect records=0\b
+sysctl machdep.panic_on_nmi=$nmi_old
+@expect-rc 0
+vmstat -m | awk '$1 == "livepatch" { print "livepatch=" $2 }'
+@expect livepatch=0\b

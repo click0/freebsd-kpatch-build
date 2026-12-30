@@ -210,7 +210,8 @@ class VmScriptsTest(unittest.TestCase):
                           "pt_two", "pt_back", "pt_forms", "pt_call",
                           "host_pt", "nano_pt", "pt_entry", "req_all", "req_pt",
                           "purge_null", "priv_veto", "own_probes",
-                          "nmi_step", "mca_quiet"])
+                          "nmi_step", "mca_quiet", "nmi_bodies",
+                          "bodies_pt"])
         # On arm64 that without what is not there: the functions written
         # with instructions of amd64, a port's driver, NMIs and machine
         # checks.
@@ -219,7 +220,8 @@ class VmScriptsTest(unittest.TestCase):
         self.assertEqual([m[0] for m in amd64
                           if m[0] not in {m[0] for m in mods}],
                          ["re_probe", "pt_back", "pt_forms", "pt_call",
-                          "nmi_step", "mca_quiet"])
+                          "nmi_step", "mca_quiet", "nmi_bodies",
+                          "bodies_pt"])
         self.assertEqual([m[0] for m in mods if "--per-thread" in m],
                          ["host_nano", "data_pt", "keep_pt", "pt_hold",
                           "pt_all", "pt_two", "pt_first", "host_pt",
@@ -1299,6 +1301,61 @@ class TestModuleTest(unittest.TestCase):
         # senders on one socket.
         self.assertEqual(text.count("\n@mce "), 5)
         self.assertNotIn("\n@nmi ", text)
+
+    def test_first_functions_of_an_nmi(self):
+        """nmi-bodies.vm: a patch for trap(), nmi_handle_intr() and
+        mca_intr() as FreeBSD has them, and one for FreeBSD 14."""
+        _, mods = vm.parse_script(os.path.join(RK, "nmi-bodies.vm"))
+        self.assertEqual([(m[0], os.path.basename(m[1])) + tuple(m[2:])
+                          for m in mods],
+                         [("nmi_bodies", "nmi-bodies.patch"),
+                          ("bodies_pt", "nmi-bodies.patch",
+                           "--per-thread")])
+        for name, files in (
+                ("nmi-bodies.patch", ["sys/amd64/amd64/trap.c",
+                                      "sys/x86/x86/cpu_machdep.c",
+                                      "sys/x86/x86/mca.c"]),
+                ("nmi-bodies-14.patch", ["sys/amd64/amd64/trap.c",
+                                         "sys/x86/x86/mca.c"])):
+            with open(os.path.join(RK, name)) as f:
+                patch = f.read()
+            self.assertEqual(re.findall(r"(?m)^\+\+\+ b/(\S+)$", patch),
+                             files)
+            # Made for the files without kernel/, which adds its lines
+            # elsewhere.
+            self.assertNotRegex(patch, "(?i)livepatch|(trap|intr)1")
+
+    def test_a_patch_for_freebsd_14(self):
+        """run-cycle.sh takes NAME-14.patch where there is one, on a tree
+        of FreeBSD 14 only."""
+        with open(os.path.join(ROOT, "tools", "vmtest", "run-cycle.sh")) as f:
+            text = f.read()
+        part = text[text.index("\tif [ \"$(awk '$1 == \"#define\""):]
+        part = part[:part.index("\n\tfi\n") + 5]
+        tmp = tempfile.mkdtemp(prefix="kpb-rc.")
+        try:
+            os.makedirs(os.path.join(tmp, "sys", "sys"))
+            for name in ("a.patch", "a-14.patch", "b.patch"):
+                with open(os.path.join(tmp, name), "w"):
+                    pass
+            lines = ["one %s/a.patch --per-thread --hooks h.c" % tmp,
+                     "two %s/b.patch" % tmp, "three %s/a.patch" % tmp]
+            for version, name in ((1405000, "a-14"), (1500000, "a"),
+                                  (1600034, "a")):
+                with open(os.path.join(tmp, "sys", "sys", "param.h"),
+                          "w") as f:
+                    f.write("#undef __FreeBSD_version\n"
+                            "#define __FreeBSD_version %d\n" % version)
+                with open(os.path.join(tmp, "modules.txt"), "w") as f:
+                    f.write("\n".join(lines) + "\n")
+                subprocess.run(["bash", "-euc", part], check=True,
+                               env=dict(os.environ, SRC=tmp, WORK=tmp))
+                with open(os.path.join(tmp, "modules.txt")) as f:
+                    self.assertEqual(
+                        f.read().splitlines(),
+                        [ln.replace("/a.", "/%s." % name) for ln in lines])
+        finally:
+            shutil.rmtree(tmp)
 
     def test_probes_of_its_own(self):
         """dtrace.vm: two DTrace SDT probes that the module defines, one

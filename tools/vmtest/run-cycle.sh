@@ -19,7 +19,8 @@
 # tools/b10-workaround.sh (boot panic B10) first.  The modules to build
 # come from the script's @module lines (tools/vmtest/vm.py; a line can add
 # arguments for 'kpatch-build build'), or from -p
-# PATCH (named -n NAME, default <patch>_tag).  For the script's @fuzz lines
+# PATCH (named -n NAME, default <patch>_tag).  On FreeBSD 14 a patch of a
+# @module line is NAME-14.patch when there is one.  For the script's @fuzz lines
 # (tests/fuzz/fuzz.vm) the transfer disk also gets damaged copies of
 # those modules (tests/fuzz/fuzzmod.py) in fuzz/NAME, and
 # tests/fuzz/fuzz-guest.sh; KPB_FUZZ_N and KPB_FUZZ_SEED override the
@@ -143,6 +144,16 @@ else
 	    > "$WORK/modules.txt" || fail "vm.py --modules $SCRIPT"
 	[ -s "$WORK/modules.txt" ] ||
 	    fail "$(basename "$SCRIPT") declares no @module; use -p PATCH"
+	# A patch that FreeBSD 14 needs in another form: NAME-14.patch.
+	if [ "$(awk '$1 == "#define" && $2 == "__FreeBSD_version" \
+	    { print $3 }' "$SRC/sys/sys/param.h")" -lt 1500000 ]; then
+		while read -r n p rest; do
+			[ ! -f "${p%.patch}-14.patch" ] ||
+			    p=${p%.patch}-14.patch
+			echo "$n $p${rest:+ $rest}"
+		done < "$WORK/modules.txt" > "$WORK/modules14.txt"
+		mv "$WORK/modules14.txt" "$WORK/modules.txt"
+	fi
 fi
 # A module built outside the kernel build ('--module-dir DIR' of a
 # @module line): the tests build a copy of its directory, in place, as

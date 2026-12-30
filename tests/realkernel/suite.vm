@@ -37,5 +37,6 @@
 @include dtrace.vm
 @include nmi.vm
 @include mce.vm
+@include nmi-bodies.vm
 @include stress.vm
 @include preload.vm
