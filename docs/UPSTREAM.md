@@ -3975,7 +3975,7 @@ with it (amd64). Eight are live patches now, from the diffs as they are:
 
 | Fix | Member | In a VM |
 |---|---|---|
-| 15.1: `46f7b5a64`, 2697 objects of the kernel and six modules | `p_execblock` of `struct proc` | enabled at once while two loops started programs and two others read `/proc/PID/map` and asked `procstat(1)` for the maps and the environment of their processes; 994 members went with the memory of their processes, 11 more switches under the same load, `truss -f` works |
+| 15.1: `46f7b5a64`, 2697 objects of the kernel and six modules | `p_execblock` of `struct proc` | enabled at once while two loops started programs and two others read `/proc/PID/map` and asked `procstat(1)` for the maps and the environment of their processes; off and on again ten times under the same load, each at the first try; 994 members went with the memory of their processes; `truss -f` works |
 | 15.1: `d51be7d44`, `zfs.ko` | `zso_opening` of `struct zvol_state_os` | a volume that was there is read; 15 volumes made, read by two at once, renamed and destroyed; 116 rollbacks of a snapshot under 315 opens of the volume, which is where the flag is set, with the patch disabled and enabled in between; the member is gone when the volume is |
 | 15.2: `5b3379087`, `if_bridge.ko` | `bp_media_stale` of `struct bstp_port` | a bridge that was there: its port goes down and comes up with the patch and after it; 20 bridges made and destroyed with it, 20 members gone |
 | 15.2: `053bec5fa` | `ifc_active_reset_flags` of `struct iflib_ctx` | `em0`, which died after the first `ifconfig down` when the patch gave the structure another layout: 20 resets with another MTU each, the link up again; detached (the member is gone) and attached with the patch, and up after it, too |
