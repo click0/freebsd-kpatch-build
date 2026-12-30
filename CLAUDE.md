@@ -188,7 +188,9 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       module-keep, module-keep-two) and a fourteenth
                       with two classes of kobj(9), one inheriting from
                       the other (kpbmod_meth.c, kpbmod_if.m,
-                      module-methods, module-methods-two), which
+                      module-methods, module-methods-two) and a
+                      fifteenth with a function in two parts, as gcc
+                      makes them (kpbmod_cold.c, module-cold), which
                       run-cycle.sh copies to sys/modules/kpbmod of the
                       tree, as it does kpbuse/, a module that takes a
                       function from kpbmod.ko (module-use)
@@ -221,6 +223,8 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       and builds as the port does;
                       busy.vm: switches
                       that find a thread in the code they change;
+                      cold.vm: the same with the thread in the other
+                      part of its function;
                       stale.vm: switches past a sleeper that has only
                       a left-over return address into that code;
                       objhooks.vm: the hooks of a set for a module
@@ -459,7 +463,7 @@ applies to FreeBSD's branches, and opens an issue.
   sysctl, nanosleep, callout, shadow, follow, veto, replace,
   replace-set, module,
   twomodules, extmod, port (which fetches the source of a port once),
-  busy, ahead, stale, objhooks, data, methods, vars, own, keep,
+  busy, cold, ahead, stale, objhooks, data, methods, vars, own, keep,
   perthread, dtrace, nmi, mce, nmi-bodies and stress in one
   boot, then preload with two more. After a
   change to what it reads from a module (`livepatch_read()`, the link
@@ -526,8 +530,13 @@ applies to FreeBSD's branches, and opens an issue.
   jump from `foo()` and left by one into its middle.
   `diff.settle_parts()` takes the two into the patch together and
   redirects `foo()` only: never a part, whose first instruction may
-  have a thread with the frame of the old function. `build` warns that
-  a switch does not see a thread in the old part.
+  have a thread with the frame of the old function. `kernel/` finds the
+  old part by its name and a jump between the two
+  (`livepatch_cold_part()`, `__noinline`: the tool looks for its name
+  and warns that a switch does not see a thread there where the kernel
+  has none; `ColdPartTest`, `cold.vm`), as one more range of the code
+  that a switch leaves (`livepatch_range_cold()`: wherever an old
+  function becomes a range).
 - `kldunload` of a patch: `livepatch_kld_unload_try()` runs first
   (`EVENTHANDLER_PRI_FIRST`; `text_left_unload()` next), before sdt's
   handler takes the sites in the file out of its lists, which it does

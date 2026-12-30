@@ -336,8 +336,13 @@ function, which the new part would take for its own. When a call or a
 jump between two other functions of the object leads into the middle of
 one, which such a name does not explain, the patch is refused; a
 function that only takes an address in the middle of another does no
-harm. What the kernel cannot see of a part is a limitation (section 6).
-Kernels built with clang have none of these.
+harm. `kernel/` looks for the part of a function that it redirects when
+the function is bound (`livepatch_cold_part()`: a symbol `foo.cold` or
+`foo.cold.7` in the same file, and a jump from the one of the two into the
+other, because several files may have a `foo()`), and takes a thread there
+for one inside the function. For another kernel side `build` warns that a
+switch does not see such a thread. Kernels built with clang have none of
+these.
 
 A changed function has two addresses while its patch is loaded: that
 of the original, where the jump is, and that of the new code. The
@@ -2734,14 +2739,14 @@ open; the branch's form has neither.
   by then: what is left of the file may need that one. The sets of the
   file, which are disabled, cannot be enabled any more until it is
   unloaded and loaded again, and the kernel says so when one is tried.
-- **The parts of gcc's functions.** `kernel/` knows the old function by
-  its symbol. A thread in `foo.cold` of a kernel built with gcc, which is
-  another symbol, is not seen by a switch: with nothing of `foo()` on
-  its stack it goes on in the old code, which stays where it was (the
-  patch does not write over it), and returns from there. For a disable
-  nothing is missing: the code of the patch is left as a whole. `build`
-  warns when a changed function has such a part. FreeBSD's kernels are
-  built with clang, which makes none.
+- **The parts of gcc's functions.** `kernel/` tells which `foo.cold`
+  belongs to `foo()` by a jump between them (section 2). A part that
+  `foo()` enters only through a table of addresses, and that never comes
+  back, is not found: a thread there, with nothing of `foo()` on its
+  stack, goes on in the old code, which stays where it was (the patch does
+  not write over it), and returns from there. For a disable nothing is
+  missing: the code of the patch is left as a whole. FreeBSD's kernels are
+  built with clang, which makes no parts.
 - **arm64 has less** (4.13): a switch thread by thread stops the CPUs
   when it starts; a return address above the context of an interrupt is
   never told to be left over (4.12); a function of a module needs 16 to
@@ -2946,6 +2951,11 @@ open; the branch's form has neither.
     through once the thread has left. On arm64 a thread asleep in an
     instruction that is not in its function (4.13) refuses the enable
     and the disable as well;
+  - `tests/realkernel/cold.vm`: a function of `kpbmod.ko` in two parts, as
+    gcc makes them (section 2), written by hand (`kpbmod_cold.c`). With a
+    thread asleep below the second part the set is not enabled, and the
+    console names `kpbmod_cold.cold`; a switch thread by thread waits for
+    it, also when a disable is turned round over it;
   - `tests/realkernel/stale.vm` (4.12): the other half. A write to a
     sysctl of `kpbmod.ko` calls a function of the module and then
     sleeps in another one whose buffer, never written, lies over the

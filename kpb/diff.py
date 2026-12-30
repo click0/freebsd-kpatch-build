@@ -523,12 +523,8 @@ def settle_parts(orig, patched, res):
     res.new_funcs = sorted(new)
     for name in sorted(orig.funcs):
         whole = part_of(name, orig.funcs)
-        why = ("a part of '%s' is elsewhere in the kernel ('%s', what gcc "
-               "takes for seldom run): the kernel does not see a thread that "
-               "is in that part during a switch, and it goes on in the code "
-               "it was in" % (whole, name))
-        if whole in changed and why not in res.warnings:
-            res.warnings.append(why)
+        if whole in changed:
+            res.old_parts[name] = whole
     moved = changed | new | set(res.parts)
     for name, sym in sorted(patched.funcs.items()):
         for r in patched.relas_in(sym.shndx, sym.value, sym.value + sym.size):
@@ -634,6 +630,7 @@ class TUDiff:
         self.new_funcs = []      # only in patched
         self.removed_funcs = []  # only in orig
         self.parts = {}          # foo.cold -> foo, a changed or a new one
+        self.old_parts = {}      # the same of the kernel's, foo a changed one
         self.new_objects = []    # only in patched
         self.renamed = {}        # patched name -> original (numbers)
         self.line_names = {}     # the same, named after a line

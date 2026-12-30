@@ -70,6 +70,10 @@
   argument, and `build` says so for a kernel that does not give it.
   `struct livepatch_md_objcheck`, `tests/realkernel/objhooks.vm`;
   docs/DESIGN.md 4.8.
+- A switch sees a thread in the part of a function that gcc has moved
+  elsewhere (`foo.cold`): `kernel/` looks for the part when it binds the
+  function. `build` warned of it before, and still does for a kernel that
+  does not look. `tests/realkernel/cold.vm`; docs/DESIGN.md 2.
 
 ## 0.4.2 (2026-12-29)
 

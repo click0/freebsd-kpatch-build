@@ -1819,6 +1819,7 @@ def analyze(pairs, kimg, kmoddir, line_ctx=None, keep_line_only=False,
         extractions.append(extract.extract(d, pi, kimg, tu, out, target,
                                            others, exposed, shared, added))
     extract.settle_externals(extractions)
+    check_parts([d for _t, d, _pi in units], kimg)
     return [d for _t, d, _pi in units], extractions
 
 
@@ -1846,6 +1847,23 @@ def kept_fail_points(diffs, kimg):
         return []
     return sorted({m.group(1) for d in diffs
                    for m in map(_FAIL_POINT.search, d.new_objects) if m})
+
+
+_HAS_PARTS = "livepatch_cold_part"          # kern_livepatch.c
+
+
+def check_parts(diffs, kimg):
+    """Warn of a changed function that gcc has made two of, when the kernel
+    looks for threads in the first only."""
+    if kimg.matches(_HAS_PARTS):
+        return
+    for d in diffs:
+        for name in sorted(d.old_parts):
+            d.warnings.append(
+                "a part of '%s' is elsewhere in the kernel ('%s', what gcc "
+                "takes for seldom run): the kernel does not see a thread "
+                "that is in that part during a switch, and it goes on in the "
+                "code it was in" % (d.old_parts[name], name))
 
 
 _COPIES = {"set_pcpu": " (every CPU has its own)",

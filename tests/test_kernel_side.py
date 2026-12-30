@@ -4971,6 +4971,198 @@ int main(void)
         self.assertEqual(re.findall(r'"(\w+)"', listed), names)
 
 
+class ColdPartTest(unittest.TestCase):
+    """livepatch_cold_part(): which part of a function gcc has laid
+    elsewhere, on functions written by hand for both architectures, two of
+    them with one name, as statics of two files are."""
+
+    HARNESS = r"""
+#include <elf.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef unsigned long u_long;
+typedef char *caddr_t;
+typedef Elf64_Sym Elf_Sym;
+typedef const Elf_Sym *c_linker_sym_t;
+typedef void *linker_file_t;
+typedef struct { caddr_t value; size_t size; } linker_symval_t;
+#define	ELF_ST_TYPE(i)	ELF64_ST_TYPE(i)
+#define	__noinline	__attribute__((noinline))
+
+#include "image.h"
+#define	LINKER_SYMTAB_GET(l, p)	(*(p) = syms, (long)(sizeof(syms) / \
+    sizeof(syms[0])))
+#define	LINKER_STRTAB_GET(l, p)	(*(p) = strs, (long)sizeof(strs))
+#define	LINKER_DEBUG_SYMBOL_VALUES(l, s, v) ((v)->value = (caddr_t)text + \
+    (s)->st_value, (v)->size = (s)->st_size, 0)
+
+struct livepatch_func {
+	const char	*name;
+	uintptr_t	old_addr;
+	size_t		old_size;
+	const char	*cold_name;
+	uintptr_t	cold;
+	size_t		cold_size;
+};
+
+#include "body.c"
+
+int
+main(void)
+{
+	struct livepatch_func fn;
+	size_t i;
+
+	for (i = 0; i < sizeof(syms) / sizeof(syms[0]); i++) {
+		if (ELF_ST_TYPE(syms[i].st_info) != STT_FUNC ||
+		    strstr(strs + syms[i].st_name, ".") != NULL)
+			continue;
+		memset(&fn, 0, sizeof(fn));
+		fn.name = strs + syms[i].st_name;
+		fn.old_addr = (uintptr_t)text + syms[i].st_value;
+		fn.old_size = syms[i].st_size;
+		livepatch_cold_part(NULL, &fn);
+		if (fn.cold == 0)
+			printf("%s none\n", fn.name);
+		else
+			printf("%s %s %zu %zu\n", fn.name, fn.cold_name,
+			    (size_t)(fn.cold - (uintptr_t)text), fn.cold_size);
+	}
+	return (0);
+}
+"""
+    # (name, its code), {j}: a jump, {jc}: one on a condition, F<n>: the
+    # n-th of them.
+    CODE = (
+        ("one.cold", "nop; {j} .Lone"),
+        ("one", "nop; {jc} F0; nop; .Lone:; ret"),
+        # Two of a name: each has a part of its own.
+        ("two.cold", "nop; {j} .Ltwo_a"),
+        ("two.cold", "nop; nop; {j} .Ltwo_b"),
+        ("two", "{jc} F2; nop; .Ltwo_a:; ret"),
+        ("two", "{jc} F3; nop; .Ltwo_b:; ret"),
+        # One that never comes back, and one with a number that is only come
+        # back from: the jump there has become something else.
+        ("ends.cold", "ret"),
+        ("ends", "nop; {jc} F6; ret"),
+        ("back.cold.7", "nop; {j} .Lback"),
+        ("back", "nop; nop; .Lback:; ret"),
+        # Not one of its own: no jump leads from the one to the other.
+        ("apart.cold", "ret"),
+        ("apart", "nop; ret"),
+        # Names that only begin like one, and jumps that lead there.
+        ("like.colder", "ret"),
+        ("like", "{jc} F12; ret"),
+        ("lik", "{jc} F12; ret"),
+        ("num.cold.x", "ret"),
+        ("num", "{jc} F15; ret"),
+        ("dot.cold.", "ret"),
+        ("dot", "{jc} F17; ret"),
+        ("alone", "{jc} F0; ret"),
+    )
+    PARTS = {4: 2, 5: 3, 1: 0, 7: 6, 9: 8}
+
+    FUNCTIONS = {
+        MD: ("livepatch_md_pad", "livepatch_md_modrm",
+             "livepatch_md_movable", "livepatch_md_stack_reg",
+             "livepatch_md_step"),
+        MD64: ("livepatch_md_b_target", "livepatch_md_cond_target",
+               "livepatch_md_record", "livepatch_md_step"),
+    }
+
+    def run_on(self, md, target, jump, cond):
+        tmp = tempfile.mkdtemp(prefix="kpb-cold.")
+        self.addCleanup(shutil.rmtree, tmp, True)
+
+        def path(name):
+            return os.path.join(tmp, name)
+
+        lines = []
+        for i, (_name, code) in enumerate(self.CODE):
+            lines += [".p2align 4", ".type F%d, %%function" % i, "F%d:" % i]
+            lines += code.format(j=jump, jc=cond).split(";")
+            lines.append(".size F%d, . - F%d" % (i, i))
+        with open(path("a.s"), "w") as f:
+            f.write(".text\n" + "\n".join(lines) + "\n")
+        p = subprocess.run([CC, "--target=" + target, "-c", "-o",
+                            path("a.o"), path("a.s")],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           universal_newlines=True)
+        if "unknown target" in p.stdout or "No available" in p.stdout:
+            self.skipTest("needs clang for " + target)
+        self.assertEqual(p.returncode, 0, p.stdout)
+        ef = elf.ElfFile(path("a.o"))
+        self.addCleanup(ef.close)
+        text = [x for x in ef.sections if x.name == ".text"][0]
+        self.assertEqual(list(ef.relas_for(text.index)), [])
+        code = bytes(text.data)
+        at = {x.name: (x.value, x.size) for x in ef.symbols}
+        places = [at["F%d" % i] for i in range(len(self.CODE))]
+        strs, syms = b"\0", []
+        # An undefined one, one without a size, and one that is no code,
+        # with the name of a part, come first.
+        for name, info, shndx, value, size in (
+                ("one.cold", elf.STT_FUNC, 0) + places[0],
+                ("one.cold", elf.STT_FUNC, 1, places[0][0], 0),
+                ("one.cold", elf.STT_OBJECT, 1) + places[0]):
+            syms.append((len(strs), info, shndx, value, size))
+            strs += name.encode() + b"\0"
+        for (name, _c), place in zip(self.CODE, places):
+            syms.append((len(strs), elf.STT_FUNC, 1) + place)
+            strs += name.encode() + b"\0"
+        with open(path("image.h"), "w") as f:
+            f.write("static const uint8_t text[] __attribute__((aligned("
+                    "4096))) = {%s};\n" % ",".join(map(str, code)))
+            f.write("static char strs[] = {%s};\n" %
+                    ",".join(map(str, strs)))
+            f.write("static const Elf_Sym syms[] = {%s};\n" % ",".join(
+                "{%d,%d,0,%d,%d,%d}" % x for x in syms))
+        md_text, mi = read(md), read(MI)
+        parts = re.findall(
+            r"(?m)^#define\t(?:LIVEPATCH|A64)_(?:[^\\\n]|\\\n)*$", md_text)
+        parts.append(frame_steps())
+        for name in self.FUNCTIONS[md]:
+            m = re.search(r"(?m)^[a-z][a-z_0-9 *]*\n%s\(" % name, md_text)
+            parts.append(md_text[m.start():
+                                 md_text.index("\n}\n", m.start()) + 3])
+        for name in ("sym_defined", "cold_suffix", "jumps_into",
+                     "cold_part"):
+            m = re.search(r"(?m)^static [a-z_ ]*\nlivepatch_%s\(" % name, mi)
+            parts.append(mi[m.start():mi.index("\n}\n", m.start()) + 3])
+        with open(path("body.c"), "w") as f:
+            f.write("\n".join(parts))
+        with open(path("h.c"), "w") as f:
+            f.write(self.HARNESS)
+        p = subprocess.run([CC, "-std=gnu11", "-O1", "-Wall", "-Werror",
+                            "-Wno-unused-function",
+                            "-fsanitize=undefined",
+                            "-fsanitize-trap=undefined", "-o",
+                            path("h"), path("h.c")], stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, universal_newlines=True)
+        self.assertEqual(p.returncode, 0, p.stdout)
+        out = subprocess.check_output([path("h")], universal_newlines=True)
+        want = []
+        for i, (name, _c) in enumerate(self.CODE):
+            if "." in name:
+                continue
+            j = self.PARTS.get(i)
+            want.append(name + " none" if j is None else "%s %s %d %d" % (
+                (name, self.CODE[j][0]) + places[j]))
+        self.assertEqual(out.splitlines(), want)
+
+    @unittest.skipUnless(shutil.which(CC), "needs clang")
+    def test_amd64(self):
+        self.run_on(MD, "x86_64-unknown-freebsd15", "jmp", "jne")
+
+    @unittest.skipUnless(shutil.which(CC), "needs clang")
+    def test_arm64(self):
+        self.run_on(MD64, "aarch64-unknown-freebsd15", "b", "cbnz w0,")
+
+
 class ApplyTest(unittest.TestCase):
     """kernel/apply.sh on a tree made up here: what it does to the other
     writers of kernel text (sys/sys/textown.h)."""

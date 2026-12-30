@@ -159,6 +159,9 @@ struct livepatch_func {
 	bool		usepos;
 	uintptr_t	old_addr;	/* 0: not bound */
 	size_t		old_size;
+	const char	*cold_name;	/* gcc's other part of it, */
+	uintptr_t	cold;		/* elsewhere (livepatch_cold_part()); */
+	size_t		cold_size;	/* 0: none */
 	uintptr_t	new_addr;
 	uintptr_t	stub;		/* its room for a stub; 0: none */
 	uintptr_t	veneer;		/* the way to new_addr; 0: direct */
@@ -569,6 +572,93 @@ livepatch_sym(linker_file_t t, const char *name, int sympos, bool usepos,
 	if (size != NULL)
 		*size = val.size;
 	return (0);
+}
+
+/* Is that what gcc has put behind the name of a function: .cold, .cold.7? */
+static bool
+livepatch_cold_suffix(const char *s)
+{
+
+	if (strncmp(s, ".cold", 5) != 0)
+		return (false);
+	s += 5;
+	if (*s == '\0')
+		return (true);
+	if (*s++ != '.' || *s == '\0')
+		return (false);
+	while (*s >= '0' && *s <= '9')
+		s++;
+	return (*s == '\0');
+}
+
+/*
+ * Does a jump in the n bytes of code at from lead into the size bytes at to?
+ * Asked at every byte, not at every instruction: the first ones may be a
+ * jump of ours, or have a breakpoint of DTrace.  What is no jump leads there
+ * by chance only.
+ */
+static bool
+livepatch_jumps_into(uintptr_t from, size_t n, uintptr_t to, size_t size)
+{
+	enum livepatch_step step;
+	size_t at, len, off;
+
+	for (at = 0; at < n; at++) {
+		step = livepatch_md_step((const uint8_t *)from, n, at, &len,
+		    &off);
+		if ((step == LIVEPATCH_STEP_JUMP ||
+		    step == LIVEPATCH_STEP_COND) && from + off - to < size)
+			return (true);
+	}
+	return (false);
+}
+
+/*
+ * gcc makes two functions of one: what it takes for seldom run of foo() is
+ * foo.cold, elsewhere, where a jump of foo() leads and which jumps back into
+ * the middle of foo().  A thread there is in the code of foo() like any
+ * other.  Several files can have a foo(), so the jumps tell which part is
+ * whose.  The tool looks for this function: it warns of such a part where
+ * the kernel does not know it.
+ */
+static void __noinline
+livepatch_cold_part(linker_file_t t, struct livepatch_func *fn)
+{
+	const Elf_Sym *symtab, *s;
+	const char *name;
+	linker_symval_t val;
+	caddr_t strtab;
+	uintptr_t addr;
+	size_t len;
+	long nsyms, nstr, i;
+
+	fn->cold = 0;
+	nsyms = LINKER_SYMTAB_GET(t, &symtab);
+	nstr = LINKER_STRTAB_GET(t, &strtab);
+	if (nsyms <= 0 || nstr <= 0)
+		return;
+	len = strlen(fn->name);
+	for (i = 0; i < nsyms; i++) {
+		s = &symtab[i];
+		if (s->st_name >= (u_long)nstr || s->st_size == 0 ||
+		    ELF_ST_TYPE(s->st_info) != STT_FUNC ||
+		    !livepatch_sym_defined(s))
+			continue;
+		name = strtab + s->st_name;
+		if (strncmp(name, fn->name, len) != 0 ||
+		    !livepatch_cold_suffix(name + len) ||
+		    LINKER_DEBUG_SYMBOL_VALUES(t, (c_linker_sym_t)s, &val) != 0)
+			continue;
+		addr = (uintptr_t)val.value;
+		if (livepatch_jumps_into(fn->old_addr, fn->old_size, addr,
+		    val.size) || livepatch_jumps_into(addr, val.size,
+		    fn->old_addr, fn->old_size)) {
+			fn->cold_name = name;
+			fn->cold = addr;
+			fn->cold_size = val.size;
+			return;
+		}
+	}
 }
 
 uint32_t
@@ -1850,6 +1940,7 @@ livepatch_bind(struct livepatch_file *f, struct livepatch_target *t,
 				return (error);
 			}
 			livepatch_tracepoints(tlf, fn);
+			livepatch_cold_part(tlf, fn);
 			for (k = 0; k < j; k++) {
 				if (s->funcs[k].old_addr == fn->old_addr) {
 					printf("livepatch: %s: set %s: %s "
@@ -4377,6 +4468,16 @@ livepatch_range_func(struct livepatch_range *ranges, size_t *n,
 	    addr + size, name, false);
 }
 
+/* And the part of it that is elsewhere. */
+static void
+livepatch_range_cold(struct livepatch_range *ranges, size_t *n,
+    const struct livepatch_func *fn)
+{
+	if (fn->cold != 0)
+		livepatch_range_add(ranges, n, fn->cold,
+		    fn->cold + fn->cold_size, fn->cold_name, false);
+}
+
 /*
  * The same for a function whose entry leads to a stub meanwhile: what it
  * starts with, own, is not at its entry then.
@@ -4521,7 +4622,7 @@ livepatch_transition(struct livepatch_set *s, bool enable, bool replace,
 	rv->self_td = curthread;
 	if (enable && replace)
 		rv->replaced = livepatch_replaced(s, &rv->nreplaced);
-	n = s->nfuncs + LIVEPATCH_RANGES(rv->nreplaced + 1);
+	n = 2 * s->nfuncs + LIVEPATCH_RANGES(rv->nreplaced + 1);
 	for (i = 0; i < rv->nreplaced; i++)
 		n += rv->replaced[i]->nfuncs;
 	rv->ranges = mallocarray(n, sizeof(*rv->ranges), M_LIVEPATCH,
@@ -4533,6 +4634,8 @@ livepatch_transition(struct livepatch_set *s, bool enable, bool replace,
 			livepatch_range_func(rv->ranges, &rv->nranges,
 			    s->funcs[i].old_addr, s->funcs[i].old_size,
 			    s->funcs[i].name);
+			livepatch_range_cold(rv->ranges, &rv->nranges,
+			    &s->funcs[i]);
 		}
 		for (i = 0; i < rv->nreplaced; i++) {
 			livepatch_range_module(rv->ranges, &rv->nranges,
@@ -4891,7 +4994,7 @@ livepatch_tr_new(struct livepatch_set *s, bool enable)
 	 * to leave the new one when the switch is turned round; in both
 	 * cases outside the stubs, where it is on neither side yet.
 	 */
-	n = tr->nsites + LIVEPATCH_RANGES(tr->nreplaced + 1);
+	n = 2 * tr->nsites + LIVEPATCH_RANGES(tr->nreplaced + 1);
 	tr->old = mallocarray(n, sizeof(*tr->old), M_LIVEPATCH,
 	    M_WAITOK | M_ZERO);
 	tr->new = mallocarray(n, sizeof(*tr->new), M_LIVEPATCH,
@@ -4900,12 +5003,16 @@ livepatch_tr_new(struct livepatch_set *s, bool enable)
 	    M_WAITOK | M_ZERO);
 	for (i = 0; i < tr->nsites; i++) {
 		st = &tr->sites[i];
-		if (st->from == NULL)
+		if (st->from == NULL) {
 			livepatch_range_own(tr->old, &tr->nold, st->addr,
 			    st->size, st->name, st->own, st->nown);
-		if (st->to == NULL)
+			livepatch_range_cold(tr->old, &tr->nold, st->to);
+		}
+		if (st->to == NULL) {
 			livepatch_range_own(tr->new, &tr->nnew, st->addr,
 			    st->size, st->name, st->own, st->nown);
+			livepatch_range_cold(tr->new, &tr->nnew, st->from);
+		}
 	}
 	livepatch_range_module(enable ? tr->new : tr->old, enable ? &tr->nnew :
 	    &tr->nold, s->file);

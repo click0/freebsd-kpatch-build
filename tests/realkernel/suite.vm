@@ -26,6 +26,7 @@
 @include extmod.vm
 @include port.vm
 @include busy.vm
+@include cold.vm
 @include ahead.vm
 @include stale.vm
 @include objhooks.vm

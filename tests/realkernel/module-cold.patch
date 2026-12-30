@@ -1,0 +1,20 @@
+--- a/sys/modules/kpbmod/kpbmod_cold.c
++++ b/sys/modules/kpbmod/kpbmod_cold.c
+@@ -87,7 +87,7 @@
+ "	b	kpbmod_cold.cold\n"
+ "1:	mov	w0, #0\n"
+ ".Lkpbmod_cold_back:\n"
+-"	add	w0, w0, #50\n"
++"	add	w0, w0, #150\n"	/* kpatch-build test: 100 more */
+ "	ldp	x29, x30, [sp], #16\n"
+ "	ret\n"
+ "	.size	kpbmod_cold,.-kpbmod_cold\n"
+@@ -110,7 +110,7 @@
+ "	jne	kpbmod_cold.cold\n"
+ "	xor	%eax, %eax\n"
+ ".Lkpbmod_cold_back:\n"
+-"	add	$50, %eax\n"
++"	add	$150, %eax\n"	/* kpatch-build test: 100 more */
+ "	pop	%rbp\n"
+ "	ret\n"
+ "	.size	kpbmod_cold,.-kpbmod_cold\n"
