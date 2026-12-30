@@ -3994,3 +3994,20 @@ were freed. The code was right and the tree was not: its `uma_core.c` and
 `vm_kern.c` still had the hooks of the version before, which do not say how
 much memory goes, and `apply.sh` took them for the new ones. It compares them
 now, and refuses such a tree.
+
+Another mistake was found by reading, after these runs: code of a patch
+that is disabled, called through an address that something has kept, would
+have panicked on its first use of a member. It gets memory that nobody
+keeps now, and the use is counted. The harness of the shadow table makes
+such uses (`tests/fuzz/test_fuzz_shadow.py`).
+
+The suites with `keep.vm`, all in QEMU, the kernels with `INVARIANTS` and
+`WITNESS`:
+
+| Run | Result |
+|---|---|
+| `main`, amd64: `--suite` on `LIVEPATCH-DEBUG` | 863 checks, passed; then `keep.vm` with the last change, passed (23 checks) |
+| 14.5, amd64: `--suite` on `LIVEPATCH-DEBUG14` | 863 checks, passed; then `keep.vm` with the last change, passed (23 checks) |
+| `main`, arm64: `--suite` on `LIVEPATCH-ARM64-DEBUG`, with the last change | 823 checks, passed |
+| `main`, amd64: `fuzz.vm` on `LIVEPATCH-DEBUG`, with the last change | 3600 damaged modules: none that should have been refused was taken, none stayed loaded, no panic; the checks after them passed |
+| the host's tests | 597 tests and 74 fuzz tests, passed |
