@@ -4159,3 +4159,13 @@ but `libtinfow`, which `/bin/sh` loads).
 
 Not tested: a snapshot with its compiler on an older or newer release than
 the one of the build, and in a `make release`.
+
+The suites with both steps, all in QEMU, the kernels of `main` and 14.5 with
+`INVARIANTS` and `WITNESS`:
+
+| Run | Result |
+|---|---|
+| `main`, amd64: `--suite` on `LIVEPATCH-DEBUG` | 979 checks, passed |
+| `main`, arm64: `--suite` on `LIVEPATCH-ARM64-DEBUG` | 920 checks, passed |
+| 14.5, amd64: `--suite` on `LIVEPATCH-DEBUG14` | 979 checks, passed |
+| `main`, amd64: `fuzz.vm` on `LIVEPATCH-DEBUG` | 2700 damaged modules, 300 of them of a patch with states: none bad, nothing left allocated |
