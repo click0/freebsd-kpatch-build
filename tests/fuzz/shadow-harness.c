@@ -11,9 +11,12 @@
  * they may not wait, and what another CPU does whenever the mutex is let
  * go: an
  * operation of its own, or a free stopped between its two reads without
- * the mutex.  After every operation the tables, the counters and the
- * memory are compared with the model.  A failure prints the seed, the
- * check and the last operations, and exits with 1.
+ * the mutex.  The same for the members that patches add to structures
+ * (livepatch_member_ref()): objects anywhere in larger pieces of memory,
+ * of which any part is freed, and patches that want members, replace each
+ * other and are unloaded.  After every operation the tables, the counters
+ * and the memory are compared with the model.  A failure prints the seed,
+ * the check and the last operations, and exits with 1.
  *
  * Author: Vladyslav V. Prodan
  * Contact: github.com/click0
@@ -163,10 +166,94 @@ static void kfree(void *p, int *type);
 #define	malloc(size, type, flags)	kmalloc(size, &(type), flags)
 #define	free(p, type)	kfree(p, &(type))
 
+/* What the code of the members needs besides. */
+#define	M_USE_RESERVE	0x400
+#define	PAGE_SIZE	4096
+#define	UMA_PCPU_ALLOC_SIZE	4096
+#define	NCPU		3
+#define	CPU_FOREACH(cpu)	for ((cpu) = 0; (cpu) < NCPU; (cpu)++)
+#define	SCHEDULER_STOPPED()	0
+#define	SA_XLOCKED	4
+typedef uintptr_t vm_offset_t;
+struct thread {
+	int	td_critnest;	/* the caller's: a spin lock, an interrupt */
+};
+static struct thread thread0;
+#define	curthread	(&thread0)
+struct sx {
+	int	held;
+};
+static struct sx livepatch_lock;
+#define	sx_assert(l, what)	MUST((l)->held)
+struct linker_file {
+	void	*address;
+	size_t	size;
+};
+typedef struct linker_file *linker_file_t;
+struct vm_page {
+	char	pad[96];
+	uintptr_t phys_addr;
+};
+#define	VM_PAGE_TO_PHYS(m)	((m)->phys_addr)
+#define	PHYS_TO_DMAP(pa)	((void *)(pa))
+struct livepatch_member {
+	const char	*name;
+	uintptr_t	id;
+	size_t		size;
+};
+#define	LIVEPATCH_MEMBER_MAX	4096
+int livepatch_members_add(const struct livepatch_member *m, size_t n);
+void livepatch_members_remove(const struct livepatch_member *m, size_t n);
+static const char zeros[LIVEPATCH_MEMBER_MAX];
+static const void *zero_region = zeros;
+/* The stack of the thread: nothing in it is anybody's object. */
+static char stack[256];
+static bool
+kstack_contains(struct thread *td, vm_offset_t va, size_t len)
+{
+	MUST(td == curthread);
+	return (va >= (uintptr_t)stack &&
+	    va + len <= (uintptr_t)stack + sizeof(stack));
+}
+static u_long told;		/* what the kernel printed */
+static int kprintf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static int
+kprintf(const char *fmt, ...)
+{
+	char line[200];
+	va_list ap;
+
+	MUST(thread0.td_critnest == 0);
+	va_start(ap, fmt);
+	vsnprintf(line, sizeof(line), fmt, ap);
+	va_end(ap);
+	told++;
+	return (0);
+}
+#define	panic(...)	(kprintf(__VA_ARGS__), fail("panic", __LINE__))
+static size_t
+kstrlcpy(char *dst, const char *src, size_t size)
+{
+	snprintf(dst, size, "%s", src);
+	return (strlen(src));
+}
+#define	printf	kprintf
+#define	strlcpy	kstrlcpy
+
 #include "shadow-body.c"
+#undef printf
 
 _Static_assert(sizeof(struct livepatch_shadow_follow) <
     sizeof(struct livepatch_shadow), "the size tells a record from a variable");
+
+/*
+ * The members that patches want, by number, with ids that variables have
+ * too, and in sizes that no variable of the run has.
+ */
+#define	NBOTH	8	/* the first objects can have both */
+#define	NMIDS	3
+static const uintptr_t midval[NMIDS] = { 0x10, 0x1234, 0x99 };
+static const size_t msize[NMIDS] = { 12, 56, 200 };
 
 /* -- the run's parameters ----------------------------------------------- */
 
@@ -180,7 +267,8 @@ static bool inject = true;	/* allocations may fail */
 
 /* -- memory: a header before each block --------------------------------- */
 
-enum { K_VAR, K_FOLLOW, K_TABLE, K_GONE, K_LINK, K_NKINDS };
+enum { K_VAR, K_FOLLOW, K_TABLE, K_GONE, K_LINK, K_MEMBER, K_KEPT, K_OWNER,
+    K_SCRATCH, K_NKINDS };
 #define	MAGIC	0x6b70626dU
 struct kmhdr {
 	uint32_t	magic;
@@ -195,6 +283,30 @@ static u_long nfails;
 
 static void table_gone(struct livepatch_shadow_table *t);
 static void var_gone(struct livepatch_shadow *sh);
+static void member_gone(struct livepatch_shadow *sh);
+
+static int
+size_kind(size_t size)
+{
+	int i;
+
+	/* The variables of the run have data, a link has none. */
+	if (size == sizeof(struct livepatch_shadow_follow))
+		return (K_FOLLOW);
+	if (size == sizeof(struct livepatch_shadow))
+		return (K_LINK);
+	if (size == sizeof(struct livepatch_member_kept))
+		return (K_KEPT);
+	if (size == sizeof(struct livepatch_member_owner))
+		return (K_OWNER);
+	for (i = 0; i < NMIDS; i++) {
+		if (size == msize[i])
+			return (K_SCRATCH);
+		if (size == sizeof(struct livepatch_shadow) + msize[i])
+			return (K_MEMBER);
+	}
+	return (K_VAR);
+}
 
 static void *
 kmalloc(size_t size, int *type, int flags)
@@ -204,21 +316,22 @@ kmalloc(size_t size, int *type, int flags)
 
 	/* Memory is allocated and freed outside the mutex. */
 	MUST(!livepatch_shadow_mtx.held);
-	MUST(critnest == 0);
+	MUST(critnest == 0 && thread0.td_critnest == 0);
 	MUST((flags & M_ZERO) != 0);
 	MUST(((flags & M_WAITOK) != 0) != ((flags & M_NOWAIT) != 0));
 	if (type == &M_LIVEPATCH_SHTAB)
 		kind = K_TABLE;
 	else {
 		MUST(type == &M_LIVEPATCH_SHADOW);
-		/* The variables of the run have data, a link has none. */
-		kind = size == sizeof(struct livepatch_shadow_follow) ?
-		    K_FOLLOW : size == sizeof(struct livepatch_shadow) ?
-		    K_LINK : K_VAR;
+		kind = size_kind(size);
 	}
 	if ((flags & M_NOWAIT) != 0 && inject) {
 		if (kind == K_VAR && chance(p_varfail)) {
 			var_failed[depth] = true;
+			nfails++;
+			return (NULL);
+		}
+		if (kind == K_MEMBER && chance(p_varfail)) {
 			nfails++;
 			return (NULL);
 		}
@@ -250,7 +363,7 @@ kfree(void *p, int *type)
 	if (p == NULL)
 		return;
 	MUST(!livepatch_shadow_mtx.held);
-	MUST(critnest == 0);
+	MUST(critnest == 0 && thread0.td_critnest == 0);
 	MUST(p != &livepatch_shadow_first);
 	h = (struct kmhdr *)p - 1;
 	MUST(h->magic == MAGIC);
@@ -260,7 +373,8 @@ kfree(void *p, int *type)
 	 * free(9) of a large record gives its pages back with the lock of
 	 * kernel_object, which does not recurse: none is freed under it.
 	 */
-	MUST(!kernel_object_owned || (h->kind != K_VAR && h->kind != K_LINK));
+	MUST(!kernel_object_owned || (h->kind != K_VAR && h->kind != K_LINK &&
+	    h->kind != K_MEMBER));
 	in_use[h->kind]--;
 	if (h->kind == K_TABLE) {
 		/* Kept, so that no later table has its address. */
@@ -271,6 +385,8 @@ kfree(void *p, int *type)
 	}
 	if (h->kind == K_VAR)
 		var_gone(p);
+	if (h->kind == K_MEMBER)
+		member_gone(p);
 	h->magic = 0;
 	(free)(h);
 }
@@ -334,12 +450,82 @@ static bool walking;		/* the operation is free_all */
 static u_long nested, dtors, rchecked, rkept, grew, shrank, maxchains,
     ngone, begun_walking, prev_chains, nwithin, nlfreed, nlate_most;
 
+/* -- the model of the members ------------------------------------------- */
+
+/* Memory, with objects at any place in it. */
+#define	NREGIONS	5
+struct region {
+	char	*p;
+	size_t	size;
+};
+static struct region regions[NREGIONS];
+struct memobj {
+	const char *p;
+	char	*data[NMIDS];
+	unsigned char fill[NMIDS];
+	u_int	nalive;
+};
+static struct memobj *mobjs;
+static u_long nmobj, malive;
+static struct memobj *excl_mobj;	/* as excl_obj */
+static bool *going;		/* its memory is being freed: nobody uses it */
+static bool dropping;		/* the operation gives members up */
+/* The patches: which members each wants, and whether it does now. */
+#define	NPATCHES	4
+struct patch {
+	struct livepatch_member m[NMIDS];
+	size_t	n;
+	bool	wants;
+};
+static struct patch patches[NPATCHES];
+static u_long nmade, nmfreed, nmlost, nmspare, nmpeek, nmtold, nmpart;
+
+static void lost_member(struct memobj *o);
+
+static int
+wanted(int id)
+{
+	size_t j;
+	int i, n;
+
+	for (i = n = 0; i < NPATCHES; i++) {
+		for (j = 0; patches[i].wants && j < patches[i].n; j++)
+			n += patches[i].m[j].id == midval[id];
+	}
+	return (n);
+}
+
+static void
+forget(struct memobj *o, int id)
+{
+	if (o->data[id] == NULL)
+		return;
+	o->data[id] = NULL;
+	malive--;
+	if (--o->nalive == 0)
+		lost_member(o);
+}
+
+/* The record is given back: it is nobody's member. */
+static void
+member_gone(struct livepatch_shadow *sh)
+{
+	u_long i;
+	int id;
+
+	for (i = 0; i < nmobj; i++) {
+		for (id = 0; id < NMIDS; id++)
+			MUST(mobjs[i].data[id] != sh->data);
+	}
+}
+
 /* -- readers: frees on other CPUs, stopped between their two reads ------ */
 
 #define	NREADERS	4
 struct reader {
 	bool		in;
 	struct mobj	*o;
+	struct memobj	*mo;	/* or this, whose memory is freed */
 	struct livepatch_shadow_table *t;
 	bool		kept;	/* the object had a variable all along */
 };
@@ -359,6 +545,7 @@ reader_begin(struct mobj *o)
 	note("%*sreader %d begins, obj %ld (%u variables)", depth * 2, "",
 	    i, (long)(o - objs), o->nalive);
 	readers[i].in = true;
+	readers[i].mo = NULL;
 	readers[i].o = o;
 	/* What the free reads first, in its critical section. */
 	readers[i].t = livepatch_shadow_tab;
@@ -366,8 +553,29 @@ reader_begin(struct mobj *o)
 }
 
 static void
+reader_begin_member(struct memobj *o)
+{
+	int i;
+
+	for (i = 0; i < NREADERS; i++) {
+		if (!readers[i].in)
+			break;
+	}
+	if (i == NREADERS)
+		return;
+	note("%*sreader %d begins, member object %ld (%u)", depth * 2, "",
+	    i, (long)(o - mobjs), o->nalive);
+	readers[i].in = true;
+	readers[i].o = NULL;
+	readers[i].mo = o;
+	readers[i].t = livepatch_shadow_tab;
+	readers[i].kept = o->nalive > 0;
+}
+
+static void
 reader_end(struct reader *r)
 {
+	const void *place;
 	struct livepatch_shadow *sh;
 
 	if (!r->in)
@@ -375,7 +583,9 @@ reader_end(struct reader *r)
 	r->in = false;
 	/* No free reads a table that was freed. */
 	MUST(table_kind(r->t) == K_TABLE);
-	sh = LIST_FIRST(&r->t->heads[livepatch_shadow_hash(r->o->p) &
+	place = r->mo != NULL ? (const void *)((uintptr_t)r->mo->p &
+	    ~(uintptr_t)1023) : r->o->p;
+	sh = LIST_FIRST(&r->t->heads[livepatch_shadow_hash(place) &
 	    r->t->mask]);
 	/* Nor finds the head empty while its object has a variable. */
 	if (r->kept) {
@@ -396,8 +606,10 @@ midway(void)
 		return;
 	if (chance(50))
 		op_reader_end();
-	else
+	else if (chance(70))
 		reader_begin(pick_live());
+	else
+		reader_begin_member(&mobjs[below(nmobj)]);
 }
 
 static void
@@ -407,6 +619,17 @@ lost(struct mobj *o)
 
 	for (i = 0; i < NREADERS; i++) {
 		if (readers[i].in && readers[i].o == o)
+			readers[i].kept = false;
+	}
+}
+
+static void
+lost_member(struct memobj *o)
+{
+	int i;
+
+	for (i = 0; i < NREADERS; i++) {
+		if (readers[i].in && readers[i].mo == o)
 			readers[i].kept = false;
 	}
 }
@@ -427,7 +650,7 @@ mtx_lock_spin(struct mtx *m)
 static void
 mtx_unlock_spin(struct mtx *m)
 {
-	int owned;
+	int nest, owned;
 
 	MUST(m->held);
 	m->held = 0;
@@ -439,7 +662,10 @@ mtx_unlock_spin(struct mtx *m)
 	    p_nest)) {
 		owned = kernel_object_owned;
 		kernel_object_owned = 0;
+		nest = thread0.td_critnest;
+		thread0.td_critnest = 0;
 		another();
+		thread0.td_critnest = nest;
 		kernel_object_owned = owned;
 	}
 }
@@ -621,7 +847,7 @@ pick_obj(void)
 	struct mobj *o;
 
 	do
-		o = &objs[below(nobj)];
+		o = &objs[below(chance(10) ? MIN(nobj, NBOTH) : nobj)];
 	while (depth != 0 && left_alone(o));
 	return (o);
 }
@@ -752,7 +978,7 @@ op_alloc(struct mobj *o, int id, bool or_get, int flags, size_t size)
 	/* What was asked for before this one went in. */
 	if (depth == 0 && must_fit() && !filling)
 		MUST(livepatch_shadow_next != NULL ||
-		    fits(alive - 1 + links, livepatch_shadow_chains));
+		    fits(alive - 1 + links + malive, livepatch_shadow_chains));
 }
 
 static void
@@ -794,7 +1020,7 @@ op_free(struct mobj *o, int id, int d)
 	MUST(v == NULL || v->state == DEAD);
 	if (depth == 0 && must_fit() && !filling && v != NULL)
 		MUST(livepatch_shadow_next != NULL ||
-		    fits(alive + links, livepatch_shadow_chains));
+		    fits(alive + links + malive, livepatch_shadow_chains));
 }
 
 static void
@@ -870,7 +1096,7 @@ op_within(struct mobj *o, int id, struct mobj *b, int flags)
 	    (long)(o - objs), id, (long)(b - objs),
 	    (flags & M_NOWAIT) != 0 ? "nowait" : "waitok");
 	v = o->v[id];
-	n = alive + links;
+	n = alive + links + malive;
 	filling = livepatch_shadow_next != NULL;
 	link_failed[depth] = false;
 	error = livepatch_shadow_within(o->p, idval[id], b->p, flags);
@@ -935,7 +1161,7 @@ op_free_all(int id, int d)
 	if (must_fit())
 		MUST(livepatch_shadow_next == NULL &&
 		    livepatch_shadow_done == NULL &&
-		    fits(alive + links, livepatch_shadow_chains));
+		    fits(alive + links + malive, livepatch_shadow_chains));
 }
 
 static void
@@ -954,6 +1180,266 @@ op_unfollow(int id)
 	fdtor[id] = -1;
 	livepatch_shadow_unfollow(idval[id]);
 	MUST(livepatch_shadow_done == NULL || p_nest != 0);
+}
+
+/* -- members */
+
+static struct memobj *
+pick_mobj(void)
+{
+	struct memobj *o;
+
+	int i;
+
+	for (i = 0; i < 100; i++) {
+		o = &mobjs[below(nmobj)];
+		if (depth == 0 || (o != excl_mobj && !going[o - mobjs]))
+			return (o);
+	}
+	return (NULL);
+}
+
+static struct livepatch_member_kept *
+kept(int id)
+{
+	struct livepatch_member_kept *k;
+
+	LIST_FOREACH(k, &livepatch_members, link) {
+		if (k->id == midval[id])
+			return (k);
+	}
+	return (NULL);
+}
+
+static void
+op_ref(struct memobj *o, int id)
+{
+	struct livepatch_member_kept *k;
+	u_long before;
+	size_t i;
+	u_int spares;
+	char *data;
+	bool nest, onstack;
+
+	/* Only the code of a patch that is enabled asks. */
+	if (wanted(id) == 0 || dropping)
+		return;
+	nest = chance(30);
+	onstack = depth == 0 && chance(3);
+	note("%*sref member object %ld id %d%s%s", depth * 2, "",
+	    (long)(o - mobjs), id, nest ? " in a critical section" : "",
+	    onstack ? " on the stack" : "");
+	k = kept(id);
+	MUST(k != NULL);
+	spares = k->nspares;
+	before = livepatch_member_lost;
+	thread0.td_critnest = nest;
+	data = livepatch_member_ref(onstack ? stack + 8 : o->p, midval[id],
+	    msize[id]);
+	thread0.td_critnest = 0;
+	MUST(data != NULL);
+	if (onstack || o->data[id] == NULL) {
+		for (i = 0; i < msize[id]; i++)
+			MUST(data[i] == 0);
+	}
+	if (data == k->scratch) {
+		/* Lost, and only when it had to be. */
+		MUST(onstack || (o->data[id] == NULL &&
+		    (nest || p_varfail != 0) && (spares == 0 || p_nest != 0)));
+		MUST(livepatch_member_lost > before);
+		nmlost++;
+		return;
+	}
+	MUST(!onstack);
+	if (o->data[id] != NULL) {
+		MUST(o->data[id] == data);
+		for (i = 0; i < msize[id]; i++)
+			MUST((unsigned char)data[i] == o->fill[id]);
+		return;
+	}
+	if (nest)
+		nmspare++;
+	nmade++;
+	o->data[id] = data;
+	o->fill[id] = 1 + below(255);
+	memset(data, o->fill[id], msize[id]);
+	o->nalive++;
+	malive++;
+}
+
+static void
+op_peek(struct memobj *o, int id)
+{
+	const unsigned char *data;
+	size_t i;
+
+	note("%*speek member object %ld id %d", depth * 2, "",
+	    (long)(o - mobjs), id);
+	data = livepatch_member_peek(o->p, midval[id]);
+	nmpeek++;
+	if (o->data[id] == NULL || dropping) {
+		MUST(data == zero_region || dropping);
+		return;
+	}
+	MUST((const char *)data == o->data[id]);
+	for (i = 0; i < msize[id]; i++)
+		MUST(data[i] == o->fill[id]);
+}
+
+/* The members of the objects in [start, start + size) go. */
+static void
+forget_in(uintptr_t start, size_t size)
+{
+	u_long i;
+	int id;
+
+	for (i = 0; i < nmobj; i++) {
+		if ((uintptr_t)mobjs[i].p - start >= size)
+			continue;
+		if (depth == 0)
+			going[i] = true;
+		nmfreed += mobjs[i].nalive;
+		for (id = 0; id < NMIDS; id++)
+			forget(&mobjs[i], id);
+	}
+}
+
+static void
+op_memory_freed(void)
+{
+	static const size_t sizes[] = { 1, 8, 64, 100, 1024, 1025, 4096, 9000 };
+	struct region *r;
+	struct vm_page m, *pm;
+	uintptr_t p, x;
+	size_t size;
+	int cpu, kind;
+
+	r = &regions[below(NREGIONS)];
+	kind = (int)below(10);
+	if (kind < 3) {
+		p = (uintptr_t)r->p;
+		size = r->size;
+	} else {
+		if (chance(60))
+			p = (uintptr_t)mobjs[below(nmobj)].p;
+		else
+			p = (uintptr_t)r->p + below(r->size);
+		size = sizes[below(sizeof(sizes) / sizeof(sizes[0]))];
+		if (chance(30))
+			p -= below(size);
+		nmpart++;
+	}
+	/* Another CPU leaves the object of the operation alone. */
+	if (depth != 0 && excl_mobj != NULL) {
+		x = (uintptr_t)excl_mobj->p;
+		if (x - (p & ~(uintptr_t)4095) < size + 4 * 4096)
+			return;
+	}
+	note("%*smemory freed at %#lx, %zu bytes, kind %d", depth * 2, "",
+	    (u_long)p, size, kind);
+	if (kind == 9) {
+		/* A page: the objects in it, and in its struct vm_page. */
+		p &= ~(uintptr_t)(PAGE_SIZE - 1);
+		m.phys_addr = p;
+		pm = &m;
+		forget_in((uintptr_t)pm, sizeof(*pm));
+		forget_in(p, PAGE_SIZE);
+		kernel_object_owned = chance(50);
+		livepatch_shadow_vmpage_freed(pm);
+		kernel_object_owned = 0;
+	} else if (kind == 8) {
+		for (cpu = 0; cpu < NCPU; cpu++)
+			forget_in(p + cpu * UMA_PCPU_ALLOC_SIZE, size);
+		livepatch_shadow_item_freed((void *)p, size, true, chance(50));
+	} else if (kind == 7) {
+		forget_in(p, size);
+		livepatch_shadow_item_freed((void *)p, size, false, true);
+	} else {
+		forget_in(p, size);
+		livepatch_shadow_memory_freed((void *)p, size);
+	}
+}
+
+static void
+op_patch(void)
+{
+	struct linker_file lf;
+	struct livepatch_member bad;
+	struct patch *t;
+	u_long i;
+	int error, id;
+
+	t = &patches[below(NPATCHES)];
+	livepatch_lock.held = 1;
+	if (chance(10)) {
+		/* One of a size that cannot be, or is not that of the others. */
+		id = (int)below(NMIDS);
+		bad.name = "bad";
+		bad.id = midval[id];
+		bad.size = wanted(id) != 0 ? msize[id] + 1 :
+		    LIVEPATCH_MEMBER_MAX + 1;
+		note("a patch with a member of another size");
+		error = livepatch_members_add(&bad, 1);
+		MUST(error == (wanted(id) != 0 ? EEXIST : EINVAL));
+	} else if (!t->wants || chance(20)) {
+		note("patch %ld wants its members", (long)(t - patches));
+		error = livepatch_members_add(t->m, t->n);
+		MUST(error == 0);
+		t->wants = true;
+	} else {
+		note("patch %ld goes", (long)(t - patches));
+		t->wants = false;
+		dropping = true;
+		for (id = 0; id < NMIDS; id++) {
+			for (i = 0; wanted(id) == 0 && i < nmobj; i++)
+				forget(&mobjs[i], id);
+		}
+		if (chance(50))
+			livepatch_members_remove(t->m, t->n);
+		else {
+			lf.address = t;
+			lf.size = sizeof(*t);
+			livepatch_members_left(&lf);
+		}
+		dropping = false;
+	}
+	livepatch_lock.held = 0;
+	for (id = 0; id < NMIDS; id++) {
+		MUST((kept(id) != NULL) == (wanted(id) != 0));
+		if (kept(id) != NULL)
+			MUST(kept(id)->size == msize[id]);
+	}
+}
+
+static void
+op_member(void)
+{
+	struct memobj *o;
+	u_long r;
+	int id;
+
+	if ((o = pick_mobj()) == NULL)
+		return;
+	id = (int)below(NMIDS);
+	r = below(100);
+	if (r < 55) {
+		if (depth == 0)
+			excl_mobj = o;
+		op_ref(o, id);
+	} else if (r < 70) {
+		if (depth == 0)
+			excl_mobj = o;
+		op_peek(o, id);
+	} else if (r < 92 || depth != 0)
+		op_memory_freed();
+	else if (r < 96)
+		reader_begin_member(o);
+	else
+		op_patch();
+	if (depth == 0) {
+		excl_mobj = NULL;
+		memset(going, 0, nmobj * sizeof(*going));
+	}
 }
 
 static void
@@ -979,6 +1465,10 @@ one_nested(void)
 	u_long gen, i, r;
 	int id;
 
+	if (chance(25)) {
+		op_member();
+		return;
+	}
 	r = below(100);
 	o = r < 80 ? pick_live() : pick_obj();
 	if (walking && r < 30) {
@@ -1052,8 +1542,31 @@ another_from_dtor(void)
 static u_long epoch;
 
 static void
+check_member(struct livepatch_shadow *sh, u_long *nm)
+{
+	struct memobj *o;
+	u_long i;
+	size_t j;
+	int id;
+
+	MUST(((struct kmhdr *)sh - 1)->kind == K_MEMBER);
+	MUST(sh->other == NULL && !sh->islink);
+	for (id = 0; id < NMIDS && midval[id] != sh->id; id++)
+		;
+	MUST(id < NMIDS && wanted(id) != 0);
+	for (i = 0; i < nmobj && mobjs[i].p != sh->obj; i++)
+		;
+	MUST(i < nmobj);
+	o = &mobjs[i];
+	MUST(o->data[id] == sh->data);
+	for (j = 0; j < msize[id]; j++)
+		MUST((unsigned char)sh->data[j] == o->fill[id]);
+	MUST(++*nm <= malive);
+}
+
+static void
 check_table(struct livepatch_shadow_table *t, bool old, u_long *n,
-    u_long *nl)
+    u_long *nl, u_long *nm)
 {
 	struct livepatch_shadow *sh;
 	struct mvar *v;
@@ -1082,7 +1595,13 @@ check_table(struct livepatch_shadow_table *t, bool old, u_long *n,
 			h = (struct kmhdr *)sh - 1;
 			MUST(h->magic == MAGIC);
 			MUST(*sh->link.le_prev == sh);
-			MUST((livepatch_shadow_hash(sh->obj) & t->mask) == i);
+			MUST((livepatch_shadow_hash(sh->member ?
+			    (const void *)((uintptr_t)sh->obj &
+			    ~(uintptr_t)1023) : sh->obj) & t->mask) == i);
+			if (sh->member) {
+				check_member(sh, nm);
+				continue;
+			}
 			if (sh->islink) {
 				/* In the chain of the object it is inside. */
 				MUST(h->kind == K_LINK);
@@ -1118,32 +1637,60 @@ check(void)
 {
 	struct livepatch_shadow_table *t, *nt, *d;
 	struct livepatch_shadow_follow *fl;
+	struct livepatch_member_kept *k;
+	struct livepatch_member_owner *o;
 	struct livepatch_shadow *sh;
-	u_long i, n, nl, chains, ndone, nfl;
+	u_long i, n, nl, nm, nml, nk, chains, ndone, nfl;
 	int id;
 
 	MUST(!livepatch_shadow_mtx.held);
 	MUST(critnest == 0);
 	MUST(depth == 0);
 	MUST(dying == 0);
-	MUST(livepatch_shadow_count == alive);
+	MUST(livepatch_shadow_count == alive + malive);
 	MUST(livepatch_shadow_links == links);
 	/*
 	 * The records of variables that went with a page, with their links,
 	 * until a call that may sleep.
 	 */
-	n = nl = 0;
+	n = nl = nml = 0;
 	LIST_FOREACH(sh, &livepatch_shadow_late, link) {
 		MUST(!sh->islink);
+		if (sh->member) {
+			nml++;
+			continue;
+		}
 		MUST(sh->other == NULL || (sh->other->islink &&
 		    sh->other->other == sh));
 		n++;
 		nl += sh->other != NULL;
 	}
-	MUST(n == livepatch_shadow_nlate && n == waiting);
+	MUST(n + nml == livepatch_shadow_nlate && n == waiting);
 	MUST(in_use[K_VAR] == (long)(alive + n));
 	MUST(in_use[K_LINK] == (long)(links + nl));
 	nlate_most = MAX(nlate_most, n);
+	/* The members that patches want, with their owners and spares. */
+	nk = nl = 0;
+	LIST_FOREACH(k, &livepatch_members, link) {
+		for (id = 0; id < NMIDS && midval[id] != k->id; id++)
+			;
+		MUST(id < NMIDS && k->size == msize[id]);
+		n = 0;
+		LIST_FOREACH(o, &k->owners, link)
+			n++;
+		MUST(n != 0 && (int)n == wanted(id));
+		nl += n;
+		n = 0;
+		LIST_FOREACH(sh, &k->spares, link)
+			n++;
+		MUST(n == k->nspares);
+		nml += n;
+		nk++;
+	}
+	MUST(nk == livepatch_members_kept);
+	MUST(in_use[K_KEPT] == (long)nk && in_use[K_SCRATCH] == (long)nk &&
+	    in_use[K_OWNER] == (long)nl);
+	MUST(in_use[K_MEMBER] == (long)(malive + nml));
 	t = livepatch_shadow_tab;
 	nt = livepatch_shadow_next;
 	chains = livepatch_shadow_chains;
@@ -1153,11 +1700,11 @@ check(void)
 	MUST(nt == NULL || livepatch_shadow_moved <= t->mask);
 	/* Every variable and link once, in the chain of its hash. */
 	epoch++;
-	n = nl = 0;
-	check_table(t, true, &n, &nl);
+	n = nl = nm = 0;
+	check_table(t, true, &n, &nl, &nm);
 	if (nt != NULL)
-		check_table(nt, false, &n, &nl);
-	MUST(n == alive && nl == links);
+		check_table(nt, false, &n, &nl, &nm);
+	MUST(n == alive && nl == links && nm == malive);
 	/* A free that reads the table now goes on to the mutex. */
 	for (i = 0; i < nobj; i++) {
 		if (objs[i].nalive + objs[i].nlinks != 0)
@@ -1238,6 +1785,10 @@ one_op(void)
 		}
 		return;
 	}
+	if (chance(25)) {
+		op_member();
+		return;
+	}
 	r = below(1000);
 	o = r < 600 ? pick_live() : pick_obj();
 	excl_obj = o;
@@ -1300,6 +1851,54 @@ one_op(void)
 	}
 }
 
+/* The pieces of memory, the objects in them, and what the patches want. */
+static void
+members_setup(void)
+{
+	static const size_t sizes[NREGIONS] = { 48, 1500, 4096, 40000, 300000 };
+	struct region *r;
+	struct patch *t;
+	uintptr_t p;
+	u_long i, j;
+	int id;
+
+	for (i = 0; i < NREGIONS; i++) {
+		regions[i].size = sizes[i];
+		regions[i].p = (malloc)(sizes[i]);
+		MUST(regions[i].p != NULL);
+	}
+	nmobj = 2 + below(300);
+	mobjs = calloc(nmobj, sizeof(*mobjs));
+	going = calloc(nmobj, sizeof(*going));
+	MUST(mobjs != NULL && going != NULL);
+	for (i = 0; i < nmobj; i++) {
+		do {
+			/* Some of them objects with variables too. */
+			if (chance(10))
+				p = (uintptr_t)objs[below(MIN(nobj, NBOTH))].p;
+			else {
+				r = &regions[below(NREGIONS)];
+				p = (uintptr_t)r->p + 8 * below(chance(50) ?
+				    MIN(r->size / 8, 64) : r->size / 8);
+			}
+			for (j = 0; j < i && (uintptr_t)mobjs[j].p != p; j++)
+				;
+		} while (j < i);
+		mobjs[i].p = (const char *)p;
+	}
+	for (i = 0; i < NPATCHES; i++) {
+		t = &patches[i];
+		for (id = 0; id < NMIDS; id++) {
+			if (!chance(60) && (id != NMIDS - 1 || t->n != 0))
+				continue;
+			t->m[t->n].name = "structure.member";
+			t->m[t->n].id = midval[id];
+			t->m[t->n].size = msize[id];
+			t->n++;
+		}
+	}
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1327,9 +1926,14 @@ main(int argc, char **argv)
 	objs = calloc(nobj, sizeof(*objs));
 	MUST(objs != NULL);
 	for (i = 0; i < nobj; i++) {
-		objs[i].p = (malloc)(48);
+		/*
+		 * The first begins a place of its own: its variables and its
+		 * members are in one chain.
+		 */
+		objs[i].p = i == 0 ? aligned_alloc(1024, 1024) : (malloc)(48);
 		MUST(objs[i].p != NULL);
 	}
+	members_setup();
 	for (id = 0; id < NIDS; id++)
 		fdtor[id] = -1;
 	/* Most runs follow an id or two from the start. */
@@ -1355,6 +1959,19 @@ main(int argc, char **argv)
 		op_free_all(id, d);
 		check();
 	}
+	for (i = 0; i < nmobj; i++) {
+		for (id = 0; id < NMIDS; id++)
+			forget(&mobjs[i], id);
+	}
+	livepatch_lock.held = 1;
+	for (i = 0; i < NPATCHES; i++)
+		livepatch_members_remove(patches[i].m, patches[i].n);
+	livepatch_lock.held = 0;
+	livepatch_shadow_settle();
+	MUST(in_use[K_MEMBER] == 0 && in_use[K_KEPT] == 0 &&
+	    in_use[K_OWNER] == 0 && in_use[K_SCRATCH] == 0);
+	MUST(livepatch_members_kept == 0);
+	nmtold = told;
 	MUST(alive == 0 && livepatch_shadow_count == 0);
 	MUST(links == 0 && livepatch_shadow_links == 0);
 	MUST(in_use[K_VAR] == 0 && in_use[K_FOLLOW] == 0 &&
@@ -1368,9 +1985,11 @@ main(int argc, char **argv)
 	    (livepatch_shadow_tab != &livepatch_shadow_first));
 	printf("ok operations %lu nested %lu dtors %lu readers %lu kept %lu "
 	    "grew %lu shrank %lu chains %lu gone %lu walks %lu fails %lu "
-	    "within %lu inside %lu late %lu\n",
+	    "within %lu inside %lu late %lu made %lu went %lu part %lu "
+	    "lost %lu spare %lu peek %lu told %lu\n",
 	    nops, nested, dtors, rchecked, rkept, grew, shrank, maxchains,
-	    ngone, begun_walking, nfails, nwithin, nlfreed, nlate_most);
+	    ngone, begun_walking, nfails, nwithin, nlfreed, nlate_most,
+	    nmade, nmfreed, nmpart, nmlost, nmspare, nmpeek, nmtold);
 	for (i = 0; i < nobj; i++)
 		(free)(objs[i].p);
 	return (0);

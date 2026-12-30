@@ -12,7 +12,9 @@
 # uma_zfree(9), which finds nothing then.  The caller may hold the lock of
 # the page's object (kernel_object's for kmem_malloc(9)), so the records
 # of what goes with a page are given back later, by a call that may sleep
-# (LIVEPATCH_PAGE_FREED()).  All of it is inside #ifdef LIVEPATCH.
+# (LIVEPATCH_PAGE_FREED()).  The members a patch adds to a structure are
+# looked for in the page itself too, by its address in the direct map.
+# All of it is inside #ifdef LIVEPATCH.
 #
 # License: the changed file is BSD-3-Clause AND MIT-CMU (the University of
 # California and Carnegie-Mellon University); these changes are

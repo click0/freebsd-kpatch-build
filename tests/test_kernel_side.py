@@ -223,15 +223,21 @@ class KernelSideTest(unittest.TestCase):
                                 (path, name))
         # What a patch can call: declared, defined, and not static.
         shadow = set(re.findall(
-            r"(?m)^(?:void\t\*?|int\t)(livepatch_shadow_\w+)\(", header))
+            r"(?m)^(?:const )?(?:void\t\*?|void \*|int\t)"
+            r"(livepatch_(?:shadow|members?)_\w+)\(", header))
         self.assertEqual(shadow, {
             "livepatch_shadow_get", "livepatch_shadow_alloc",
             "livepatch_shadow_get_or_alloc", "livepatch_shadow_free",
             "livepatch_shadow_free_all", "livepatch_shadow_within",
             "livepatch_shadow_follow", "livepatch_shadow_unfollow",
-            "livepatch_shadow_object_freed", "livepatch_shadow_page_freed"})
+            "livepatch_shadow_object_freed", "livepatch_shadow_page_freed",
+            "livepatch_shadow_memory_freed", "livepatch_shadow_item_freed",
+            "livepatch_shadow_vmpage_freed",
+            "livepatch_members_add", "livepatch_members_remove",
+            "livepatch_member_ref", "livepatch_member_peek"})
         for name in shadow:
-            self.assertRegex(mi, r"(?m)^(void|void \*|int)\n%s\(" % name)
+            self.assertRegex(
+                mi, r"(?m)^(void|void \*|const void \*|int)\n%s\(" % name)
         self.assertRegex(header, r"#define\tLIVEPATCH_SET_REPLACE\t0x%x\b" %
                          module.SET_REPLACE)
         # SHN_LOOS + 1, as apply.sh defines it when the tree lacks it.
@@ -1053,7 +1059,9 @@ main(int argc, char **argv)
         body = (code[code.index("static MALLOC_DEFINE(M_LIVEPATCH_SHADOW,"):
                      code.index("/*\n * A file is unloaded: the destructors")]
                 + code[code.index(
-                    "/*\n * The memory at obj is being given back."):])
+                    "/*\n * The memory at obj is being given back."):
+                       code.index("/*\n * Members that a patch adds to a "
+                                  "structure")])
         self.assertIn("\nlivepatch_shadow_free_all(", body)
         tmp = tempfile.mkdtemp(prefix="kpb-shadow.")
         self.addCleanup(shutil.rmtree, tmp, True)
@@ -5185,9 +5193,11 @@ fbt_unload(void)
                       "#ifdef MALLOC_DEBUG\n",
                       self.get(FREE_DIFFS[0][0]))
         self.assertEqual(self.get(FREE_DIFFS[1][0]).count(
-            "\tLIVEPATCH_OBJECT_FREED(item);\n"), 2)
+            "\tLIVEPATCH_OBJECT_FREED(item);\n"
+            "\tLIVEPATCH_ITEM_FREED(item, zone->uz_size,\n"), 2)
         # kmem_free(9) before the memory is unmapped.
-        self.assertIn("\tLIVEPATCH_OBJECT_FREED(addr);\n#endif\n"
+        self.assertIn("\tLIVEPATCH_OBJECT_FREED(addr);\n"
+                      "\tLIVEPATCH_MEMORY_FREED(addr, size);\n#endif\n"
                       "\tsize = round_page(size);\n",
                       self.get(FREE_DIFFS[2][0]))
         # A page by its struct vm_page, once it is known not to be a

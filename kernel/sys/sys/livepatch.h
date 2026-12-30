@@ -367,17 +367,65 @@ void	livepatch_shadow_follow(uintptr_t id, livepatch_shadow_dtor_t *dtor);
 void	livepatch_shadow_unfollow(uintptr_t id);
 
 /*
+ * Members that a patch adds to a structure, kept beside its objects, whose
+ * layout stays as it is: what "kpatch-build build --keep-layout" makes of
+ * the uses of such members.  They are shadow variables too, with two
+ * differences: the object may lie anywhere inside the memory that is
+ * freed (a structure in another, an item of an array), and the calls that
+ * use them never fail.
+ *
+ * livepatch_members_add(): the members of a patch, from its pre_patch
+ *	hook: 0, EINVAL (a size of 0, or more than LIVEPATCH_MEMBER_MAX) or
+ *	EEXIST (an enabled patch has it with another size).  The array
+ *	stays where it is, in the patch, as long as the patch wants its
+ *	members.
+ * livepatch_members_remove(): no longer, from post_unpatch or a post_patch
+ *	that is told of an error.  The values go when no patch wants the
+ *	member any more.  A patch that is replaced, or unloaded, wants none.
+ * livepatch_member_ref(): the member of an object, made and zeroed when it
+ *	has none.  In any context but an NMI; where malloc(9) must not be
+ *	called it takes one of a few records kept for that.  Without any,
+ *	and for an object on the stack of the calling thread, it returns
+ *	memory that nothing is kept in (kern.patch.member_lost).
+ * livepatch_member_peek(): the same to read only: zeros when the object
+ *	has none, and none is made.
+ *
+ * The member is freed with the memory of its object, as the variable of an
+ * id that is followed is, or with the module in whose data the object lies.
+ */
+struct livepatch_member {
+	const char	*name;		/* "structure.member" */
+	uintptr_t	id;
+	size_t		size;
+};
+
+#define	LIVEPATCH_MEMBER_MAX	4096	/* bytes */
+
+int	livepatch_members_add(const struct livepatch_member *m, size_t n);
+void	livepatch_members_remove(const struct livepatch_member *m, size_t n);
+void	*livepatch_member_ref(const void *obj, uintptr_t id, size_t size);
+const void *livepatch_member_peek(const void *obj, uintptr_t id);
+
+/*
  * For the allocators (kernel/patches/kern_malloc.c.diff, uma_core.c.diff,
  * vm_kern.c.diff):
  * the memory at an address is given back; and for vm_page_free_prep()
  * (vm_page.c.diff): a page, by its struct vm_page, with the records of
  * its variables kept until a call that may sleep (kern.patch.shadow_late).
  * One read of a variable that hardly ever changes while no id is
- * followed.
+ * followed.  Members are looked for in all of the memory, whose size
+ * uma(9) and kmem_free(9) know: a second variable, not 0 while a patch
+ * keeps one.
  */
+struct vm_page;
 extern u_int	livepatch_shadow_followed;
+extern u_int	livepatch_members_kept;
 void	livepatch_shadow_object_freed(const void *obj);
 void	livepatch_shadow_page_freed(const void *m);
+void	livepatch_shadow_memory_freed(const void *addr, size_t size);
+void	livepatch_shadow_item_freed(const void *item, size_t size, bool pcpu,
+	    bool smr);
+void	livepatch_shadow_vmpage_freed(const struct vm_page *m);
 
 #define	LIVEPATCH_OBJECT_FREED(obj) do {				\
 	if (__predict_false(livepatch_shadow_followed != 0) &&		\
@@ -385,9 +433,23 @@ void	livepatch_shadow_page_freed(const void *m);
 		livepatch_shadow_object_freed(obj);			\
 } while (0)
 
+#define	LIVEPATCH_MEMORY_FREED(addr, size) do {				\
+	if (__predict_false(livepatch_members_kept != 0) &&		\
+	    (addr) != NULL)						\
+		livepatch_shadow_memory_freed(addr, size);		\
+} while (0)
+
+#define	LIVEPATCH_ITEM_FREED(item, size, pcpu, smr) do {		\
+	if (__predict_false(livepatch_members_kept != 0) &&		\
+	    (item) != NULL)						\
+		livepatch_shadow_item_freed(item, size, pcpu, smr);	\
+} while (0)
+
 #define	LIVEPATCH_PAGE_FREED(m) do {					\
 	if (__predict_false(livepatch_shadow_followed != 0))		\
 		livepatch_shadow_page_freed(m);				\
+	if (__predict_false(livepatch_members_kept != 0))		\
+		livepatch_shadow_vmpage_freed(m);			\
 } while (0)
 
 /*
