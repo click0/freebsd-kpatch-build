@@ -5295,6 +5295,22 @@ fbt_unload(void)
         self.assertIn("cddl/dev/fbt makes the probes it left out", out)
         self.assertNotIn("asks before it writes", out)
         self.assertEqual([self.get(rel) for rel in files], first)
+        # The allocators of an earlier version, which did not say how much
+        # memory goes: such a kernel would keep the members of what is
+        # freed (livepatch_member_ref()).
+        for rel, what in (
+                ("sys/vm/uma_core.c", r"\tLIVEPATCH_ITEM_FREED\([^;]*;\n"),
+                ("sys/vm/vm_kern.c", r"\tLIVEPATCH_MEMORY_FREED\([^;]*;\n")):
+            now = self.get(rel)
+            self.put(rel, re.sub(what, "", now))
+            self.assertNotEqual(self.get(rel), now)
+            for args in ("-n",), ():
+                rc, out = self.apply(*args)
+                self.assertEqual(rc, 1, out)
+                self.assertIn(rel + " has the hooks of an older version; "
+                              "restore the file", out)
+            self.put(rel, now)
+        self.assertEqual(self.apply("-n")[0], 0)
 
     @unittest.skipUnless(shutil.which("patch"), "needs patch")
     def test_no_guess_and_no_fred(self):
