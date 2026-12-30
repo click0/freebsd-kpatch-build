@@ -1,0 +1,10 @@
+--- a/sys/dev/pci/pci.c
++++ b/sys/dev/pci/pci.c
+@@ -172,7 +172,6 @@
+ 	DEVMETHOD(bus_unmap_resource,	pci_unmap_resource),
+ 	DEVMETHOD(bus_child_deleted,	pci_child_deleted),
+ 	DEVMETHOD(bus_child_detached,	pci_child_detached),
+-	DEVMETHOD(bus_child_pnpinfo,	pci_child_pnpinfo_method),
+ 	DEVMETHOD(bus_child_location,	pci_child_location_method),
+ 	DEVMETHOD(bus_get_device_path,	pci_get_device_path_method),
+ 	DEVMETHOD(bus_hint_device_unit,	pci_hint_device_unit),

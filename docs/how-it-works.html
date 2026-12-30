@@ -526,7 +526,7 @@ kldunload fix_foo</pre>
     <div class="box tool"><b><span lang="en">Unit tests</span><span lang="uk">Юніт-тести</span></b><small><span lang="en">a synthetic kernel, the real compiler, the author's <code>buildpatch(8)</code> as reference; in CI on every push</span><span lang="uk">синтетичне ядро, справжній компілятор, <code>buildpatch(8)</code> автора як еталон; у CI на кожен push</span></small></div>
     <div class="box tool"><b><span lang="en">Fuzz tests</span><span lang="uk">Фуззі-тести</span></b><small><span lang="en">damaged objects, images, modules, diffs, meta files: the answer is one of the tool's own errors, never a traceback; C code of kernel/ on the host, under AddressSanitizer, on random input against a model</span><span lang="uk">пошкоджені об'єкти, образи, модулі, diff-и, meta-файли: відповідь — власна помилка інструмента, а не трасування стека; код C з kernel/ на хості, з AddressSanitizer, на випадкових даних проти моделі</span></small></div>
     <div class="box kern"><b><span lang="en">VM tests (QEMU)</span><span lang="uk">Тести у ВМ (QEMU)</span></b><small><span lang="en">real patches in real kernels (MINI, DEBUG, GENERIC): switching under load, a thread asleep inside the function, cumulative patches, shadow variables, modules that come and go, a patch loaded by the boot loader</span><span lang="uk">справжні патчі у справжніх ядрах (MINI, DEBUG, GENERIC): перемикання під навантаженням, потік, що спить у функції, кумулятивні патчі, тіньові змінні, модулі, що приходять і йдуть, патч від завантажувача системи</span></small></div>
-    <div class="box kern"><b><span lang="en">VM fuzz</span><span lang="uk">Фуззі у ВМ</span></b><small><span lang="en">2400 damaged modules given to <code>kldload</code>: none may panic the kernel, stay loaded or leak memory</span><span lang="uk">2400 пошкоджених модулів для <code>kldload</code>: жоден не може спричинити паніку, лишитися завантаженим чи залишити пам'ять</span></small></div>
+    <div class="box kern"><b><span lang="en">VM fuzz</span><span lang="uk">Фуззі у ВМ</span></b><small><span lang="en">2700 damaged modules given to <code>kldload</code>: none may panic the kernel, stay loaded or leak memory</span><span lang="uk">2700 пошкоджених модулів для <code>kldload</code>: жоден не може спричинити паніку, лишитися завантаженим чи залишити пам'ять</span></small></div>
   </div>
   <figcaption><span lang="en">The VM results are logged in <a href="UPSTREAM.md">UPSTREAM.md</a>.</span><span lang="uk">Результати з ВМ
   записано в <a href="UPSTREAM.md">UPSTREAM.md</a>.</span></figcaption>
@@ -534,14 +534,14 @@ kldunload fix_foo</pre>
 
 <h2 id="s13">13. <span lang="en">What it cannot do</span><span lang="uk">Чого воно не вміє</span></h2>
 <ul lang="en">
-  <li>Change a structure's layout (the tool compares the structures of both builds and refuses the patch; new fields can be kept beside the objects: <code>--keep-layout</code>, shadow variables) or the size of static data, or a value that the running kernel has changed since it started.</li>
+  <li>Change a structure's layout (the tool compares the structures of both builds and refuses the patch; new fields can be kept beside the objects: <code>--keep-layout</code>, shadow variables), or make static data larger (but a driver may get more methods), or change a value that the running kernel has changed since it started.</li>
   <li>Patch assembly sources, or what the build generates other files from.</li>
   <li>Patch a function that some thread never leaves: the switch gives <code>EBUSY</code> and names the thread, or, thread by thread, stays open until it is turned round (a thread whose sleep a signal could end can be woken: <code>kern.patch.transition_wake</code>).</li>
   <li>Other architectures than amd64 and, with less of it, arm64: there a
     switch thread by thread stops the CPUs for a moment when it starts.</li>
 </ul>
 <ul lang="uk">
-  <li>Змінювати розкладку структури (інструмент порівнює структури обох збірок і відхиляє такий патч; нові поля можна тримати поруч з об'єктами: <code>--keep-layout</code>, тіньові змінні) чи розмір статичних даних або значення, яке запущене ядро змінило від свого старту.</li>
+  <li>Змінювати розкладку структури (інструмент порівнює структури обох збірок і відхиляє такий патч; нові поля можна тримати поруч з об'єктами: <code>--keep-layout</code>, тіньові змінні), збільшувати статичні дані (але методів у драйвера може стати більше) або змінювати значення, яке запущене ядро змінило від свого старту.</li>
   <li>Патчити асемблерні файли або те, з чого збирання генерує інші файли.</li>
   <li>Патчити функцію, з якої якийсь потік ніколи не виходить: перемикання повертає <code>EBUSY</code> і називає потік, а потік за потоком лишається відкритим, доки його не розвернуть назад (потік, сон якого міг би перервати сигнал, можна розбудити: <code>kern.patch.transition_wake</code>).</li>
   <li>Інші архітектури, крім amd64 і, з меншими можливостями, arm64: там

@@ -4,9 +4,10 @@ of kernel/ (kpatch-build)
 The functions of kern_livepatch.c that write the static data of a set
 (docs/DESIGN.md 4.14) run on the host in data-harness.c, under the address
 and undefined-behaviour sanitizers where the compiler has them: random
-data and tables of vnode operations, patches that change them, and random
-sequences of sets that are enabled, replaced, tried and disabled while a
-sysctl writes to the same places and a module comes and goes.
+data, tables of vnode operations and classes of drivers, patches that
+change them, and random sequences of sets that are enabled, replaced, tried
+and disabled while a sysctl writes to the same places, the classes are asked
+for their methods and a module comes and goes.
 
 Author: Vladyslav V. Prodan
 Contact: github.com/click0
@@ -30,6 +31,8 @@ CODE = os.path.join(fuzzlib.ROOT, "kernel", "sys", "kern",
 HARNESS = os.path.join(HERE, "data-harness.c")
 CASES = 2000            # a run
 FUNCTIONS = ("static uintptr_t\nlivepatch_vop_taken(",
+             "static void __noinline\nlivepatch_kobj_forget(",
+             "static bool\nlivepatch_kobj_heir(",
              "static const uint8_t *\nlivepatch_data_value(",
              "static bool\nlivepatch_data_is(",
              "static void\nlivepatch_data_write(",
@@ -57,6 +60,12 @@ KNOWN = (
     ("what is only to be tried",
      "if (rv->busy.what == NULL && !rv->dry) {",
      "if (rv->busy.what == NULL) {"),
+    ("a class that is not told to look again",
+     "\t}\n\tlivepatch_kobj_forget(d);\n", "\t}\n"),
+    ("a class that inherits left without its methods",
+     "i < d->md->size && !livepatch_kobj_heir(d);", "i < d->md->size;"),
+    ("a class that inherits taken for one of something else",
+     "return (livepatch_kobj_heir(d) || ", "return ("),
 )
 
 

@@ -67,6 +67,7 @@
 #include <sys/fail.h>
 #include <sys/gsb_crc32.h>
 #include <sys/kernel.h>
+#include <sys/kobj.h>
 #include <sys/kthread.h>
 #include <sys/linker.h>
 #include <sys/lock.h>
@@ -176,6 +177,8 @@ struct livepatch_data {
 	bool			on;		/* holds the new value */
 	bool			undone;		/* the old one, for a moment */
 	bool			left;		/* somebody else's, not ours */
+	const struct kobj_method *table;	/* methods the patch brings, */
+	size_t			ntable;		/* with the entry at the end */
 };
 
 struct livepatch_set {
@@ -946,6 +949,7 @@ livepatch_read_data(struct livepatch_file *f)
 	linker_symval_t val;
 	linker_file_t lf;
 	size_t i, j, n;
+	int kind;
 	bool ok, vop;
 
 	lf = f->lf;
@@ -972,15 +976,15 @@ livepatch_read_data(struct livepatch_file *f)
 		d = &f->data[i];
 		d->md = &md[i];
 		vop = (md[i].flags & LIVEPATCH_DATA_VOP) != 0;
+		kind = vop ? LIVEPATCH_DATA_VOP | LIVEPATCH_DATA_BYPASS :
+		    md[i].flags & LIVEPATCH_DATA_KOBJ;
 		ok = livepatch_set_name_ok(lf, md[i].set) &&
 		    livepatch_str_ok(lf, md[i].sym, LIVEPATCH_MAX_SYM) &&
 		    livepatch_obj_ok(lf, md[i].obj) &&
-		    (md[i].flags & ~(LIVEPATCH_USING_SYMPOS |
-		    (vop ? LIVEPATCH_DATA_VOP | LIVEPATCH_DATA_BYPASS :
-		    0))) == 0 &&
+		    (md[i].flags & ~(LIVEPATCH_USING_SYMPOS | kind)) == 0 &&
 		    md[i].size > 0 && md[i].size <= LIVEPATCH_MAX_DATUM &&
 		    md[i].off <= SIZE_MAX - LIVEPATCH_MAX_DATUM &&
-		    (!vop || md[i].size == sizeof(uintptr_t)) &&
+		    (kind == 0 || md[i].size == sizeof(uintptr_t)) &&
 		    livepatch_in_file(lf, md[i].old_val, md[i].size) &&
 		    livepatch_in_file(lf, md[i].new_val, md[i].size);
 		for (j = 0; ok && j < f->nsets; j++) {
@@ -1026,6 +1030,48 @@ livepatch_vop_place(const struct livepatch_md_data *md, uintptr_t addr)
 	    md->off != offsetof(struct vop_vector, vop_fplookup_symlink)));
 }
 
+/* Can the record change the methods of the class at addr? */
+static bool
+livepatch_kobj_place(const struct livepatch_file *f,
+    const struct livepatch_md_data *md, uintptr_t addr)
+{
+	uintptr_t v;
+
+	if (addr % sizeof(uintptr_t) != 0 ||
+	    md->off != offsetof(struct kobj_class, methods))
+		return (false);
+	if (md->old_val == md->new_val)
+		return (true);
+	memcpy(&v, md->new_val, sizeof(v));
+	return (v % sizeof(uintptr_t) == 0 && livepatch_in_file(f->lf,
+	    (const void *)v, sizeof(struct kobj_method)));
+}
+
+/*
+ * The table of methods that a record brings: it ends inside the patch.
+ * Asked when the relocations have been applied: before that every entry
+ * looks like the end.
+ */
+static bool
+livepatch_kobj_table(const struct livepatch_file *f, struct livepatch_data *d)
+{
+	const struct kobj_method *m;
+	size_t n;
+
+	if ((d->md->flags & LIVEPATCH_DATA_KOBJ) == 0 || d->addr == 0 ||
+	    d->md->old_val == d->md->new_val)
+		return (true);
+	memcpy(&m, d->md->new_val, sizeof(m));
+	for (n = 0; livepatch_in_file(f->lf, &m[n], sizeof(*m)); n++) {
+		if (m[n].desc == NULL) {
+			d->table = m;
+			d->ntable = n + 1;
+			return (true);
+		}
+	}
+	return (false);
+}
+
 /*
  * Find the places of the data records that name t (NULL: the kernel) in
  * tlf.  They lie inside their objects, and no two of a set overlap.
@@ -1061,6 +1107,9 @@ livepatch_data_bind(struct livepatch_file *f, struct livepatch_target *t,
 		if ((md->flags & LIVEPATCH_DATA_VOP) != 0)
 			ok = ok && size == sizeof(struct vop_vector) &&
 			    livepatch_vop_place(md, addr);
+		if ((md->flags & LIVEPATCH_DATA_KOBJ) != 0)
+			ok = ok && size >= sizeof(struct kobj_class) &&
+			    livepatch_kobj_place(f, md, addr);
 		addr += md->off;
 		for (j = 0; ok && j < i; j++) {
 			o = &f->data[j];
@@ -1098,6 +1147,40 @@ livepatch_vop_taken(const struct vop_vector *v, size_t off, bool bypass)
 	return (op != 0 ? op : (uintptr_t)v->vop_bypass);
 }
 
+/*
+ * A class of kobj(9) keeps, for each method it has been asked for, where it
+ * has found it: an entry of its table, of one that it inherits, or the
+ * default.  Have it look again.  This runs with every other CPU stopped,
+ * and nobody holds a lock of kobj(9) for reading that.  The tool goes by the
+ * name of this function: a kernel that has it takes other tables.
+ */
+static void __noinline
+livepatch_kobj_forget(const struct livepatch_data *d)
+{
+	static const struct kobj_method none;
+	const struct kobj_class *cls;
+	struct kobj_ops *ops;
+	size_t i;
+
+	if ((d->md->flags & LIVEPATCH_DATA_KOBJ) == 0 || d->addr == 0)
+		return;
+	cls = (const struct kobj_class *)(d->addr - d->md->off);
+	ops = cls->ops;
+	if (ops == NULL || ops->cls != cls)
+		return;
+	for (i = 0; i < nitems(ops->cache); i++)
+		ops->cache[i] = __DECONST(kobj_method_t *, &none);
+}
+
+/* A class whose table stays, and which only has to look again? */
+static bool
+livepatch_kobj_heir(const struct livepatch_data *d)
+{
+
+	return ((d->md->flags & LIVEPATCH_DATA_KOBJ) != 0 &&
+	    d->md->old_val == d->md->new_val);
+}
+
 /* What the value val of the record (its old or its new one) is there. */
 static const uint8_t *
 livepatch_data_value(const struct livepatch_data *d, const void *val,
@@ -1120,7 +1203,7 @@ livepatch_data_is(const struct livepatch_data *d, const void *val)
 {
 	uintptr_t vop;
 
-	return (memcmp((const void *)d->addr,
+	return (livepatch_kobj_heir(d) || memcmp((const void *)d->addr,
 	    livepatch_data_value(d, val, &vop), d->md->size) == 0);
 }
 
@@ -1132,11 +1215,12 @@ livepatch_data_write(const struct livepatch_data *d, const void *val)
 	size_t i, n;
 
 	p = livepatch_data_value(d, val, &vop);
-	for (i = 0; i < d->md->size; i += n) {
+	for (i = 0; i < d->md->size && !livepatch_kobj_heir(d); i += n) {
 		n = MIN(sizeof(uintptr_t) - (d->addr + i) % sizeof(uintptr_t),
 		    d->md->size - i);
 		livepatch_md_write_data(d->addr + i, p + i, n);
 	}
+	livepatch_kobj_forget(d);
 }
 
 /* Is the record one of s, bound, and (t not NULL) of the module t? */
@@ -1286,18 +1370,27 @@ livepatch_has_data(const struct livepatch_set *s)
 /*
  * Is v an address in the patch that the data of one of its sets has held,
  * a function in a table for one?  The object it is in, or NULL.  A thread
- * that read the data before it was changed back may still go there.
+ * that read the data before it was changed back may still go there.  From a
+ * table of methods it has the address of an entry, or what that names.
  */
 static const char *
 livepatch_data_given(const struct livepatch_file *f, uintptr_t v)
 {
 	const struct livepatch_md_data *md;
+	const struct livepatch_data *d;
 	size_t i, j;
 
 	if (!livepatch_in_file(f->lf, (const void *)v, 1))
 		return (NULL);
 	for (i = 0; i < f->ndata; i++) {
-		md = f->data[i].md;
+		d = &f->data[i];
+		md = d->md;
+		if (v - (uintptr_t)d->table < d->ntable * sizeof(*d->table))
+			return (md->sym);
+		for (j = 0; j < d->ntable; j++) {
+			if (v == (uintptr_t)d->table[j].func)
+				return (md->sym);
+		}
 		for (j = 0; j + sizeof(v) <= md->size; j += sizeof(v)) {
 			if (memcmp((const char *)md->new_val + j, &v,
 			    sizeof(v)) == 0)
@@ -2462,6 +2555,14 @@ livepatch_pointers_ok(struct livepatch_file *f, bool bound)
 			printf("livepatch: %s: set %s: hook for %s is not a "
 			    "function of the module\n", lf->filename, oh->set,
 			    oh->obj);
+			return (EINVAL);
+		}
+	}
+	for (i = 0; i < f->ndata; i++) {
+		if (!livepatch_kobj_table(f, &f->data[i])) {
+			printf("livepatch: %s: set %s: the methods for %s have "
+			    "no end\n", lf->filename, f->data[i].set->name,
+			    f->data[i].md->sym);
 			return (EINVAL);
 		}
 	}
@@ -4199,6 +4300,87 @@ livepatch_range_jumps(struct livepatch_range *ranges, size_t *n,
 	}
 }
 
+/* Does s change the methods of a class that is there? */
+static bool
+livepatch_has_classes(const struct livepatch_set *s)
+{
+	const struct livepatch_data *d;
+	size_t i;
+
+	for (i = 0; i < s->file->ndata; i++) {
+		d = &s->file->data[i];
+		if (d->set == s && d->addr != 0 &&
+		    (d->md->flags & LIVEPATCH_DATA_KOBJ) != 0)
+			return (true);
+	}
+	return (false);
+}
+
+/* The work of livepatch_kobj_settle(). */
+static int
+livepatch_rv_settle(struct livepatch_rv *rv)
+{
+	const struct livepatch_set *s;
+	size_t i, j;
+	int error;
+
+	error = livepatch_threads(rv, livepatch_check_td);
+	for (i = 0; error == 0 && i <= rv->nreplaced; i++) {
+		s = i < rv->nreplaced ? rv->replaced[i] : rv->set;
+		for (j = 0; j < s->file->ndata; j++) {
+			if (s->file->data[j].set == s)
+				livepatch_kobj_forget(&s->file->data[j]);
+		}
+	}
+	return (error);
+}
+
+/*
+ * The methods of some classes have changed.  A thread that was looking for
+ * one just then notes in its class what it has found when it goes on: an
+ * entry of the table before.  So the classes forget once more, when no
+ * thread is looking; none sleeps there.
+ */
+static void
+livepatch_kobj_settle(struct livepatch_set *s,
+    struct livepatch_set **replaced, size_t nreplaced, bool nomark)
+{
+	struct livepatch_range range;
+	struct livepatch_rv *rv;
+	uintptr_t addr;
+	size_t i, size;
+	int error;
+	bool any;
+
+	sx_assert(&livepatch_lock, SA_XLOCKED);
+	any = livepatch_has_classes(s);
+	for (i = 0; i < nreplaced; i++)
+		any = any || livepatch_has_classes(replaced[i]);
+	if (!any)
+		return;
+	rv = malloc(sizeof(*rv), M_LIVEPATCH, M_WAITOK | M_ZERO);
+	rv->work = livepatch_rv_settle;
+	rv->set = s;
+	rv->replaced = replaced;
+	rv->nreplaced = nreplaced;
+	rv->nomark = nomark;
+	rv->self_td = curthread;
+	rv->self_sp = (uintptr_t)__builtin_frame_address(0);
+	memset(&range, 0, sizeof(range));
+	rv->ranges = &range;
+	error = livepatch_sym(linker_kernel_file, "kobj_lookup_method", 0,
+	    false, STT_FUNC, &addr, &size);
+	if (error == 0) {
+		livepatch_range_add(&range, &rv->nranges, addr, addr + size,
+		    "kobj_lookup_method", false);
+		error = livepatch_rendezvous_tries(rv);
+	}
+	if (error != 0)
+		printf("livepatch: %s: a class may go on with a method it had "
+		    "before (error %d)\n", s->name, error);
+	free(rv, M_LIVEPATCH);
+}
+
 /*
  * Enable or disable s with all threads at once.  With replace, enabling
  * also disables the enabled sets that s replaces, in the same stop of the
@@ -4255,6 +4437,8 @@ livepatch_transition(struct livepatch_set *s, bool enable, bool replace,
 	}
 	if (error == 0 && !enable)
 		livepatch_data_told(s);
+	if (error == 0)
+		livepatch_kobj_settle(s, rv->replaced, rv->nreplaced, false);
 	free(rv->replaced, M_LIVEPATCH);
 	free(rv->ranges, M_LIVEPATCH);
 	free(rv, M_LIVEPATCH);
@@ -4297,6 +4481,7 @@ livepatch_data_switch(struct livepatch_set *s, bool enable, bool dry,
 			livepatch_data_told(replaced[i]);
 		if (!enable)
 			livepatch_data_told(s);
+		livepatch_kobj_settle(s, replaced, nreplaced, true);
 	}
 	return (error);
 }
@@ -5802,11 +5987,20 @@ livepatch_modules(linker_file_t lf)
 	return (n);
 }
 
-/* The work of livepatch_left(): is every thread outside the ranges? */
+/*
+ * The work of livepatch_left(): is every thread outside the ranges?  Then
+ * nothing leads to the methods of the patch but what a class remembers.
+ */
 static int
 livepatch_rv_left(struct livepatch_rv *rv)
 {
-	return (livepatch_threads(rv, livepatch_check_td));
+	size_t i;
+	int error;
+
+	error = livepatch_threads(rv, livepatch_check_td);
+	for (i = 0; error == 0 && i < rv->given->ndata; i++)
+		livepatch_kobj_forget(&rv->given->data[i]);
+	return (error);
 }
 
 /*

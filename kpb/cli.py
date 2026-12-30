@@ -621,7 +621,8 @@ def cmd_inspect(args):
                 print("  data  %s+%d #%d (%s), %d bytes%s" % (
                     r["sym"], r["off"], r["sympos"], r["obj"], r["size"],
                     ", a vnode operation" if r["flags"] & module.DATA_VOP
-                    else ""))
+                    else ", the methods of a class"
+                    if r["flags"] & module.DATA_KOBJ else ""))
         for r in pm.objhooks:
             if r["set"] == st["name"]:
                 print("  hooks %s:%s" % (r["obj"], "".join(

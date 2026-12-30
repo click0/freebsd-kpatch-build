@@ -24,6 +24,15 @@
   `stable/15` is one). Only the two entries of FRED are still refused. A
   kernel has to be built with this `kernel/`. `nmi-bodies.vm`;
   docs/DESIGN.md 4.11.
+- A driver may get a method, lose one or have them in another order. Such
+  a fix changes the table of methods of a class of `kobj(9)`; it was refused
+  for the table's size, or written over the old one, and a class that had
+  been asked for the method before went on without it. With `build
+  --change-data TABLE` the patch brings the whole table now, and the kernel
+  gives it to the class and has that, and what inherits from it, look for
+  their methods again. The kernel needs this `kernel/`, and `build` says so
+  when it has an older one. Other data that gets smaller is written to in
+  place. `methods.vm`; docs/DESIGN.md 4.14.
 - `kernel/apply.sh` refuses a tree whose allocators, or whose handlers of
   NMIs and machine checks, have the hooks of an older version. It took
   them for the new ones.

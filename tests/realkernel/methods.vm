@@ -1,0 +1,155 @@
+# methods.vm — drivers that a patch gives other methods (kpatch-build)
+#
+# Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh on a tree
+# with kernel/ (also part of --suite).  A driver is a class of kobj(9) with
+# a table of methods, and the class keeps where it has found each method
+# that it was asked for.  A patch that adds a method, or takes one away,
+# brings the whole table (build --change-data); the kernel gives it to the
+# class, and that and the classes which inherit from it look again.
+#
+# kpbmod_meth.c of the test module has a class with two methods of three,
+# and one that inherits from it with one:
+#
+#	debug.kpbmod.methods	base 11 20 -10 sub 12 20 -10
+#	  module-methods.patch	base 11 -10 1000 sub 12 -10 1000
+#	  module-methods-two.patch
+#				methods base 110 20 1000 sub 12 20 1000
+#
+# pci-pnpinfo.patch takes a method from the class of PCI buses, from which
+# the one that is there inherits it where the kernel has ACPI: a device on
+# it no longer tells what it is.
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.4.2
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+
+@module mod_methods module-methods.patch --change-data kpbmod_base_methods
+@module methods_two module-methods-two.patch --replace --change-data kpbmod_base_methods
+@module methods_pt module-methods-two.patch --per-thread --change-data kpbmod_base_methods
+@module pci_pnpinfo pci-pnpinfo.patch --change-data pci_methods
+@include boot.vm
+kldstat -q -n kpbmod.ko
+@expect-rc 1
+
+# On and off.  Each look at the methods has the classes keep them.
+kldload kpbmod && kldload /mnt/mod_methods.ko && kldload /mnt/methods_two.ko
+@expect-rc 0
+sysctl -n debug.kpbmod.methods
+@expect (?m)^base 11 20 -10 sub 12 20 -10\s*$
+sysctl -n kern.patch.mod_methods.data
+@expect (?m)^kpbmod_base_class\+8:8=old kpbmod_sub_class\+8:8=old\s*$
+sysctl kern.patch.mod_methods.enable=1
+@expect-rc 0
+sysctl -n debug.kpbmod.methods
+@expect (?m)^base 11 -10 1000 sub 12 -10 1000\s*$
+sysctl -n kern.patch.mod_methods.data
+@expect (?m)^kpbmod_base_class\+8:8=new kpbmod_sub_class\+8:8=new\s*$
+sysctl kern.patch.mod_methods.enable=0
+@expect-rc 0
+sysctl -n debug.kpbmod.methods
+@expect (?m)^base 11 20 -10 sub 12 20 -10\s*$
+i=0; while [ $i -lt 100 ]; do sysctl -n kern.patch.mod_methods.enable=1 debug.kpbmod.methods kern.patch.mod_methods.enable=0 debug.kpbmod.methods > /tmp/kpbmeth || break; grep -q '^base 11 -10 1000 sub 12 -10 1000$' /tmp/kpbmeth && grep -q '^base 11 20 -10 sub 12 20 -10$' /tmp/kpbmeth || break; i=$((i + 1)); done; rm /tmp/kpbmeth; echo "switched=$i"
+@expect switched=100\b
+
+# One set for another, which has a table of its own.
+sysctl kern.patch.mod_methods.enable=1 && sysctl kern.patch.methods_two.enable=1
+@expect-rc 0
+sysctl -n kern.patch.mod_methods.enable kern.patch.methods_two.enable debug.kpbmod.methods
+@expect (?s)^0\s+1\s+methods base 110 20 1000 sub 12 20 1000\s*$
+sysctl kern.patch.mod_methods.enable=1
+@expect-rc 1
+sysctl kern.patch.methods_two.enable=0
+@expect-rc 0
+sysctl -n debug.kpbmod.methods
+@expect (?m)^base 11 20 -10 sub 12 20 -10\s*$
+
+# While threads look for the methods all the time: the classes keep none
+# of the other side.
+sh -c 'while [ ! -e /tmp/kpbmeth.end ]; do sysctl debug.kpbmod.methods_run=20000 > /dev/null || touch /tmp/kpbmeth.bad; done' & :
+sh -c 'while [ ! -e /tmp/kpbmeth.end ]; do sysctl debug.kpbmod.methods_run=20000 > /dev/null || touch /tmp/kpbmeth.bad; done' & :
+sh -c 'while [ ! -e /tmp/kpbmeth.end ]; do sysctl debug.kpbmod.methods_run=20000 > /dev/null || touch /tmp/kpbmeth.bad; done' & :
+i=0; while [ $i -lt 100 ]; do sysctl kern.patch.mod_methods.enable=1 > /dev/null && [ "$(sysctl -n debug.kpbmod.methods)" = 'base 11 -10 1000 sub 12 -10 1000' ] && sysctl kern.patch.mod_methods.enable=0 > /dev/null && [ "$(sysctl -n debug.kpbmod.methods)" = 'base 11 20 -10 sub 12 20 -10' ] || break; i=$((i + 1)); done; echo "switched=$i"
+@expect switched=100\b
+i=0; while [ $i -lt 20 ]; do sysctl kern.patch.mod_methods.enable=1 > /dev/null && sysctl kern.patch.mod_methods.enable=0 > /dev/null || break; n=0; until kldunload mod_methods 2> /dev/null || [ $n = 50 ]; do sleep 0.1; n=$((n + 1)); done; kldload /mnt/mod_methods.ko || break; i=$((i + 1)); done; echo "loaded=$i"
+@expect loaded=20\b
+touch /tmp/kpbmeth.end; wait; rm /tmp/kpbmeth.end; [ ! -e /tmp/kpbmeth.bad ]
+@expect-rc 0
+
+# A thread that has found its method in the table of the patch still goes
+# there: the patch stays until it has.
+sysctl kern.patch.mod_methods.enable=1
+@expect-rc 0
+daemon -f sysctl debug.kpbmod.methods_hold=1
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.methods_hold)" = 1 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n debug.kpbmod.methods_hold'
+@expect (?m)^1\s*$
+sysctl kern.patch.mod_methods.enable=0
+@expect-rc 0
+kldunload mod_methods
+@expect-rc 1
+@expect Device busy
+dmesg | grep 'may still use' | tail -1
+@expect livepatch: mod_methods\.ko: thread \d+ \(pid \d+, sysctl\) may still use kpbmod_base_class of it \(0x[0-9a-f]+\); try again later
+sysctl debug.kpbmod.methods_hold=0
+@expect-rc 0
+sh -c 'n=0; until dmesg | grep "methods_hold calls" || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done' | tail -1
+@expect kpbmod: methods_hold calls 700\b
+sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.methods_hold)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n debug.kpbmod.methods_hold'
+@expect (?m)^0\s*$
+
+# The module goes and comes under the enabled set.
+sysctl kern.patch.mod_methods.enable=1 && kldunload kpbmod
+@expect-rc 0
+sysctl -n kern.patch.mod_methods.data
+@expect (?m)^kpbmod_base_class\+8:8=pending kpbmod_sub_class\+8:8=pending\s*$
+kldload kpbmod
+@expect-rc 0
+sysctl -n debug.kpbmod.methods
+@expect (?m)^base 11 -10 1000 sub 12 -10 1000\s*$
+sysctl kern.patch.mod_methods.enable=0
+@expect-rc 0
+sysctl -n debug.kpbmod.methods
+@expect (?m)^base 11 20 -10 sub 12 20 -10\s*$
+kldunload mod_methods && kldunload methods_two
+@expect-rc 0
+sysctl -n debug.kpbmod.methods
+@expect (?m)^base 11 20 -10 sub 12 20 -10\s*$
+
+# Thread by thread: the classes change when every thread has the new code,
+# and before the first goes back.
+kldload /mnt/methods_pt.ko
+@expect-rc 0
+ptset() { sysctl kern.patch.methods_pt.enable=$1 > /dev/null || return 1; n=0; until [ "$(sysctl -n kern.patch.methods_pt.transition)" = 0 ] || [ $n = 300 ]; do sleep 0.1; n=$((n + 1)); done; sysctl -n debug.kpbmod.methods; }
+ptset 1
+@expect (?m)^methods base 110 20 1000 sub 12 20 1000\s*$
+ptset 0
+@expect (?m)^base 11 20 -10 sub 12 20 -10\s*$
+sh -c 'while [ ! -e /tmp/kpbmeth.end ]; do sysctl debug.kpbmod.methods_run=20000 > /dev/null || touch /tmp/kpbmeth.bad; done' & :
+i=0; while [ $i -lt 20 ]; do [ "$(ptset 1)" = 'methods base 110 20 1000 sub 12 20 1000' ] && [ "$(ptset 0)" = 'base 11 20 -10 sub 12 20 -10' ] || break; i=$((i + 1)); done; echo "switched=$i"
+@expect switched=20\b
+touch /tmp/kpbmeth.end; wait; rm /tmp/kpbmeth.end; [ ! -e /tmp/kpbmeth.bad ]
+@expect-rc 0
+kldunload methods_pt && kldunload kpbmod
+@expect-rc 0
+
+# A class of the kernel.  The first device below a PCI bus:
+d=$(sysctl -aN dev | sed -n 's/^\(dev\.[a-z_]*\.[0-9]*\)\.%pnpinfo$/\1/p' | while read -r x; do case "$(sysctl -n $x.%pnpinfo)" in vendor=0x*class=0x*) echo $x; break;; esac; done); echo "device=$d."
+@expect device=dev\.\w+\.\d+\.
+sysctl -n $d.%pnpinfo
+@expect vendor=0x[0-9a-f]+ device=0x[0-9a-f]+
+kldload /mnt/pci_pnpinfo.ko && sysctl kern.patch.pci_pnpinfo.enable=1
+@expect-rc 0
+sysctl -n kern.patch.pci_pnpinfo.data
+@expect (?m)^pci_driver\+8:8=new( \w+\+8:8=new)*\s*$
+echo "now=$(sysctl -n $d.%pnpinfo)."
+@expect now=\.
+i=0; while [ $i -lt 50 ]; do sysctl kern.patch.pci_pnpinfo.enable=0 > /dev/null && [ -n "$(sysctl -n $d.%pnpinfo)" ] && sysctl kern.patch.pci_pnpinfo.enable=1 > /dev/null && [ -z "$(sysctl -n $d.%pnpinfo)" ] || break; i=$((i + 1)); done; echo "switched=$i"
+@expect switched=50\b
+sysctl kern.patch.pci_pnpinfo.enable=0
+@expect-rc 0
+sysctl -n $d.%pnpinfo
+@expect vendor=0x[0-9a-f]+ device=0x[0-9a-f]+
+kldunload pci_pnpinfo
+@expect-rc 0
+vmstat -m | grep livepatch

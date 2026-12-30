@@ -3,7 +3,7 @@
 # Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh (-s this
 # file) on a tree with kernel/ of this repository, best with a debug
 # kernel (--overlay -k LIVEPATCH-DEBUG, SMP=4).  The @fuzz lines make
-# run-cycle.sh write mutants of the eight modules (fuzzmod.py in this
+# run-cycle.sh write mutants of the nine modules (fuzzmod.py in this
 # directory: what is changed and why) to /mnt/fuzz/NAME on the transfer
 # disk, with fuzz-guest.sh, which loads each of them.  The second is a
 # cumulative patch that names the sets it replaces (one of them a set
@@ -28,7 +28,9 @@
 # function lie in the patch's room for stubs, whose symbol is damaged.
 # The eighth changes static data of that module: its mutants also damage
 # the list of the places and of what is written there, and are loaded in
-# the same two orders, too.
+# the same two orders, too.  The ninth gives a class of drivers in that
+# module a table of other methods: its mutants also damage the pointers to
+# that table and to those the classes have.
 # KPB_FUZZ_N and KPB_FUZZ_SEED in the environment of run-cycle.sh
 # override the count and the seed.  No mutant may panic the kernel, stay loaded or leave memory
 # behind; the modules themselves must still work afterwards.
@@ -54,6 +56,8 @@
 @fuzz pt_hold 300
 @module mod_data ../realkernel/module-data.patch --change-data kpbmod_data_ops --change-data kpbmod_data_limit
 @fuzz mod_data 300
+@module mod_methods ../realkernel/module-methods.patch --change-data kpbmod_base_methods
+@fuzz mod_methods 300
 @include ../realkernel/boot.vm
 # cron sleeps in nanosleep(2) between its minutes.
 service cron onestop
@@ -127,6 +131,12 @@ sh /mnt/fuzz-guest.sh /mnt/fuzz/mod_data mod_data 'test "$(sysctl -n debug.kpbmo
 @expect FUZZ: mod_data: \d+ mutants, .* [1-9]\d* enabled, \d+ busy, 0 bad
 sysctl -n debug.kpbmod.data
 @expect (?m)^plain 11 twice 20 state busy\s*$
+@timeout 3600
+sh /mnt/fuzz-guest.sh /mnt/fuzz/mod_methods mod_methods 'test "$(sysctl -n debug.kpbmod.methods)" = "base 11 -10 1000 sub 12 -10 1000"'
+@expect-rc 0
+@expect FUZZ: mod_methods: \d+ mutants, .* [1-9]\d* enabled, \d+ busy, 0 bad
+sysctl -n debug.kpbmod.methods
+@expect (?m)^base 11 20 -10 sub 12 20 -10\s*$
 kldunload kpbmod
 @expect-rc 0
 @timeout 3600
@@ -141,6 +151,10 @@ sh /mnt/fuzz-guest.sh /mnt/fuzz/pt_hold pt_hold 'test "$(sysctl -n debug.kpbmod.
 sh /mnt/fuzz-guest.sh /mnt/fuzz/mod_data mod_data 'test "$(sysctl -n debug.kpbmod.data_limit)" = 100' kpbmod
 @expect-rc 0
 @expect FUZZ: mod_data: \d+ mutants, .* [1-9]\d* enabled, \d+ busy, \d+ times kpbmod kept out, 0 bad
+@timeout 3600
+sh /mnt/fuzz-guest.sh /mnt/fuzz/mod_methods mod_methods 'test "$(sysctl -n debug.kpbmod.methods)" = "base 11 -10 1000 sub 12 -10 1000"' kpbmod
+@expect-rc 0
+@expect FUZZ: mod_methods: \d+ mutants, .* [1-9]\d* enabled, \d+ busy, \d+ times kpbmod kept out, 0 bad
 kldstat -q -n kpbmod.ko
 @expect-rc 1
 

@@ -71,6 +71,7 @@ OBJHOOK_NAMES = ("coming", "going")
 DATA_SYMBOL = "livepatch_data"
 DATA_VOP = 0x2                        # a table of vnode operations
 DATA_BYPASS = 0x4                     # with a vop_bypass of its own
+DATA_KOBJ = 0x8                       # the methods of a class of drivers
 MAX_DATA = 1024
 MAX_DATUM = 65536
 SHN_FREEBSD_KPATCH = 0xFF21           # SHN_LOOS + 1
@@ -204,8 +205,20 @@ def reloc_order(extractions):
 
 
 def data_order(extractions):
-    """The records of static data in the order of the kernel's list."""
-    return [r for ex in extractions for r in getattr(ex, "data", ())]
+    """The records of static data in the order of the kernel's list.  A
+    class that inherits methods from two that change has one record, and
+    one whose own table changes, too, only that."""
+    records = [r for ex in extractions for r in getattr(ex, "data", ())]
+    seen = {(r.obj, r.name, r.sympos) for r in records
+            if r.table and not r.heir_of}
+    out = []
+    for r in records:
+        if r.table and r.heir_of:
+            if (r.obj, r.name, r.sympos) in seen:
+                continue
+            seen.add((r.obj, r.name, r.sympos))
+        out.append(r)
+    return out
 
 
 def changed_modules(extractions):
@@ -441,7 +454,8 @@ def render_meta_c(set_name, extractions, build_id, hooks=None, sources=None,
             out.append("\t{ %s, %s, %s, %d, %d, %d, %d, %s, %s }," % (
                 _cstr(set_name), _cstr(r.name), _cstr(r.obj), r.sympos,
                 PATCH_USING_SYMPOS | (DATA_VOP if r.vop else 0) |
-                (DATA_BYPASS if r.bypass else 0), r.off,
+                (DATA_BYPASS if r.bypass else 0) |
+                (DATA_KOBJ if r.table else 0), r.off,
                 r.size, r.old_sym, r.new_sym))
         out += ["\t{ 0, 0, 0, 0, 0, 0, 0, 0, 0 },", "};", ""]
     out += render_no_modules()

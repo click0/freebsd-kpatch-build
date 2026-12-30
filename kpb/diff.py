@@ -644,6 +644,7 @@ class TUDiff:
         self.new_sysctls = []    # those of new_objects that are one
         self.wanted = []         # of new_objects, for extract.wanted_data()
         self.data = []           # data.Change: what the kernel shall write
+        self.tables = []         # data.Table: of new_objects, as well
         self.constants = {}      # changed ones the patch brings -> readers
         self.copies = {}         # new object -> its set of COPIED_SETS
         self.pointed = {}        # changed function -> held_by() of it
@@ -658,7 +659,7 @@ class TUDiff:
         bring.  A sysctl that the source adds comes with nothing else, and
         so may a variable that another file uses."""
         return bool(self.changed or self.new_funcs or self.new_sysctls or
-                    self.wanted or self.data)
+                    self.wanted or self.data or self.tables)
 
     def as_dict(self):
         return {"file": self.srcfile, "orig": self.orig_path,
@@ -671,6 +672,7 @@ class TUDiff:
                 "new_objects": self.new_objects,
                 "new_sysctls": self.new_sysctls,
                 "changed_data": [c.as_dict() for c in self.data],
+                "changed_tables": [t.as_dict() for t in self.tables],
                 "changed_constants": self.constants,
                 "new_variables_with_copies": self.copies,
                 "changed_structures": [f.as_dict() for f in self.layouts],
@@ -852,18 +854,22 @@ def used_by_code(obj):
 
 def diff_data(orig, osym, patched, psym, name, chosen):
     """(data.Change, None) for an object whose first value the patch
-    changes and the user has chosen to be written (--change-data), else
-    (None, what to say about it)."""
+    changes and the user has chosen to be written (--change-data), or
+    (data.Table, None), else (None, what to say about it)."""
     said = ("static data '%s' changed (initializer, size or the pointers "
             "it holds)" % name)
     vop = data.is_vop_vector(orig, name)
+    table = None
     try:
         if name in set_records(orig, ONCE_SETS):
             raise data.DataError("it is read once, when the kernel starts or "
                                  "the module is loaded")
         if orig.sec(osym.shndx).name in COPIED_SETS:
             raise data.DataError(COPIED_SETS[orig.sec(osym.shndx).name])
-        places = data.changed_places(
+        table = data.other_methods(
+            orig, osym, patched, psym,
+            lambda n: patched.rename.get(n, n))
+        places = [] if table else data.changed_places(
             orig, osym, patched, psym,
             lambda a, b: describe_target(orig, a) ==
             describe_target(patched, b), vop)
@@ -872,11 +878,13 @@ def diff_data(orig, osym, patched, psym, name, chosen):
             said, DATA_CHANGED, ", nor does --change-data" if name in chosen
             else "", e)
     if name not in chosen:
-        return None, ("%s; %s, unless the kernel shall write the new values "
-                      "into it (--change-data %s)" % (said, DATA_CHANGED,
-                                                      name))
-    return data.Change(name, psym.name, places, data.contents(orig, osym),
-                       sorted(data.pointers(orig, osym)), vop), None
+        return None, ("%s; %s, unless the kernel shall %s (--change-data %s)" %
+                      (said, DATA_CHANGED, "give the new table of methods to "
+                       "what has the old one" if table else
+                       "write the new values into it", name))
+    return table or data.Change(name, psym.name, places,
+                                data.contents(orig, osym),
+                                sorted(data.pointers(orig, osym)), vop), None
 
 
 def diff_objects(orig, patched, line_ctx=None, touched=None, chosen=()):
@@ -956,6 +964,9 @@ def diff_objects(orig, patched, line_ctx=None, touched=None, chosen=()):
                                     oname, chosen)
             if change is None:
                 res.errors.append(why)
+            elif isinstance(change, data.Table):
+                res.tables.append(change)
+                res.new_objects.append(name)
             else:
                 res.data.append(change)
     settle_parts(orig, patched, res)
