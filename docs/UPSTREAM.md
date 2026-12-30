@@ -3871,14 +3871,29 @@ only passes it on.
 
 **What two of the fixes prevent.** Without the fix for the log of `ipfw`
 a rule with a comment of 70 characters and `logdst rtsock` panics the
-kernel at the first packet (`stack overflow detected`, in
+kernel at the first packet (`stack buffer overflow detected`, in
 `rtsock_msg_mbuf()`); without the one for `msdosfs`, so does the mount of
 a file system whose root directory cannot be read (a page fault in
 `msdosfs_mount()`). With the patch enabled the comment is cut to 63
-characters, and mount(8) says what is wrong.
+characters, and the mount fails with an error.
 
 **A module that cannot be unloaded.** `kldunload virtio_p9fs` panics 15.2
 without any patch: `VIRTIO_DRIVER_MODULE()` registers the driver for two
 buses, so its handler runs twice and destroys the UMA zones of `p9fs`
 twice. The runs leave that module alone.
 
+The runs (in QEMU), with the work of the rounds before and `ena`, `ng_ubt`,
+the modules of LinuxKPI, NAT with redirects, rule logs and `ffs` reloads
+added to it. QEMU has no `ena`, Wi-Fi or Bluetooth device for these
+drivers and no PCI device that one of LinuxKPI takes, and nothing there
+asks for a firmware file. So the fixes for them were loaded, enabled and
+carried over reloads of their modules, but not executed. The cumulative
+patch of the third line is by the tool and for the `kernel/` of this
+change, the others by the tool of 0.4.2:
+
+| Run (15.2 for amd64, without debug options) | Result |
+|---|---|
+| each fix alone | 25 good |
+| fixes that do not change the same functions, together | 16 enabled at the same time under work; 9 refused with the name of a function that was patched already |
+| one cumulative patch, 150 patches, 226 functions, 29 modules | replaced eight patches in one switch; the modules of Linux unloaded and loaded again under it; disabled and unloaded. Without the two for `kqueue_scan()`, as before |
+| the same thread by thread, 152 patches, 228 functions | the same, with those two |
