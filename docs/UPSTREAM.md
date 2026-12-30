@@ -3897,3 +3897,16 @@ change, the others by the tool of 0.4.2:
 | fixes that do not change the same functions, together | 16 enabled at the same time under work; 9 refused with the name of a function that was patched already |
 | one cumulative patch, 150 patches, 226 functions, 29 modules | replaced eight patches in one switch; the modules of Linux unloaded and loaded again under it; disabled and unloaded. Without the two for `kqueue_scan()`, as before |
 | the same thread by thread, 152 patches, 228 functions | the same, with those two |
+
+And those of the changed `kernel/` and tool (the kernels with `INVARIANTS`
+and `WITNESS`):
+
+| Run | Result |
+|---|---|
+| 14.5, amd64: `own.vm` with the tool of 0.4.2 | fails, as it must: the module's sets are empty and its file is another one; the kernel has 1 sysctl instead of 2040 |
+| 14.5, amd64: `--suite` on `LIVEPATCH-DEBUG14`, with `own.vm` | 841 checks, passed; no report of `WITNESS` |
+| 15.2, amd64: `--suite` on `LIVEPATCH-DEBUG14` | 839 checks, passed, with `own.vm` before the kernel's sets were in it; then the whole `own.vm`, passed; no report of `WITNESS` |
+| 15.2, amd64: `fuzz.vm` on `LIVEPATCH-DEBUG14` | 2400 damaged modules: none bad, nothing left allocated |
+| 15.2, arm64: `--suite` on `LIVEPATCH-ARM64-DEBUG14` | 801 checks, passed; no report of `WITNESS` |
+| `linux64.ko`, `ibcore.ko` and `lindebugfs.ko` of 15.2 with such patches | loaded and patched; the 17 handlers above |
+| the host's tests | all 634 pass |
