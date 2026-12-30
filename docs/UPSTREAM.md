@@ -3965,3 +3965,32 @@ tool and `kernel/` are those of the entries above, the kernels have
 Nothing had to be changed for it. `WITNESS` reports only what vtnet(4) does
 under its locks, as before: when it starts, and on arm64 also when a router
 advertisement of IPv6 comes in.
+
+### 2026-12-30: patches that add members to a structure
+
+`build --keep-layout NAME` (docs/DESIGN.md 2, 4.7) keeps the members that a
+patch adds beside the objects that are there. The 13 fixes that were refused
+for a structure, of the 326 tried on 15.1, 15.2 and 14.5, were built again
+with it (amd64). Eight are live patches now, from the diffs as they are:
+
+| Fix | Member | In a VM |
+|---|---|---|
+| 15.1: `46f7b5a64`, 2697 objects of the kernel and six modules | `p_execblock` of `struct proc` | enabled at once while two loops started programs and two others read `/proc/PID/map` and asked `procstat(1)` for the maps and the environment of their processes; 994 members went with the memory of their processes, 11 more switches under the same load, `truss -f` works |
+| 15.1: `d51be7d44`, `zfs.ko` | `zso_opening` of `struct zvol_state_os` | a volume that was there is read; 15 volumes made, read by two at once, renamed and destroyed; 116 rollbacks of a snapshot under 315 opens of the volume, which is where the flag is set, with the patch disabled and enabled in between; the member is gone when the volume is |
+| 15.2: `5b3379087`, `if_bridge.ko` | `bp_media_stale` of `struct bstp_port` | a bridge that was there: its port goes down and comes up with the patch and after it; 20 bridges made and destroyed with it, 20 members gone |
+| 15.2: `053bec5fa` | `ifc_active_reset_flags` of `struct iflib_ctx` | `em0`, which died after the first `ifconfig down` when the patch gave the structure another layout: 20 resets with another MTU each, the link up again; detached (the member is gone) and attached with the patch, and up after it, too |
+| 15.2: `3e52f5095`, `db08b9b9b`, `mlx5en` | none: `cclk` of `struct mlx5e_priv` stays, which the fixes take out | loaded, enabled, disabled; no such card in QEMU |
+| 15.2: `a70e38ecb`, `mlx5en`, `mlx5` | `terminate_scatter_list_mkey` of `struct mlx5_special_contexts` | the same; for a card that is there it needs a callback (docs/DESIGN.md 2) |
+| 14.5: `662ed9948` | `trb_toggle_reset` of `struct xhci_endpoint_ext` | a USB disk that was there is read before, with and after the patch, and through eight resets of the device |
+
+No member was lost in any of them (`kern.patch.member_lost`). Two of the
+other five are for `--layout-ok` (their structures live on the stack), and
+three change what the data mean: the numbers in the undo records of
+semaphores get another size (15.1 and 14.5), and an object of the VM loses
+its list of pages. A live patch cannot make old data out of new.
+
+The first run of `keep.vm` found that members stayed when their objects
+were freed. The code was right and the tree was not: its `uma_core.c` and
+`vm_kern.c` still had the hooks of the version before, which do not say how
+much memory goes, and `apply.sh` took them for the new ones. It compares them
+now, and refuses such a tree.
