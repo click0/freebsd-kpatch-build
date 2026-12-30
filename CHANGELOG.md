@@ -79,6 +79,9 @@
   passes for the one that a patch was made for. The text of strings does
   not count. A kernel has to be built with this `kernel/`; for one with an
   older one the tool goes on as before. docs/DESIGN.md 4.8.
+- README.md says how a patch is loaded and enabled when the system boots
+  (`loader.conf`, `sysctl.conf`), and what happens to it under a new
+  kernel. `tests/realkernel/preload.vm` does so.
 
 ## 0.4.2 (2026-12-29)
 

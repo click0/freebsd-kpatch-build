@@ -276,7 +276,9 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       nmi-bodies-14.patch for FreeBSD 14: run-cycle.sh
                       takes NAME-14.patch there when there is one);
                       preload.vm: the
-                      patch loaded by the boot loader;
+                      patch loaded by the boot loader and enabled by
+                      sysctl.conf (README, "At boot"), and one for
+                      another kernel that stays out;
                       stress.vm: switching and load cycles under load;
                       stress-upstream.vm: the same for the upstream branch;
                       sdt-upstream.vm: sdt probes in the new code of

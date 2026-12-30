@@ -238,6 +238,8 @@ kpatch-build index --select running --pubkey patches-pub.pem \
     kldload ./fix_2.ko && sysctl kern.patch.fix_2.enable=1
 ```
 
+How the patch comes back after a restart says [README.md](../README.md#usage).
+
 `--verify DIR` compares the files in `DIR` with the list (size and
 SHA-256) and ends with status 1 when one is missing or another file.
 Without `--pubkey` the list is read unchecked, and `index` says so

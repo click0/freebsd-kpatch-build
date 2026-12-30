@@ -1855,7 +1855,7 @@ _HAS_PARTS = "livepatch_cold_part"          # kern_livepatch.c
 def check_parts(diffs, kimg):
     """Warn of a changed function that gcc has made two of, when the kernel
     looks for threads in the first only."""
-    if kimg.matches(_HAS_PARTS):
+    if not any(d.old_parts for d in diffs) or kimg.matches(_HAS_PARTS):
         return
     for d in diffs:
         for name in sorted(d.old_parts):

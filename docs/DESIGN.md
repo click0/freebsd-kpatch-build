@@ -3162,7 +3162,9 @@ open; the branch's form has neither.
     built with `--per-thread` 50 times more; once it is disabled the
     counters stand still;
   - `tests/realkernel/preload.vm`: the boot loader loads the patch,
-    alone (the module comes later) and together with its module;
+    alone and enabled by `sysctl.conf` (the module comes later), and
+    together with its module, next to one for another kernel, which stays
+    out while the boot goes on;
   - `--suite` (`tests/realkernel/suite.vm`): all of them in one run of the VM
     (one boot, then two more for `preload.vm`); also
     on `LIVEPATCH-GENERIC` (`GENERIC`: every driver, DTrace hooks);

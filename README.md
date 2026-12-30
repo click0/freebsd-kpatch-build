@@ -202,6 +202,27 @@ sysctl kern.patch.fix_foo.enable=0
 kldunload fix_foo
 ```
 
+At boot: the boot loader loads the patch with the kernel, and the start
+of the system enables it, before the network comes up and any daemon
+runs:
+
+```sh
+cp /root/patches/fix_foo.ko /boot/modules/
+echo 'fix_foo_load="YES"' >> /boot/loader.conf
+echo 'kern.patch.fix_foo.enable=1' >> /etc/sysctl.conf
+```
+
+- Until then the old code runs: what the kernel does before it starts
+  `init(8)`, such as finding the devices, a patch cannot change.
+- A patch is for one build of the kernel. Under a new kernel it is not
+  loaded (`livepatch: fix_foo.ko: built for another kernel`), and the
+  system starts without it. Take the lines out then, or build the patch
+  for the new kernel.
+- `sysctl.conf` is not read in single-user mode (`boot -s` at the prompt
+  of the loader). So if the system does not come up with the patch, start
+  it there and take the lines out: a patch that is loaded and not enabled
+  changes nothing.
+
 `build` options:
 
 | Option | Meaning |
@@ -628,7 +649,8 @@ their handler runs;
 `nop.vm`, for the kernel `LIVEPATCH-NOP` with a `nop` at every
 function's entry, checks that a switch there reads only a few stacks
 with the CPUs stopped, and then runs `perthread.vm`;
-`preload.vm` has the boot loader load the patch.
+`preload.vm` has the boot loader load the patch and `sysctl.conf` enable
+it.
 `run-cycle.sh --suite` runs all of them in one run of the VM (one boot,
 and two more for `preload.vm`); they also
 pass on `LIVEPATCH-GENERIC` (`GENERIC` with `options LIVEPATCH`).

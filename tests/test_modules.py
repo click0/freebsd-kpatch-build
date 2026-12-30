@@ -116,22 +116,14 @@ def main(*argv):
     return rc, out.getvalue(), err.getvalue()
 
 
-# The test kernel has nothing of kernel/, which sums up a module's data.
-SUMS = mock.patch.object(kernel, "_HAS_SUM", "_start")
-
-
-def setUpModule():
-    SUMS.start()
-
-
-def tearDownModule():
-    SUMS.stop()
-
-
 class ModuleCase(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        # The test kernel has nothing of kernel/, which sums up a module's
+        # data.
+        cls.sums = mock.patch.object(kernel, "_HAS_SUM", "_start")
+        cls.sums.start()
         cls.tmp = tempfile.mkdtemp(prefix="kpb-mod.")
         cls.tree = os.path.join(cls.tmp, "tree")
         cls.objdir, cls.ko, cls.src, cls.patch = module_tree(cls.tree)
@@ -142,6 +134,7 @@ class ModuleCase(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        cls.sums.stop()
         if not os.environ.get("KPB_KEEP"):
             shutil.rmtree(cls.tmp, ignore_errors=True)
 

@@ -2,10 +2,13 @@
 #
 # Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh on a tree
 # with kernel/ (the last part of --suite: it boots twice more).  The patch
-# of module.vm for cc_dctcp.ko is preloaded, first alone, with the module
+# of module.vm for cc_dctcp.ko is preloaded, first alone and enabled by
+# sysctl.conf(5), as README.md says to do it ("At boot"), with the module
 # loaded later by kldload(8), then together with the module.  Either way
-# its records are bound when the module is linked, and a set enabled
-# later patches it.
+# its records are bound when the module is linked, and a set patches it
+# that is enabled or gets enabled later.  With the second boot comes a
+# patch for another kernel, as there is one after an update: it stays out,
+# and the boot goes on.
 #
 # Author: Vladyslav V. Prodan
 # Contact: github.com/click0
@@ -14,24 +17,30 @@
 
 @module dctcp_shift module.patch
 @include boot.vm
-# The loader finds the patch next to the kernel under test.
-cp /mnt/dctcp_shift.ko /boot/kernel.kpatch/
+# The patch alone, as an administrator installs it.
+touch /boot/loader.conf /etc/sysctl.conf
+cp -p /boot/loader.conf /boot/loader.conf.kpb && cp -p /etc/sysctl.conf /etc/sysctl.conf.kpb
 @expect-rc 0
-
-# The patch alone: it waits for its module.
-nextboot -k kernel.kpatch -e dctcp_shift_load=YES
+mkdir -p /boot/modules && cp /mnt/dctcp_shift.ko /boot/modules/
+@expect-rc 0
+echo 'dctcp_shift_load="YES"' >> /boot/loader.conf
+echo 'kern.patch.dctcp_shift.enable=1' >> /etc/sysctl.conf
+nextboot -k kernel.kpatch
 @expect-rc 0
 @reboot
+cp -p /boot/loader.conf.kpb /boot/loader.conf && cp -p /etc/sysctl.conf.kpb /etc/sysctl.conf
+@expect-rc 0
 sysctl -n kern.build_id
 @expect ${KPB_BUILD_ID}
 kldstat -q -n dctcp_shift.ko
 @expect-rc 0
+# It is enabled, and waits for its module.
 kldstat -q -n cc_dctcp.ko
 @expect-rc 1
 sysctl -n kern.patch.dctcp_shift.pending
 @expect (?m)^1\s*$
-sysctl kern.patch.dctcp_shift.enable=1
-@expect-rc 0
+sysctl -n kern.patch.dctcp_shift.enable
+@expect (?m)^1\s*$
 # The code of a preloaded patch gets the module's addresses as well.
 kldload cc_dctcp
 @expect-rc 0
@@ -46,15 +55,29 @@ sysctl kern.patch.dctcp_shift.enable=0
 sysctl -n net.inet.tcp.cc.dctcp.shift_g
 @expect (?m)^6\s*$
 
-# The patch and its module, both from the loader.
-nextboot -k kernel.kpatch -e dctcp_shift_load=YES -e cc_dctcp_load=YES
+# The patch and its module, both from the loader, which finds them next to
+# the kernel under test too.
+mv /boot/modules/dctcp_shift.ko /boot/kernel.kpatch/
+@expect-rc 0
+# The patch for another kernel: a byte of the build-id is another one.
+cp /boot/kernel.kpatch/dctcp_shift.ko /boot/modules/dctcp_old.ko
+AT=$(hexdump -v -e '1/1 "%02x"' /boot/modules/dctcp_old.ko | awk -v id=$(sysctl -n kern.build_id) '{ print index($0, id) }')
+printf 'xyz' | dd of=/boot/modules/dctcp_old.ko bs=1 seek=$((AT / 2)) conv=notrunc 2>/dev/null; cmp -l /boot/kernel.kpatch/dctcp_shift.ko /boot/modules/dctcp_old.ko | wc -l
+@expect (?m)^\s*[123]\s*$
+echo 'kern.patch.dctcp_old.enable=1' >> /etc/sysctl.conf
+nextboot -k kernel.kpatch -e dctcp_shift_load=YES -e cc_dctcp_load=YES -e dctcp_old_load=YES
 @expect-rc 0
 @reboot
+cp -p /etc/sysctl.conf.kpb /etc/sysctl.conf && rm -f /boot/modules/dctcp_old.ko /etc/sysctl.conf.kpb /boot/loader.conf.kpb
+@expect-rc 0
 sysctl -n kern.build_id
 @expect ${KPB_BUILD_ID}
 kldstat -q -n dctcp_shift.ko && kldstat -q -n cc_dctcp.ko
 @expect-rc 0
 dmesg | grep 'livepatch:'
+@expect livepatch: dctcp_old\.ko: built for another kernel \(build-id mismatch\)
+kldstat -q -n dctcp_old.ko
+@expect-rc 1
 sysctl -n kern.patch.dctcp_shift.pending
 @expect (?m)^0\s*$
 sysctl -n net.inet.tcp.cc.dctcp.shift_g
