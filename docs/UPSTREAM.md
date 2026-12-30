@@ -3883,8 +3883,9 @@ buses, so its handler runs twice and destroys the UMA zones of `p9fs`
 twice. The runs leave that module alone. `main` has the fix since
 2026-05-07 (`3fe5069ce2bf`, `1ed2ef42e017`); `stable/15` and `stable/14` do
 not. The release images of 15.2, 14.5 and 14.4 panic; 14.3 has no such
-module. A report for the owner to send is in
-[drafts/virtio_p9fs-report.md](drafts/virtio_p9fs-report.md).
+module. The owner reported it as
+[bug 302730](https://bugs.freebsd.org/bugzilla/show_bug.cgi?id=302730); the
+text is in [drafts/virtio_p9fs-report.md](drafts/virtio_p9fs-report.md).
 
 The runs (in QEMU), with the work of the rounds before and `ena`, `ng_ubt`,
 the modules of LinuxKPI, NAT with redirects, rule logs and `ffs` reloads
