@@ -405,7 +405,8 @@ objects by itself, in the same table (`livepatch_member_ref()`), and they
 go with the memory the object lies in, whatever that is. `sysctl
 kern.patch.members` shows how many such members the enabled patches have,
 and `kern.patch.member_lost` how often one was used that could not be kept
-(no memory in a place that cannot wait, an object on the stack).
+(no memory in a place that cannot wait, an object on the stack, a patch
+that is disabled).
 
 ## License
 

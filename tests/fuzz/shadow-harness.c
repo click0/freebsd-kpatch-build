@@ -126,6 +126,9 @@ chance(u_int percent)
 #define	__always_inline	inline __attribute__((always_inline))
 #endif
 #define	MIN(a, b)	((a) < (b) ? (a) : (b))
+#ifndef howmany
+#define	howmany(x, y)	(((x) + ((y) - 1)) / (y))
+#endif
 #define	MAX(a, b)	((a) > (b) ? (a) : (b))
 #define	M_NOWAIT	0x1
 #define	M_WAITOK	0x2
@@ -478,7 +481,8 @@ struct patch {
 	bool	wants;
 };
 static struct patch patches[NPATCHES];
-static u_long nmade, nmfreed, nmlost, nmspare, nmpeek, nmtold, nmpart;
+static u_long nmade, nmfreed, nmlost, nmspare, nmpeek, nmtold, nmpart,
+    nmnobody;
 
 static void lost_member(struct memobj *o);
 
@@ -1221,8 +1225,7 @@ op_ref(struct memobj *o, int id)
 	char *data;
 	bool nest, onstack;
 
-	/* Only the code of a patch that is enabled asks. */
-	if (wanted(id) == 0 || dropping)
+	if (dropping)
 		return;
 	nest = chance(30);
 	onstack = depth == 0 && chance(3);
@@ -1230,8 +1233,14 @@ op_ref(struct memobj *o, int id)
 	    (long)(o - mobjs), id, nest ? " in a critical section" : "",
 	    onstack ? " on the stack" : "");
 	k = kept(id);
-	MUST(k != NULL);
-	spares = k->nspares;
+	/*
+	 * Code of a patch that is disabled may still be called.  (A patch
+	 * that is being enabled has the member already.)
+	 */
+	MUST(k != NULL || wanted(id) == 0);
+	if (k != NULL && wanted(id) == 0)
+		return;
+	spares = k == NULL ? 0 : k->nspares;
 	before = livepatch_member_lost;
 	thread0.td_critnest = nest;
 	data = livepatch_member_ref(onstack ? stack + 8 : o->p, midval[id],
@@ -1241,6 +1250,15 @@ op_ref(struct memobj *o, int id)
 	if (onstack || o->data[id] == NULL) {
 		for (i = 0; i < msize[id]; i++)
 			MUST(data[i] == 0);
+	}
+	if (k == NULL) {
+		MUST(data == (char *)livepatch_member_nobody);
+		MUST(livepatch_member_lost > before);
+		/* All share it: another CPU writes there, too, but not now. */
+		if (depth == 0)
+			memset(data, 1 + below(255), msize[id]);
+		nmnobody++;
+		return;
 	}
 	if (data == k->scratch) {
 		/* Lost, and only when it had to be. */
@@ -1986,10 +2004,11 @@ main(int argc, char **argv)
 	printf("ok operations %lu nested %lu dtors %lu readers %lu kept %lu "
 	    "grew %lu shrank %lu chains %lu gone %lu walks %lu fails %lu "
 	    "within %lu inside %lu late %lu made %lu went %lu part %lu "
-	    "lost %lu spare %lu peek %lu told %lu\n",
+	    "lost %lu spare %lu peek %lu told %lu nobody %lu\n",
 	    nops, nested, dtors, rchecked, rkept, grew, shrank, maxchains,
 	    ngone, begun_walking, nfails, nwithin, nlfreed, nlate_most,
-	    nmade, nmfreed, nmpart, nmlost, nmspare, nmpeek, nmtold);
+	    nmade, nmfreed, nmpart, nmlost, nmspare, nmpeek, nmtold,
+	    nmnobody);
 	for (i = 0; i < nobj; i++)
 		(free)(objs[i].p);
 	return (0);

@@ -1064,7 +1064,9 @@ two things are different from the variables above:
   64 records that are kept ready for each member. When there is none left
   it gives out memory that nobody keeps, zeroed for each call, counts that
   in `kern.patch.member_lost` and says so once in the log: the value is
-  lost, the kernel goes on.
+  lost, the kernel goes on. The same is given to code that runs when the
+  patch is disabled already, because something has kept the address of a
+  function that only the patch has.
 - **Nobody says what the object is inside of.** The new code has a pointer
   to a structure, which may be the member of another one, the item of an
   array, a part of a page. So a free asks for every member that lies in

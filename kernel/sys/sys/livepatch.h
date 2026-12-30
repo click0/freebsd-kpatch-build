@@ -385,8 +385,9 @@ void	livepatch_shadow_unfollow(uintptr_t id);
  * livepatch_member_ref(): the member of an object, made and zeroed when it
  *	has none.  In any context but an NMI; where malloc(9) must not be
  *	called it takes one of a few records kept for that.  Without any,
- *	and for an object on the stack of the calling thread, it returns
- *	memory that nothing is kept in (kern.patch.member_lost).
+ *	for an object on the stack of the calling thread, and once no
+ *	patch has the member any more, it returns memory that nothing is
+ *	kept in (kern.patch.member_lost).
  * livepatch_member_peek(): the same to read only: zeros when the object
  *	has none, and none is made.
  *

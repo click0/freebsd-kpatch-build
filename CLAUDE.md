@@ -912,9 +912,10 @@ applies to FreeBSD's branches, and opens an issue.
   by the range of the memory that goes (`LIVEPATCH_ITEM_FREED()`,
   `LIVEPATCH_MEMORY_FREED()`): the allocator that frees must say the
   size, which `apply.sh` therefore asks a tree with hooks for. A member
-  is made where nothing may sleep, from spare records; without one, and for an
-  object on the stack, the caller gets memory that nobody keeps
-  (`kern.patch.member_lost`).
+  is made where nothing may sleep, from spare records; without one, for
+  an object on the stack, and when no patch has the member any more, the
+  caller gets memory that nobody keeps (`kern.patch.member_lost`): a use
+  must never fail.
   `keep.vm`, `tests/test_members.py`,
   `tests/fuzz/test_fuzz_members.py`.
 - The address of a changed function is the original's in the patch's

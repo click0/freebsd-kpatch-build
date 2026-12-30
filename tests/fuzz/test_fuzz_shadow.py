@@ -182,12 +182,13 @@ class ShadowFuzzTest(fuzzlib.FuzzCase):
         # allocations that failed, variables put inside other objects
         # and freed with them, records that waited because their
         # variables went with a page, and members: made, freed with a
-        # part of the memory, made of a spare, and lost, which is told.
+        # part of the memory, made of a spare, and lost, which is told,
+        # and asked for when no patch has them any more.
         self.assertEqual(most["chains"], 1 << 10, total)
         for key in ("nested", "dtors", "readers", "kept", "grew", "shrank",
                     "gone", "walks", "fails", "within", "inside", "late",
                     "made", "went", "part", "lost", "spare", "peek",
-                    "told"):
+                    "told", "nobody"):
             self.assertGreater(total[key], 0, (key, total))
 
     def test_known_mistakes(self):

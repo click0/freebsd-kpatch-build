@@ -6893,6 +6893,9 @@ livepatch_shadow_free_all(uintptr_t id, livepatch_shadow_dtor_t *dtor)
  * an NMI; livepatch_member_ref() never fails.  It takes a record from the
  * spares of the member where malloc(9) must not be called, and hands out
  * memory that nobody keeps (kern.patch.member_lost) when there is none.
+ * It does so too when no patch has the member any more: the kernel may
+ * have kept the address of a function that a patch had brought, and call it
+ * after the patch was disabled.
  *
  * A member is kept as long as a patch that is enabled, or being enabled,
  * asks for it: a cumulative patch finds the values of the patch it
@@ -6921,13 +6924,18 @@ static LIST_HEAD(, livepatch_member_kept) livepatch_members =
     LIST_HEAD_INITIALIZER(livepatch_members);
 u_int __read_mostly livepatch_members_kept;
 static u_long livepatch_member_lost;
+/* What is handed out for a member that no patch has any more. */
+static long livepatch_member_nobody[howmany(LIVEPATCH_MEMBER_MAX,
+    sizeof(long))];
+static bool livepatch_member_nobody_told;
 
 SYSCTL_UINT(_kern_patch, OID_AUTO, members, CTLFLAG_RD,
     &livepatch_members_kept, 0,
     "Members of structures that patches keep beside the objects");
 SYSCTL_ULONG(_kern_patch, OID_AUTO, member_lost, CTLFLAG_RD,
     &livepatch_member_lost, 0,
-    "Uses of such members that found no memory, or an object on the stack");
+    "Uses of such members that found no memory, no patch, or an object on "
+    "the stack");
 
 static struct livepatch_member_kept *
 livepatch_member_find(uintptr_t id)
@@ -7115,7 +7123,7 @@ livepatch_member_ref(const void *obj, uintptr_t id, size_t size)
 	struct livepatch_shadow *sh, *new;
 	u_long lost;
 	void *data;
-	bool may, stack;
+	bool may, stack, tell;
 
 	livepatch_shadow_lock();
 	sh = livepatch_member_get(obj, id);
@@ -7140,9 +7148,22 @@ livepatch_member_ref(const void *obj, uintptr_t id, size_t size)
 		nt = NULL;
 	k = livepatch_member_find(id);
 	if (k == NULL || k->size != size) {
+		livepatch_member_lost++;
+		data = livepatch_member_nobody;
+		memset(data, 0, MIN(size, sizeof(livepatch_member_nobody)));
+		tell = may && !livepatch_member_nobody_told;
+		if (tell)
+			livepatch_member_nobody_told = true;
 		mtx_unlock_spin(&livepatch_shadow_mtx);
-		panic("livepatch: member %#jx of size %zu is not kept",
-		    (uintmax_t)id, size);
+		if (may) {
+			free(new, M_LIVEPATCH_SHADOW);
+			free(nt, M_LIVEPATCH_SHTAB);
+		}
+		if (tell)
+			printf("livepatch: code of a patch that is disabled "
+			    "uses the member %#jx; what it writes there is "
+			    "lost (kern.patch.member_lost)\n", (uintmax_t)id);
+		return (data);
 	}
 	sh = livepatch_member_get(obj, id);
 	if (sh == NULL && !stack) {
