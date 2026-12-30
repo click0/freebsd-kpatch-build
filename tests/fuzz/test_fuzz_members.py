@@ -367,8 +367,9 @@ class MembersFuzzTest(fuzzlib.FuzzCase):
             for _ in range(rng.randrange(1, 6)):
                 a = rng.randrange(len(text))
                 text = text[:a] + rng.choice(
-                    ("", "{", "}", "(", ")", ";", "\"", "/*", "\\\n", "#if 0\n",
-                     "\n#endif\n", "'", "\0", "\xe9", ",", text[a:a + 40])) + \
+                    ("", "{", "}", "(", ")", ";", "\"", "/*", "\\\n",
+                     "#if 0\n", "\n#endif\n", "'", "\0", "\xe9", ",",
+                     text[a:a + 40])) + \
                     text[a + rng.randrange(3):]
             return p.old, text, rng.random()
 

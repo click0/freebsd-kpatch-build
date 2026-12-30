@@ -32,6 +32,7 @@
 @include data.vm
 @include vars.vm
 @include own.vm
+@include keep.vm
 @include perthread-module.vm
 @include perthread-arm64.vm
 @include perthread-kernel.vm

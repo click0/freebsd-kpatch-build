@@ -1,0 +1,140 @@
+# keep.vm — new members kept beside their objects, in a FreeBSD VM (kpatch-build)
+#
+# Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh on a tree
+# with kernel/ (also part of --suite).  Patches that add members to a
+# structure, built with --keep-layout: the objects keep their layout, and
+# the kernel keeps the new members beside them (livepatch_member_ref()).
+#
+# module-keep.patch and module-keep-two.patch are for the test module, which
+# has five objects of one structure: one in its data, one inside a structure
+# from malloc(9), two in an array there, one from a UMA zone.
+# loginclass.patch is for struct loginclass of the kernel, used in two of its
+# files, and keep-hooks.c sets the new member of the objects that are there.
+#
+#	debug.kpbmod.keep	8 8 8 8 8
+#	  module-keep.patch	8/1=3 8/1=3 8/1=3 8/1=3 8/1=3 all 4
+#	  module-keep-two.patch	8/1=3<3 8/1=3<3 8/1=3<3 8/1=3<3 8/1=3<3
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.4.2
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+
+@module mod_keep module-keep.patch --keep-layout kpbmod_keep
+@module keep_two module-keep-two.patch --replace --keep-layout kpbmod_keep
+@module keep_pt module-keep.patch --per-thread --keep-layout kpbmod_keep
+@module class_finds loginclass.patch --keep-layout loginclass --hooks keep-hooks.c --post-patch kpbkeep_post_patch
+@include boot.vm
+kldstat -q -n kpbmod.ko
+@expect-rc 1
+sysctl -n kern.patch.members kern.patch.shadow_count
+@expect (?m)^0\s+0\s*$
+
+# Objects that are there: zeros in the new members.  Reading one by itself
+# makes no record for it; the five are of k_last, which has an array inside.
+kldload kpbmod && kldload /mnt/mod_keep.ko && kldload /mnt/keep_two.ko
+@expect-rc 0
+sysctl debug.kpbmod.keep_add=5
+@expect-rc 0
+sysctl -n debug.kpbmod.keep
+@expect (?m)^5 5 5 5 5\s*$
+sysctl kern.patch.mod_keep.enable=1
+@expect-rc 0
+sysctl -n kern.patch.members kern.patch.shadow_count debug.kpbmod.keep kern.patch.shadow_count
+@expect (?s)^2\s+0\s+5/0=0 5/0=0 5/0=0 5/0=0 5/0=0 all 0\s+5\s*$
+sysctl debug.kpbmod.keep_add=3
+@expect-rc 0
+sysctl -n debug.kpbmod.keep kern.patch.shadow_count
+@expect (?s)^8/1=3 8/1=3 8/1=3 8/1=3 8/1=3 all 4\s+10\s*$
+
+# The members go with the memory of their object, whatever holds it: two
+# are left, of the object in the module's data.  New objects begin with
+# zeros.
+sysctl debug.kpbmod.keep_renew=1
+@expect-rc 0
+sysctl -n kern.patch.shadow_count debug.kpbmod.keep
+@expect (?s)^2\s+8/1=3 0/0=0 0/0=0 0/0=0 0/0=0 all 1\s*$
+i=0; while [ $i -lt 200 ]; do sysctl debug.kpbmod.keep_add=1 debug.kpbmod.keep_renew=1 > /dev/null || break; i=$((i + 1)); done; echo "renewed=$i"
+@expect renewed=200\b
+sysctl debug.kpbmod.keep_add=4
+@expect-rc 0
+sysctl -n debug.kpbmod.keep kern.patch.shadow_count kern.patch.member_lost
+@expect (?s)^212/202=4 4/1=4 4/1=4 4/1=4 4/1=4 all 205\s+10\s+0\s*$
+
+# A cumulative patch that has the same members, and one more, finds what
+# they hold.
+sysctl kern.patch.keep_two.enable=1
+@expect-rc 0
+sysctl -n kern.patch.mod_keep.enable kern.patch.members debug.kpbmod.keep
+@expect (?s)^0\s+3\s+212/202=4<0 4/1=4<0 4/1=4<0 4/1=4<0 4/1=4<0\s*$
+sysctl debug.kpbmod.keep_add=2
+@expect-rc 0
+sysctl -n debug.kpbmod.keep
+@expect (?m)^214/203=2<2 6/2=2<2 6/2=2<2 6/2=2<2 6/2=2<2\s*$
+
+# Disabled: the old members hold what both have put there, and the new ones
+# are gone.  Enabled again, they begin with zeros.
+sysctl kern.patch.keep_two.enable=0
+@expect-rc 0
+sysctl -n debug.kpbmod.keep kern.patch.members kern.patch.shadow_count
+@expect (?s)^214 6 6 6 6\s+0\s+0\s*$
+sysctl kern.patch.mod_keep.enable=1
+@expect-rc 0
+sysctl -n debug.kpbmod.keep
+@expect (?m)^214/0=0 6/0=0 6/0=0 6/0=0 6/0=0 all 0\s*$
+
+# The module goes under the enabled patch: nothing of its objects is left,
+# and when it comes back they begin with zeros.
+sysctl debug.kpbmod.keep_add=1
+@expect-rc 0
+kldunload kpbmod
+@expect-rc 0
+sysctl -n kern.patch.members kern.patch.shadow_count
+@expect (?s)^2\s+0\s*$
+kldload kpbmod
+@expect-rc 0
+sysctl -n debug.kpbmod.keep
+@expect (?m)^0/0=0 0/0=0 0/0=0 0/0=0 0/0=0 all 0\s*$
+sysctl kern.patch.mod_keep.enable=0
+@expect-rc 0
+i=0; while [ $i -lt 100 ]; do sysctl kern.patch.mod_keep.enable=1 debug.kpbmod.keep_add=1 kern.patch.mod_keep.enable=0 > /dev/null || break; i=$((i + 1)); done; echo "switched=$i"
+@expect switched=100\b
+sysctl -n debug.kpbmod.keep kern.patch.members kern.patch.shadow_count kern.patch.shadow_late
+@expect (?s)^100 100 100 100 100\s+0\s+0\s+0\s*$
+kldunload keep_two && kldunload mod_keep
+@expect-rc 0
+
+# Thread by thread, on and off, while objects come and go.
+kldload /mnt/keep_pt.ko
+@expect-rc 0
+settled() { n=0; until [ "$(sysctl -n kern.patch.keep_pt.transition)" = 0 ] || [ $n = 300 ]; do sleep 0.1; n=$((n + 1)); done; echo "transition=$(sysctl -n kern.patch.keep_pt.transition)"; }
+sh -c 'while [ ! -e /tmp/kpbkeep.end ]; do sysctl debug.kpbmod.keep_add=1 debug.kpbmod.keep_renew=1 > /dev/null; done' & :
+i=0; while [ $i -lt 20 ]; do sysctl kern.patch.keep_pt.enable=1 > /dev/null && settled > /dev/null && sysctl kern.patch.keep_pt.enable=0 > /dev/null && settled > /dev/null || break; i=$((i + 1)); done; echo "switched=$i"
+@expect switched=20\b
+touch /tmp/kpbkeep.end; wait; rm /tmp/kpbkeep.end
+settled
+@expect transition=0\b
+sysctl -n kern.patch.members kern.patch.shadow_count kern.patch.member_lost
+@expect (?s)^0\s+0\s+0\s*$
+kldunload keep_pt && kldunload kpbmod
+@expect-rc 0
+
+# A structure of the kernel: ps(1) shows the login class of a process and,
+# with the patch, how often it was looked for.  That of this shell was set
+# to 100 by the callback; one that su(1) makes begins with zero.
+c=$(ps -o class= -p $$ | tr -d ' '); echo "class=$c."
+@expect class=\w+\.
+kldload /mnt/class_finds.ko && sysctl kern.patch.class_finds.enable=1
+@expect-rc 0
+echo "class=$(ps -o class= -p $$ | tr -d ' ')."
+@expect class=\w+\.100\.
+su -m nobody -c 'ps -o class= -p $$'
+@expect (?m)^\s*\w+\.\d+\s*$
+sysctl kern.patch.class_finds.enable=0
+@expect-rc 0
+[ "$c" = "$(ps -o class= -p $$ | tr -d ' ')" ]
+@expect-rc 0
+sysctl -n kern.patch.members kern.patch.shadow_count
+@expect (?s)^0\s+0\s*$
+kldunload class_finds
+@expect-rc 0

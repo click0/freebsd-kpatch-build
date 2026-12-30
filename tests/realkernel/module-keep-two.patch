@@ -1,0 +1,39 @@
+--- a/sys/modules/kpbmod/kpbmod_keep.c
++++ b/sys/modules/kpbmod/kpbmod_keep.c
+@@ -119,7 +119,8 @@
+ 	sx_slock(&kpbmod_keep_lock);
+ 	for (i = 0; i < KPBMOD_KEEP_ALL; i++) {
+ 		k = kpbmod_keep_get(i);
+-		sbuf_printf(&sb, "%s%d", i == 0 ? "" : " ", k->k_sum);
++		sbuf_printf(&sb, "%s%d/%u=%d<%d", i == 0 ? "" : " ", k->k_sum,
++		    k->k_adds, KPBMOD_KEEP_LAST(k), k->k_most);
+ 	}
+ 	sx_sunlock(&kpbmod_keep_lock);
+ 	sbuf_finish(&sb);
+--- a/sys/modules/kpbmod/kpbmod_keep.h
++++ b/sys/modules/kpbmod/kpbmod_keep.h
+@@ -17,7 +17,13 @@
+ struct kpbmod_keep {
+ 	int			k_id;
+ 	int			k_sum;
++	u_int			k_adds;		/* how often */
++	struct {
++		int	l_n[3];
++	} k_last;				/* what, at last */
++	int			k_most;		/* at once */
+ };
++#define	KPBMOD_KEEP_LAST(k)	((k)->k_last.l_n[(k)->k_adds % 3])
+ 
+ struct kpbmod_shelf {
+ 	int			s_id;
+@@ -31,6 +37,10 @@
+ {
+ 
+ 	k->k_sum += n;
++	k->k_adds++;
++	KPBMOD_KEEP_LAST(k) = n;
++	if (n > k->k_most)
++		k->k_most = n;
+ }
+ 
+ #endif /* !_KPBMOD_KEEP_H_ */
