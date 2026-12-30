@@ -411,8 +411,8 @@ kpatch-build inspect --kernel kernel.full fix.ko             # records, checked
   `amd64_syscall()`, `sysctl_root()`): `--per-thread` on `kernel/` gets
   past the ones that every thread leaves now and then, not past a loop
   that a kernel thread never leaves (`build` warns of such a function);
-  the few functions an NMI or a machine check runs before `kernel/` can
-  hold it back (`trap()`, `nmi_handle_intr()`, `mca_intr()`;
+  the two entries of FRED, which an NMI runs before `kernel/` can hold it
+  back (`trap_fred_k()`, `trap_fred_u()`;
   [docs/DESIGN.md](docs/DESIGN.md#6-limitations)).
 
 A fix that gives existing data another value (one more function in a
@@ -615,6 +615,8 @@ are switched, one of them a patch for a function the NMI handler runs:
 the NMIs that fall into a switch are put off and come again;
 `mce.vm` does the same with machine checks, and patches a function
 their handler runs;
+`nmi-bodies.vm` patches the first functions of both, `trap()`,
+`nmi_handle_intr()` and `mca_intr()`;
 `nop.vm`, for the kernel `LIVEPATCH-NOP` with a `nop` at every
 function's entry, checks that a switch there reads only a few stacks
 with the CPUs stopped, and then runs `perthread.vm`;

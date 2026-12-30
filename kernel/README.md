@@ -28,7 +28,7 @@ leave any idea from it.
 | `patches/link_elf_obj.c.diff`, `patches/link_elf.c.diff`, `patches/link_elf-ctf.c.diff` | `sys/kern/link_elf_obj.c`, `sys/kern/link_elf.c` | four hooks in the module linker of amd64 and in that of arm64, two functions for the live-patching code (`-ctf`: a lookup that FreeBSD 14 has not) |
 | `sys/sys/textown.h`, `sys/kern/subr_textown.c` | `sys/sys/`, `sys/kern/` | who writes the kernel's text where: the entries that hold a jump of a patch, and the question other writers ask before they write (in every kernel) |
 | `patches/sdt_machdep.c.diff`, `patches/sdt_machdep-arm64.c.diff` | `sys/x86/x86/sdt_machdep.c`, `sys/arm64/arm64/sdt_machdep.c` | DTrace's sdt asks that question |
-| `patches/cpu_machdep.c.diff`, or `patches/trap-nmi.c.diff` in FreeBSD 14 | `sys/x86/x86/cpu_machdep.c`, `sys/amd64/amd64/trap.c` | the handler of an NMI asks first whether a switch is being made |
+| `patches/trap-nmi.c.diff`, and from FreeBSD 15 on `patches/cpu_machdep.c.diff` | `sys/x86/x86/cpu_machdep.c`, `sys/amd64/amd64/trap.c` | the handler of an NMI asks first whether a switch is being made |
 | `patches/mca.c.diff` | `sys/x86/x86/mca.c` | the handler of a machine check asks the same |
 | `patches/kern_malloc.c.diff`, `patches/uma_core.c.diff`, `patches/vm_kern.c.diff`, `patches/vm_page.c.diff` | `sys/kern/kern_malloc.c`, `sys/vm/uma_core.c`, `sys/vm/vm_kern.c`, `sys/vm/vm_page.c` | `free(9)`, `uma_zfree(9)` and `kmem_free(9)` report what they are given (the last two also how large it is), and a page that is freed its `struct vm_page`, while a patch has asked for its shadow variables to go with their objects, or keeps new members beside them |
 | `patches/exception.S.diff`, `patches/trap.c.diff` | `sys/amd64/amd64/exception.S`, `sys/amd64/amd64/trap.c` | a breakpoint in kernel mode goes to the live-patching code first while it writes jumps with the other CPUs running (`trap.c`: with FRED) |
@@ -312,10 +312,12 @@ kern.patch.nmi_resent: 187
 ```
 
 (several put off on one CPU come back as one). So a function that NMI
-handlers call can be patched like any other. Four cannot: `trap()`,
-`trap_fred_k()`, `trap_fred_u()` and `nmi_handle_intr()` run before an
-NMI can be held back, and a patch for one of them is refused when it
-is loaded (`kpatch-build` refuses to build it).
+handlers call can be patched like any other, and so can `trap()` and
+`nmi_handle_intr()`: the functions that ask stand before them, and
+their bodies are `trap1()` and `nmi_handle_intr1()` in such a kernel.
+Two cannot: `trap_fred_k()` and `trap_fred_u()`, the entries of FRED, run
+before an NMI can be held back, and a patch for one of them is refused
+when it is loaded (`kpatch-build` refuses to build it).
 
 A machine check is held back by the same state, but nothing can send
 it again: `mca_intr()` asks first (`patches/mca.c.diff`), and after the
@@ -331,8 +333,8 @@ kern.patch.mc_held: 41
 kern.patch.mc_again: 41
 ```
 
-`mca_intr()` is the fifth name that cannot be patched. See
-`../docs/DESIGN.md`, 4.11.
+The body of `mca_intr()` is `mca_intr1()` here and can be patched, too.
+See `../docs/DESIGN.md`, 4.11.
 
 ### A set that stays busy
 

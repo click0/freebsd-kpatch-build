@@ -1857,7 +1857,8 @@ a second, so "during the stop" is not a rare moment.
   `livepatch_md_nmi_enter()` (`kernel/patches/cpu_machdep.c.diff`). It
   notes that a handler runs on this CPU, then asks whether NMIs are
   being held back. If they are, it notes that one came and returns:
-  nothing else of the handler runs.
+  nothing else of the handler runs. `trap()` asks the same before it
+  does anything (`kernel/patches/trap-nmi.c.diff`).
 - The CPU that does the work of a stop, once all others have arrived,
   declares the hold and waits until no other CPU is in a handler that
   began before (`livepatch_md_nmi_hold()`). Each side writes its note
@@ -1881,12 +1882,12 @@ written, no CPU is in a handler on one.
 
 In FreeBSD 14 there is no list of handlers, and `nmi_handle_intr()` gets
 only what is left: `trap()` itself hands an NMI to the debugger's stop
-and to hwpmc(4) before it. There `trap()` gets a frame around it that
-asks (`kernel/patches/trap-nmi.c.diff`, which `apply.sh` takes when
-`nmi_handle_intr()` has the older arguments). That frame is exempt from
-the sanitizers, because it reads the registers before the rest has told
-them that it may. `trap()` is in the list of what cannot be patched on
-every branch.
+and to hwpmc(4) before it. There `trap()` alone asks; from 15 on both do
+(an NMI that the first question lets go on can be put off by the
+second: the switch waits for a handler that has begun, and this one
+ends there). The function that asks in `trap()` is exempt from the
+sanitizers, because it reads the registers before the rest has told them
+that it may.
 
 A start without a stop (4.4, 4.9) holds them back in the same way,
 from the first breakpoint at an entry until the round after the last
@@ -1897,13 +1898,27 @@ handler that met one of those breakpoints would return from it with
 `iretq`, and the processor takes that as the end of the NMI, so the
 next one could come in on the same stack.
 
-What an NMI runs before that question is answered cannot be held back:
-`trap()`, `trap_fred_k()`, `trap_fred_u()` and `nmi_handle_intr()`
-itself (the answer comes from `livepatch_*` functions, which are never
-patched, and the code before `trap()` is assembly, which this tool does
-not patch). The reader refuses a patch for one of them
-(`livepatch_md_untouchable()`), and the tool refuses to build one
-(`kernel.NMI_PATH`; a test holds the two lists together).
+What an NMI runs before that question is answered cannot be held back,
+so it has to be as little as possible. The functions that ask do nothing
+else. They stand before those of FreeBSD's sources and have their names;
+the bodies in the sources are called `trap1()` and `nmi_handle_intr1()`
+from there on, by a macro of the file, and are functions of their own
+(`__noinline`: the compiler would put a function with one caller into
+it). So the sources below stay as they are, a fix for `trap()` applies
+as it would without `kernel/`, and the function that it changes is
+`trap1()`, which is held back like any other. (Until 2026-12-30 the
+bodies were in the functions that asked, and `trap()` asked in 14 only:
+none of them could be patched.) The tool reads such a macro when it asks
+which lines of a source are a function's (`kpb/patchmap.py`).
+
+What is left are the functions that ask, `trap()` and
+`nmi_handle_intr()`, and the entries of FRED, `trap_fred_k()` and
+`trap_fred_u()`, which nothing stands before: neither QEMU nor any
+machine this was tried on has FRED. (The answer comes from `livepatch_*`
+functions, which are never patched, and the code before `trap()` is
+assembly, which this tool does not patch.) The reader refuses a patch
+for one of them (`livepatch_md_untouchable()`), and the tool refuses to
+build one (`kernel.NMI_PATH`; a test holds the two lists together).
 
 A machine check (IST 3) is held back in the same way, by the same
 state, with two differences:
@@ -1932,8 +1947,9 @@ state, with two differences:
   second error in the same bank meanwhile sets the
   bank's overflow bit, as it does while a handler runs.
 
-`mca_intr()` runs before the question is answered and joins the names
-that cannot be patched; what it calls can be, like any other function.
+`mca_intr()` is a function that only asks, too; the body of FreeBSD's
+sources is `mca_intr1()` behind it, and can be patched, as can what it
+calls.
 
 The other stacks of this kind: a double fault (IST 1) ends in a panic.
 A debug exception in the kernel (IST 4) is handled with interrupts off,
@@ -2523,8 +2539,9 @@ open; the branch's form has neither.
 ## 6. Limitations
 
 - **What an NMI or a machine check runs before it can be held back**
-  (4.11): `trap()`, `trap_fred_k()`, `trap_fred_u()`,
-  `nmi_handle_intr()` and `mca_intr()` cannot be patched at all. A
+  (4.11): the entries of FRED, `trap_fred_k()` and `trap_fred_u()`,
+  cannot be patched. (`trap()`, `nmi_handle_intr()` and `mca_intr()`
+  can: what comes before the question is a function of `kernel/`.) A
   machine check that the interrupted code cannot be returned to after
   is not held back: its handler runs during the switch, and ends in a
   panic. (There is no amd64 kernel without `options SMP`:
@@ -3054,6 +3071,13 @@ open; the branch's form has neither.
     shuts down), and QEMU's handling of its translated code made that
     happen: `VM.settle()` of `vm.py` and `UPSTREAM.md` say how the
     test keeps clear of it;
+  - `tests/realkernel/nmi-bodies.vm` (4.11): a diff against FreeBSD's own
+    `trap()`, `nmi_handle_intr()` and `mca_intr()` that makes them count.
+    Page faults, NMIs and machine checks run the new code; the set is
+    switched 100 times each way under 400 NMIs a second while programs
+    start and fault all the time, 200 times under machine checks, and
+    built with `--per-thread` 50 times more; once it is disabled the
+    counters stand still;
   - `tests/realkernel/preload.vm`: the boot loader loads the patch,
     alone (the module comes later) and together with its module;
   - `--suite` (`tests/realkernel/suite.vm`): all of them in one run of the VM

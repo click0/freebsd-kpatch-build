@@ -30,7 +30,7 @@
 | `patches/link_elf_obj.c.diff`, `patches/link_elf.c.diff`, `patches/link_elf-ctf.c.diff` | `sys/kern/link_elf_obj.c`, `sys/kern/link_elf.c` | чотири хуки в лінкері модулів amd64 і в лінкері arm64, дві функції для коду live patching (`-ctf`: пошук, якого немає у FreeBSD 14) |
 | `sys/sys/textown.h`, `sys/kern/subr_textown.c` | `sys/sys/`, `sys/kern/` | хто й де пише в код ядра: входи функцій, на яких стоїть перехід патча, і запитання, яке ставлять інші, перш ніж писати (є в кожному ядрі) |
 | `patches/sdt_machdep.c.diff`, `patches/sdt_machdep-arm64.c.diff` | `sys/x86/x86/sdt_machdep.c`, `sys/arm64/arm64/sdt_machdep.c` | це запитання ставить sdt із DTrace |
-| `patches/cpu_machdep.c.diff` або, у FreeBSD 14, `patches/trap-nmi.c.diff` | `sys/x86/x86/cpu_machdep.c`, `sys/amd64/amd64/trap.c` | обробник NMI спершу питає, чи не триває перемикання |
+| `patches/trap-nmi.c.diff`, а від FreeBSD 15 і `patches/cpu_machdep.c.diff` | `sys/x86/x86/cpu_machdep.c`, `sys/amd64/amd64/trap.c` | обробник NMI спершу питає, чи не триває перемикання |
 | `patches/mca.c.diff` | `sys/x86/x86/mca.c` | те саме питає обробник machine check |
 | `patches/kern_malloc.c.diff`, `patches/uma_core.c.diff`, `patches/vm_kern.c.diff`, `patches/vm_page.c.diff` | `sys/kern/kern_malloc.c`, `sys/vm/uma_core.c`, `sys/vm/vm_kern.c`, `sys/vm/vm_page.c` | `free(9)`, `uma_zfree(9)` і `kmem_free(9)` повідомляють, що їм дали (два останні також розмір), а сторінка, яку звільняють, — свою `struct vm_page`, поки якийсь патч просить, щоб його тіньові змінні зникали разом з об'єктами, або тримає поруч з ними нові поля |
 | `patches/exception.S.diff`, `patches/trap.c.diff` | `sys/amd64/amd64/exception.S`, `sys/amd64/amd64/trap.c` | точка зупину в режимі ядра спершу потрапляє до коду live patching, поки той пише переходи, не зупиняючи інших процесорів (`trap.c`: з FRED) |
@@ -315,11 +315,12 @@ kern.patch.nmi_resent: 187
 ```
 
 (кілька відкладених на одному процесорі повертаються як один). Тож
-функцію, яку викликають обробники NMI, можна патчити, як будь-яку іншу.
-Чотири не можна: `trap()`, `trap_fred_k()`, `trap_fred_u()` і
-`nmi_handle_intr()` виконуються, перш ніж NMI можна притримати, і патч для
-котроїсь із них отримує відмову під час завантаження (а `kpatch-build`
-відмовляється його збирати).
+функцію, яку викликають обробники NMI, можна патчити, як будь-яку іншу, а
+також `trap()` і `nmi_handle_intr()`: функції, які питають, стоять перед
+ними, а їхні тіла в такому ядрі — `trap1()` і `nmi_handle_intr1()`. Двох не
+можна: `trap_fred_k()` і `trap_fred_u()`, входи FRED, виконуються, перш ніж
+NMI можна притримати, і патч для котроїсь із них отримує відмову під час
+завантаження (а `kpatch-build` відмовляється його збирати).
 
 Machine check притримує той самий стан, але надіслати його знову ніщо не
 може: `mca_intr()` спершу питає (`patches/mca.c.diff`), а після зупинки
@@ -334,7 +335,7 @@ kern.patch.mc_held: 41
 kern.patch.mc_again: 41
 ```
 
-`mca_intr()` — п'ята назва, яку не можна патчити. Див.
+Тіло `mca_intr()` тут — `mca_intr1()`, і його теж можна патчити. Див.
 `../docs/DESIGN.uk.md`, 4.11.
 
 ### Набір, який лишається зайнятим

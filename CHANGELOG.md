@@ -16,8 +16,17 @@
   `kmem_free(9)` report how much memory goes, so a kernel has to be built
   with this `kernel/`. `keep.vm`, `tests/test_members.py`,
   `tests/fuzz/test_fuzz_members.py`; docs/DESIGN.md 2 and 4.7.
-- `kernel/apply.sh` refuses a tree whose allocators have the hooks of an
-  older version. It took them for the new ones.
+- `trap()`, `nmi_handle_intr()` and `mca_intr()` can be patched. An NMI
+  or a machine check runs them before `kernel/` can hold it back, so a
+  patch for one was refused. The functions that ask stand before them now
+  and do nothing else, on every branch from 14 on, and the sources of the
+  three stay as they are, so a fix for one applies (`ea5714dd3` of
+  `stable/15` is one). Only the two entries of FRED are still refused. A
+  kernel has to be built with this `kernel/`. `nmi-bodies.vm`;
+  docs/DESIGN.md 4.11.
+- `kernel/apply.sh` refuses a tree whose allocators, or whose handlers of
+  NMIs and machine checks, have the hooks of an older version. It took
+  them for the new ones.
 - New code for a function of a module may use `THIS_MODULE` of LinuxKPI
   and go through the module's own linker sets (`SET_FOREACH()`). Such a
   patch loaded before and did something else: `THIS_MODULE` was the
