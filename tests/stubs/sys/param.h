@@ -6,5 +6,7 @@
 #ifndef NULL
 #define	NULL		((void *)0)
 #endif
+#define	nitems(x)	(sizeof((x)) / sizeof((x)[0]))
 typedef unsigned long size_t;
+typedef unsigned long uintptr_t;
 #endif

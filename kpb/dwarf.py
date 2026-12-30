@@ -49,6 +49,7 @@ KINDS = {TAG_STRUCT: "struct", TAG_UNION: "union"}
 # Types that are the type they name, with something said of it.
 SAME_SIZE = (TAG_TYPEDEF, TAG_CONST, TAG_VOLATILE, TAG_RESTRICT, TAG_ATOMIC)
 
+AT_PLACE = 0x02                 # DW_AT_location, of a variable
 AT_NAME = 0x03
 AT_BYTE_SIZE = 0x0b
 AT_BIT_OFFSET = 0x0c
@@ -100,6 +101,7 @@ STRX = frozenset((FORM_STRX, 0x25, 0x26, 0x27, 0x28))
 REF_UNIT = frozenset((0x11, 0x12, 0x13, 0x14, FORM_REF_UDATA))
 
 OP_PLUS_UCONST = 0x23           # what old compilers give a member's place in
+OP_ADDR, OP_ADDRX = 0x03, 0xa1  # a variable that is not on the stack
 
 _CHDR = struct.Struct("<IIQQ")
 _U16 = struct.Struct("<H")
@@ -325,7 +327,10 @@ class Dwarf:
                 keep = read or first
                 got = {}
                 for at, form, value in attrs:
-                    if keep and at in WANTED:
+                    if at == AT_PLACE and tag == TAG_VARIABLE and read:
+                        value, pos = self.place(form, pos, fixed)
+                        got[at] = value
+                    elif keep and at in WANTED:
                         value, pos = self.value(form, value, pos, start,
                                                 fixed)
                         if value is not None and \
@@ -375,6 +380,16 @@ class Dwarf:
                 raise DwarfError("%s: a form that names none" % self.obj.path)
             return self.skip(form, pos, fixed)
         raise DwarfError("%s: unknown form %#x" % (self.obj.path, form))
+
+    def place(self, form, pos, fixed):
+        """(1 for a variable at an address of its own, 0 for one on the
+        stack or in registers, the offset behind the attribute)."""
+        behind = self.skip(form, pos, fixed)
+        if form == FORM_EXPRLOC:
+            pos = uleb(self.info, pos)[1]
+            return int(self.info[pos] in (OP_ADDR, OP_ADDRX)
+                       if pos < behind else 1), behind
+        return 0, behind
 
     def value(self, form, implicit, pos, start, fixed):
         """(value of an attribute, the offset behind it); None for a value

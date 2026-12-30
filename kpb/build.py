@@ -37,8 +37,8 @@ import tempfile
 import threading
 import time
 
-from . import (a64, bmeta, diff, elf, extract, layout, meta, module, patchmap,
-               snapshot)
+from . import (a64, bmeta, diff, elf, extract, layout, members, meta, module,
+               patchmap, snapshot)
 from .kernel import (KernelError, KernelImage, ModuleImage, OtherModules,
                      REQUEST_PATH, comment_strings)
 
@@ -214,6 +214,11 @@ def no_backups():
         ["-V", "none"]
 
 
+def read_bytes(path):
+    with open(path, "rb") as fh:
+        return fh.read()
+
+
 class SourcePatch:
     """Applies patches to the tree and guarantees the revert."""
 
@@ -225,6 +230,8 @@ class SourcePatch:
         self.mtimes = {}
         self.files = []         # every file the patches touch
         self.texts = {}         # file -> before and after them (check())
+        self.raws = {}          # the same, as bytes
+        self.rewritten = {}     # file -> what the patches made of it
         self.quiet = no_backups()
         for p in patches:
             for f in patched_files(p, strip, removed=True):
@@ -276,8 +283,10 @@ class SourcePatch:
             for full in self.files:
                 there = os.path.join(tmp, os.path.relpath(full, self.srcdir))
                 if os.path.exists(full) and os.path.exists(there):
-                    self.texts[os.path.realpath(full)] = (
-                        patchmap.read_text(full), patchmap.read_text(there))
+                    real = os.path.realpath(full)
+                    self.texts[real] = (patchmap.read_text(full),
+                                        patchmap.read_text(there))
+                    self.raws[real] = (read_bytes(full), read_bytes(there))
 
     def line_context(self, path):
         """The patchmap.LineContext of a source file that the patches
@@ -305,7 +314,21 @@ class SourcePatch:
                 if st.st_mtime < ahead:
                     os.utime(f, ns=(st.st_atime_ns, ahead * 10 ** 9))
 
+    def rewrite(self, path, data):
+        """Other contents for a file that the patches are in, until the
+        revert, which begins by putting back what they made of it."""
+        with held():
+            self.rewritten.setdefault(path, self.raws[path][1])
+            with open(path, "wb") as fh:
+                fh.write(data)
+
     def revert(self):
+        while self.rewritten:
+            with held():
+                path = next(iter(self.rewritten))
+                with open(path, "wb") as fh:
+                    fh.write(self.rewritten[path])
+                del self.rewritten[path]
         while self.applied:
             with held():
                 self._patch(self.applied.pop(), reverse=True)
@@ -879,7 +902,10 @@ STAMP = re.compile(rb"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) "
                    rb"[ 123][0-9] [0-9]{4}|[0-2][0-9]:[0-5][0-9]:[0-6][0-9]")
 
 
-def compile_all(cmds, outdir, objdir, env, jobs, sections=True, stop=None):
+def compile_all(cmds, outdir, objdir, env, jobs, sections=True, stop=None,
+                include=None):
+    """Compile some commands into a directory: {object: the file made}.
+    include: a header for every C source to begin with."""
     os.makedirs(outdir, exist_ok=True)
     names = output_names(cmds)
     env = dict(os.environ if env is None else env)
@@ -891,8 +917,10 @@ def compile_all(cmds, outdir, objdir, env, jobs, sections=True, stop=None):
             # over: those not begun yet must not hold the way back up.
             raise BuildError("stopped")
         out = os.path.join(outdir, names[c.obj])
-        run(c.variant(out, sections), cwd=c.cwd or objdir, env=env,
-            capture=True)
+        argv = c.variant(out, sections)
+        if include is not None and c.src.endswith(".c"):
+            argv += ["-include", include]
+        run(argv, cwd=c.cwd or objdir, env=env, capture=True)
         return out
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
@@ -1493,6 +1521,174 @@ def other_modules(objdir, images):
         {os.path.dirname(os.path.abspath(p)) for p in images}))
 
 
+MEMBERS_H = "kpb_members.h"
+MEMBERS_C = "kpb_members.c"
+
+
+def check_members(kimg, buildpatch):
+    """The members of --keep-layout are kept by kernel/ of this
+    repository only."""
+    if buildpatch:
+        raise BuildError("--keep-layout cannot be used with --buildpatch: "
+                         "the members are kept by kernel/ of kpatch-build")
+    side = kimg.live_patch_side
+    if side != "livepatch" or not kimg.matches(members.HAS_MEMBERS):
+        raise BuildError("--keep-layout needs a kernel with 'options "
+                         "LIVEPATCH' (kernel/ of kpatch-build); this one "
+                         "has %s" % (
+                             "an older version of that code, which keeps no "
+                             "members beside an object"
+                             if side == "livepatch" else
+                             "the upstream code, which has no shadow "
+                             "variables" if side else
+                             "no live-patching code"))
+
+
+def look_for_uses(cmds, header, objdir, env, jobs, stop):
+    """[(command, [members.Error])] of what the compiler says to some
+    commands, whose sources are as members.Rewriter has made them."""
+    env = dict(env)
+    env.setdefault("SOURCE_DATE_EPOCH", EPOCH)
+
+    def one(c):
+        if stop is not None and stop.stopping.is_set():
+            raise BuildError("stopped")
+        cwd = c.cwd or objdir
+        argv = [a for a in c.variant(os.devnull, False) if a != "-c"] + \
+            members.FLAGS + ["-include", header]
+        try:
+            p = subprocess.run(argv, cwd=cwd, env=env, check=False,
+                               stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL,
+                               stderr=subprocess.PIPE)
+        except OSError as e:
+            raise BuildError("%s: %s" % (argv[0], e))
+        text = p.stderr.decode("latin-1")
+        found = members.errors_of(text, cwd)
+        if p.returncode != 0 and not found:
+            raise BuildError("command failed (%d): %s\n%s" % (
+                p.returncode, " ".join(shlex.quote(a) for a in argv),
+                text.strip()[-2000:]))
+        return found
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
+        return list(zip(cmds, ex.map(one, cmds)))
+
+
+def keep_layouts(names, sps, cmds, workdir, objdir, env, jobs, stop):
+    """Give the structures of --keep-layout their old definition in the
+    patched sources, and write each use of a new member as a call that finds
+    it beside its object (members.py).  The sources go back to what the
+    patches made of them with SourcePatch.revert().  Returns the
+    members.Rewriter and the header that the sources need."""
+    ccs = [c for c in cmds if c.src.endswith(".c")]
+    if ccs:
+        ver, line = compiler_version(compiler_argv(ccs[0]), env)
+        if ver is None or ver[0] != "clang":
+            raise BuildError("--keep-layout: the uses of a new member are "
+                             "found by the messages of clang; the compiler "
+                             "is '%s'" % line)
+    owners = {path: sp for sp in sps for path in sp.raws}
+    # Bytes as characters: the compiler counts columns in bytes, and what
+    # is no UTF-8 stays as it is.
+    texts = {path: [b.decode("latin-1") for b in sp.raws[path]]
+             for path, sp in owners.items()}
+    compiled = {os.path.realpath(c.src) for c in ccs}
+    header = os.path.join(workdir, MEMBERS_H)
+    written = {p: t[1] for p, t in texts.items()}
+
+    def write(rw, finish=lambda t: t):
+        for path, src in rw.sources.items():
+            text = finish(src.text)
+            if text != written[path]:
+                owners[path].rewrite(path, text.encode("latin-1"))
+                written[path] = text
+
+    def rewrite(peek):
+        """(the Rewriter, the errors that are left)."""
+        rw = members.Rewriter([members.Source(p, t[1])
+                               for p, t in texts.items()], peek)
+        for name in names:
+            rw.keep(name, {p: t[0] for p, t in texts.items()}, compiled)
+        with open(header, "w", encoding="latin-1") as fh:
+            fh.write(members.header(rw.members.values()))
+        write(rw)
+        todo = ccs if rw.wide else \
+            [c for c in ccs if os.path.realpath(c.src) in rw.sources]
+        if rw.members and peek:
+            log("looking for the uses of %s in %d source(s)" % (
+                listed(["'%s'" % m.name for _k, m in
+                        sorted(rw.members.items())]), len(todo)))
+        for _ in range(members.ROUNDS):
+            found = look_for_uses(todo, header, objdir, env, jobs, stop)
+            errors = [e for _c, es in found for e in es]
+            left = rw.step(errors)
+            if len(left) == len(errors):
+                break
+            write(rw)
+            todo = [c for c, es in found if es]
+        return rw, left
+
+    try:
+        rw, left = rewrite(True)
+        if left and any(m.reads for m in rw.members.values()):
+            # What looks like a value can be the argument of a macro that
+            # gives it another one.
+            rw, left = rewrite(False)
+        if left:
+            said = []
+            for e in left:
+                if members.refused(e) not in said:
+                    said.append(members.refused(e))
+            raise members.MemberError("the patched sources do not compile "
+                                      "with the old layout: %s" % (
+                                          "; ".join(said[:4]) + (
+                                              "; and %d more" %
+                                              (len(said) - 4)
+                                              if len(said) > 4 else "")))
+        write(rw, members.finished)
+    except members.MemberError as e:
+        raise BuildError("--keep-layout: %s" % e)
+    return rw, header
+
+
+def member_sizes(rw, paths):
+    """{members.Member: bytes} of the members that the new code uses."""
+    using = [p for p in paths if b"livepatch_member_" in read_bytes(p)]
+    try:
+        found = members.sizes(rw.used(), using)
+    except members.MemberError as e:
+        raise BuildError("--keep-layout: %s" % e)
+    for ch in rw.changes:
+        for m in ch.members:
+            if m not in found:
+                log("note: %s: the new member '%s' is used nowhere" % (
+                    ch.struct, m.name))
+                continue
+            log("%s: '%s' (%d byte(s)) is kept beside each object; %d use(s), "
+                "%d of them only read it" % (ch.struct, m.name, found[m],
+                                             m.uses, m.reads))
+        for name in ch.gone:
+            log("note: %s keeps '%s', which the patch takes out: in an "
+                "object made while the patch is enabled nothing sets it, "
+                "and the old code uses it once the patch is disabled" % (
+                    ch.struct, name))
+    return found
+
+
+def write_members(kmoddir, found, hooks, extractions):
+    """The files of the module that tell the kernel its members; the hooks
+    of the module then."""
+    own_hooks(extractions, hooks, None)
+    with open(os.path.join(kmoddir, MEMBERS_H), "w",
+              encoding="latin-1") as fh:
+        fh.write(members.header(sorted(found, key=lambda m: m.title)))
+    text, hooks = members.hooks_file(found, hooks)
+    with open(os.path.join(kmoddir, MEMBERS_C), "w") as fh:
+        fh.write(text)
+    return hooks
+
+
 def analyze(pairs, kimg, kmoddir, line_ctx=None, keep_line_only=False,
             touched=None, others=None, chosen=(), layouts=()):
     """pairs: list of (srcfile, orig_obj, patched_obj), with the
@@ -1657,7 +1853,8 @@ def without_problems(diffs, extractions):
     return sorted(changed - bad) if bad else []
 
 
-def report_json(diffs, extractions, kimg):
+def report_json(diffs, extractions, kimg, kept=None):
+    """kept: {members.Member: bytes}, of --keep-layout."""
     return {
         "kernel": kimg.path, "build_id": kimg.build_id_hex,
         "units": [dict(d.as_dict(), object=getattr(d, "target", KERNEL))
@@ -1678,6 +1875,11 @@ def report_json(diffs, extractions, kimg):
              "offset": r.off, "size": r.size, "vnode_operation": r.vop,
              "taken_from": r.heir_of}
             for ex in extractions for r in ex.data],
+        "kept_members": [
+            {"name": m.title, "id": "%08x" % m.id, "size": size,
+             "uses": m.uses, "only_read": m.reads}
+            for m, size in sorted((kept or {}).items(),
+                                  key=lambda x: x[0].title)],
     }
 
 
@@ -1717,6 +1919,9 @@ def build_locked(args, locks):
     layouts = list(getattr(args, "layout_ok", None) or ())
     if chosen:
         check_data(kimg, args.buildpatch)
+    keep = list(getattr(args, "keep_layout", None) or ())
+    if keep:
+        check_members(kimg, args.buildpatch)
     only = set(getattr(args, "only", None) or ())
     # Modules built outside the kernel build: the patches are for their
     # sources.  The tree of the kernel is left alone, unless patches
@@ -1946,10 +2151,15 @@ def build_locked(args, locks):
                                            if c.src.endswith(".c")),
                                           clist[0]), env,
                                os.path.join(workdir, "ident"))
+            rw = include = None
+            if keep:
+                rw, include = keep_layouts(keep, sps, clist, workdir, objdir,
+                                           env, args.jobs, stop)
             log("%d object(s) affected; compiling patched sources" %
                 len(clist))
             patched = compile_all(clist, os.path.join(workdir, "patched"),
-                                  objdir, env, args.jobs, stop=stop)
+                                  objdir, env, args.jobs, stop=stop,
+                                  include=include)
         finally:
             with held():
                 for sp in reversed(sps):
@@ -1965,6 +2175,8 @@ def build_locked(args, locks):
         finally:
             stop.end()
     clist = settle_assembly(clist, orig, patched)
+    kept = {} if rw is None else member_sizes(rw, [patched[c.obj]
+                                                   for c in clist])
     if not getattr(args, "skip_build_check", False):
         # Only what the patch changes goes into its module.
         mine = [c for c in clist if c.external or
@@ -1991,7 +2203,7 @@ def build_locked(args, locks):
     log("results:")
     print_report(diffs, extractions)
     with open(os.path.join(workdir, "report.json"), "w") as fh:
-        json.dump(report_json(diffs, extractions, kimg), fh, indent=2)
+        json.dump(report_json(diffs, extractions, kimg, kept), fh, indent=2)
 
     errors = [e for d in diffs for e in d.errors] + \
              [e for x in extractions for e in x.errors]
@@ -2027,6 +2239,9 @@ def build_locked(args, locks):
     if args.hooks:
         extra.append(args.hooks)
         shutil.copy(args.hooks, kmoddir)
+    if kept:
+        hooks = write_members(kmoddir, kept, hooks, extractions)
+        extra.append(os.path.join(kmoddir, MEMBERS_C))
     objs = [x.out_path for x in extractions]
     native = not args.buildpatch
     write_module_sources(kmoddir, args.name, extractions, kimg, hooks,
@@ -2066,6 +2281,11 @@ def build_locked(args, locks):
     log("done: %s" % dest)
     log("load:   kldload %s" % os.path.abspath(dest))
     log("enable: sysctl kern.patch.%s.enable=1" % args.name)
+    if kept:
+        log("note:   an object that is there when the patch is enabled "
+            "begins with zeros in %s: a callback can set it "
+            "(--post-patch, %s)" % (listed(sorted(m.title for m in kept)),
+                                    MEMBERS_H))
     for name in sorted(module.changed_modules(extractions)):
         log("note:   %s is patched while it is loaded, and each time it "
             "is loaded" % name)
