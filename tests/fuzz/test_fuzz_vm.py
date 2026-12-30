@@ -769,9 +769,11 @@ class FuzzScriptTest(unittest.TestCase):
                          ["host_pt", "pt_hold"])
         # One of them names the sets it replaces: that list is read by
         # the kernel side too, and damaged with the rest.
+        # So does the list of its states.
         self.assertEqual([m[2:] for m in mods if "--replace-set" in m],
                          [("--replace-set", "hostname_tag", "--replace-set",
-                           "no_such_set")])
+                           "no_such_set", "--state", "limit=2", "--state",
+                           "form")])
         # The last two change static data: another list, with the values,
         # or with a class of drivers and its new table of methods.
         self.assertEqual([m[0] for m in mods if "--change-data" in m],

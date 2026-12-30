@@ -73,6 +73,7 @@ from kpb import elf, module  # noqa: E402
 
 RECORD_SECTIONS = (".kpatch.info", ".kpatch.sets", ".kpatch.funcs",
                    ".kpatch.relocs", ".kpatch.objs", ".kpatch.replaces",
+                   ".kpatch.states",
                    ".kpatch.objhooks", ".kpatch.objchecks", ".kpatch.data")
 # The records of the probe sites (sys/sdt.h): the probe, the site, where
 # its jump leads, and a list entry that sdt fills.

@@ -534,7 +534,7 @@ class PipelineTest(unittest.TestCase):
     # -- module in the kernel's record format (no buildpatch) ---------------
 
     def build_native_module(self, tag="native", replaces=(), obj_hooks=None,
-                            per_thread=False):
+                            per_thread=False, states=()):
         ex = self.run_extract()
         d = os.path.join(self.tmp, tag)
         os.makedirs(d, exist_ok=True)
@@ -568,7 +568,8 @@ class PipelineTest(unittest.TestCase):
                                           replace=bool(replaces),
                                           replaces=replaces,
                                           obj_hooks=obj_hooks,
-                                          per_thread=per_thread))
+                                          per_thread=per_thread,
+                                          states=states))
         mo = os.path.join(d, "kpb_meta.o")
         sh([CC, "-c"] + KFLAGS + ["-I", os.path.join(HERE, "stubs"), mc,
                                   "-o", mo])
@@ -592,6 +593,7 @@ class PipelineTest(unittest.TestCase):
                          {module.PATCH_USING_SYMPOS})
         self.assertEqual(pm.marked, {n: i for i, n in enumerate(names)})
         self.assertEqual(pm.replaces, [])
+        self.assertEqual(pm.states, [])
         with self.assertRaises(module.ModuleError):
             module.finalize(ko, names + ["no_such_symbol"])
 
@@ -607,6 +609,20 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(syms[module.REPLACES_SYMBOL].bind, elf.STB_GLOBAL)
         self.assertEqual(pm.elf.sec(syms[module.REPLACES_SYMBOL].shndx).name,
                          ".kpatch.replaces")
+
+    def test_native_module_with_states(self):
+        _ex, ko = self.build_native_module(
+            "native_states", states=[("limit", 2), ("form", 0x7fffffff)])
+        pm = module.PatchModule(ko)
+        self.assertEqual(pm.states, [
+            {"set": "kpb_demo", "name": "limit", "version": 2, "flags": 0},
+            {"set": "kpb_demo", "name": "form", "version": 0x7fffffff,
+             "flags": 0}])
+        self.assertEqual([k for k, _s, _o in pm.spans].count("state"), 2)
+        syms = {s.name: s for s in pm.elf.symbols}
+        self.assertEqual(syms[module.STATES_SYMBOL].bind, elf.STB_GLOBAL)
+        self.assertEqual(pm.elf.sec(syms[module.STATES_SYMBOL].shndx).name,
+                         ".kpatch.states")
 
     def test_native_module_with_hooks_for_a_module(self):
         _ex, ko = self.build_native_module(

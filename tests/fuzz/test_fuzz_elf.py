@@ -303,7 +303,7 @@ class ElfFuzzTest(fuzzlib.FuzzCase):
         def run(_m):
             pm = module.PatchModule(path)
             repr((pm.version, pm.build_id, pm.sets, pm.relocs, pm.marked,
-                  pm.objs, pm.replaces, pm.objhooks, pm.stubs,
+                  pm.objs, pm.replaces, pm.states, pm.objhooks, pm.stubs,
                   module.stub_problems(pm)))
         self.campaign("patch module", gen, run,
                       (elf.ElfError, module.ModuleError))

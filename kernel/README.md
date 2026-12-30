@@ -128,8 +128,14 @@ sysctl kern.patch.fixes_2.enable=1      # livepatch: fix_foo: replaced by fixes_
 kldunload fix_foo
 ```
 
-The hooks of the replaced sets do not run; the new set takes their
-state over.
+The hooks of the replaced sets do not run; the new set takes over what
+they have done. A set can name that, with a version (`build --state
+NAME=VERSION`, `kern.patch.<set>.states`): then a cumulative patch that
+does not know it, or only an older version of it, is refused (`EINVAL`),
+and so is a plain patch that has the same state as an enabled one
+(`EBUSY`). The hooks of the new set ask `livepatch_state_prev(name)`
+in which version it is there. `kpatch-build hooks-template --state NAME`
+writes them; ../docs/DESIGN.md, 4.6.
 
 A patch built with `--replace-set fix_foo` (the option can be repeated)
 replaces only the sets it names and leaves the other enabled ones

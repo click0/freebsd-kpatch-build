@@ -38,7 +38,7 @@ import threading
 import time
 
 from . import (a64, bmeta, diff, elf, extract, layout, macros, members, meta,
-               module, patchmap, snapshot)
+               module, patchmap, snapshot, toolchain)
 from .kernel import (KernelError, KernelImage, ModuleImage, OtherModules,
                      REQUEST_PATH, comment_strings)
 
@@ -788,6 +788,66 @@ def compiler_argv(cmd):
     return cc
 
 
+def with_compiler(cmds, word, run):
+    """Have the compile commands that name their compiler with word start
+    run instead."""
+    for c in cmds:
+        i = toolchain.word_at(c.argv)
+        if c.argv[i] == word:
+            c.argv = [run] + c.argv[i + 1:]
+
+
+def compiler_env(env, run):
+    """The environment in which make takes run for the compiler: by its
+    name, or in place of the one that buildenv has put into CC."""
+    env = dict(env, CCACHE_DISABLE="1", PATH=os.pathsep.join(
+        [os.path.dirname(run), env.get("PATH", os.defpath)]))
+    try:
+        argv = shlex.split(env.get("CC", ""))
+    except ValueError as e:
+        raise BuildError("CC in the environment: %s" % e)
+    if argv:
+        env["CC"] = " ".join(shlex.quote(a) for a in [run] + argv[
+            toolchain.word_at(argv) + 1:])
+    return env
+
+
+def compiler_of_build(objdir, how, make, env):
+    """The compile command that says which compiler built the kernel in
+    objdir: one of its meta files, or what make has for CC."""
+    if how == "meta":
+        try:
+            for m in bmeta.scan(objdir):
+                for c in parse_make_n("\n".join(m.shell_commands()), objdir,
+                                      objdir).values():
+                    if c.src.endswith(".c"):
+                        return c
+        except bmeta.MetaError as e:
+            raise BuildError(str(e))
+        raise BuildError("no meta file of %s has a compile command" % objdir)
+    argv = shlex.split(run(list(make) + ["-V", "CC"], cwd=objdir, env=env,
+                           capture=True))
+    if not argv:
+        raise BuildError("%s -V CC says nothing in %s" % (" ".join(make),
+                                                          objdir))
+    return CompileCmd("", "", argv, objdir)
+
+
+def take_compiler(objdir, make, where):
+    """Copy the compiler of the kernel in objdir into the directory where
+    and make sure that the copy is that compiler; what snapshot.save()
+    wants to know of it."""
+    env = dict(os.environ, CCACHE_DISABLE="1")
+    kimg = KernelImage(kernel_image_path(objdir))
+    cmd = compiler_of_build(objdir, snapshot.commands_of(objdir), make, env)
+    tree = os.path.join(where, toolchain.DIR)
+    os.mkdir(tree)
+    taken = toolchain.take(cmd.argv, env, tree)
+    with_compiler([cmd], taken[0], os.path.join(tree, taken[1]))
+    check_compiler(kimg, cmd, env, os.path.join(where, "ident"))
+    return tree, taken
+
+
 IDENT_SOURCE = "int kpb_ident;\n"
 
 
@@ -1324,6 +1384,41 @@ def check_targets(kimg, buildpatch):
 _HAS_CHECKS = "livepatch_objhooks_check"
 
 
+# The hooks of a patch call this one of kernel/.
+_HAS_STATES = "livepatch_state_prev"
+
+
+def states_of(args):
+    """[(name, version)] of the --state options: NAME=VERSION, or NAME for
+    version 1."""
+    res = []
+    for given in getattr(args, "state", None) or ():
+        name, eq, version = given.partition("=")
+        if eq and not re.match(r"[0-9]+\Z", version):
+            raise BuildError("--state %s: not NAME=VERSION, a number from 1 "
+                             "on" % given)
+        res.append((name, int(version) if eq else 1))
+    try:
+        return module.check_states(res)
+    except module.ModuleError as e:
+        raise BuildError("--state: %s" % e)
+
+
+def check_state_side(kimg, buildpatch):
+    """Whether the kernel compares the states of a patch with those of the
+    patches it replaces."""
+    if buildpatch:
+        raise BuildError("--state cannot be used with --buildpatch: "
+                         "buildpatch(8) writes no such records")
+    if kimg.live_patch_side != "livepatch" or \
+            not kimg.matches(_HAS_STATES):
+        raise BuildError("--state needs a kernel with 'options LIVEPATCH' "
+                         "(kernel/ of kpatch-build); this one has %s" % (
+                             "an older version of it"
+                             if kimg.live_patch_side == "livepatch"
+                             else "none"))
+
+
 def check_module_hooks(kimg, obj_hooks):
     """Hooks for a module that can refuse, and the argument of all of them,
     came with one version of kernel/."""
@@ -1480,7 +1575,7 @@ def own_hooks(extractions, hooks, obj_hooks):
 def write_module_sources(kmoddir, name, extractions, kimg, hooks, sources,
                          srcdir, objdir, kpath, extra, buildpatch=None,
                          replace=False, replaces=None, obj_hooks=None,
-                         per_thread=False):
+                         per_thread=False, states=()):
     """kpb_meta.c and Makefile; the kernel's record format unless
     buildpatch names buildpatch(8) (then buildpatch.h records)."""
     objs = [x.out_path for x in extractions]
@@ -1491,6 +1586,8 @@ def write_module_sources(kmoddir, name, extractions, kimg, hooks, sources,
         check_per_thread(kimg, buildpatch, extractions)
     else:
         check_request_path(kimg, extractions)
+    if states:
+        check_state_side(kimg, buildpatch)
     if targets:
         check_targets(kimg, buildpatch)
     data = bool(module.data_order(extractions))
@@ -1516,7 +1613,7 @@ def write_module_sources(kmoddir, name, extractions, kimg, hooks, sources,
         fh.write(module.render_meta_c(name, extractions, kimg.build_id,
                                       hooks, sources, replace,
                                       replaces or (), obj_hooks,
-                                      per_thread, stubs))
+                                      per_thread, stubs, states))
     with open(os.path.join(kmoddir, module.RELOCS_LIST), "w") as fh:
         fh.write(module.render_relocs_list(extractions))
     with open(os.path.join(kmoddir, "Makefile"), "w") as fh:
@@ -1524,10 +1621,10 @@ def write_module_sources(kmoddir, name, extractions, kimg, hooks, sources,
                                         finalize_command(), extra, targets,
                                         bool(replaces),
                                         module.hook_kinds(obj_hooks),
-                                        stubs, data))
+                                        stubs, data, bool(states)))
 
 
-def check_module(ko, name, extractions, kimg, per_thread=False):
+def check_module(ko, name, extractions, kimg, per_thread=False, states=()):
     """Read the finished module back and compare it with what was meant."""
     try:
         pm = module.PatchModule(ko)
@@ -1558,6 +1655,9 @@ def check_module(ko, name, extractions, kimg, per_thread=False):
     got = [(o["name"], o["funcs"], o["id"]) for o in pm.objs]
     if got != module.targets_of(extractions):
         problems.append("module list %r" % got)
+    if [(r["set"], r["name"], r["version"], r["flags"])
+            for r in pm.states] != [(name, n, v, 0) for n, v in states]:
+        problems.append("states %r" % pm.states)
     want = {r.local_name: i for i, r in enumerate(relocs)}
     if pm.marked != want:
         problems.append("marked symbols %r, expected %r" % (pm.marked, want))
@@ -2029,6 +2129,9 @@ def build_locked(args, locks):
     if replace:
         check_replace(kimg, args.buildpatch)
         module.check_replaces(args.name, replaces)
+    states = states_of(args)
+    if states:
+        check_state_side(kimg, args.buildpatch)
     per_thread = bool(getattr(args, "per_thread", False))
     if per_thread:
         check_per_thread(kimg, args.buildpatch)
@@ -2085,6 +2188,7 @@ def build_locked(args, locks):
     # kernel's objects are not there for make to look at, and nothing
     # but the manifest says whether these are the sources of the build.
     snap = snapshot.load(objdir)
+    own, kenv = None, env
     if snap is not None:
         n = snapshot.check(snap, srcdir, objdir, kimg.build_id_hex)
         log("build directory from a snapshot%s: %d source file(s) are as "
@@ -2092,6 +2196,16 @@ def build_locked(args, locks):
                 " of revision %s" % snap["revision"]
                 if snap["revision"] else "", n,
                 "" if snap["modules"] else "; the modules are not in it"))
+        own = snapshot.own_compiler(snap, objdir)
+        if own is not None:
+            # For what the kernel's build compiled, and for make, whose
+            # makefiles ask the compiler what it can do.  A module that
+            # was built outside it has a compiler of its own.
+            log("compiler of the snapshot: %s" % own[1])
+            kenv = compiler_env(env, own[1])
+        elif snap["compiler"] is not None:
+            log("note: the compiler of the snapshot is not in %s; taking "
+                "that of the host" % objdir)
         if ksp is not None and snap["commands"] == "make":
             # A kernel built without meta mode: make, which finds no
             # object, tells the commands of all of them, and the
@@ -2125,9 +2239,9 @@ def build_locked(args, locks):
                 if os.path.basename(v.src) not in ALWAYS_REBUILT}
 
     def kernel_make():
-        found = kept(discover(objdir, target, env, make_argv(args)))
+        found = kept(discover(objdir, target, kenv, make_argv(args)))
         if intree:
-            found.update(discover_modules(objdir, env, make_argv(args)))
+            found.update(discover_modules(objdir, kenv, make_argv(args)))
         if depend:
             log("compile commands from make, of the objects whose .depend "
                 "files name a patched file")
@@ -2199,6 +2313,8 @@ def build_locked(args, locks):
                 if not part.cmds and len(parts) > 1:
                     log("note: the patches change no object of %s (%s)" %
                         (part.name, part.where))
+                if own is not None and part is kpart:
+                    with_compiler(part.cmds.values(), *own)
                 cmds.update(part.cmds)
             if mpart is not None:
                 for c in mpart.cmds.values():
@@ -2375,7 +2491,7 @@ def build_locked(args, locks):
                          [p for sp in sps for p in sp.patches], srcdir,
                          objdir, kpath, extra,
                          None if native else args.buildpatch, replace,
-                         replaces, obj_hooks, per_thread)
+                         replaces, obj_hooks, per_thread, states)
     if args.no_module:
         log("module sources left in %s (--no-module)" % kmoddir)
         return kmoddir
@@ -2386,7 +2502,7 @@ def build_locked(args, locks):
                                           kpath, bp, extra))
     log("building module (%s)" % ("kernel format, no buildpatch(8)"
                                   if native else "buildpatch(8)"))
-    menv = dict(env, MAKEOBJDIR=kmoddir)
+    menv = dict(kenv, MAKEOBJDIR=kmoddir)
     run(make_argv(args) + ["-m", os.path.join(srcdir, "share", "mk"),
                            "-C", kmoddir], env=menv, capture=True)
     ko = os.path.join(kmoddir, args.name + ".ko")
@@ -2401,7 +2517,7 @@ def build_locked(args, locks):
             fh.write(data)
         log("note:   %d GOT reference(s) of the hooks file rewritten as "
             "direct ones" % relaxed)
-    check_module(ko, args.name, extractions, kimg, per_thread)
+    check_module(ko, args.name, extractions, kimg, per_thread, states)
     os.makedirs(args.output_dir, exist_ok=True)
     dest = os.path.join(args.output_dir, args.name + ".ko")
     shutil.copy(ko, dest)

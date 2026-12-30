@@ -241,6 +241,7 @@ echo 'kern.patch.fix_foo.enable=1' >> /etc/sysctl.conf
 | `--obj-check MODULE.ko=FUNC`, `--obj-cancel MODULE.ko=FUNC` | a function of `--hooks` to run before they come into effect, which can refuse the enable of the patch or the load of the module, and one to undo what it has done when something else refuses; can be repeated (`kernel/` only) |
 | `--replace` | a cumulative patch: enabling it disables every other enabled patch in the same switch (`kernel/` only) |
 | `--replace-set SET` | a cumulative patch that takes the place of the patch `SET` only and leaves the other enabled ones alone; can be repeated (`kernel/` only) |
+| `--state NAME[=VERSION]` | the callbacks of the patch do something to the system beside its functions (a limit they set, for one): its name, and a number that grows when a later patch does it in another way (default 1). A cumulative patch can take the place of this one only when it has the same state in that version or a later one; can be repeated (`kernel/` only) |
 | `--per-thread` | a patch that is switched thread by thread: enabling and disabling do not fail while threads are in the functions, each thread moves to the other code when it has left them (`kernel/` only) |
 | `--change-data NAME` | the patch changes the first value of this static data (a function in a table of methods, a limit; for a driver that gets or loses a method, the table): the kernel writes the new values when the patch is enabled and the old ones when it is disabled, and refuses to enable it when the data holds something else by then; can be repeated (`kernel/` only) |
 | `--layout-ok NAME` | the patch gives the structure `NAME` another layout (a member more, a member elsewhere), and no object of it that is there when the patch is enabled or disabled gets to code that expects the other layout, or that code can do with it (a new member in a hole of memory that was cleared is zero); can be repeated. Only you can know that; without the option `build` refuses the patch |
@@ -281,6 +282,14 @@ and the new one does not get their original code back. With
 it takes the place of `fix_foo` (and of each other set named the same
 way) and leaves every other enabled patch as it is, so independent
 fixes can be updated one at a time.
+
+The callbacks of a patch that is replaced do not run. When they have done
+something to the system that has to be undone one day, name it with
+`--state`: the kernel then refuses a cumulative patch that does not know
+of it, and the callbacks of one that does ask with
+`livepatch_state_prev()` what they have found. `hooks-template --state
+NAME` writes such callbacks
+([docs/DESIGN.md](docs/DESIGN.md#46-cumulative-sets-atomic-replace)).
 
 A patch for a function that some thread is always in. Enabling a
 patch waits for a moment at which no thread is in the functions it
@@ -388,7 +397,8 @@ kernel's objects and debug files, with a list of the sources the build
 read: from the meta files of a kernel built in meta mode
 (`WITH_META_MODE=yes`, best), else from the compiler's `.depend` files
 and the makefiles make reads (then later builds take the commands
-from `make -n`).
+from `make -n`). With `--compiler` the archive has the compiler of the
+build as well, for a host that has another one by then.
 A `build` in the directory unpacked from it gives the same patch
 module, and first checks that the directory, the kernel and every
 source file are those of the build. `index` writes a list of patch
@@ -605,7 +615,8 @@ static at the right address; `tests/realkernel/stress.vm` switches a set
 and frees it from a callback; in `follow.vm` the variable of a jail
 goes with the jail, by itself and past a destructor; `replace.vm` lets a cumulative patch take
 the place of two enabled ones (and 60 times under load);
-`replace-set.vm` has one take the place of the set it names only;
+`replace-set.vm` has one take the place of the set it names only; in
+`state.vm` one takes over what the callbacks of another have done;
 `module.vm`
 patches functions of a module (`cc_dctcp.ko`) that comes and goes while
 the patch is loaded, alone and together with a function of the kernel;

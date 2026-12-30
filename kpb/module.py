@@ -58,6 +58,12 @@ VENEER_SIZE_ARM64 = 24
 SET_ENDS = ("__start_", "__stop_")
 REPLACES_SYMBOL = "livepatch_replaces"
 MAX_REPLACES = 64
+# kernel/ only: what a set does to the system beside its functions, with a
+# version: a set that replaces it has to know of it (struct
+# livepatch_md_state; the list ends with an entry without a set).
+STATES_SYMBOL = "livepatch_states"
+MAX_STATES = 64
+MAX_STATE_VERSION = 0x7fffffff
 # kernel/ only: hooks of the set for a module the patch changes, run when
 # the set's functions in that module come into effect or go out of it,
 # also when the module is loaded or unloaded under the enabled set
@@ -103,6 +109,7 @@ LAYOUT = {
     "reloc": (24, {"sym": 0, "obj": 8, "sympos": 16, "flags": 20}),
     "obj": (16, {"name": 0, "funcs": 8, "id": 12}),
     "replace": (16, {"set": 0, "old": 8}),
+    "state": (24, {"set": 0, "name": 8, "version": 16, "flags": 20}),
     "objhook": (32, {"set": 0, "obj": 8, "coming": 16, "going": 24}),
     "objcheck": (32, {"set": 0, "obj": 8, "check": 16, "cancel": 24}),
     "data": (64, {"set": 0, "sym": 8, "obj": 16, "sympos": 24, "flags": 28,
@@ -157,6 +164,13 @@ struct kpb_replace {			/* struct livepatch_md_replace (kernel/) */
 	const char	*old;
 };
 
+struct kpb_state {			/* struct livepatch_md_state (kernel/) */
+	const char	*set;
+	const char	*name;
+	unsigned int	version;
+	int		flags;
+};
+
 struct linker_file;
 
 struct kpb_objhook {			/* struct livepatch_md_objhook (kernel/) */
@@ -198,8 +212,8 @@ struct kpb_info {			/* struct kpatch_metadata */
 
 _TYPES = {"info": "kpb_info", "set": "kpb_set", "func": "kpb_func",
           "reloc": "kpb_reloc", "obj": "kpb_obj", "replace": "kpb_replace",
-          "objhook": "kpb_objhook", "objcheck": "kpb_objcheck",
-          "data": "kpb_data"}
+          "state": "kpb_state", "objhook": "kpb_objhook",
+          "objcheck": "kpb_objcheck", "data": "kpb_data"}
 
 
 def _asserts():
@@ -271,6 +285,25 @@ def check_replaces(set_name, replaces):
             raise ModuleError("the set %s is named twice as one to "
                               "replace" % old)
     return replaces
+
+
+def check_states(states):
+    """The states of a set, [(name, version)], as the kernel side takes
+    them."""
+    states = [tuple(st) for st in states or ()]
+    if len(states) > MAX_STATES:
+        raise ModuleError("the patch has %d states; the kernel side takes "
+                          "%d" % (len(states), MAX_STATES))
+    for i, (name, version) in enumerate(states):
+        if not SET_NAME_RE.match(name):
+            raise ModuleError("invalid name of a state: %r" % name)
+        if not 0 < version <= MAX_STATE_VERSION:
+            raise ModuleError("the version of the state %s is not from 1 "
+                              "to %d: %d" % (name, MAX_STATE_VERSION,
+                                             version))
+        if name in [n for n, _v in states[:i]]:
+            raise ModuleError("the state %s is named twice" % name)
+    return states
 
 
 def check_obj_hooks(obj_hooks, targets):
@@ -372,9 +405,10 @@ def render_no_modules():
 
 def render_meta_c(set_name, extractions, build_id, hooks=None, sources=None,
                   replace=False, replaces=(), obj_hooks=None,
-                  per_thread=False, stubs=False):
+                  per_thread=False, stubs=False, states=()):
     """replace: a cumulative patch; replaces: the sets it replaces, by
-    name (none: every enabled set); obj_hooks: {module: {"coming":
+    name (none: every enabled set); states: [(name, version)] of what it
+    does beside its functions; obj_hooks: {module: {"coming":
     function, "going": function, "check": function, "cancel": function}};
     per_thread: the set is switched
     thread by thread; stubs: the patch has room for that (brings_stubs()),
@@ -385,6 +419,7 @@ def render_meta_c(set_name, extractions, build_id, hooks=None, sources=None,
     replaces = check_replaces(set_name, replaces)
     if replaces and not replace:
         raise ModuleError("only a cumulative patch names sets to replace")
+    states = check_states(states)
     targets = targets_of(extractions)
     if len(targets) > MAX_OBJS:
         raise ModuleError("the patch is for %d modules; the kernel side "
@@ -475,6 +510,13 @@ def render_meta_c(set_name, extractions, build_id, hooks=None, sources=None,
         for old in replaces:
             out.append("\t{ %s, %s }," % (_cstr(set_name), _cstr(old)))
         out += ["\t{ 0, 0 },", "};", ""]
+    if states:
+        out.append("struct kpb_state %s[] %s = {" %
+                   (STATES_SYMBOL, sec % ".kpatch.states"))
+        for state, version in states:
+            out.append("\t{ %s, %s, %d, 0 }," % (_cstr(set_name),
+                                                 _cstr(state), version))
+        out += ["\t{ 0, 0, 0, 0 },", "};", ""]
     if obj_hooks:
         out.append("struct kpb_objhook %s[] %s = {" %
                    (OBJHOOKS_SYMBOL, sec % ".kpatch.objhooks"))
@@ -522,15 +564,16 @@ def render_relocs_list(extractions):
 
 def render_makefile(set_name, objs, srcdir, finalize_cmd, extra_srcs=(),
                     targets=False, replaces=False, obj_hooks=(),
-                    stubs=False, data=False):
+                    stubs=False, data=False, states=False):
     """targets: the patch changes modules, and the kernel side has to
-    find their list by its name too; replaces, stubs, data: the same for
-    the list of sets it replaces, for the room for stubs and for the static
-    data it changes; obj_hooks: what kinds of hooks for modules it has
+    find their list by its name too; replaces, stubs, data, states: the
+    same for the list of sets it replaces, for the room for stubs, for the
+    static data it changes and for its states; obj_hooks: what kinds of hooks for modules it has
     (hook_kinds())."""
     srcs = ["kpb_meta.c"] + [os.path.basename(s) for s in extra_srcs]
     export = [METADATA_SYMBOL] + ([OBJS_SYMBOL] if targets else []) + \
         ([REPLACES_SYMBOL] if replaces else []) + \
+        ([STATES_SYMBOL] if states else []) + \
         list(obj_hooks) + \
         ([STUBS_SYMBOL] if stubs else []) + \
         ([DATA_SYMBOL] if data else [])
@@ -694,6 +737,7 @@ class PatchModule:
                        if s.shndx == SHN_FREEBSD_KPATCH}
         self.objs = self._objs()
         self.replaces = self._replaces()
+        self.states = self._states()
         self.objhooks = self._objhooks(OBJHOOKS_SYMBOL, "objhook",
                                        OBJHOOK_NAMES)
         self.objchecks = self._objhooks(OBJCHECKS_SYMBOL, "objcheck",
@@ -760,6 +804,30 @@ class PatchModule:
             res.append({"set": name, "old": self._str(sec, o + f["old"])})
         raise ModuleError("%s: more than %d sets in '%s'" %
                           (self.path, MAX_REPLACES, REPLACES_SYMBOL))
+
+    def _states(self):
+        """[{set, name, version, flags}]: what sets of the patch do beside
+        their functions."""
+        at = self._list(STATES_SYMBOL)
+        if at is None:
+            return []
+        sec, base = at
+        size, f = LAYOUT["state"]
+        res = []
+        for i in range(MAX_STATES + 1):
+            o = base + i * size
+            if o + size > len(sec.data):
+                raise ModuleError("%s: '%s' has no end" %
+                                  (self.path, STATES_SYMBOL))
+            name = self._str(sec, o + f["set"])
+            if name is None:
+                return res
+            self.spans.append(("state", sec, o))
+            version, flags = sec.unpack(_I32X2, o + f["version"])
+            res.append({"set": name, "name": self._str(sec, o + f["name"]),
+                        "version": version, "flags": flags})
+        raise ModuleError("%s: more than %d entries in '%s'" %
+                          (self.path, MAX_STATES, STATES_SYMBOL))
 
     def _objhooks(self, symbol, kind, names):
         """[{set, obj, coming, going}], or with check and cancel: the hooks

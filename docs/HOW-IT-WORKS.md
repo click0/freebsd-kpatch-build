@@ -395,6 +395,11 @@ run before a switch and may refuse it; `post_patch` and `post_unpatch`
 run after it with its result. `kpatch-build hooks-template` writes the
 file.
 
+They do not run when a cumulative patch takes the place of the set. What
+they have done to the system can be named, with a version (`build --state
+NAME=VERSION`): then only a patch that knows this state can take the
+place, and its hooks ask in which version it is there.
+
 ## 10. Patching a kernel module
 
 With `kernel/` a patch can change functions of a module (`cc_dctcp.ko`),

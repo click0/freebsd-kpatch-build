@@ -71,6 +71,7 @@ CC = os.environ.get("CC", "clang")
 STRUCTS = {"info": "livepatch_md", "set": "livepatch_md_set",
            "func": "livepatch_md_func", "reloc": "livepatch_md_reloc",
            "obj": "livepatch_md_obj", "replace": "livepatch_md_replace",
+           "state": "livepatch_md_state",
            "objhook": "livepatch_md_objhook",
            "objcheck": "livepatch_md_objcheck", "data": "livepatch_md_data"}
 
@@ -116,6 +117,8 @@ class KernelSideTest(unittest.TestCase):
                      'sizeof("%s"), "objs");' % module.OBJS_SYMBOL)
         lines.append('_Static_assert(sizeof(LIVEPATCH_REPLACES_SYMBOL) == '
                      'sizeof("%s"), "replaces");' % module.REPLACES_SYMBOL)
+        lines.append('_Static_assert(sizeof(LIVEPATCH_STATES_SYMBOL) == '
+                     'sizeof("%s"), "states");' % module.STATES_SYMBOL)
         lines.append("_Static_assert(LIVEPATCH_SET_REPLACE == %d, \"r\");"
                      % module.SET_REPLACE)
         lines.append("_Static_assert(LIVEPATCH_SET_PERTHREAD == %d, \"t\");"
@@ -172,6 +175,8 @@ class KernelSideTest(unittest.TestCase):
                          % module.MAX_DATA)
         self.assertRegex(read(MI), r"#define\tLIVEPATCH_MAX_REPLACES\t+%d\s"
                          % module.MAX_REPLACES)
+        self.assertRegex(read(MI), r"#define\tLIVEPATCH_MAX_STATES\t+%d\s"
+                         % module.MAX_STATES)
         self.assertRegex(read(MI), r"#define\tLIVEPATCH_MAX_FUNCS\t+%d\s"
                          % module.MAX_FUNCS)
         self.assertRegex(read(MI), r"#define\tLIVEPATCH_MAX_RELOCS\t+%d\s"
@@ -1031,6 +1036,12 @@ main(int argc, char **argv)
 		livepatch_shadow_object_freed((char *)objs[i] + 0x4008);
 	printf("frees %%lu locked %%lu left %%u chains %%lu\n", n, locks,
 	    livepatch_shadow_count, livepatch_shadow_chains);
+	/* A variable of the whole kernel does not go with free(NULL). */
+	livepatch_shadow_follow(OTHER, NULL);
+	data = livepatch_shadow_alloc(NULL, OTHER, sizeof(*data), flags);
+	livepatch_shadow_object_freed(NULL);
+	if (data == NULL || livepatch_shadow_get(NULL, OTHER) != (void *)data)
+		printf("the variable of no object is gone\n");
 	livepatch_shadow_free_all(OTHER, NULL);
 	printf("end %%u variables %%ld tables %%ld chains %%lu next %%d "
 	    "readers %%lu rbad %%lu done %%d\n", livepatch_shadow_count,
@@ -3953,6 +3964,8 @@ int main(void)
                      os.path.join(rk, "shadow.vm"),
                      os.path.join(rk, "replace.vm"),
                      os.path.join(rk, "replace-set.vm"),
+                     os.path.join(rk, "state.vm"),
+                     os.path.join(rk, "state-hooks.c"),
                      os.path.join(rk, "busy.vm"),
                      os.path.join(rk, "objhooks.vm"),
                      os.path.join(rk, "obj-hooks.c"),

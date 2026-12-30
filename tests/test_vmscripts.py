@@ -195,8 +195,9 @@ class VmScriptsTest(unittest.TestCase):
                           "fail_name", "nanosleep_edom", "loadav_often",
                           "shadow_reads",
                           "shadow_follow", "shadow_dtor", "cumulative",
-                          "veto_tag", "only_shadow", "dctcp_shift",
-                          "cc_both",
+                          "veto_tag", "only_shadow", "state_one",
+                          "state_two", "state_not", "state_dup",
+                          "dctcp_shift", "cc_both",
                           "mod_statics", "mod_two", "mod_use", "ext_fix",
                           "ext_both",
                           "re_probe", "mod_hold",
@@ -226,8 +227,8 @@ class VmScriptsTest(unittest.TestCase):
                           "nmi_step", "mca_quiet", "nmi_bodies",
                           "bodies_pt"])
         self.assertEqual([m[0] for m in mods if "--per-thread" in m],
-                         ["pt_cold", "host_nano", "pt_objcheck", "data_pt",
-                          "methods_pt", "keep_pt",
+                         ["state_one", "state_two", "pt_cold", "host_nano",
+                          "pt_objcheck", "data_pt", "methods_pt", "keep_pt",
                           "pt_hold", "pt_all", "pt_two", "pt_first",
                           "host_pt", "nano_pt", "pt_entry", "req_pt"])
         items, mods = vm.parse_script(os.path.join(RK, "suite-upstream.vm"))

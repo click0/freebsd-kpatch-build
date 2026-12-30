@@ -8,8 +8,8 @@ them with OBJS into KMOD.ko (ld -r), run KPB_FINALIZE.  '-V .OBJDIR'
 answers as bmake would: MAKEOBJDIRPREFIX and the directory it runs in
 when that directory exists, else the directory it runs in;
 '-V .MAKE.MAKEFILES' with the Makefile there and the files of
-KPB_FAKE_MAKEFILES.  Every other invocation ('make -n kernel.full' in
-the kernel build directory) goes to the real make.
+KPB_FAKE_MAKEFILES, '-V CC' with CC.  Every other invocation ('make -n
+kernel.full' in the kernel build directory) goes to the real make.
 
 Environment: CC, LD, KPB_TEST_CFLAGS (compiler flags), and
 KPB_FAKEMAKE=no-ko (build nothing), no-finalize (skip the finalize rule).
@@ -51,6 +51,8 @@ def main(argv):
                 print(os.environ.get("KPB_FAKE_OBJDIR") or (
                     there if there and os.path.isdir(there)
                     else os.getcwd()))
+            elif name == "CC":
+                print(os.environ.get("CC", "clang"))
             elif name == ".MAKE.MAKEFILES":
                 print(" ".join(["Makefile"] + os.environ.get(
                     "KPB_FAKE_MAKEFILES", "").split()))
@@ -68,13 +70,13 @@ def main(argv):
     mode = os.environ.get("KPB_FAKEMAKE", "")
     if mode == "no-ko":
         return 0
-    cc = os.environ.get("CC", "clang")
+    cc = shlex.split(os.environ.get("CC", "clang"))
     ld = os.environ.get("LD", "ld.lld")
     cflags = shlex.split(os.environ.get("KPB_TEST_CFLAGS", ""))
     objs = v["OBJS"].split()
     for src in v["SRCS"].split():
         obj = src[:-2] + ".o"
-        subprocess.check_call([cc, "-c"] + cflags + [src, "-o", obj], cwd=d)
+        subprocess.check_call(cc + ["-c"] + cflags + [src, "-o", obj], cwd=d)
         objs.append(obj)
     ko = v["KMOD"] + ".ko"
     subprocess.check_call([ld, "-r", "-o", ko] + objs, cwd=d)

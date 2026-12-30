@@ -4116,3 +4116,56 @@ The runs, all in QEMU, the kernels with `INVARIANTS` and `WITNESS`:
 
 arm64 and `fuzz.vm` were run with the next change in as well (the states of
 a patch).
+
+### 2026-12-30: a state that one patch hands to the next; the compiler in a snapshot
+
+Step 4 of the plan in TODO.md ("Limits"), and with it the last of it.
+
+**States.** A cumulative patch replaces the ones before it, but what their
+hooks have changed outside their code stays: a limit that was raised, memory
+that was laid out in another way. A patch can give such a change a name and
+a version now (`build --state NAME[=VERSION]`), as `klp_state` of Linux
+does, and `kernel/` holds the next one to it (docs/DESIGN.md 4.6).
+`state.vm` raises `kern.maxprocperuid` with a patch and
+
+- replaces it by a second version, thread by thread and over a thread that
+  sleeps in the old code: turned back, the limit is the first patch's
+  again; done, it is the second's;
+- goes back to the first version, which is refused, as is a cumulative
+  patch that does not know the state and a second patch with the same one;
+- disables the second patch, which gives the kernel its own limit back: the
+  value from before the first patch, which the first has handed over.
+
+FreeBSD 14 found a header that was missing in `kern_livepatch.c`
+(`<sys/limits.h>`; on 15 another one brings it).
+
+**The compiler.** `snapshot --compiler` on a kernel of 15.2-RELEASE
+(`GENERIC` with `options LIVEPATCH` and 48 modules, built by LLVM 21 of the
+cloud host, not in meta mode), the build directory moved away and the
+archive unpacked in its place by `bsdtar`, `buildenv` with LLVM 18:
+
+| Step | Result |
+|---|---|
+| `snapshot --compiler` | 5263 files, 739.8 MB, 296 of them of the compiler (clang, 15 shared libraries, its headers) |
+| the eight patch modules of `state.vm`, `hostname.vm` and `replace.vm` | "compiler of the snapshot: …/kpb-compiler/bin/clang"; byte for byte the ones of the whole directory with LLVM 21 |
+| the same without the directory `kpb-compiler` | "compiler mismatch: kernel built with clang 21.1.8, current compiler is 'Ubuntu clang version 18.1.3 (1ubuntu1)'" |
+
+FreeBSD's own compiler was taken along in the VM (15.2-RELEASE, `cc` is
+clang 21.1.8 with `libprivateclang.so.21` and `libprivatellvm.so.21`): 294
+files, 153 MB. The copy writes the same object as `cc` and the same
+`.comment`, finds its headers in the copy, and goes on doing so when `cc`,
+`/usr/lib/clang` and the libraries of the base system are moved away (all
+but `libtinfow`, which `/bin/sh` loads).
+
+Not tested: a snapshot with its compiler on an older or newer release than
+the one of the build, and in a `make release`.
+
+The suites with both steps, all in QEMU, the kernels of `main` and 14.5 with
+`INVARIANTS` and `WITNESS`:
+
+| Run | Result |
+|---|---|
+| `main`, amd64: `--suite` on `LIVEPATCH-DEBUG` | 979 checks, passed |
+| `main`, arm64: `--suite` on `LIVEPATCH-ARM64-DEBUG` | 920 checks, passed |
+| 14.5, amd64: `--suite` on `LIVEPATCH-DEBUG14` | 979 checks, passed |
+| `main`, amd64: `fuzz.vm` on `LIVEPATCH-DEBUG` | 2700 damaged modules, 300 of them of a patch with states: none bad, nothing left allocated |

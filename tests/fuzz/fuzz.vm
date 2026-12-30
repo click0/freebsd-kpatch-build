@@ -41,7 +41,7 @@
 # Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 
 @module hostname_tag ../realkernel/hostname.patch
-@module nanosleep_edom ../realkernel/nanosleep.patch --replace-set hostname_tag --replace-set no_such_set
+@module nanosleep_edom ../realkernel/nanosleep.patch --replace-set hostname_tag --replace-set no_such_set --state limit=2 --state form
 @module dctcp_shift ../realkernel/module.patch --hooks ../realkernel/obj-hooks.c --obj-coming cc_dctcp.ko=kpbhook_coming --obj-going cc_dctcp.ko=kpbhook_going --obj-check cc_dctcp.ko=kpbhook_check --obj-cancel cc_dctcp.ko=kpbhook_cancel
 @fuzz hostname_tag 300
 @fuzz nanosleep_edom 300

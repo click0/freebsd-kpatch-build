@@ -3,6 +3,13 @@
 ## Unreleased
 
 - The port (`port/sysutils/kpatch-build`) follows release 0.4.2.
+- `snapshot --compiler` takes the compiler of the build along: clang, its
+  headers and the shared libraries it loads, in a directory of the
+  archive. `build` in a directory unpacked from it compiles with that one,
+  whatever the host has by then. The copy is started and has to write the
+  kernel's `.comment` string before the archive is made, and `build`
+  compares every file of it with the manifest first
+  (`kpb/toolchain.py`; docs/PUBLISHING.md).
 - `build --keep-layout NAME`: a patch that adds members to a structure is
   built against the structure as it is, and the kernel keeps the new
   members beside the objects. The diff stays as it is: the tool finds each
@@ -82,6 +89,18 @@
 - README.md says how a patch is loaded and enabled when the system boots
   (`loader.conf`, `sysctl.conf`), and what happens to it under a new
   kernel. `tests/realkernel/preload.vm` does so.
+- `build --state NAME=VERSION` (repeatable; `kernel/` only) names what the
+  callbacks of a patch do to the system beside its functions, as
+  `klp_state` does in Linux. A cumulative patch that does not know a state
+  of the patch it is to replace, or only an older version of it, is
+  refused with `EINVAL`, and a plain patch with a state that an enabled
+  one has with `EBUSY`; before, what the callbacks had done was left
+  behind. The callbacks ask `livepatch_state_prev(name)` in which version
+  it is there; `kern.patch.<set>.states` shows them, `inspect` prints
+  them, and `hooks-template --state NAME` writes the callbacks to start
+  from. A shadow variable of the object NULL (one for the whole kernel)
+  no longer goes with `free(NULL)` when its id is followed. A kernel has
+  to be built with this `kernel/`. `state.vm`; docs/DESIGN.md 4.6.
 
 ## 0.4.2 (2026-12-29)
 

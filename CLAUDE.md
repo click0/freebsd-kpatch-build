@@ -68,12 +68,14 @@ kpb/members.py        members that a patch adds, kept beside their objects
 kpb/module.py         module records (kpatch_info), Makefile, finalize, reader
 kpb/meta.py           kpb_meta.c + Makefile for buildpatch.mk (--buildpatch)
 kpb/bmeta.py          bmake meta files (META_MODE): commands, files read
-kpb/hooks.py          template of a hooks file (callbacks, shadow variable)
+kpb/hooks.py          template of a hooks file (callbacks, shadow variable,
+                      state)
 kpb/snapshot.py       what later patches need of a kernel build directory:
                       an archive with a manifest (the sources the build
                       read, from the meta files or, without meta mode,
                       the .depend files and the makefiles make reads);
                       build checks a directory unpacked from one
+kpb/toolchain.py      the compiler of the build in a snapshot (--compiler)
 kpb/index.py          a list of published patch modules by the kernel's
                       build-id, signed and checked by openssl(1)
 kpb/build.py          FreeBSD pipeline: patch, meta files or make -n
@@ -204,7 +206,9 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       modules that refuse its unload, veto-hooks.c;
                       replace.vm: a cumulative
                       patch; replace-set.vm: one that names the set
-                      it replaces; module.vm: patches for cc_dctcp.ko, a
+                      it replaces; state.vm: one that takes over what
+                      the hooks of another have done, state-hooks.c;
+                      module.vm: patches for cc_dctcp.ko, a
                       module the LIVEPATCH-* configs are built with,
                       which comes and goes, one of them also for a
                       function of the kernel; twomodules.vm: one
@@ -463,7 +467,7 @@ applies to FreeBSD's branches, and opens an issue.
   `rv->nomark`); disable checks the module's functions. Test changes there with
   `run-cycle.sh --overlay -k LIVEPATCH-DEBUG --suite` (`SMP=4`): hostname,
   sysctl, nanosleep, callout, shadow, follow, veto, replace,
-  replace-set, module,
+  replace-set, state, module,
   twomodules, extmod, port (which fetches the source of a port once),
   busy, cold, ahead, stale, objhooks, data, methods, vars, own, keep,
   perthread, dtrace, nmi, mce, nmi-bodies and stress in one
@@ -571,7 +575,15 @@ applies to FreeBSD's branches, and opens an issue.
   the tool refuses it for another kernel side and with `--buildpatch`;
   `build --replace-set NAME` makes one that replaces only the sets it
   names: `livepatch_replaces`, `struct livepatch_md_replace`,
-  `kern.patch.<set>.replaces`), hooks of a set for a module
+  `kern.patch.<set>.replaces`), states of a set (`build --state
+  NAME=VERSION`: `livepatch_states`, `struct livepatch_md_state`,
+  `kern.patch.<set>.states`; what its hooks do to the system, which the
+  set that replaces it must know in that version or a later one:
+  `livepatch_states_take()`; the hooks ask `livepatch_state_prev()`,
+  from `pre_patch` to `post_patch` only, and keep what they need in a
+  shadow variable of the object NULL, never in the module: the older one
+  may be gone; the tool knows by the name of `livepatch_state_prev()`
+  whether `kernel/` has them), hooks of a set for a module
   (`build --obj-coming MODULE.ko=FUNC`, `--obj-going`:
   `livepatch_objhooks`, `struct livepatch_md_objhook`; they run when
   the set's functions in that module come into effect and go, by a
@@ -1077,7 +1089,13 @@ applies to FreeBSD's branches, and opens an issue.
   file that no object reads must be a C source or header, and an
   object without a `.depend` file refuses a patched file it may
   read); never the one way for the kernel and the other for its
-  modules. The manifest and the index are read from
+  modules. `snapshot --compiler` puts clang, its headers and its
+  shared libraries (not the C library's) into `kpb-compiler/`
+  (`toolchain.take()`), and starts the copy before it is written:
+  `build.check_compiler()` has the word on it, there and in every
+  `build`, which also compares the SHA-256 of each of its files first
+  (`snapshot.own_compiler()`) and never falls back to the host's for a
+  damaged one. The manifest and the index are read from
   outside (`SnapshotError`, `IndexFileError`, both `ValueError`;
   `tests/fuzz/test_fuzz_publish.py`). Neither command uploads
   anything. `index --sign-key` signs the bytes of the list by

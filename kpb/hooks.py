@@ -16,6 +16,11 @@ those modules, which run as the module's part of the patch comes into
 effect and goes ('build --obj-coming MODULE.ko=NAME --obj-going ...',
 kernel/ only).
 
+With state it shows how a state is made and taken over: what the patch
+does to the system beside its functions, which the cumulative patch that
+replaces it has to go on with ('build --state NAME=VERSION', kernel/
+only).
+
 Author: Vladyslav V. Prodan
 Contact: github.com/click0
 Version: 0.4.2
@@ -105,6 +110,46 @@ _FREE = """\
 	livepatch_shadow_free_all(%(upper)s_SHADOW_ID, NULL);
 """
 
+_STATE_PRE = """\
+	/*
+	 * The state "%(state)s": what this patch does to the system beside
+	 * its functions, in %(name)s_post_patch() for one.  Build with
+	 * --state %(state)s=1; a later patch that does it in another way
+	 * gets a higher number.
+	 */
+	switch (livepatch_state_prev("%(state)s")) {
+	case -1:
+		/* Not built with --state %(state)s. */
+		return (EINVAL);
+	case 0:
+		/*
+		 * Nobody has it: prepare here to make it.  What has to be
+		 * kept, a value to give back for one, goes into a shadow
+		 * variable of the object NULL: a later patch finds it there
+		 * when the module of this one is gone.
+		 */
+		break;
+	default:
+		/*
+		 * A patch that this one is to replace has it, in the version
+		 * returned.  Its callbacks do not run any more: prepare to
+		 * go on with what it has made.
+		 */
+		break;
+	}
+"""
+
+_STATE_POST = """\
+	/*
+	 * Make the state "%(state)s", or take it over, as
+	 * livepatch_state_prev("%(state)s") says here too.
+	 */
+"""
+
+_STATE_UNPATCH = """\
+	/* Undo the state "%(state)s", whichever patch has made it. */
+"""
+
 _BODY = """\
 
 /*
@@ -115,7 +160,7 @@ int
 %(name)s_pre_patch(void)
 {
 
-%(follow)s	return (0);
+%(state_pre)s%(follow)s	return (0);
 }
 
 /*
@@ -127,8 +172,7 @@ void
 {
 
 	if (error != 0) {
-%(failed)s	}
-}
+%(failed)s%(state_post)s}
 
 /*
  * Before the old code is restored.  A value other than 0 refuses.
@@ -150,7 +194,7 @@ void
 
 	if (error != 0)
 		return;
-%(free)s}
+%(state_undo)s%(free)s}
 """
 
 _OBJ = """\
@@ -219,9 +263,10 @@ def shadow_id(name):
     return "0x%08x" % (zlib.crc32(name.encode()) or 1)
 
 
-def render(name, shadow=False, modules=()):
+def render(name, shadow=False, modules=(), state=None):
     """The text of the template; name prefixes the functions.  modules:
-    file names of modules ("foo.ko") to write hooks for."""
+    file names of modules ("foo.ko") to write hooks for; state: the name of
+    a state to show (build --state)."""
     if not NAME_RE.match(name):
         raise ValueError("%r cannot start the name of a C function" % name)
     stems = []
@@ -234,12 +279,21 @@ def render(name, shadow=False, modules=()):
     v = {"name": name, "upper": name.upper(), "version": __version__,
          "shadow_id": shadow_id(name),
          "follow": "", "failed": "\t\t/* The switch failed. */\n",
-         "free": ""}
+         "free": "", "state": state, "state_pre": "", "state_post": "\t}\n",
+         "state_undo": ""}
+    if state is not None:
+        if not NAME_RE.match(state):
+            raise ValueError("%r cannot be the name of a state" % state)
+        v["state_pre"] = _STATE_PRE % v
+        v["state_post"] = "\t\treturn;\n\t}\n" + _STATE_POST % v
+        v["state_undo"] = _STATE_UNPATCH % v
     if shadow:
         v["follow"] = _FOLLOW % v
         v["failed"] = _UNFOLLOW % v
         v["free"] = _FREE % v
-    text = (_HEAD + (_SHADOW_HEAD if shadow else "") + _BODY) % v
+    text = (_HEAD + (_SHADOW_HEAD if shadow else "#include "
+                     "<sys/livepatch.h>\n" if state is not None else "") +
+            _BODY) % v
     if modules:
         text = text.replace("#include <sys/kernel.h>\n",
                             "#include <sys/kernel.h>\n"
