@@ -1609,6 +1609,24 @@ livepatch_unbind(struct livepatch_file *f, struct livepatch_target *t)
 }
 
 /*
+ * What the linker of modules gives a reference to __this_linker_file
+ * (kern_linker.c; THIS_MODULE of LinuxKPI): the file it is in.  In the new
+ * code of a module's function that is the module, and the linker would take
+ * the patch, which is gone one day.  The tool looks for this function to
+ * know that a kernel can do that.
+ */
+static __noinline bool
+livepatch_sym_file(linker_file_t lf, const char *name, uintptr_t *addr)
+{
+
+	if (lf == linker_kernel_file ||
+	    strcmp(name, "__this_linker_file") != 0)
+		return (false);
+	*addr = (uintptr_t)lf;
+	return (true);
+}
+
+/*
  * Resolve the records that name t (NULL: the kernel) in tlf, which is t
  * loaded or being loaded.
  */
@@ -1629,6 +1647,8 @@ livepatch_bind(struct livepatch_file *f, struct livepatch_target *t,
 		if (f->reloc_target[i] != t)
 			continue;
 		r = &f->md->relocs[i];
+		if (livepatch_sym_file(tlf, r->sym, &f->reloc_addr[i]))
+			continue;
 		error = livepatch_sym(tlf, r->sym, r->sympos,
 		    (r->flags & LIVEPATCH_USING_SYMPOS) != 0, STT_NOTYPE,
 		    &f->reloc_addr[i], NULL);

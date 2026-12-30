@@ -27,6 +27,7 @@ import zlib
 
 from . import a64, elf, x86
 from .diff import SDT_TRACEPOINT_SET, SDT_TRACEPOINT_SIZE
+from .module import SET_ENDS
 
 AMD64_JMP_LEN = 5
 AMD64_PUSH_RBP = 0x55
@@ -58,6 +59,11 @@ REQUEST_PATH = ("amd64_syscall", "do_el0_sync", "userland_sysctl",
 # What ld defines itself, as a local symbol, when it links a module as a
 # shared object (arm64).
 LINKER_SYMBOLS = ("_DYNAMIC", "_GLOBAL_OFFSET_TABLE_")
+
+# What stands for the module itself in the code of a module: the linker of
+# the kernel gives it the struct linker_file of the file it is in
+# (kern_linker.c; THIS_MODULE of LinuxKPI).
+THIS_FILE = "__this_linker_file"
 
 
 class KernelError(Exception):
@@ -602,6 +608,26 @@ class ModuleImage:
                               (name, srcfile or "-", "static" if want_local
                                else "global", self.path))
         return picked[0]
+
+    def set_end(self, name):
+        """(sympos, Symbol) of the start or the end of one of the module's
+        linker sets (SET_FOREACH()); None for another name, and for a set
+        that the module does not have.  In a relocatable module the symbol
+        is one that the file does not define: the kernel makes it a
+        defined one as it links the module, and counts it from then on."""
+        start = next((p for p in SET_ENDS if name.startswith(p)), None)
+        sec = start and self.elf.section(name[len(start):])
+        if not sec or not sec.is_alloc:
+            return None
+        there = self.matches(name) or [
+            s for s in self.elf.symbols if s.name == name and
+            s.shndx == elf.SHN_UNDEF]
+        if len(there) != 1:
+            raise KernelError(
+                "%s has the linker set %s, but no code that goes through "
+                "it: the kernel does not know where it is" % (
+                    self.name, sec.name))
+        return 0, there[0]
 
     def _was_global(self, sym):
         """Whether a local symbol is one the build made local: the last

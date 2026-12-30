@@ -173,7 +173,9 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       a table of functions, a variable and constants
                       (kpbmod_data.c, module-data, module-data-two)
                       and an eleventh with a per-CPU and a per-vnet
-                      variable (kpbmod_vars.c, module-vars), which
+                      variable (kpbmod_vars.c, module-vars) and a
+                      twelfth that shows its linker file and linker
+                      sets (kpbmod_own.c, module-own), which
                       run-cycle.sh copies to sys/modules/kpbmod of the
                       tree, as it does kpbuse/, a module that takes a
                       function from kpbmod.ko (module-use)
@@ -217,6 +219,9 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       patches add, one of them in ip_input()
                       (ip-vars.patch), with jails that have their own
                       network stack;
+                      own.vm: what the linker gives a module for
+                      itself: its linker file (THIS_MODULE), the
+                      ends of its linker sets;
                       perthread.vm: sets switched thread by thread,
                       over sleeping threads and turned round, and
                       perthread-module.vm (a module's functions) and
@@ -859,6 +864,12 @@ applies to FreeBSD's branches, and opens an issue.
   code become a load of the variable's own address (`self.copies`), also
   when another file of the patch defines it (`extract.added_globals()`).
   `vars.vm`, `tests/test_data.py`.
+- Names that the linker of modules resolves for each file on its own
+  (`Extractor.module_own()`): `__this_linker_file` (`THIS_MODULE`) and the
+  ends of a module's linker sets are relocs with the module as their
+  object, never undefined symbols of the patch (docs/DESIGN.md 4.8). The
+  tool knows by the function `livepatch_sym_file()` whether `kernel/` can
+  give the first. `own.vm`.
 - A patch that gives a structure another layout is refused, by the debug
   information of the original and of the patched objects
   (`layout.check()`, called when it is known which objects something is

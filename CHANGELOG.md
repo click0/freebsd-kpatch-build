@@ -3,6 +3,12 @@
 ## Unreleased
 
 - The port (`port/sysutils/kpatch-build`) follows release 0.4.2.
+- New code for a function of a module may use `THIS_MODULE` of LinuxKPI
+  and go through the module's own linker sets (`SET_FOREACH()`). `build`
+  warned that such a patch would not load; with `THIS_MODULE` it did
+  load, and the new code took the patch for the module. A kernel with an
+  older `kernel/` needs the new one for `THIS_MODULE`, and `build` says
+  so. `own.vm`; docs/DESIGN.md 4.8.
 
 ## 0.4.2 (2026-12-29)
 

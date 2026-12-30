@@ -23,7 +23,8 @@ import tempfile
 
 from . import (__version__, build, diff, elf, extract, hooks, index, layout,
                meta, module, patchmap, snapshot)
-from .kernel import SIDES, KernelError, KernelImage, ModuleImage
+from .kernel import (SIDES, THIS_FILE, KernelError, KernelImage,
+                     ModuleImage)
 
 
 def default_objdir(srcdir, kernconf):
@@ -558,7 +559,11 @@ def cmd_inspect(args):
                 if note not in notes:
                     notes.append(note)
             continue
+        if name == THIS_FILE and obj != module.KERNEL:
+            continue            # the module itself, there when it is
         m = img.matches(name)
+        if not m and kind == "reloc" and obj != module.KERNEL:
+            m = [sym for _pos, sym in filter(None, [img.set_end(name)])]
         if pos < 0 or pos >= len(m):
             problems.append("%s %s: sympos %d out of range (%d "
                             "candidates%s)" % (

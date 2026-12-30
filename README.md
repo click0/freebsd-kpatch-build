@@ -589,7 +589,9 @@ patch's hooks for a module as the module comes and goes and the patch
 is switched; `data.vm` changes static data of a module and an operation
 of the file system the VM runs from (`--change-data`); `vars.vm` adds
 per-CPU and per-vnet variables to `ip_input()` and to a module and counts
-packets in two jails; `perthread.vm` switches the same patches thread by thread
+packets in two jails; `own.vm` has a patch whose code asks for the
+module's own linker file and linker sets;
+`perthread.vm` switches the same patches thread by thread
 (`--per-thread`): over a sleeping thread the switch starts, stays open
 until the thread has left, and can be turned round, and nothing is
 stopped while it waits; a sleeper in the way is woken on request

@@ -46,6 +46,7 @@ MFLAGS = [f for f in KFLAGS if f != "-fno-pic"] + ["-fPIC"]
 SPLIT = ["-ffunction-sections", "-fdata-sections"]
 KERNBASE = 0xFFFF000000000000
 MODBASE = 0xFFFF0000C3200000
+LINKER_FILE = 0xFFFF00010B1C4A80        # of a module, in the kernel's heap
 
 # Data of each size, of the file and of the kernel, read and written.
 REFS = """
@@ -164,6 +165,8 @@ class Loaded:
             if rec["obj"] != "kernel":
                 image = self.target
                 assert rec["obj"] == image.name, rec
+                if rec["sym"] == kernel.THIS_FILE:
+                    return LINKER_FILE
             return image.matches(rec["sym"])[rec["sympos"]].value
         if sym.shndx != elf.SHN_UNDEF:
             return MODBASE + sym.value
@@ -837,6 +840,39 @@ class Arm64ModuleTest(unittest.TestCase):
             "the kernel does not find the set 'set_of_an_object': no "
             "symbol '%sset_of_an_object'" % e for e in module.SET_ENDS])
 
+    def test_names_that_mean_the_module(self):
+        # Its linker file, which is nowhere yet, so the code needs the
+        # whole address; the ends of its set are places in the module.
+        text = ("extern char __this_linker_file;\n"
+                "extern int *__attribute__((weak)) __start_set_own;\n"
+                "extern int *__attribute__((weak)) __stop_set_own;\n"
+                "static int one = 1;\nstatic int *const in_set[3]\n"
+                "__attribute__((used, section(\"set_own\"))) = "
+                "{ &one, &one, &one };\n"
+                "int __attribute__((noinline)) own_count(int x)\n"
+                "{ return &__stop_set_own - &__start_set_own + x; }\n"
+                "void *mod_entry(int x)\n"
+                "{ return own_count(x + %d) ? &__this_linker_file : 0; }\n")
+        self.sources["own.c"] = text % 0
+        m = kernel.ModuleImage(self.module(
+            os.path.join(self.tmp, "own"), "own.ko",
+            [self.compile("own", "own.c", text % 0, MFLAGS)]))
+        with mock.patch.object(extract, "_HAS_FILES", "_start"):
+            ex = self.extract("own.c", (text % 1).replace(
+                "+ x;", "+ x + 2;"), m, "own")
+        self.assertEqual(ex.warnings, [])
+        self.assertEqual(
+            sorted((r.real_name, r.sympos, r.obj) for r in ex.relocs),
+            [(n, 0, "own.ko") for n in (
+                "__start_set_own", "__stop_set_own", "__this_linker_file")])
+        ends = [m.set_end(e + "set_own")[1].value for e in module.SET_ENDS]
+        self.assertEqual(ends[0], m.elf.section("set_own").addr)
+        self.assertEqual(ends[1] - ends[0], 24)
+        there = Loaded(Arm64Test.link(self, "own", [ex]), self.kimg, m)
+        fns = {f.name: f.new_name for f in ex.funcs}
+        self.assertEqual(sorted(there.reached(fns["own_count"])[0]), ends)
+        data, calls = there.reached(fns["mod_entry"])
+        self.assertEqual((data, len(calls)), ([LINKER_FILE], 1))
 
 if __name__ == "__main__":
     unittest.main()

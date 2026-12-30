@@ -1014,6 +1014,23 @@ only `kernel`. What is different about a module:
   already. When the name is one of those symbols, any module that
   defines it will do. With two answers, or none, the name stays
   undefined and the build warns that the patch will not load.
+- **Names that mean the module itself.** The linker of modules gives some
+  undefined names a value of its own for each file it links:
+  `__this_linker_file` is the file (`THIS_MODULE` of LinuxKPI, the owner
+  of what a driver registers), and `__start_set_NAME` and
+  `__stop_set_NAME` are the ends of the file's linker set
+  (`SET_FOREACH()`). Left undefined in the patch, the first would be the
+  patch, which can be unloaded before the module; the ends, weak
+  symbols, would make an empty set or that of the kernel, if it has one
+  of the name. They are relocs with the module as their object, too. The
+  ends are symbols of the module once it is linked, so any `kernel/`
+  finds them (`ModuleImage.set_end()`); the file it gives itself
+  (`livepatch_sym_file()`), and for a kernel without this function
+  `build` refuses the patch. Both change as the module goes and comes
+  back. On amd64 the code of a module has 32 bits for an address and
+  the linker file is not near it: there `THIS_MODULE` is cut to its
+  lower half, in the new code as in the old, and only a pointer in data
+  is whole. (`own.vm`)
 - **Which build.** The kernel keeps no build-id of a module. The patch
   lists the modules it changes or refers to: `livepatch_objs`, an array
   of `struct livepatch_md_obj` that ends with an entry without a name.
@@ -2763,6 +2780,11 @@ open; the branch's form has neither.
     patch was loaded and one made after it; what one counts the others do
     not have; a patch that finds no room for its per-CPU variables is not
     loaded; the room comes back with the unload, ten times;
+  - `tests/realkernel/own.vm`: a patch for a function of `kpbmod.ko` that
+    shows the module's linker file and counts two of its linker sets, one
+    of which the kernel has too. The new code sees what the old one saw,
+    also after the module has gone and come back and when the patch was
+    there first;
   - `tests/realkernel/perthread.vm`: the patches of `busy.vm` built
     with `--per-thread`. With a thread asleep in the old function the
     enable returns and the switch stays open: other threads run the

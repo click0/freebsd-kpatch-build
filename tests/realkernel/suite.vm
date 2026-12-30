@@ -31,6 +31,7 @@
 @include objhooks.vm
 @include data.vm
 @include vars.vm
+@include own.vm
 @include perthread.vm
 @include dtrace.vm
 @include nmi.vm
