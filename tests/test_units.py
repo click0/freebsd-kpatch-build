@@ -1139,10 +1139,11 @@ class HooksTemplateTest(TmpCase):
         part of the kernel's <sys/livepatch.h>."""
         inc = self.path("inc")
         os.makedirs(os.path.join(inc, "sys"))
-        for n in ("kernel.h", "malloc.h"):
+        for n, text in (
+                ("kernel.h", ""), ("linker.h", "struct linker_file;\n"),
+                ("malloc.h", "#define M_NOWAIT 1\n#define M_WAITOK 2\n")):
             with open(os.path.join(inc, "sys", n), "w") as fh:
-                fh.write("#define M_NOWAIT 1\n#define M_WAITOK 2\n"
-                         if n == "malloc.h" else "")
+                fh.write(text)
         with open(os.path.join(ROOT, "kernel", "sys", "sys",
                                "livepatch.h")) as fh:
             text = fh.read()
@@ -1169,10 +1170,14 @@ class HooksTemplateTest(TmpCase):
             # build to use.
             self.assertEqual(text.count("--obj-coming"), len(mods))
             for obj, stem in zip(mods, ("cc_dctcp", "if_x")):
-                for h in module.OBJHOOK_NAMES:
+                for h in module.OBJHOOK_NAMES + module.OBJCHECK_NAMES:
                     fn = "%s_%s_%s" % (name, stem, h)
                     self.assertIn("--obj-%s %s=%s" % (h, obj, fn), text)
-                    self.assertIn("\nvoid\n%s(void)\n{\n}\n" % fn, text)
+                    self.assertIn("\n%s\n%s(struct linker_file *lf)\n{\n%s}"
+                                  "\n" % (("int", fn, "\n\treturn (0);\n")
+                                         if h == "check" else
+                                         ("void", fn, "")), text)
+            self.assertEqual("#include <sys/linker.h>\n" in text, bool(mods))
             self.assertEqual("livepatch_shadow_free_all(" in text, shadow)
             # The variables go with their objects, from before the
             # switch; a switch that failed takes the request back.
@@ -3130,8 +3135,8 @@ os.execv(sys.executable, [sys.executable, %(fakemake)r] + sys.argv[1:])
             d, ex, relas = self.extract_pair(name, base, text)
             self.assertEqual((d.changed, d.new_funcs, d.parts, d.errors),
                              (["foo"], [], parts, []), name)
-            self.assertEqual(len(d.warnings), 1)
-            self.assertTrue(d.warnings[0].startswith(warning))
+            self.assertEqual((d.warnings, d.old_parts),
+                             ([], {"foo.cold": "foo"}))
             self.assertEqual(ex.errors, [])
             # The function alone is redirected, and each way between the
             # two is one between the new ones.
@@ -3151,6 +3156,13 @@ os.execv(sys.executable, [sys.executable, %(fakemake)r] + sys.argv[1:])
         build.print_report([d], [ex], fh=fh)
         self.assertIn("    changed  foo\n    part     foo.cold (of foo)\n",
                       fh.getvalue())
+        # A kernel that looks for threads in the part needs no word of it.
+        with mock.patch.object(build, "_HAS_PARTS", "_start"):
+            build.check_parts([d], self.kimg)
+        self.assertEqual(d.warnings, [])
+        build.check_parts([d], self.kimg)
+        self.assertEqual(len(d.warnings), 1)
+        self.assertTrue(d.warnings[0].startswith(warning))
         # The kernel's only: gone from the new code, which is still in two
         # places in the kernel.  The patch's only: nothing to say.
         one = base.replace("jg      .text.unlikely.foo", "nop")
@@ -3159,11 +3171,11 @@ os.execv(sys.executable, [sys.executable, %(fakemake)r] + sys.argv[1:])
         d, ex, _relas = self.extract_pair("split4", base, one)
         self.assertEqual((d.changed, d.parts, d.removed_funcs, d.errors),
                          (["foo"], {}, ["foo.cold"], []))
-        self.assertEqual(len(d.warnings), 1)
+        self.assertEqual(d.old_parts, {"foo.cold": "foo"})
         d, ex, _relas = self.extract_pair("split5", one, base)
         self.assertEqual((d.changed, d.new_funcs, d.parts, d.errors),
                          (["foo"], [], {"foo.cold": "foo"}, []))
-        self.assertEqual((d.warnings, ex.errors), ([], []))
+        self.assertEqual((d.warnings, d.old_parts, ex.errors), ([], {}, []))
         # Both new, and neither changed.
         nothing = "int foo_is_not_here;\n"
         d, ex, _relas = self.extract_pair("split6", nothing, base)
@@ -3172,8 +3184,8 @@ os.execv(sys.executable, [sys.executable, %(fakemake)r] + sys.argv[1:])
         d, _ex, _relas = self.extract_pair(
             "split7", base, base + "int more(int);"
             "int more(int x) { return (x * 3); }\n")
-        self.assertEqual((d.new_funcs, d.parts, d.warnings),
-                         (["more"], {}, []))
+        self.assertEqual((d.new_funcs, d.parts, d.old_parts, d.warnings),
+                         (["more"], {}, {}, []))
         # Two that are not known to be one.
         d, _ex, _relas = self.extract_pair(
             "split8", base.replace("foo.cold", "bar"),
@@ -3208,9 +3220,10 @@ os.execv(sys.executable, [sys.executable, %(fakemake)r] + sys.argv[1:])
         kept, d.line_only = d.line_only, []
         d.changed = sorted(d.changed + kept)
         diff.settle_parts(obj, obj, d)
-        self.assertEqual((d.changed, d.parts, len(d.warnings)),
+        self.assertEqual((d.changed, d.parts, d.old_parts),
                          (["f", "g", "h.cold"],
-                          {"f.cold": "f", "g.cold.7": "g"}, 2))
+                          {"f.cold": "f", "g.cold.7": "g"},
+                          {"f.cold": "f", "g.cold.7": "g"}))
 
     @unittest.skipUnless(shutil.which("gcc"), "needs gcc")
     def test_parts_as_gcc_makes_them(self):

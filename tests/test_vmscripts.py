@@ -35,7 +35,7 @@ sys.path.insert(0, os.path.join(ROOT, "tools", "vmtest"))
 
 import relaxko  # noqa: E402
 import vm  # noqa: E402
-from kpb import elf, x86  # noqa: E402
+from kpb import diff, elf, x86  # noqa: E402
 
 
 def scripts():
@@ -200,9 +200,10 @@ class VmScriptsTest(unittest.TestCase):
                           "mod_statics", "mod_two", "mod_use", "ext_fix",
                           "ext_both",
                           "re_probe", "mod_hold",
-                          "hold_all", "mod_fault", "host_nano", "mod_data",
+                          "hold_all", "mod_fault", "mod_cold", "pt_cold",
+                          "host_nano", "mod_data",
                           "mod_stale", "priv_note",
-                          "mod_objhook", "data_two",
+                          "mod_objhook", "pt_objcheck", "data_two",
                           "data_pt", "vop_short", "mod_methods",
                           "methods_two", "methods_pt", "pci_pnpinfo",
                           "mod_vars", "ip_vars",
@@ -225,7 +226,8 @@ class VmScriptsTest(unittest.TestCase):
                           "nmi_step", "mca_quiet", "nmi_bodies",
                           "bodies_pt"])
         self.assertEqual([m[0] for m in mods if "--per-thread" in m],
-                         ["host_nano", "data_pt", "methods_pt", "keep_pt",
+                         ["pt_cold", "host_nano", "pt_objcheck", "data_pt",
+                          "methods_pt", "keep_pt",
                           "pt_hold", "pt_all", "pt_two", "pt_first",
                           "host_pt", "nano_pt", "pt_entry", "req_pt"])
         items, mods = vm.parse_script(os.path.join(RK, "suite-upstream.vm"))
@@ -1286,6 +1288,58 @@ class TestModuleTest(unittest.TestCase):
         self.assertIn(("pt_call", "module-call.patch", ("--per-thread",)),
                       [(m[0], os.path.basename(m[1]), m[2:]) for m in mods])
 
+    @unittest.skipUnless(shutil.which("clang"), "needs clang")
+    def test_a_function_in_two_parts(self):
+        """cold.vm: kpbmod_cold.cold is one more function for the symbol
+        table, which kpbmod_cold() jumps to and which jumps back into its
+        middle, on both architectures, and only it has a call."""
+        text = self.read("kpbmod_cold.c")
+        asm = re.search(r"(?s)\n(#ifdef __aarch64__\n__asm__\(.*?\n#endif\n)",
+                        text).group(1)
+        self.assertEqual(asm.count("__asm__("), 2)
+        tmp = tempfile.mkdtemp(prefix="kpb-vm.")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        src = os.path.join(tmp, "cold.c")
+        with open(src, "w") as f:
+            f.write(asm)
+        for arch in ("x86_64", "aarch64"):
+            obj = os.path.join(tmp, arch + ".o")
+            p = subprocess.run(["clang", "--target=%s-unknown-freebsd15" %
+                                arch, "-c", "-o", obj, src],
+                               stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT,
+                               universal_newlines=True)
+            if "unknown target" in p.stdout or "No available" in p.stdout:
+                continue
+            self.assertEqual(p.returncode, 0, p.stdout)
+            oi = diff.ObjInfo(obj, "kpbmod_cold.c")
+            self.assertEqual(sorted(oi.funcs), ["kpbmod_cold",
+                                                "kpbmod_cold.cold"])
+            jumps = []
+            for name, sym in sorted(oi.funcs.items()):
+                for r in oi.relas_in(sym.shndx, sym.value,
+                                     sym.value + sym.size):
+                    other, off = diff.reached(oi, sym.shndx, r)
+                    jumps.append((name, other and other.name,
+                                  0 < off < (other.size if other else 0)))
+            self.assertEqual(jumps, [
+                ("kpbmod_cold", "kpbmod_cold.cold", False),
+                ("kpbmod_cold.cold", None, False),      # the call
+                ("kpbmod_cold.cold", "kpbmod_cold", True)], arch)
+            for m in ("amd64", "aarch64"):
+                self.assertIn("kpbmod_cold.c", self.sources(m))
+        with open(os.path.join(RK, "module-cold.patch")) as f:
+            patch = f.read()
+        self.assertEqual(re.findall(r'(?m)^[+-]"(\S+|.*?)\\n"', patch), [
+            "\tadd\tw0, w0, #50", "\tadd\tw0, w0, #150",
+            "\tadd\t$50, %eax", "\tadd\t$150, %eax"])
+        _, mods = vm.parse_script(os.path.join(RK, "cold.vm"))
+        self.assertEqual([(m[0], os.path.basename(m[1]), m[2:])
+                          for m in mods],
+                         [("mod_cold", "module-cold.patch", ()),
+                          ("pt_cold", "module-cold.patch",
+                           ("--per-thread",))])
+
     def test_machine_checks(self):
         """mce.vm: a patch for the function that the handler of a machine
         check scans the banks with, which is not one of those that
@@ -1439,7 +1493,7 @@ class TestModuleTest(unittest.TestCase):
                      "module-nmi.patch", "module-stale.patch",
                      "module-back.patch", "module-entry.patch",
                      "module-sdt.patch", "module-fault.patch",
-                     "module-call.patch"):
+                     "module-call.patch", "module-cold.patch"):
             with open(os.path.join(RK, name)) as f:
                 parts = re.split(r"(?m)^(?=--- a/)", f.read())
             for part in parts:
@@ -1464,7 +1518,7 @@ class TestModuleTest(unittest.TestCase):
                                 "kpbmod_nmi.c", "kpbmod_stale.c",
                                 "kpbmod_back.c", "kpbmod_entry.c",
                                 "kpbmod_sdt.c", "kpbmod_fault.c",
-                                "kpbmod_call.c"})
+                                "kpbmod_call.c", "kpbmod_cold.c"})
 
 
 class ExternalTestModuleTest(unittest.TestCase):

@@ -55,6 +55,33 @@
   uses `VNET_START` or `DPCPU_START`, got the patch's own set instead
   when the same patch brings a sysctl or a new `VNET_DEFINE()` or
   `DPCPU_DEFINE()` variable. It is the kernel's now, with any `kernel/`.
+- `build` warns of a macro that has another value with the patch (`JOB_BUSY
+  4 (was 2)`), as it does of the constants of an enumeration: the objects
+  that are there hold the old one. It asks the preprocessor of the build,
+  and only when a patched file defines a macro in another way.
+  `kpb/macros.py`, `tests/test_macros.py`; docs/DESIGN.md 2.
+- Hooks for a module that can refuse (`kernel/` only): `build --obj-check
+  MODULE.ko=FUNC` runs before the functions of a patch in that module come
+  into effect; a value other than 0 keeps the patch from being enabled, or
+  the module from being loaded under the enabled patch. `--obj-cancel`
+  undoes what it has done when something else refuses. All hooks for a
+  module are given that module now (`struct linker_file *`): a hooks file
+  written for `--obj-coming` or `--obj-going` before has to take the
+  argument, and `build` says so for a kernel that does not give it.
+  `struct livepatch_md_objcheck`, `tests/realkernel/objhooks.vm`;
+  docs/DESIGN.md 4.8.
+- A switch sees a thread in the part of a function that gcc has moved
+  elsewhere (`foo.cold`): `kernel/` looks for the part when it binds the
+  function. `build` warned of it before, and still does for a kernel that
+  does not look. `tests/realkernel/cold.vm`; docs/DESIGN.md 2.
+- The build of a module is told by its data too, not by its code alone: a
+  module that was built with another first value of a variable no longer
+  passes for the one that a patch was made for. The text of strings does
+  not count. A kernel has to be built with this `kernel/`; for one with an
+  older one the tool goes on as before. docs/DESIGN.md 4.8.
+- README.md says how a patch is loaded and enabled when the system boots
+  (`loader.conf`, `sysctl.conf`), and what happens to it under a new
+  kernel. `tests/realkernel/preload.vm` does so.
 
 ## 0.4.2 (2026-12-29)
 

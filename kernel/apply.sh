@@ -79,7 +79,7 @@ if [ -f "$SYS/kern/kern_kpatch.c" ]; then
 fi
 
 DIFF=$HERE/patches/link_elf_obj.c.diff
-if grep -q link_elf_obj_livepatch_crc "$SYS/kern/link_elf_obj.c"; then
+if grep -q link_elf_obj_livepatch_sum "$SYS/kern/link_elf_obj.c"; then
 	HOOKS=done
 elif grep -q livepatch_link_prepare "$SYS/kern/link_elf_obj.c"; then
 	die "sys/kern/link_elf_obj.c has the hooks of an older version;" \
@@ -94,7 +94,7 @@ LINK=$SYS/kern/link_elf.c
 LINKDIFF=$HERE/patches/link_elf.c.diff
 [ -f "$LINK" ] || die "no sys/kern/link_elf.c in $1"
 [ -f "$SYS/conf/files.arm64" ] || die "no sys/conf/files.arm64 in $1"
-if grep -q link_elf_livepatch_crc "$LINK"; then
+if grep -q link_elf_livepatch_sum "$LINK"; then
 	LINKS=done
 elif grep -q livepatch_link_prepare "$LINK"; then
 	die "sys/kern/link_elf.c has the hooks of an older version;" \

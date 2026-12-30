@@ -63,8 +63,8 @@ build of it. `kpbmod.ko` is the test module of `twomodules.vm` and
 `busy.vm` (`tests/realkernel/kpbmod`: two files with the same static
 names, and a sysctl that keeps its writer asleep in the module);
 it is not part of FreeBSD, and `run-cycle.sh` copies its directory to
-`sys/modules/kpbmod` of the tree before the kernel is built. `preload.vm` has the boot loader load the patch (`nextboot
--e dctcp_shift_load=YES`), so the suite boots the kernel under test
+`sys/modules/kpbmod` of the tree before the kernel is built. `preload.vm` has the boot loader load the patch (by
+`loader.conf`, then by `nextboot -e dctcp_shift_load=YES`), so the suite boots the kernel under test
 three times. `run-cycle.sh` leaves `NO_MODULES=yes` out for a config
 with such a line and puts the modules on the transfer disk, `boot.vm`
 copies them next to the kernel under test. Before that they go through

@@ -32,7 +32,7 @@ sys.path.insert(0, os.path.dirname(HERE))
 
 import test_bmeta as tb  # noqa: E402
 import test_pipeline as tp  # noqa: E402
-from kpb import build, cli, diff, elf, extract, module  # noqa: E402
+from kpb import build, cli, diff, elf, extract, kernel, module  # noqa: E402
 from kpb.kernel import (KernelError, KernelImage, ModuleImage,  # noqa: E402
                         OtherModules)
 
@@ -120,6 +120,10 @@ class ModuleCase(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        # The test kernel has nothing of kernel/, which sums up a module's
+        # data.
+        cls.sums = mock.patch.object(kernel, "_HAS_SUM", "_start")
+        cls.sums.start()
         cls.tmp = tempfile.mkdtemp(prefix="kpb-mod.")
         cls.tree = os.path.join(cls.tmp, "tree")
         cls.objdir, cls.ko, cls.src, cls.patch = module_tree(cls.tree)
@@ -130,6 +134,7 @@ class ModuleCase(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        cls.sums.stop()
         if not os.environ.get("KPB_KEEP"):
             shutil.rmtree(cls.tmp, ignore_errors=True)
 
@@ -228,11 +233,15 @@ class ModuleImageTest(ModuleCase):
 
         # The same source, built in another directory.
         self.assertEqual(rebuild("mod_util.c", util), (n, crc))
-        # One function grew; one has another constant, and its old size.
+        # One function grew; one has another constant, and its old size;
+        # a variable starts with another value.
+        self.assertEqual(util.count("mod_state = 40;"), 1)
         other = [rebuild("mod_main.c", grown),
-                 rebuild("mod_util.c", util.replace("x * 10", "x * 12"))]
-        self.assertEqual([o[0] for o in other], [n, n])
-        self.assertEqual(len({crc} | {o[1] for o in other}), 3)
+                 rebuild("mod_util.c", util.replace("x * 10", "x * 12")),
+                 rebuild("mod_util.c", util.replace("mod_state = 40;",
+                                                    "mod_state = 41;"))]
+        self.assertEqual([o[0] for o in other], [n, n, n])
+        self.assertEqual(len({crc} | {o[1] for o in other}), 4)
 
     def test_patchable(self):
         m = ModuleImage(self.ko)
@@ -562,6 +571,26 @@ class ModuleBuildTest(ModuleCase):
         self.assertNotIn("demo.ko+", out)
         self.assertIn("func  mod_run #0 (demo.ko) ->", out)
 
+    def test_a_kernel_that_sums_the_code_alone(self):
+        # What kernel/ had before livepatch_md_module_sum().
+        both = [ModuleImage(self.ko).func_id(d) for d in (True, False)]
+        self.assertNotEqual(both[0], both[1])
+        self.assertEqual(ModuleImage(self.ko, False).func_id(), both[1])
+        with mock.patch.object(kernel, "_HAS_SUM", "no_such_function"):
+            ko, log = self.build()
+            self.assertIn("id %08x" % both[1][1], log)
+            self.assertEqual(module.PatchModule(ko).objs[0]["id"],
+                             both[1][1])
+            rc, out, _err = main("inspect", "--kernel", self.kernel, ko)
+            self.assertEqual(rc, 0, out)
+        # The other kernel refuses it, and without one nobody can tell.
+        rc, out, _err = main("inspect", "--kernel", self.kernel, ko)
+        self.assertEqual(rc, 1)
+        self.assertIn("id %08x; %s has 8, %08x)" % (
+            both[1][1], self.ko, both[0][1]), out)
+        rc, out, _err = main("inspect", "--target", self.ko, ko)
+        self.assertEqual(rc, 0, out)
+
     def test_inspect_with_another_build_of_the_module(self):
         ko, _log = self.build()
         other = os.path.join(self.work(), "demo.ko")
@@ -694,9 +723,12 @@ class ModuleBuildTest(ModuleCase):
         os.makedirs(w)
         hooks = os.path.join(w, "hooks.c")
         with open(hooks, "w") as fh:
-            fh.write("static int n;\n"
-                     "void demo_coming(void) { n++; }\n"
-                     "void demo_going(void) { n--; }\n")
+            fh.write("struct linker_file;\nstatic int n;\n"
+                     "void demo_coming(struct linker_file *lf) { n++; }\n"
+                     "void demo_going(struct linker_file *lf) { n--; }\n"
+                     "int demo_check(struct linker_file *lf) "
+                     "{ return (n); }\n"
+                     "void demo_cancel(struct linker_file *lf) { n = 0; }\n")
         ko, _log = self.build(hooks=hooks, name="hooked_module",
                               obj_coming=["demo.ko=demo_coming"],
                               obj_going=["demo.ko=demo_going"])
@@ -726,11 +758,49 @@ class ModuleBuildTest(ModuleCase):
             "coming": None, "going": "demo_going"}])
         rc, out, _err = main("inspect", ko)
         self.assertIn("  hooks demo.ko: going=demo_going\n", out)
+        # Those that can refuse are a list of their own, which the kernel
+        # has to know.
+        given = {"obj_check": ["demo.ko=demo_check"],
+                 "obj_cancel": ["demo.ko=demo_cancel"]}
+        with mock.patch.object(build, "_HAS_CHECKS", "_start"):
+            ko, _log = self.build(hooks=hooks, name="hooked_module", **given)
+            pm = module.PatchModule(ko)
+            self.assertEqual(pm.objhooks, [])
+            self.assertEqual(pm.objchecks, [{
+                "set": "hooked_module", "obj": "demo.ko",
+                "check": "demo_check", "cancel": "demo_cancel"}])
+            self.assertIn("objcheck", {k for k, _s, _o in pm.spans})
+            with open(os.path.join(os.path.dirname(os.path.dirname(ko)), "work",
+                                   "kmod", "Makefile")) as fh:
+                self.assertIn("EXPORT_SYMS=\tkpatch_info livepatch_objs "
+                              "livepatch_objchecks\n", fh.read())
+            rc, out, _err = main("inspect", "--json", ko)
+            self.assertEqual(json.loads(out)["objchecks"], pm.objchecks)
+            self.assertEqual(json.loads(out)["problems"], [])
+            ko, _log = self.build(hooks=hooks, name="hooked_module",
+                                  obj_going=["demo.ko=demo_going"], **given)
+            rc, out, _err = main("inspect", ko)
+            self.assertEqual(rc, 0, out)
+            self.assertIn("  hooks demo.ko: check=demo_check "
+                          "cancel=demo_cancel\n"
+                          "  hooks demo.ko: going=demo_going\n", out)
+        with self.assertRaisesRegex(
+                build.BuildError, r"^--obj-check for demo\.ko: the kernel "
+                r"has an older version of kernel/ .*cannot refuse$"):
+            self.build(hooks=hooks, **given)
+        _ko, log = self.build(hooks=hooks, name="hooked_module",
+                              obj_going=["demo.ko=demo_going"])
+        self.assertIn("warning: the kernel has an older version", log)
+        # The tool goes by the name of a function that asks the hooks.
+        with open(os.path.join(os.path.dirname(HERE), "kernel", "sys", "kern",
+                               "kern_livepatch.c")) as fh:
+            self.assertIn("\nstatic int __noinline\n%s(" %
+                          build._HAS_CHECKS, fh.read())
         # inspect names the records the kernel side would refuse.
         bad = [{"set": "other", "obj": "demo.ko", "coming": "f",
-                "going": None},
+                "going": None, "check": None, "cancel": None},
                {"set": "hooked_module", "obj": "gone.ko", "coming": None,
-                "going": None}]
+                "going": None, "check": None, "cancel": None}]
         with mock.patch.object(module.PatchModule, "_objhooks",
                                return_value=bad):
             rc, out, _err = main("inspect", ko)
@@ -738,7 +808,10 @@ class ModuleBuildTest(ModuleCase):
         for line in ("module hook record 0: other is not a set of the patch",
                      "module hook record 1: gone.ko is not in the patch's "
                      "list of modules",
-                     "module hook record 1: no function"):
+                     "module hook record 1: no function",
+                     "module check record 0: other is not a set of the "
+                     "patch",
+                     "module check record 1: no function"):
             self.assertIn("problem: %s\n" % line, out)
 
         for kw, exc, why in (
@@ -2045,8 +2118,9 @@ class ModulePiecesTest(unittest.TestCase):
             "bar.ko": {"going": "down"}})
         # One declaration for a function used twice; the modules in
         # the order of their names.
-        self.assertEqual(text.count("void down(void);"), 1)
-        self.assertIn("void up(void);", text)
+        self.assertEqual(text.count("void down(struct linker_file *);"), 1)
+        self.assertIn("void up(struct linker_file *);", text)
+        self.assertNotIn(module.OBJCHECKS_SYMBOL, text)
         self.assertRegex(text, r'struct kpb_objhook livepatch_objhooks\[\] '
                                r'.*"\.kpatch\.objhooks".* = \{\n'
                                r'\t\{ "p", "bar\.ko", 0, down \},\n'
@@ -2057,6 +2131,21 @@ class ModulePiecesTest(unittest.TestCase):
         self.assertNotIn(module.OBJHOOKS_SYMBOL,
                          module.render_meta_c("p", ex_for("foo.ko"),
                                               bytes(20)))
+        # Those that can refuse, one module with both kinds.
+        text = module.render_meta_c("p", ex_for("foo.ko", "bar.ko"),
+                                    bytes(20), obj_hooks={
+            "foo.ko": {"check": "ask", "cancel": "down", "going": "down"},
+            "bar.ko": {"check": "ask"}})
+        self.assertEqual(text.count("int ask(struct linker_file *);"), 1)
+        self.assertEqual(text.count("void down(struct linker_file *);"), 1)
+        self.assertRegex(text, r'struct kpb_objcheck livepatch_objchecks\[\] '
+                               r'.*"\.kpatch\.objchecks".* = \{\n'
+                               r'\t\{ "p", "bar\.ko", ask, 0 \},\n'
+                               r'\t\{ "p", "foo\.ko", ask, down \},\n'
+                               r'\t\{ 0, 0, 0, 0 \},\n\};\n')
+        self.assertRegex(text, r'struct kpb_objhook livepatch_objhooks\[\] '
+                               r'.* = \{\n\t\{ "p", "foo\.ko", 0, down \},\n'
+                               r'\t\{ 0, 0, 0, 0 \},\n\};\n')
         for hooks, why in (
                 ({"baz.ko": {"coming": "up"}},
                  "hooks for baz.ko, which is not a module the patch "
@@ -2067,6 +2156,12 @@ class ModulePiecesTest(unittest.TestCase):
                  "invalid name of a hook function for foo.ko: '1up'"),
                 ({"foo.ko": {"going": "a b"}}, "invalid name of a hook"),
                 ({"foo.ko": {}}, "no hook function for foo.ko"),
+                ({"foo.ko": {"cancel": "undo"}},
+                 "the hook undo for foo.ko is for what a check has made, "
+                 "and there is none"),
+                ({"foo.ko": {"check": "f", "going": "f"}},
+                 "the hook f cannot be both one that refuses and one that "
+                 "does not"),
                 ({"foo.ko": {"coming": None, "going": ""}},
                  "no hook function for foo.ko")):
             with self.assertRaisesRegex(module.ModuleError, why):
@@ -2075,11 +2170,13 @@ class ModulePiecesTest(unittest.TestCase):
         self.assertIn("EXPORT_SYMS=\tkpatch_info livepatch_objs "
                       "livepatch_objhooks\n",
                       module.render_makefile("p", ["/w/o"], "/usr/src", "f",
-                                             (), True, obj_hooks=True))
+                                             (), True, obj_hooks=[
+                                                 module.OBJHOOKS_SYMBOL]))
         self.assertIn("EXPORT_SYMS=\tkpatch_info livepatch_objs "
                       "livepatch_replaces livepatch_objhooks\n",
                       module.render_makefile("p", ["/w/o"], "/usr/src", "f",
-                                             (), True, True, True))
+                                             (), True, True,
+                                             [module.OBJHOOKS_SYMBOL]))
 
 
 if __name__ == "__main__":

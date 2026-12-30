@@ -37,8 +37,8 @@ import tempfile
 import threading
 import time
 
-from . import (a64, bmeta, diff, elf, extract, layout, members, meta, module,
-               patchmap, snapshot)
+from . import (a64, bmeta, diff, elf, extract, layout, macros, members, meta,
+               module, patchmap, snapshot)
 from .kernel import (KernelError, KernelImage, ModuleImage, OtherModules,
                      REQUEST_PATH, comment_strings)
 
@@ -927,6 +927,62 @@ def compile_all(cmds, outdir, objdir, env, jobs, sections=True, stop=None,
         return dict(zip([c.obj for c in cmds], ex.map(one, cmds)))
 
 
+def macro_values(cmds, names, outdir, objdir, env, jobs, stop=None):
+    """{object: macros.values()} of the C sources of some commands, for the
+    tree as it is.  A source that cannot be asked has none: a warning is all
+    that depends on it."""
+    cmds = [c for c in cmds if c.src.endswith(".c")]
+    if not names or not cmds:
+        return {}
+    os.makedirs(outdir, exist_ok=True)
+    files = output_names(cmds)
+
+    def one(c):
+        if stop is not None and stop.stopping.is_set():
+            raise BuildError("stopped")
+        base = os.path.join(outdir, os.path.splitext(files[c.obj])[0])
+        with open(base + ".c", "w") as fh:
+            fh.write(macros.probe(c.src, names))
+        argv = [base + ".c" if a.endswith(".c") and not a.startswith("-")
+                else a for a in c.variant(base + ".i", False) if a != "-c"]
+        try:
+            run(argv + ["-E", "-P", "-w"], cwd=c.cwd or objdir, env=env,
+                capture=True)
+            text = read_bytes(base + ".i").decode("utf-8", "replace")
+        except (BuildError, OSError) as e:
+            return e
+        os.unlink(base + ".i")          # as long as all its headers
+        return macros.values(text)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
+        got = dict(zip([c.obj for c in cmds], ex.map(one, cmds)))
+    failed = sorted(o for o, v in got.items() if not isinstance(v, dict))
+    if failed:
+        said = str(got[failed[0]]).strip().splitlines()
+        log("note: the values of macros in %s are not known: %s" % (
+            listed(failed), next((t for t in said if "error:" in t),
+                                 said[-1])))
+    return {o: v for o, v in got.items() if isinstance(v, dict)}
+
+
+def warn_of_macros(diffs, cmds, before, after):
+    """Tell of the macros that have another value in the new code, once for
+    the kernel and for each module.  diffs: those of cmds, in their
+    order."""
+    found = {}                  # target -> (TUDiff, {name: values}, files)
+    for d, c in zip(diffs, cmds):
+        if not d.has_changes:
+            continue
+        got = macros.moved(before.get(c.obj, {}), after.get(c.obj, {}))
+        if got:
+            _d, known, files = found.setdefault(d.target, (d, {}, []))
+            for name, was, now in got:
+                known.setdefault(name, (was, now))
+            files.append(d.srcfile)
+    for d, known, files in found.values():
+        d.warnings.append(macros.other_values(known, files))
+
+
 # What a build may add to an object, or lay down otherwise, after the
 # compiler made it: ctfconvert(1) appends its section, writes the symbol
 # table and its strings again and can drop the debug information.
@@ -1194,10 +1250,11 @@ def finalize_command():
 
 
 def obj_hooks_of(args):
-    """{module: {"coming": function, "going": function}} from the
-    --obj-coming and --obj-going arguments (MODULE.ko=FUNC)."""
+    """{module: {"coming": function, "going": function, "check": function,
+    "cancel": function}} from the --obj-coming, --obj-going, --obj-check and
+    --obj-cancel arguments (MODULE.ko=FUNC)."""
     res = {}
-    for h in module.OBJHOOK_NAMES:
+    for h in module.OBJHOOK_NAMES + module.OBJCHECK_NAMES:
         for item in getattr(args, "obj_" + h, None) or ():
             obj, sep, fn = item.partition("=")
             if not sep or not obj or not fn:
@@ -1261,6 +1318,27 @@ def check_targets(kimg, buildpatch):
                          "modules out)" % (
                              "the upstream code, which patches only the "
                              "kernel" if side else "no live-patching code"))
+
+
+# kern_livepatch.c: what asks the hooks for a module that can refuse.
+_HAS_CHECKS = "livepatch_objhooks_check"
+
+
+def check_module_hooks(kimg, obj_hooks):
+    """Hooks for a module that can refuse, and the argument of all of them,
+    came with one version of kernel/."""
+    if kimg.matches(_HAS_CHECKS):
+        return
+    for obj in sorted(obj_hooks):
+        for h in module.OBJCHECK_NAMES:
+            if obj_hooks[obj].get(h):
+                raise BuildError("--obj-%s for %s: the kernel has an older "
+                                 "version of kernel/ of kpatch-build, whose "
+                                 "hooks for a module cannot refuse" % (h,
+                                                                       obj))
+    log("warning: the kernel has an older version of kernel/ of "
+        "kpatch-build, which does not give the hooks for a module that "
+        "module: their argument is no pointer there")
 
 
 # kern_livepatch.c: what reads the list of static data of a patch, and what
@@ -1422,6 +1500,8 @@ def write_module_sources(kmoddir, name, extractions, kimg, hooks, sources,
     if obj_hooks and not targets:
         raise BuildError("hooks for %s, but the patch changes no module" %
                          ", ".join(sorted(obj_hooks)))
+    if obj_hooks:
+        check_module_hooks(kimg, obj_hooks)
     obj_hooks = own_hooks(extractions, hooks, obj_hooks)
     stubs = module.brings_stubs(extractions, kimg.elf.e_machine, per_thread)
     if buildpatch:
@@ -1442,7 +1522,8 @@ def write_module_sources(kmoddir, name, extractions, kimg, hooks, sources,
     with open(os.path.join(kmoddir, "Makefile"), "w") as fh:
         fh.write(module.render_makefile(name, objs, srcdir,
                                         finalize_command(), extra, targets,
-                                        bool(replaces), bool(obj_hooks),
+                                        bool(replaces),
+                                        module.hook_kinds(obj_hooks),
                                         stubs, data))
 
 
@@ -1523,11 +1604,11 @@ def kernel_image_path(objdir):
                      "first" % objdir)
 
 
-def other_modules(objdir, images):
+def other_modules(objdir, images, by_data=True):
     """Where the modules are that one of images (their files) may depend
     on: built with the kernel, or next to it."""
     return OtherModules([os.path.join(objdir, MODULES_DIR)] + sorted(
-        {os.path.dirname(os.path.abspath(p)) for p in images}))
+        {os.path.dirname(os.path.abspath(p)) for p in images}), by_data)
 
 
 MEMBERS_H = "kpb_members.h"
@@ -1738,6 +1819,7 @@ def analyze(pairs, kimg, kmoddir, line_ctx=None, keep_line_only=False,
         extractions.append(extract.extract(d, pi, kimg, tu, out, target,
                                            others, exposed, shared, added))
     extract.settle_externals(extractions)
+    check_parts([d for _t, d, _pi in units], kimg)
     return [d for _t, d, _pi in units], extractions
 
 
@@ -1765,6 +1847,23 @@ def kept_fail_points(diffs, kimg):
         return []
     return sorted({m.group(1) for d in diffs
                    for m in map(_FAIL_POINT.search, d.new_objects) if m})
+
+
+_HAS_PARTS = "livepatch_cold_part"          # kern_livepatch.c
+
+
+def check_parts(diffs, kimg):
+    """Warn of a changed function that gcc has made two of, when the kernel
+    looks for threads in the first only."""
+    if not any(d.old_parts for d in diffs) or kimg.matches(_HAS_PARTS):
+        return
+    for d in diffs:
+        for name in sorted(d.old_parts):
+            d.warnings.append(
+                "a part of '%s' is elsewhere in the kernel ('%s', what gcc "
+                "takes for seldom run): the kernel does not see a thread "
+                "that is in that part during a switch, and it goes on in the "
+                "code it was in" % (d.old_parts[name], name))
 
 
 _COPIES = {"set_pcpu": " (every CPU has its own)",
@@ -2019,6 +2118,7 @@ def build_locked(args, locks):
                 intree = False
     for sp in sps:
         sp.check()
+    given = macros.changed([t for sp in sps for t in sp.texts.values()])
 
     def kept(found):
         return {k: v for k, v in found.items()
@@ -2159,7 +2259,8 @@ def build_locked(args, locks):
                 if c.module and c.module not in images:
                     check_targets(kimg, args.buildpatch)
                     try:
-                        images[c.module] = ModuleImage(c.module)
+                        images[c.module] = ModuleImage(c.module,
+                                                       kimg.by_data)
                     except (KernelError, elf.ElfError) as e:
                         raise BuildError("module %s: %s" % (c.module, e))
                     log("module %s: %d function(s), id %08x" % ((
@@ -2178,6 +2279,8 @@ def build_locked(args, locks):
             patched = compile_all(clist, os.path.join(workdir, "patched"),
                                   objdir, env, args.jobs, stop=stop,
                                   include=include)
+            new_values = macro_values(clist, given, os.path.join(
+                workdir, "macros"), objdir, env, args.jobs, stop)
         finally:
             with held():
                 for sp in reversed(sps):
@@ -2185,6 +2288,10 @@ def build_locked(args, locks):
         log("compiling original sources")
         orig = compile_all(clist, os.path.join(workdir, "orig"), objdir,
                            env, args.jobs, stop=stop)
+        old_values = macro_values([
+            c for c in clist if new_values.get(c.obj) and
+            same_code(orig[c.obj], patched[c.obj])], given, os.path.join(
+                workdir, "macros"), objdir, env, args.jobs, stop)
     finally:
         try:
             with held():
@@ -2216,8 +2323,10 @@ def build_locked(args, locks):
                                  getattr(args, "keep_line_only", False),
                                  patchmap.touched([p for sp in sps
                                                    for p in sp.patches]),
-                                 other_modules(objdir, images), chosen,
+                                 other_modules(objdir, images,
+                                               kimg.by_data), chosen,
                                  layouts)
+    warn_of_macros(diffs, clist, old_values, new_values)
     log("results:")
     print_report(diffs, extractions)
     with open(os.path.join(workdir, "report.json"), "w") as fh:

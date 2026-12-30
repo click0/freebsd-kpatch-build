@@ -156,20 +156,47 @@ void
 _OBJ = """\
 
 /*
- * Hooks for %(obj)s, a module the patch changes.  Build with
+ * Hooks for %(obj)s, a module the patch changes.
+ * Build with those of them that you keep:
  *
+ *	--obj-check %(obj)s=%(name)s_%(stem)s_check \\
+ *	--obj-cancel %(obj)s=%(name)s_%(stem)s_cancel \\
  *	--obj-coming %(obj)s=%(name)s_%(stem)s_coming \\
  *	--obj-going %(obj)s=%(name)s_%(stem)s_going
  *
- * The functions of the patch in %(obj)s have come into effect: the
- * patch was enabled with the module loaded (this runs after
- * %(name)s_post_patch()), or the module was loaded with the patch
- * enabled; then none of the module's code has run yet.  It cannot
- * refuse, may sleep, and must not load or unload a module or switch a
- * patch.
+ * lf is the module.  They may sleep, and must not load or unload a module
+ * or switch a patch.
+ */
+
+/*
+ * The functions of the patch in the module are about to come into effect:
+ * the patch is being enabled with the module loaded (this runs after
+ * %(name)s_pre_patch()), or the module is being loaded with the patch
+ * enabled; then none of the module's code has run yet.  A value other than
+ * 0 (an errno) refuses: the patch is not enabled, or the module not loaded.
+ */
+int
+%(name)s_%(stem)s_check(struct linker_file *lf)
+{
+
+	return (0);
+}
+
+/*
+ * The check has returned 0, and they do not come into effect after all.
+ * Undo here what it has done.
  */
 void
-%(name)s_%(stem)s_coming(void)
+%(name)s_%(stem)s_cancel(struct linker_file *lf)
+{
+}
+
+/*
+ * They have come into effect (when the patch is enabled, this runs after
+ * %(name)s_post_patch()).  It cannot refuse.
+ */
+void
+%(name)s_%(stem)s_coming(struct linker_file *lf)
 {
 }
 
@@ -180,7 +207,7 @@ void
  * for the module.
  */
 void
-%(name)s_%(stem)s_going(void)
+%(name)s_%(stem)s_going(struct linker_file *lf)
 {
 }
 """
@@ -213,6 +240,10 @@ def render(name, shadow=False, modules=()):
         v["failed"] = _UNFOLLOW % v
         v["free"] = _FREE % v
     text = (_HEAD + (_SHADOW_HEAD if shadow else "") + _BODY) % v
+    if modules:
+        text = text.replace("#include <sys/kernel.h>\n",
+                            "#include <sys/kernel.h>\n"
+                            "#include <sys/linker.h>\n", 1)
     for obj, stem in zip(modules, stems):
         text += _OBJ % {"name": name, "obj": obj, "stem": stem}
     return text

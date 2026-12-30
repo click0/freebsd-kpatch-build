@@ -12,8 +12,17 @@
 # the other module, for a module that is not loaded, or for a set that a
 # cumulative patch replaces.
 #
+# The second part is the hooks that run before that: 'check', which can
+# refuse, and 'cancel' for a module whose check has said yes when something
+# else refuses after it.  module-hold-two.patch (kpbmod_hold(), which keeps
+# a thread asleep, of kpbmod.ko and the same function of cc_dctcp.ko) is
+# built with all four for both modules, switched thread by thread.
+#
 #	debug.kpbhook.coming, .going	calls of the two hooks
+#	debug.kpbhook.checks, .cancels	calls of the other two
+#	debug.kpbhook.refuse		the module whose check refuses
 #	debug.kpbmod.a			101, patched 3101
+#	debug.kpbmod.hold		threads asleep, patched +5000
 #
 # Author: Vladyslav V. Prodan
 # Contact: github.com/click0
@@ -22,6 +31,7 @@
 
 @module mod_objhook module-two.patch --hooks obj-hooks.c --obj-coming kpbmod.ko=kpbhook_coming --obj-going kpbmod.ko=kpbhook_going
 @module hold_all module-hold-all.patch --replace
+@module pt_objcheck module-hold-two.patch --per-thread --hooks obj-hooks.c --obj-check kpbmod.ko=kpbhook_check --obj-check cc_dctcp.ko=kpbhook_check --obj-cancel kpbmod.ko=kpbhook_cancel --obj-cancel cc_dctcp.ko=kpbhook_cancel --obj-coming kpbmod.ko=kpbhook_coming --obj-coming cc_dctcp.ko=kpbhook_coming --obj-going kpbmod.ko=kpbhook_going --obj-going cc_dctcp.ko=kpbhook_going
 @include boot.vm
 kldstat -q -n kpbmod.ko
 @expect-rc 1
@@ -44,7 +54,7 @@ kldload kpbmod
 sysctl -n debug.kpbhook.coming debug.kpbhook.going debug.kpbmod.a
 @expect (?s)^1\s+0\s+3101\s*$
 dmesg | grep -e 'livepatch: mod_objhook' -e 'kpbhook:' | tail -2
-@expect (?s)livepatch: mod_objhook\.ko: kpbmod\.ko is loaded, 1 function\(s\) redirected\s+kpbhook: coming \(1\)
+@expect (?s)livepatch: mod_objhook\.ko: kpbmod\.ko is loaded, 1 function\(s\) redirected\s+kpbhook: kpbmod\.ko: coming \(1\)
 # The other module of the set has no hooks.
 kldload cc_dctcp
 @expect-rc 0
@@ -60,7 +70,7 @@ kldunload kpbmod
 sysctl -n debug.kpbhook.coming debug.kpbhook.going
 @expect (?s)^1\s+1\s*$
 dmesg | grep -e 'livepatch: mod_objhook' -e 'kpbhook:' | tail -2
-@expect (?s)kpbhook: going \(1\)\s+livepatch: mod_objhook\.ko: kpbmod\.ko is unloaded
+@expect (?s)kpbhook: kpbmod\.ko: going \(1\)\s+livepatch: mod_objhook\.ko: kpbmod\.ko is unloaded
 kldload kpbmod
 @expect-rc 0
 sysctl -n debug.kpbhook.coming debug.kpbhook.going
@@ -109,6 +119,75 @@ kldunload hold_all && kldunload mod_objhook
 @expect-rc 0
 kldstat -q -n kpbmod.ko
 @expect-rc 1
+
+# Hooks that can refuse.  With both modules loaded the check of
+# cc_dctcp.ko, which is asked first, says yes and that of kpbmod.ko no: the
+# set is not enabled, and the first is told.
+kldload kpbmod && kldload cc_dctcp && kldload /mnt/pt_objcheck.ko
+@expect-rc 0
+sysctl debug.kpbhook.refuse=kpbmod.ko
+@expect-rc 0
+sysctl kern.patch.pt_objcheck.enable=1
+@expect-rc 1
+@expect Device not configured
+dmesg | grep -e 'livepatch: pt_objcheck' -e 'kpbhook:' | tail -4
+@expect (?s)kpbhook: cc_dctcp\.ko: check \(1\)\s+kpbhook: kpbmod\.ko: check \(2\)\s+livepatch: pt_objcheck: the check for kpbmod\.ko refused \(6\)\s+kpbhook: cc_dctcp\.ko: cancel \(1\)
+sysctl -n kern.patch.pt_objcheck.enable kern.patch.pt_objcheck.transition debug.kpbmod.hold
+@expect (?s)^0\s+0\s+0\s*$
+# An enable that is turned round: both have said yes, and both are told.
+sysctl debug.kpbhook.refuse=none
+@expect-rc 0
+daemon -f sysctl debug.kpbmod.hold=1
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n debug.kpbmod.hold)" = 1 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n debug.kpbmod.hold'
+@expect (?m)^1\s*$
+sysctl kern.patch.pt_objcheck.enable=1
+@expect-rc 0
+sysctl -n kern.patch.pt_objcheck.transition debug.kpbhook.checks debug.kpbhook.cancels debug.kpbhook.coming
+@expect (?s)^1\s+4\s+1\s+0\s*$
+sysctl kern.patch.pt_objcheck.enable=0
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n kern.patch.pt_objcheck.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n kern.patch.pt_objcheck.transition kern.patch.pt_objcheck.enable debug.kpbhook.checks debug.kpbhook.cancels debug.kpbhook.coming debug.kpbhook.going'
+@expect (?s)^0\s+0\s+4\s+3\s+0\s+0\s*$
+dmesg | grep -e 'livepatch: pt_objcheck: turned back' -e 'kpbhook:' | tail -3
+@expect (?s)turned back, not enabled\s+kpbhook: kpbmod\.ko: cancel \(2\)\s+kpbhook: cc_dctcp\.ko: cancel \(3\)
+sysctl debug.kpbmod.hold=0
+@expect-rc 0
+# Enabled: the checks, then the hooks that tell of it.
+sysctl kern.patch.pt_objcheck.enable=1
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n kern.patch.pt_objcheck.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n kern.patch.pt_objcheck.transition kern.patch.pt_objcheck.enable debug.kpbhook.checks debug.kpbhook.cancels debug.kpbhook.coming debug.kpbhook.going debug.kpbmod.hold'
+@expect (?s)^0\s+1\s+6\s+3\s+2\s+0\s+5000\s*$
+# A module that the hook refuses is not loaded under the enabled set, and
+# the next time, when it does not, it is.
+kldunload kpbmod
+@expect-rc 0
+sysctl debug.kpbhook.refuse=kpbmod.ko
+@expect-rc 0
+kldload kpbmod
+@expect-rc 1
+kldstat -q -n kpbmod.ko
+@expect-rc 1
+dmesg | grep -e 'livepatch: pt_objcheck' -e 'kpbhook:' | tail -3
+@expect (?s)kpbhook: kpbmod\.ko: check \(7\)\s+livepatch: pt_objcheck: the check for kpbmod\.ko refused \(6\)\s+livepatch: pt_objcheck\.ko: kpbmod\.ko is not loaded
+sysctl debug.kpbhook.refuse=none
+@expect-rc 0
+kldload kpbmod
+@expect-rc 0
+sysctl -n debug.kpbhook.checks debug.kpbhook.cancels debug.kpbhook.coming debug.kpbhook.going debug.kpbmod.hold
+@expect (?s)^8\s+3\s+3\s+1\s+5000\s*$
+# Nobody is asked about a disable, nor about a module that comes under a
+# disabled set.
+sysctl kern.patch.pt_objcheck.enable=0
+@expect-rc 0
+sh -c 'n=0; until [ "$(sysctl -n kern.patch.pt_objcheck.transition)" = 0 ] || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; sysctl -n kern.patch.pt_objcheck.transition debug.kpbhook.checks debug.kpbhook.cancels debug.kpbhook.coming debug.kpbhook.going debug.kpbmod.hold'
+@expect (?s)^0\s+8\s+3\s+3\s+3\s+0\s*$
+kldunload kpbmod && kldload kpbmod
+@expect-rc 0
+sysctl -n debug.kpbhook.checks
+@expect (?m)^8\s*$
+kldunload pt_objcheck && kldunload cc_dctcp && kldunload kpbmod
+@expect-rc 0
 vmstat -m | awk '$1 == "livepatch" { print $1 "=" $2 }'
 @expect (?m)^livepatch=0\s*$
 dmesg | grep -c -e 'livepatch_' -e 'kern_livepatch'

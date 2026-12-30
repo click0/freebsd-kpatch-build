@@ -59,7 +59,8 @@
  * none of them running; for that the patch can have hooks for a module:
  * the global symbol LIVEPATCH_OBJHOOKS_SYMBOL, an extension too, points to
  * an array of struct livepatch_md_objhook that ends with an entry without
- * a set.
+ * a set.  Those that can refuse are in a list of their own, struct
+ * livepatch_md_objcheck behind LIVEPATCH_OBJCHECKS_SYMBOL.
  *
  * A set with LIVEPATCH_SET_PERTHREAD, the last extension, is switched
  * thread by thread (sys/kern/kern_livepatch.c).  While it is, each of its
@@ -113,8 +114,11 @@
 #define	LIVEPATCH_OBJS_SYMBOL	"livepatch_objs"
 #define	LIVEPATCH_REPLACES_SYMBOL "livepatch_replaces"
 #define	LIVEPATCH_OBJHOOKS_SYMBOL "livepatch_objhooks"
+#define	LIVEPATCH_OBJCHECKS_SYMBOL "livepatch_objchecks"
 #define	LIVEPATCH_DATA_SYMBOL	"livepatch_data"
 #define	LIVEPATCH_SITES_SET	"livepatch_sites"
+
+struct linker_file;
 
 struct livepatch_md_func {
 	void		*new_addr;	/* replacement, inside the module */
@@ -148,16 +152,20 @@ struct livepatch_md_reloc {
  * crc32()) of what its file has, one after the other, every number little
  * endian:
  *
- * - of each of those symbols, in symbol table order, the name with its NUL
- *   and the size (8 bytes);
- * - the code of the module.  In a relocatable object, for each executable
- *   section in the file's order: of each relocation of the section, in the
- *   file's order, its offset, type and addend (8 bytes each) and the name
- *   of its symbol with its NUL; then the section, with the fields that
- *   these relocations fill in (8 bytes for R_X86_64_64, else 4) as 0.  In
- *   a shared object, where no relocation is in the code: the same of each
- *   of its relocations, those of the calls last, then the bytes of the
- *   function that each symbol names, in symbol table order.
+ * - of each symbol of a function or of a variable (STT_OBJECT) that it
+ *   defines, in symbol table order, the name with its NUL and the size (8
+ *   bytes);
+ * - the code and the data of the module.  In a relocatable object, for
+ *   each section that is loaded, but those of strings (SHF_STRINGS), in the
+ *   file's order: of each relocation of the section, in the file's order,
+ *   its offset, type and addend (8 bytes each) and the name of its symbol
+ *   with its NUL; then the section, with the fields that these relocations
+ *   fill in (8 bytes for R_X86_64_64, else 4) as 0.  In a shared object:
+ *   the same of each of its relocations, those of the calls last, then the
+ *   bytes that each of the symbols names, in symbol table order, with the 8
+ *   that a relocation fills in as 0.
+ *
+ * What has no bytes in the file (.bss) counts as so many of 0.
  */
 struct livepatch_md_obj {
 	const char	*name;		/* "foo.ko" */
@@ -175,6 +183,7 @@ struct livepatch_md_replace {
  * Hooks of a set for one of the modules it changes.  They run with the
  * module loaded, under the lock of the subsystem (they may sleep; they
  * must not load or unload a module or switch a set), and cannot refuse.
+ * Each is given the module.
  *
  * coming(): the set's functions in the module have come into effect:
  *	the set was enabled with the module loaded (after post_patch), or
@@ -190,8 +199,28 @@ struct livepatch_md_replace {
 struct livepatch_md_objhook {
 	const char	*set;		/* a set of this patch */
 	const char	*obj;		/* "foo.ko", a module the patch lists */
-	void		(*coming)(void);
-	void		(*going)(void);
+	void		(*coming)(struct linker_file *);
+	void		(*going)(struct linker_file *);
+};
+
+/*
+ * Hooks of a set for one of its modules that run before its functions there
+ * come into effect, under the same rules, in a list of their own.
+ *
+ * check(): the set is being enabled with the module loaded (after
+ *	pre_patch), or the module is being loaded with the set enabled; then
+ *	none of its code has run.  A value other than 0 refuses: the set is
+ *	not enabled, or the module not loaded, with that error.
+ * cancel(): check() has said yes, and the functions do not come into effect
+ *	after all: something else refused, or a switch thread by thread was
+ *	turned back (before post_patch, which is given the error).  After
+ *	coming() it does not run; going() does then.
+ */
+struct livepatch_md_objcheck {
+	const char	*set;		/* a set of this patch */
+	const char	*obj;		/* "foo.ko", a module the patch lists */
+	int		(*check)(struct linker_file *);
+	void		(*cancel)(struct linker_file *);
 };
 
 /*
@@ -273,10 +302,10 @@ struct livepatch_md {
  *	a loaded live patch against SHN_FREEBSD_KPATCH symbols, after a
  *	module they refer to has been loaded.  Those with an addend only:
  *	one that keeps its addend in place cannot be applied twice.
- * link_elf_obj_livepatch_crc(): goes on with the CRC of a module over its
+ * link_elf_obj_livepatch_sum(): goes on with the CRC of a module over its
  *	code (struct livepatch_md_obj), before anything but the module's
  *	relocations has written there.
- * link_elf_livepatch_relocate(), link_elf_livepatch_crc(): the same for a
+ * link_elf_livepatch_relocate(), link_elf_livepatch_sum(): the same for a
  *	module that is a shared object, as they are on arm64.
  *
  * The sets become visible under kern.patch once the module is fully
@@ -289,8 +318,8 @@ void	livepatch_link_unload(linker_file_t lf);
 void	livepatch_link_stays(linker_file_t lf);
 int	link_elf_obj_livepatch_relocate(linker_file_t lf);
 int	link_elf_livepatch_relocate(linker_file_t lf);
-uint32_t link_elf_obj_livepatch_crc(linker_file_t lf, uint32_t crc);
-uint32_t link_elf_livepatch_crc(linker_file_t lf, uint32_t crc);
+uint32_t link_elf_obj_livepatch_sum(linker_file_t lf, uint32_t crc);
+uint32_t link_elf_livepatch_sum(linker_file_t lf, uint32_t crc);
 /* crc32_raw(), whose header those two files cannot have next to zlib's. */
 uint32_t livepatch_crc(const void *buf, size_t size, uint32_t crc);
 
@@ -622,8 +651,8 @@ void	livepatch_md_veneers(uintptr_t *lo, uintptr_t *hi);
  * more (link_elf_obj_livepatch_relocate(), link_elf_livepatch_relocate()).
  */
 int	livepatch_md_relocate(linker_file_t lf);
-/* link_elf_obj_livepatch_crc(), link_elf_livepatch_crc(). */
-uint32_t livepatch_md_code_crc(linker_file_t lf, uint32_t crc);
+/* link_elf_obj_livepatch_sum(), link_elf_livepatch_sum(). */
+uint32_t livepatch_md_module_sum(linker_file_t lf, uint32_t crc);
 /*
  * Write text, with interrupts disabled: with every CPU stopped, or where
  * no CPU runs those bytes meanwhile (a stub; livepatch_md_poke()).

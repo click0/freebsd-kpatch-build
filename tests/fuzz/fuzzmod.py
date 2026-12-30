@@ -73,7 +73,7 @@ from kpb import elf, module  # noqa: E402
 
 RECORD_SECTIONS = (".kpatch.info", ".kpatch.sets", ".kpatch.funcs",
                    ".kpatch.relocs", ".kpatch.objs", ".kpatch.replaces",
-                   ".kpatch.objhooks", ".kpatch.data")
+                   ".kpatch.objhooks", ".kpatch.objchecks", ".kpatch.data")
 # The records of the probe sites (sys/sdt.h): the probe, the site, where
 # its jump leads, and a list entry that sdt fills.
 SITE_SECTION = "set_sdt_tracepoint_set"
@@ -194,25 +194,26 @@ class Seed:
         self.image = max([s.addr + s.size for s in ef.sections
                           if s.is_alloc] or [0])
         self.code = []
-        # A hook for a module is looked at only when the list is read as
+        # A hook for a module is looked at only when its list is read as
         # far as its record: with the set names up to there as they are.
         # reached: place of the hook -> the relocation entries of those.
         entry = {}
         for off, (toff, _tsize) in self.relas:
             entry[self.place(self.data, off, toff)] = off
         self.reached = {}
-        names = []
+        names = {"objhook": [], "objcheck": []}
         for kind, sec, off in pm.spans:
             f = module.LAYOUT[kind][1]
             if kind == "func":
                 self.code.append((sec.offset + off + f["new_addr"], False))
             elif kind == "set":
                 self.code += [(sec.offset + off + f[h], True) for h in HOOKS]
-            elif kind == "objhook":
-                names.append(entry[sec.offset + off + f["set"]])
-                for h in module.OBJHOOK_NAMES:
+            elif kind in names:
+                names[kind].append(entry[sec.offset + off + f["set"]])
+                for h in (module.OBJHOOK_NAMES if kind == "objhook" else
+                          module.OBJCHECK_NAMES):
                     self.code.append((sec.offset + off + f[h], True))
-                    self.reached[self.code[-1][0]] = list(names)
+                    self.reached[self.code[-1][0]] = list(names[kind])
         # The hooks that are there: the relocation entry of each.
         self.hook_relas = [entry[place] for place, hook in self.code
                            if hook and place in entry]

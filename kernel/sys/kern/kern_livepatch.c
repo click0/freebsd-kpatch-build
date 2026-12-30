@@ -111,6 +111,8 @@ _Static_assert(sizeof(struct livepatch_md_replace) == 16,
     "livepatch_md_replace");
 _Static_assert(sizeof(struct livepatch_md_objhook) == 32,
     "livepatch_md_objhook");
+_Static_assert(sizeof(struct livepatch_md_objcheck) == 32,
+    "livepatch_md_objcheck");
 _Static_assert(sizeof(struct livepatch_md_data) == 64, "livepatch_md_data");
 #endif
 
@@ -157,6 +159,9 @@ struct livepatch_func {
 	bool		usepos;
 	uintptr_t	old_addr;	/* 0: not bound */
 	size_t		old_size;
+	const char	*cold_name;	/* gcc's other part of it, */
+	uintptr_t	cold;		/* elsewhere (livepatch_cold_part()); */
+	size_t		cold_size;	/* 0: none */
 	uintptr_t	new_addr;
 	uintptr_t	stub;		/* its room for a stub; 0: none */
 	uintptr_t	veneer;		/* the way to new_addr; 0: direct */
@@ -209,6 +214,8 @@ struct livepatch_file {
 	size_t			nreplaces;
 	const struct livepatch_md_objhook *objhooks;	/* module memory */
 	size_t			nobjhooks;
+	const struct livepatch_md_objcheck *objchecks;	/* module memory */
+	size_t			nobjchecks;
 	struct livepatch_data	*data;
 	size_t			ndata;
 	bool			given;		/* data has led into the patch */
@@ -567,6 +574,93 @@ livepatch_sym(linker_file_t t, const char *name, int sympos, bool usepos,
 	return (0);
 }
 
+/* Is that what gcc has put behind the name of a function: .cold, .cold.7? */
+static bool
+livepatch_cold_suffix(const char *s)
+{
+
+	if (strncmp(s, ".cold", 5) != 0)
+		return (false);
+	s += 5;
+	if (*s == '\0')
+		return (true);
+	if (*s++ != '.' || *s == '\0')
+		return (false);
+	while (*s >= '0' && *s <= '9')
+		s++;
+	return (*s == '\0');
+}
+
+/*
+ * Does a jump in the n bytes of code at from lead into the size bytes at to?
+ * Asked at every byte, not at every instruction: the first ones may be a
+ * jump of ours, or have a breakpoint of DTrace.  What is no jump leads there
+ * by chance only.
+ */
+static bool
+livepatch_jumps_into(uintptr_t from, size_t n, uintptr_t to, size_t size)
+{
+	enum livepatch_step step;
+	size_t at, len, off;
+
+	for (at = 0; at < n; at++) {
+		step = livepatch_md_step((const uint8_t *)from, n, at, &len,
+		    &off);
+		if ((step == LIVEPATCH_STEP_JUMP ||
+		    step == LIVEPATCH_STEP_COND) && from + off - to < size)
+			return (true);
+	}
+	return (false);
+}
+
+/*
+ * gcc makes two functions of one: what it takes for seldom run of foo() is
+ * foo.cold, elsewhere, where a jump of foo() leads and which jumps back into
+ * the middle of foo().  A thread there is in the code of foo() like any
+ * other.  Several files can have a foo(), so the jumps tell which part is
+ * whose.  The tool looks for this function: it warns of such a part where
+ * the kernel does not know it.
+ */
+static void __noinline
+livepatch_cold_part(linker_file_t t, struct livepatch_func *fn)
+{
+	const Elf_Sym *symtab, *s;
+	const char *name;
+	linker_symval_t val;
+	caddr_t strtab;
+	uintptr_t addr;
+	size_t len;
+	long nsyms, nstr, i;
+
+	fn->cold = 0;
+	nsyms = LINKER_SYMTAB_GET(t, &symtab);
+	nstr = LINKER_STRTAB_GET(t, &strtab);
+	if (nsyms <= 0 || nstr <= 0)
+		return;
+	len = strlen(fn->name);
+	for (i = 0; i < nsyms; i++) {
+		s = &symtab[i];
+		if (s->st_name >= (u_long)nstr || s->st_size == 0 ||
+		    ELF_ST_TYPE(s->st_info) != STT_FUNC ||
+		    !livepatch_sym_defined(s))
+			continue;
+		name = strtab + s->st_name;
+		if (strncmp(name, fn->name, len) != 0 ||
+		    !livepatch_cold_suffix(name + len) ||
+		    LINKER_DEBUG_SYMBOL_VALUES(t, (c_linker_sym_t)s, &val) != 0)
+			continue;
+		addr = (uintptr_t)val.value;
+		if (livepatch_jumps_into(fn->old_addr, fn->old_size, addr,
+		    val.size) || livepatch_jumps_into(addr, val.size,
+		    fn->old_addr, fn->old_size)) {
+			fn->cold_name = name;
+			fn->cold = addr;
+			fn->cold_size = val.size;
+			return;
+		}
+	}
+}
+
 uint32_t
 livepatch_crc(const void *buf, size_t size, uint32_t crc)
 {
@@ -575,10 +669,11 @@ livepatch_crc(const void *buf, size_t size, uint32_t crc)
 
 /*
  * What tells one build of a module from another (struct
- * livepatch_md_obj): the function symbols it defines, by name and size,
- * and its code.  Asked when the module is linked and nothing but its
- * relocations has been written there: later the jumps of the sets and the
- * probes of DTrace are in it.
+ * livepatch_md_obj): the functions and the variables it defines, by name
+ * and size, and what they hold.  Asked when the module is linked and
+ * nothing but its relocations has been written there: later the jumps of
+ * the sets and the probes of DTrace are in its code, and its data is in
+ * use.
  */
 static void
 livepatch_obj_id(struct livepatch_mod *m)
@@ -589,6 +684,7 @@ livepatch_obj_id(struct livepatch_mod *m)
 	uint64_t size;
 	uint32_t crc;
 	long nsyms, nstr, i;
+	int type;
 
 	nsyms = LINKER_SYMTAB_GET(m->lf, &symtab);
 	nstr = LINKER_STRTAB_GET(m->lf, &strtab);
@@ -596,7 +692,8 @@ livepatch_obj_id(struct livepatch_mod *m)
 	crc = ~0U;
 	for (i = 0; i < nsyms && nstr > 0; i++) {
 		s = &symtab[i];
-		if (ELF_ST_TYPE(s->st_info) != STT_FUNC ||
+		type = ELF_ST_TYPE(s->st_info);
+		if ((type != STT_FUNC && type != STT_OBJECT) ||
 		    !livepatch_sym_defined(s) || s->st_name >= (u_long)nstr)
 			continue;
 		name = strtab + s->st_name;
@@ -604,9 +701,10 @@ livepatch_obj_id(struct livepatch_mod *m)
 		    crc);
 		size = htole64(s->st_size);
 		crc = livepatch_crc(&size, sizeof(size), crc);
-		m->funcs++;
+		if (type == STT_FUNC)
+			m->funcs++;
 	}
-	m->id = livepatch_md_code_crc(m->lf, crc) ^ ~0U;
+	m->id = livepatch_md_module_sum(m->lf, crc) ^ ~0U;
 }
 
 static struct livepatch_mod *
@@ -870,12 +968,14 @@ livepatch_read_replaces(struct livepatch_file *f)
 
 /*
  * The hooks of the sets for the modules the patch changes
- * (LIVEPATCH_OBJHOOKS_SYMBOL), read after the sets and the modules.  That
- * the hooks are functions of the patch is checked once its relocations
+ * (LIVEPATCH_OBJHOOKS_SYMBOL, LIVEPATCH_OBJCHECKS_SYMBOL), read after the
+ * sets and the modules.  The records of the two lists have the same form.
+ * That the hooks are functions of the patch is checked once its relocations
  * are applied (livepatch_link_finish()).
  */
 static int
-livepatch_read_objhooks(struct livepatch_file *f)
+livepatch_read_objhooks(struct livepatch_file *f, const char *symbol,
+    const struct livepatch_md_objhook **list, size_t *count)
 {
 	const struct livepatch_md_objhook *mh;
 	c_linker_sym_t sym;
@@ -885,7 +985,7 @@ livepatch_read_objhooks(struct livepatch_file *f)
 	bool ok;
 
 	lf = f->lf;
-	if (LINKER_LOOKUP_SYMBOL(lf, LIVEPATCH_OBJHOOKS_SYMBOL, &sym) != 0 ||
+	if (LINKER_LOOKUP_SYMBOL(lf, symbol, &sym) != 0 ||
 	    LINKER_DEBUG_SYMBOL_VALUES(lf, sym, &val) != 0)
 		return (0);
 	mh = (const struct livepatch_md_objhook *)val.value;
@@ -926,8 +1026,8 @@ livepatch_read_objhooks(struct livepatch_file *f)
 			}
 		}
 	}
-	f->objhooks = mh;
-	f->nobjhooks = i;
+	*list = mh;
+	*count = i;
 	return (0);
 }
 
@@ -1489,6 +1589,76 @@ livepatch_stubs_exec(const struct livepatch_file *f)
 }
 
 /*
+ * The module of a hook record of the set s: t, or any that is loaded when t
+ * is NULL; else NULL.
+ */
+static linker_file_t
+livepatch_hook_module(const struct livepatch_set *s,
+    const struct livepatch_target *t, const char *set, const char *obj)
+{
+	const struct livepatch_file *f;
+	size_t i;
+
+	f = s->file;
+	if (strcmp(set, s->name) != 0)
+		return (NULL);
+	for (i = 0; i < f->ntargets; i++) {
+		if (strcmp(f->targets[i].name, obj) == 0)
+			return (t == NULL || t == &f->targets[i] ?
+			    f->targets[i].lf : NULL);
+	}
+	return (NULL);
+}
+
+/*
+ * Tell the first n records of those that livepatch_objhooks_check() asked,
+ * the last one first, that the functions do not come into effect.
+ */
+static void
+livepatch_objhooks_cancel(const struct livepatch_set *s,
+    const struct livepatch_target *t, size_t n)
+{
+	const struct livepatch_md_objcheck *mc;
+	linker_file_t lf;
+
+	while (n-- > 0) {
+		mc = &s->file->objchecks[n];
+		lf = livepatch_hook_module(s, t, mc->set, mc->obj);
+		if (lf != NULL && mc->cancel != NULL)
+			mc->cancel(lf);
+	}
+}
+
+/*
+ * Ask the hooks that can refuse, before the functions of the set s in the
+ * module t, or in each of its modules that is loaded, come into effect.  An
+ * error is one of theirs, and nobody has to be told then.  The tool looks
+ * for this function: a kernel without it does not know the records.
+ */
+static int __noinline
+livepatch_objhooks_check(const struct livepatch_set *s,
+    const struct livepatch_target *t)
+{
+	const struct livepatch_md_objcheck *mc;
+	linker_file_t lf;
+	size_t i;
+	int error;
+
+	for (i = 0; i < s->file->nobjchecks; i++) {
+		mc = &s->file->objchecks[i];
+		lf = livepatch_hook_module(s, t, mc->set, mc->obj);
+		if (lf == NULL || mc->check == NULL ||
+		    (error = mc->check(lf)) == 0)
+			continue;
+		printf("livepatch: %s: the check for %s refused (%d)\n",
+		    s->name, mc->obj, error);
+		livepatch_objhooks_cancel(s, t, i);
+		return (error > 0 && error <= ELAST ? error : ECANCELED);
+	}
+	return (0);
+}
+
+/*
  * Run the hooks of an enabled (or just disabled) set for the module t,
  * or for each of its modules that is loaded when t is NULL.
  */
@@ -1497,25 +1667,18 @@ livepatch_objhooks_run(const struct livepatch_set *s,
     const struct livepatch_target *t, bool coming)
 {
 	const struct livepatch_md_objhook *mh;
-	const struct livepatch_file *f;
-	size_t i, j;
+	linker_file_t lf;
+	size_t i;
 
-	f = s->file;
-	for (i = 0; i < f->nobjhooks; i++) {
-		mh = &f->objhooks[i];
-		if (strcmp(mh->set, s->name) != 0)
-			continue;
-		for (j = 0; j < f->ntargets; j++) {
-			if (strcmp(f->targets[j].name, mh->obj) == 0)
-				break;
-		}
-		if (j == f->ntargets || f->targets[j].lf == NULL ||
-		    (t != NULL && t != &f->targets[j]))
+	for (i = 0; i < s->file->nobjhooks; i++) {
+		mh = &s->file->objhooks[i];
+		lf = livepatch_hook_module(s, t, mh->set, mh->obj);
+		if (lf == NULL)
 			continue;
 		if (coming && mh->coming != NULL)
-			mh->coming();
+			mh->coming(lf);
 		else if (!coming && mh->going != NULL)
-			mh->going();
+			mh->going(lf);
 	}
 }
 
@@ -1781,6 +1944,7 @@ livepatch_bind(struct livepatch_file *f, struct livepatch_target *t,
 				return (error);
 			}
 			livepatch_tracepoints(tlf, fn);
+			livepatch_cold_part(tlf, fn);
 			for (k = 0; k < j; k++) {
 				if (s->funcs[k].old_addr == fn->old_addr) {
 					printf("livepatch: %s: set %s: %s "
@@ -1945,7 +2109,14 @@ livepatch_read(struct livepatch_file *f)
 	error = livepatch_read_replaces(f);
 	if (error != 0)
 		return (error);
-	error = livepatch_read_objhooks(f);
+	error = livepatch_read_objhooks(f, LIVEPATCH_OBJHOOKS_SYMBOL,
+	    &f->objhooks, &f->nobjhooks);
+	if (error != 0)
+		return (error);
+	/* Records of the same form: two names, two functions. */
+	error = livepatch_read_objhooks(f, LIVEPATCH_OBJCHECKS_SYMBOL,
+	    (const struct livepatch_md_objhook **)&f->objchecks,
+	    &f->nobjchecks);
 	if (error != 0)
 		return (error);
 	error = livepatch_read_data(f);
@@ -2512,6 +2683,7 @@ livepatch_rv_simple(int (*work)(struct livepatch_rv *),
 static int
 livepatch_pointers_ok(struct livepatch_file *f, bool bound)
 {
+	const struct livepatch_md_objcheck *oc;
 	const struct livepatch_md_objhook *oh;
 	struct livepatch_md_set *ms;
 	struct livepatch_set *s;
@@ -2558,6 +2730,18 @@ livepatch_pointers_ok(struct livepatch_file *f, bool bound)
 			return (EINVAL);
 		}
 	}
+	for (i = 0; i < f->nobjchecks; i++) {
+		oc = &f->objchecks[i];
+		if ((oc->check != NULL &&
+		    !livepatch_func_ok(lf, (uintptr_t)oc->check)) ||
+		    (oc->cancel != NULL &&
+		    !livepatch_func_ok(lf, (uintptr_t)oc->cancel))) {
+			printf("livepatch: %s: set %s: check for %s is not a "
+			    "function of the module\n", lf->filename, oc->set,
+			    oc->obj);
+			return (EINVAL);
+		}
+	}
 	for (i = 0; i < f->ndata; i++) {
 		if (!livepatch_kobj_table(f, &f->data[i])) {
 			printf("livepatch: %s: set %s: the methods for %s have "
@@ -2567,6 +2751,19 @@ livepatch_pointers_ok(struct livepatch_file *f, bool bound)
 		}
 	}
 	return (0);
+}
+
+/* The module t does not come: tell the first n sets, if they are enabled. */
+static void
+livepatch_uncheck(struct livepatch_file *f, struct livepatch_target *t,
+    size_t n)
+{
+
+	while (n-- > 0) {
+		if (f->sets[n].enabled)
+			livepatch_objhooks_cancel(&f->sets[n], t,
+			    f->nobjchecks);
+	}
 }
 
 /*
@@ -2585,7 +2782,7 @@ livepatch_coming(const struct livepatch_mod *m)
 	const char *what;
 	size_t i, n;
 	int error;
-	bool again;
+	bool again, enabled;
 
 	sx_assert(&livepatch_lock, SA_XLOCKED);
 	lf = m->lf;
@@ -2635,15 +2832,32 @@ livepatch_coming(const struct livepatch_mod *m)
 			    lf->filename, f->lf->filename);
 			return (error);
 		}
-		for (i = 0; i < f->nsets; i++) {
-			if (f->sets[i].enabled)
-				break;
+		/* The hooks look the module up by this. */
+		t->lf = lf;
+		enabled = false;
+		for (i = 0; error == 0 && i < f->nsets; i++) {
+			if (!f->sets[i].enabled)
+				continue;
+			enabled = true;
+			error = livepatch_objhooks_check(&f->sets[i], t);
+		}
+		if (error != 0) {
+			livepatch_uncheck(f, t, i - 1);
+			livepatch_unbind(f, t);
+			t->lf = NULL;
+			printf("livepatch: %s: %s is not loaded\n",
+			    f->lf->filename, lf->filename);
+			return (error);
 		}
 		n = 0;
 		what = NULL;
-		if (i < f->nsets)
+		if (enabled)
 			error = livepatch_rv_simple(livepatch_rv_coming, f, t,
 			    &n, &what);
+		if (error != 0) {
+			livepatch_uncheck(f, t, f->nsets);
+			t->lf = NULL;
+		}
 		if (error == EFTYPE) {
 			livepatch_unbind(f, t);
 			printf("livepatch: %s: the static data %s of %s is not "
@@ -2659,7 +2873,6 @@ livepatch_coming(const struct livepatch_mod *m)
 			    lf->filename);
 			return (EBUSY);
 		}
-		t->lf = lf;
 		if (f->linked)
 			livepatch_modsites(f, lf, true);
 		printf("livepatch: %s: %s is loaded, %zu function(s) "
@@ -4259,6 +4472,16 @@ livepatch_range_func(struct livepatch_range *ranges, size_t *n,
 	    addr + size, name, false);
 }
 
+/* And the part of it that is elsewhere. */
+static void
+livepatch_range_cold(struct livepatch_range *ranges, size_t *n,
+    const struct livepatch_func *fn)
+{
+	if (fn->cold != 0)
+		livepatch_range_add(ranges, n, fn->cold,
+		    fn->cold + fn->cold_size, fn->cold_name, false);
+}
+
 /*
  * The same for a function whose entry leads to a stub meanwhile: what it
  * starts with, own, is not at its entry then.
@@ -4403,7 +4626,7 @@ livepatch_transition(struct livepatch_set *s, bool enable, bool replace,
 	rv->self_td = curthread;
 	if (enable && replace)
 		rv->replaced = livepatch_replaced(s, &rv->nreplaced);
-	n = s->nfuncs + LIVEPATCH_RANGES(rv->nreplaced + 1);
+	n = 2 * s->nfuncs + LIVEPATCH_RANGES(rv->nreplaced + 1);
 	for (i = 0; i < rv->nreplaced; i++)
 		n += rv->replaced[i]->nfuncs;
 	rv->ranges = mallocarray(n, sizeof(*rv->ranges), M_LIVEPATCH,
@@ -4415,6 +4638,8 @@ livepatch_transition(struct livepatch_set *s, bool enable, bool replace,
 			livepatch_range_func(rv->ranges, &rv->nranges,
 			    s->funcs[i].old_addr, s->funcs[i].old_size,
 			    s->funcs[i].name);
+			livepatch_range_cold(rv->ranges, &rv->nranges,
+			    &s->funcs[i]);
 		}
 		for (i = 0; i < rv->nreplaced; i++) {
 			livepatch_range_module(rv->ranges, &rv->nranges,
@@ -4773,7 +4998,7 @@ livepatch_tr_new(struct livepatch_set *s, bool enable)
 	 * to leave the new one when the switch is turned round; in both
 	 * cases outside the stubs, where it is on neither side yet.
 	 */
-	n = tr->nsites + LIVEPATCH_RANGES(tr->nreplaced + 1);
+	n = 2 * tr->nsites + LIVEPATCH_RANGES(tr->nreplaced + 1);
 	tr->old = mallocarray(n, sizeof(*tr->old), M_LIVEPATCH,
 	    M_WAITOK | M_ZERO);
 	tr->new = mallocarray(n, sizeof(*tr->new), M_LIVEPATCH,
@@ -4782,12 +5007,16 @@ livepatch_tr_new(struct livepatch_set *s, bool enable)
 	    M_WAITOK | M_ZERO);
 	for (i = 0; i < tr->nsites; i++) {
 		st = &tr->sites[i];
-		if (st->from == NULL)
+		if (st->from == NULL) {
 			livepatch_range_own(tr->old, &tr->nold, st->addr,
 			    st->size, st->name, st->own, st->nown);
-		if (st->to == NULL)
+			livepatch_range_cold(tr->old, &tr->nold, st->to);
+		}
+		if (st->to == NULL) {
 			livepatch_range_own(tr->new, &tr->nnew, st->addr,
 			    st->size, st->name, st->own, st->nown);
+			livepatch_range_cold(tr->new, &tr->nnew, st->from);
+		}
 	}
 	livepatch_range_module(enable ? tr->new : tr->old, enable ? &tr->nnew :
 	    &tr->nold, s->file);
@@ -5331,6 +5560,9 @@ livepatch_tr_finish(struct livepatch_tr *tr)
 		    tr->enable ? "not enabled" : "still enabled");
 		if (!tr->enable)
 			livepatch_data_late(s, NULL, 0);
+		else
+			livepatch_objhooks_cancel(s, NULL,
+			    s->file->nobjchecks);
 		if (tr->enable && ms->post_patch != NULL)
 			ms->post_patch(ECANCELED);
 		else if (!tr->enable && ms->post_unpatch != NULL)
@@ -5607,6 +5839,11 @@ livepatch_set_enable(struct livepatch_set *s, bool enable, uintptr_t self_sp)
 		error = livepatch_hook_error(error);
 		goto out;
 	}
+	if (enable && (error = livepatch_objhooks_check(s, NULL)) != 0) {
+		if (ms->post_patch != NULL)
+			ms->post_patch(error);
+		goto out;
+	}
 
 	if (s->perthread != 0 && (tr = livepatch_tr_new(s, enable)) != NULL) {
 		error = livepatch_data_switch(s, enable, enable, tr->replaced,
@@ -5641,6 +5878,8 @@ livepatch_set_enable(struct livepatch_set *s, bool enable, uintptr_t self_sp)
 	/* The hooks for the modules that are loaded: inside the set's own. */
 	if (error == 0 && !enable)
 		livepatch_objhooks_run(s, NULL, false);
+	else if (error != 0 && enable)
+		livepatch_objhooks_cancel(s, NULL, s->file->nobjchecks);
 	if (enable && ms->post_patch != NULL)
 		ms->post_patch(error);
 	else if (!enable && ms->post_unpatch != NULL)

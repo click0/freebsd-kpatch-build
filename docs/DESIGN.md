@@ -266,7 +266,13 @@ patches and none in others, so `build` warns of them and goes on:
   diff has only the line of the new one. An object that holds the number
   of the old `ST_DEAD` is an `ST_RUN` to the new code. The warning names
   the constants with both numbers. It does not come when the new constant
-  is the last one, or when the others are given their numbers;
+  is the last one, or when the others are given their numbers. A constant
+  that is a macro is in no debug information: when a patch defines one in
+  another way, or changes a condition in a file that defines some, `build`
+  has the preprocessor say what it stands for in each changed object, with
+  the patch and without it, and warns when these are two numbers
+  (`kpb/macros.py`). A macro with arguments, and one that stands for more
+  than a constant expression, is not looked at;
 - a variable that the patch brings and that the kernel links into a list
   of its own: a callout, a task, an event handler, an `ifnet`, or a
   structure or an array that holds one. It is told by the names that
@@ -330,8 +336,13 @@ function, which the new part would take for its own. When a call or a
 jump between two other functions of the object leads into the middle of
 one, which such a name does not explain, the patch is refused; a
 function that only takes an address in the middle of another does no
-harm. What the kernel cannot see of a part is a limitation (section 6).
-Kernels built with clang have none of these.
+harm. `kernel/` looks for the part of a function that it redirects when
+the function is bound (`livepatch_cold_part()`: a symbol `foo.cold` or
+`foo.cold.7` in the same file, and a jump from the one of the two into the
+other, because several files may have a `foo()`), and takes a thread there
+for one inside the function. For another kernel side `build` warns that a
+switch does not see such a thread. Kernels built with clang have none of
+these.
 
 A changed function has two addresses while its patch is loaded: that
 of the original, where the jump is, and that of the new code. The
@@ -428,6 +439,7 @@ code, 4.9 and 4.13):
 | `struct livepatch_md_obj` (16) | `.kpatch.objs` | `kernel/` only, behind the global symbol `livepatch_objs`: a module the patch changes and what identifies its build (4.8) |
 | `struct livepatch_md_replace` (16) | `.kpatch.replaces` | `kernel/` only, behind the global symbol `livepatch_replaces`: a cumulative set of the patch and the name of a set it replaces (4.6) |
 | `struct livepatch_md_objhook` (32) | `.kpatch.objhooks` | `kernel/` only, behind the global symbol `livepatch_objhooks`: a set of the patch, a module it changes, and two optional hooks for that module's coming and going (4.8) |
+| `struct livepatch_md_objcheck` (32) | `.kpatch.objchecks` | `kernel/` only, behind the global symbol `livepatch_objchecks`: the same with a hook that can refuse the module's coming, and one that undoes what that has done (4.8) |
 | `struct livepatch_md_data` (64) | `.kpatch.data` | `kernel/` only, behind the global symbol `livepatch_data`: a place in static data that a set changes, with the old bytes and the new ones, which are in `.kpatch.values` (4.14) |
 | 48 bytes for each function record, filled with `int3` | `.text.livepatch_stubs` | `kernel/` only, behind the global symbol `livepatch_stubs`: executable room in which the kernel writes the stubs of a switch thread by thread (4.9); the records are not changed. On arm64 96 bytes, filled with `brk #0`: the stub and two veneers (4.13) |
 
@@ -479,7 +491,7 @@ linker, and two functions that the live-patching code calls, all under
 | `livepatch_link_finish()` | after all relocations, before constructors and SYSINITs | checks that every new function and hook is the start of a function of the module (a function symbol with that address), builds the `jmp` for each function (range check); for any other module: binds the records of the loaded patches that name it, checks their new functions and hooks again (the relocations are applied again then, 4.8), and redirects what an enabled set patches, before the module's code runs (4.8) |
 | `livepatch_link_unload()` | start of `link_elf_unload_file()` | removes the sysctls and frees the state; for any other module: unbinds the records that name it |
 | `link_elf_obj_livepatch_relocate()` (called by this code) | when a module comes that a loaded patch names | applies once more the relocations of the patch against `SHN_FREEBSD_KPATCH` symbols, with the text made writable for it |
-| `link_elf_obj_livepatch_crc()` (called by this code) | in finish, for every module | goes on with the checksum that tells the module's build over its code (4.8) |
+| `link_elf_obj_livepatch_sum()` (called by this code) | in finish, for every module | goes on with the checksum that tells the module's build over its code and data (4.8) |
 
 On arm64 the modules are shared objects, and `link_elf.c` has the same
 hooks (`kernel/patches/link_elf.c.diff`, 4.13).
@@ -1160,19 +1172,27 @@ only `kernel`. What is different about a module:
   lists the modules it changes or refers to: `livepatch_objs`, an array
   of `struct livepatch_md_obj` that ends with an entry without a name.
   Each entry holds the file name, the number of function symbols the
-  module defines and a CRC-32 over their names and sizes in symbol table
-  order and then over the module's code. The code is that of the file:
-  for every executable section its relocations (place, type, addend and
-  the name of the symbol), then its bytes, with those that a relocation
-  fills in as 0. So a rebuild with another constant, another call or
-  another layout of a structure is another build, also where no function
-  has changed its size; data that only another value starts with is not
-  in the sum. An arm64 module is a linked file with no relocation in its
-  code: there it is all its relocations, then the bytes of the functions.
+  module defines and a CRC-32 over the names and sizes of these and of
+  its variables in symbol table order and then over the module's code and
+  data. They are those of the file: for every section that is loaded its
+  relocations (place, type, addend and the name of the symbol), then its
+  bytes, with those that a relocation fills in as 0. So a rebuild with
+  another constant, another call, another layout of a structure or
+  another first value of a variable is another build, also where nothing
+  has changed its size. The strings that the compiler keeps in sections
+  of their own are not in the sum: some of them are the names of source
+  files, and the module may be built again in another directory. (A name
+  of another length moves the strings behind it, and what refers to them
+  is in the sum: build in the same place.) An arm64 module is a linked
+  file: there it is all its relocations, then the bytes that each symbol
+  of a function or a variable names, where a string without a name is not.
   The kernel side computes the same when the module is linked, once,
-  before the jumps of a set or the probes of DTrace are in that code
+  before the jumps of a set or the probes of DTrace are in that code and
+  before any of it has run and written to its data
   (`livepatch_obj_id()`; `tests/fuzz/test_fuzz_modid.py` runs it on the
-  host next to the tool's `ModuleImage.func_id()`). It takes
+  host next to the tool's `ModuleImage.func_id()`). A kernel with an
+  older `kernel/` sums up the code alone, and the tool tells it by the
+  name of `livepatch_md_module_sum()`. The kernel takes
   only the two together that fit: a patch is refused next to a loaded
   module of another build (`EFTYPE`: `built for another cc_dctcp.ko`),
   and a module of another build is refused next to a loaded patch
@@ -1232,15 +1252,33 @@ only `kernel`. What is different about a module:
   is unloaded under the enabled set, after its last code and before
   its records are unbound. Neither runs for a failed switch, for a
   module that is absent, or for a set that a cumulative set replaces
-  (4.6: the new set takes the state over). They take no argument and
-  cannot refuse: a module's load is not something a patch should
-  veto after its relocations are done, and the build of the module
-  was checked before. They run under the lock of the subsystem, as
-  the hooks of a set do. The list is read with the module's records:
-  a set that is not of the patch, a module the patch does not list, a
-  record without a function or a pair listed twice refuses the patch,
-  and so does a hook that is not the start of a function of the patch
-  module.
+  (4.6: the new set takes the state over). Neither can refuse: they
+  tell of something that has happened.
+- What has to be there first is for `check()` (`--obj-check`), as
+  Linux's `pre_patch()` of a `klp_object` can keep a module out:
+  memory for the module's objects, or a look at what the module
+  finds. It runs before the functions come into effect, on an enable
+  after `pre_patch` and before anything is switched, on a load before
+  the module's functions are redirected, and a value other than 0
+  refuses the enable, or the load. `cancel()` (`--obj-cancel`) is
+  called for a module whose `check()` has returned 0 when the
+  functions do not come into effect after all: the check for another
+  module, or of another set of the patch, has refused, a thread was in
+  the way (`EBUSY`), a switch thread by thread was turned back; the
+  last one asked is told first. After `coming()` it is `going()` that
+  runs. The two are a list of their own (`livepatch_objchecks`,
+  `struct livepatch_md_objcheck`), of the same form as the other and
+  read by the same code; a kernel that does not know it would
+  overlook it, so the tool refuses such a patch for a kernel without
+  `livepatch_objhooks_check()`.
+- All of them are given the module, its `linker_file_t`: one function can
+  serve several modules, and find their symbols with
+  `linker_file_lookup_symbol()`. They run under the lock of the
+  subsystem, as the hooks of a set do. The lists are read with the
+  module's records: a set that is not of the patch, a module the patch
+  does not list, a record without a function or a pair listed twice
+  refuses the patch, and so does a hook that is not the start of a
+  function of the patch module.
 - A live patch is not a target itself.
 
 The transition is the one of 4.3: the old functions are ranges of text
@@ -2662,14 +2700,12 @@ open; the branch's form has neither.
   it** (4.8): there is no way to load both and leave that module
   unpatched. A patch for a file that is part of the kernel and of
   modules names all of them unless `build --only` limits it.
-- **The hooks for a module cannot refuse and get no argument.** Linux
-  livepatch runs four callbacks for each object, and its pre-patch one
-  can keep a module from loading; here the four hooks belong to the
-  set, and a module has the pair of 4.8, which run after the fact.
-- **The build of a module is told by its code, not by its data** (4.8): a
-  rebuild in which only the first value of a variable or a string differs
-  passes the check, unless something in it moves. The patch refers to
-  both by symbol.
+- **A module that is built again is the same only in the same place**
+  (4.8). In another directory the names of its source files, which
+  assertions and locks of a debug kernel have in their messages, can have
+  another length, and then the module does not fit the patch. A rebuild
+  in which only the text of a string differs, and not its length, passes
+  the check.
 - **A module built on its own is not found, it is named** (`build
   --module-dir`, 4.8), with the arguments its make was given; the
   tool needs its build directory as that make left it (`foo.ko`, the
@@ -2680,10 +2716,10 @@ open; the branch's form has neither.
 - **The tool compares layouts, not meanings.** A structure that gets
   another layout is refused, or keeps the old one with its new members
   beside it (section 2), for the objects that are there have no room for
-  them, and a constant of an enumeration that gets another
-  number is named in a warning. What else the same bytes stand for no
-  debug information says: a macro with another value, a flag that is
-  used for something else, a lock that now protects one member more. New
+  them, and a constant of an enumeration or a macro that gets another
+  number is named in a warning. What else the same bytes stand for
+  nothing says: a flag that is used for something else, a lock that now
+  protects one member more. New
   code reads what old code has written, and the other way round after the
   patch is disabled, so look for such changes in the diff. Of an object
   whose debug information cannot be read `build` says so and goes on.
@@ -2709,14 +2745,14 @@ open; the branch's form has neither.
   by then: what is left of the file may need that one. The sets of the
   file, which are disabled, cannot be enabled any more until it is
   unloaded and loaded again, and the kernel says so when one is tried.
-- **The parts of gcc's functions.** `kernel/` knows the old function by
-  its symbol. A thread in `foo.cold` of a kernel built with gcc, which is
-  another symbol, is not seen by a switch: with nothing of `foo()` on
-  its stack it goes on in the old code, which stays where it was (the
-  patch does not write over it), and returns from there. For a disable
-  nothing is missing: the code of the patch is left as a whole. `build`
-  warns when a changed function has such a part. FreeBSD's kernels are
-  built with clang, which makes none.
+- **The parts of gcc's functions.** `kernel/` tells which `foo.cold`
+  belongs to `foo()` by a jump between them (section 2). A part that
+  `foo()` enters only through a table of addresses, and that never comes
+  back, is not found: a thread there, with nothing of `foo()` on its
+  stack, goes on in the old code, which stays where it was (the patch does
+  not write over it), and returns from there. For a disable nothing is
+  missing: the code of the patch is left as a whole. FreeBSD's kernels are
+  built with clang, which makes no parts.
 - **arm64 has less** (4.13): a switch thread by thread stops the CPUs
   when it starts; a return address above the context of an interrupt is
   never told to be left over (4.12); a function of a module needs 16 to
@@ -2921,6 +2957,11 @@ open; the branch's form has neither.
     through once the thread has left. On arm64 a thread asleep in an
     instruction that is not in its function (4.13) refuses the enable
     and the disable as well;
+  - `tests/realkernel/cold.vm`: a function of `kpbmod.ko` in two parts, as
+    gcc makes them (section 2), written by hand (`kpbmod_cold.c`). With a
+    thread asleep below the second part the set is not enabled, and the
+    console names `kpbmod_cold.cold`; a switch thread by thread waits for
+    it, also when a disable is turned round over it;
   - `tests/realkernel/stale.vm` (4.12): the other half. A write to a
     sysctl of `kpbmod.ko` calls a function of the module and then
     sleeps in another one whose buffer, never written, lies over the
@@ -2961,7 +3002,11 @@ open; the branch's form has neither.
     redirected first, and after an enable with the module loaded;
     `going` before the unload under the enabled set and after a
     disable; neither under a disabled set, nor when a cumulative set
-    replaces theirs;
+    replaces theirs. Then a patch for the same modules, switched thread
+    by thread, with all four hooks for both: a check that refuses keeps
+    the set from being enabled, and the module out under the enabled
+    set, and the one that had said yes is told, as both are when an
+    enable is turned round;
   - `tests/realkernel/data.vm`: patches that change static data (4.14):
     a function in a table and a limit in `kpbmod.ko`, switched on and off
     100 times; data that holds something else keeps the set from being
@@ -3117,7 +3162,9 @@ open; the branch's form has neither.
     built with `--per-thread` 50 times more; once it is disabled the
     counters stand still;
   - `tests/realkernel/preload.vm`: the boot loader loads the patch,
-    alone (the module comes later) and together with its module;
+    alone and enabled by `sysctl.conf` (the module comes later), and
+    together with its module, next to one for another kernel, which stays
+    out while the boot goes on;
   - `--suite` (`tests/realkernel/suite.vm`): all of them in one run of the VM
     (one boot, then two more for `preload.vm`); also
     on `LIVEPATCH-GENERIC` (`GENERIC`: every driver, DTrace hooks);

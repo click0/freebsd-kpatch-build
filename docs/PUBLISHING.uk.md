@@ -232,6 +232,9 @@ kpatch-build index --select running --pubkey patches-pub.pem \
     kldload ./fix_2.ko && sysctl kern.patch.fix_2.enable=1
 ```
 
+Як патч повертається після перезапуску, каже
+[README.uk.md](../README.uk.md#використання).
+
 `--verify DIR` порівнює файли в `DIR` з переліком (розмір і SHA-256) і
 закінчується кодом 1, якщо якогось бракує або він інший. Без `--pubkey`
 перелік читається без перевірки, і `index` каже про це, якщо поруч лежить

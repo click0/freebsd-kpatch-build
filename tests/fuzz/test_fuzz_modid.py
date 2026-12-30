@@ -6,10 +6,11 @@ kernel/, with a function in each of the two module linkers, from what
 has been loaded and relocated (struct livepatch_md_obj, docs/DESIGN.md
 4.8).  When the two differ no patch for a module loads.  Here the
 kernel's code runs on the host (modid-harness.c) on modules of both
-kinds, as a compiler makes them and with changes in their code and
+kinds, as a compiler makes them and with changes in their code, data and
 relocations, and has to give the tool's number; and builds of a module
-that only differ in the layout of a structure, a constant or a call have
-to have different ones.
+that only differ in the layout of a structure, a constant, a call or the
+first value of a variable have to have different ones, but not those that
+only differ in the text of a string.
 
 Author: Vladyslav V. Prodan
 Contact: github.com/click0
@@ -33,7 +34,7 @@ import fuzzlib  # noqa: E402
 import test_pipeline as tp  # noqa: E402
 
 from kpb import elf  # noqa: E402
-from kpb.kernel import ModuleImage  # noqa: E402
+from kpb.kernel import LOADED, ModuleImage  # noqa: E402
 
 KERNEL = os.path.join(fuzzlib.ROOT, "kernel")
 MI = os.path.join(KERNEL, "sys", "kern", "kern_livepatch.c")
@@ -54,6 +55,8 @@ struct softc {
 #endif
 };
 static struct softc table[4];
+static int level[3] = { 1, LEVEL, 3 };
+static const char name[] = "mod";
 int	printf(const char *, ...);
 int	uprintf(const char *, ...);
 #ifdef CALL
@@ -78,8 +81,9 @@ mod_static(void)
 int
 mod_run(struct softc *sc)
 {
-	if (mod_get(sc) > LIMIT)
-		SAY("too many");
+	if (mod_get(sc) > LIMIT + level[sc->unit])
+		SAY(TEXT);
+	level[0] += name[sc->limit];
 	hooks[1] = (void *)mod_static;
 #ifdef __x86_64__
 	/* A relocation of eight bytes in the code. */
@@ -88,14 +92,23 @@ mod_run(struct softc *sc)
 	return (mod_static() + table[1].limit);
 }
 int (*mod_ops[])(struct softc *) = { mod_run, mod_get };
+
+__attribute__((constructor)) static void
+mod_begin(void)
+{
+	uprintf("begins");
+}
 """
 # What differs between two builds of the module; the names and sizes of
 # its functions are the same in all of them.
-BUILDS = {"base": ["-DLIMIT=16"], "constant": ["-DLIMIT=32"],
-          "fields": ["-DLIMIT=16", "-DFIELDS"],
-          "call": ["-DLIMIT=16", "-DCALL"]}
+BUILDS = {"base": [], "constant": ["-DLIMIT=32"], "fields": ["-DFIELDS"],
+          "call": ["-DCALL"], "value": ["-DLEVEL=7"]}
+# Not told from the first of them: the name of a source file in it is
+# another one in another directory.
+TEXTS = {"text": ['-DTEXT="too much"']}
+GIVEN = {"LIMIT": "16", "LEVEL": "2", "TEXT": '"too many"'}
 FLAGS = ["-O2", "-ffreestanding", "-fno-builtin", "-nostdinc", "-w",
-         "-fno-omit-frame-pointer", "-fno-asynchronous-unwind-tables",
+         "-fno-omit-frame-pointer", "-fasynchronous-unwind-tables",
          "-fno-stack-protector"]
 ARCHES = {
     "amd64": (["--target=x86_64-unknown-freebsd15.0", "-mcmodel=kernel",
@@ -110,19 +123,30 @@ ARCHES = {
 # with the mistake.
 KNOWN = (
     ("the values of the relocations in the code", OBJ,
-     "memset(code + val[0], 0, len);", ";"),
+     "memset(copy + val[0], 0, len);", ";"),
     ("a relocation of eight bytes", OBJ, "== R_X86_64_64 ? 8 : 4", "? 4 : 4"),
     ("the relocations of every section", OBJ,
      "if (ef->relatab[j].sec != ef->progtab[i].sec)", "if (0)"),
     ("without the names", OBJ, "name = ef->ddbstrtab +", "(void)"),
-    ("data for code", OBJ,
-     "(ef->progtab[i].flags & SHF_EXECINSTR) == 0 || size == 0", "size == 0"),
+    ("the strings too", OBJ,
+     "(ef->progtab[i].flags & SHF_STRINGS) != 0 || size == 0", "size == 0"),
+    ("the code alone", OBJ,
+     "(ef->progtab[i].flags & SHF_STRINGS) != 0 || size == 0",
+     "(ef->progtab[i].flags & SHF_EXECINSTR) == 0 || size == 0"),
+    ("without the names of the variables", MI,
+     "(type != STT_FUNC && type != STT_OBJECT)", "type != STT_FUNC"),
+    ("the variables counted", MI, "if (type == STT_FUNC)\n\t\t\tm->funcs++;",
+     "m->funcs++;"),
     ("the calls of a shared object", LINKED, "for (i = 0; i < 2; i++) {\n",
      "for (i = 0; i < 1; i++) {\n"),
     ("without the names in a shared object", LINKED,
      "name = ef->strtab +", "(void)"),
-    ("no code of a shared object", LINKED,
-     "crc = livepatch_crc(ef->address + sym->st_value, sym->st_size, crc);", ";"),
+    ("no bytes of a shared object", LINKED,
+     "crc = livepatch_crc(buf, len, crc);", ";"),
+    ("what the relocations of a shared object fill in", LINKED,
+     "buf[k] = 0;", ";"),
+    ("the functions of a shared object alone", LINKED,
+     "ELF_ST_TYPE(sym->st_info) != STT_OBJECT", "1"),
 )
 
 
@@ -146,8 +170,8 @@ def body(mutate=None):
         if sources[path].count(old) != 1:
             raise AssertionError("not once in %s: %r" % (path, old))
         sources[path] = sources[path].replace(old, new)
-    parts = [added(sources[OBJ], "link_elf_obj_livepatch_crc"),
-             added(sources[LINKED], "link_elf_livepatch_crc")]
+    parts = [added(sources[OBJ], "link_elf_obj_livepatch_sum"),
+             added(sources[LINKED], "link_elf_livepatch_sum")]
     for name in ("livepatch_sym_defined", "livepatch_obj_id"):
         m = re.search(r"(?m)^static [a-z]+\n%s\(" % name, sources[MI])
         parts.append(sources[MI][m.start():sources[MI].index(
@@ -169,7 +193,10 @@ class ModIdFuzzTest(fuzzlib.FuzzCase):
             f.write(SOURCE)
         cls.ko = {}
         for arch, (cflags, ldflags) in ARCHES.items():
-            for name, defs in BUILDS.items():
+            for name, defs in list(BUILDS.items()) + list(TEXTS.items()):
+                defs = defs + ["-D%s=%s" % g for g in sorted(GIVEN.items())
+                               if not any(d.startswith("-D%s=" % g[0])
+                                          for d in defs)]
                 d = os.path.join(cls.tmp, arch, name)
                 os.makedirs(d)
                 obj, ko = os.path.join(d, "mod.o"), os.path.join(d, "mod.ko")
@@ -211,18 +238,28 @@ class ModIdFuzzTest(fuzzlib.FuzzCase):
             funcs = [[(s.name, s.size) for s in elf.ElfFile(p).symbols
                       if s.type == elf.STT_FUNC and s.defined]
                      for p in paths]
-            self.assertEqual(len(funcs[0]), 3)
+            self.assertEqual(len(funcs[0]), 4)
             self.assertEqual([f for f in funcs if f != funcs[0]], [])
-            self.assertEqual({w.split()[0] for w in want}, {"3"})
+            self.assertEqual({w.split()[0] for w in want}, {"4"})
+            for path in [self.ko[arch, t] for t in TEXTS]:
+                with open(path, "rb") as a, open(paths[0], "rb") as b:
+                    self.assertNotEqual(a.read(), b.read())
+                self.assertEqual(self.tool(path), want[0])
+                self.assertEqual(self.kernel(self.exe, [path]), want[:1])
+            # What a kernel with an older kernel/ compares: the code.
+            old = [ModuleImage(p, by_data=False).func_id() for p in paths]
+            self.assertEqual({n for n, _crc in old}, {4})
+            self.assertEqual(old[list(BUILDS).index("value")], old[0])
+            self.assertEqual(len(set(old)), len(old) - 1)
 
     def changed(self, rng, path):
-        """The module with a change or two in its code or in what the
-        relocations of its code say; the bytes of the file."""
+        """The module with a change or two in its code or data or in what
+        its relocations say; the bytes of the file."""
         e = elf.ElfFile(path)
         with open(path, "rb") as f:
             data = bytearray(f.read())
         code = [s for s in e.sections if s.is_alloc and s.size and
-                s.flags & elf.SHF_EXECINSTR]
+                s.type in LOADED and s.type != elf.SHT_NOBITS]
         tables = [(s, t) for s in e.sections for t in code
                   if s.type == elf.SHT_RELA and s.size and
                   (s.info == t.index or e.dynsym is not None)]
@@ -238,8 +275,9 @@ class ModIdFuzzTest(fuzzlib.FuzzCase):
             how = rng.randrange(4)
             if how == 0:
                 # Also at the end of the section and behind it.
-                off = rng.choice((rng.randrange(t.size), t.size - 4,
-                                  t.size - 3, t.size + 4))
+                off = t.addr + rng.choice((rng.randrange(t.size),
+                                           t.size - 4, t.size - 3,
+                                           t.size + 4))
             elif how == 1:
                 info = info >> 32 << 32 | rng.choice((1, 2, 4, 11))
             elif how == 2:

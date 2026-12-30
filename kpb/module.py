@@ -66,6 +66,10 @@ MAX_REPLACES = 64
 OBJHOOKS_SYMBOL = "livepatch_objhooks"
 MAX_OBJHOOKS = 64
 OBJHOOK_NAMES = ("coming", "going")
+# The same before they come into effect: one that can refuse, and one for
+# when something else has refused after it (struct livepatch_md_objcheck).
+OBJCHECKS_SYMBOL = "livepatch_objchecks"
+OBJCHECK_NAMES = ("check", "cancel")
 # kernel/ only: static data that a set changes (struct livepatch_md_data;
 # the list ends with an entry without a set).
 DATA_SYMBOL = "livepatch_data"
@@ -100,6 +104,7 @@ LAYOUT = {
     "obj": (16, {"name": 0, "funcs": 8, "id": 12}),
     "replace": (16, {"set": 0, "old": 8}),
     "objhook": (32, {"set": 0, "obj": 8, "coming": 16, "going": 24}),
+    "objcheck": (32, {"set": 0, "obj": 8, "check": 16, "cancel": 24}),
     "data": (64, {"set": 0, "sym": 8, "obj": 16, "sympos": 24, "flags": 28,
                   "off": 32, "size": 40, "old_val": 48, "new_val": 56}),
 }
@@ -152,11 +157,20 @@ struct kpb_replace {			/* struct livepatch_md_replace (kernel/) */
 	const char	*old;
 };
 
+struct linker_file;
+
 struct kpb_objhook {			/* struct livepatch_md_objhook (kernel/) */
 	const char	*set;
 	const char	*obj;
-	void		(*coming)(void);
-	void		(*going)(void);
+	void		(*coming)(struct linker_file *);
+	void		(*going)(struct linker_file *);
+};
+
+struct kpb_objcheck {			/* struct livepatch_md_objcheck (kernel/) */
+	const char	*set;
+	const char	*obj;
+	int		(*check)(struct linker_file *);
+	void		(*cancel)(struct linker_file *);
 };
 
 struct kpb_data {			/* struct livepatch_md_data (kernel/) */
@@ -184,7 +198,8 @@ struct kpb_info {			/* struct kpatch_metadata */
 
 _TYPES = {"info": "kpb_info", "set": "kpb_set", "func": "kpb_func",
           "reloc": "kpb_reloc", "obj": "kpb_obj", "replace": "kpb_replace",
-          "objhook": "kpb_objhook", "data": "kpb_data"}
+          "objhook": "kpb_objhook", "objcheck": "kpb_objcheck",
+          "data": "kpb_data"}
 
 
 def _asserts():
@@ -259,26 +274,42 @@ def check_replaces(set_name, replaces):
 
 
 def check_obj_hooks(obj_hooks, targets):
-    """{module: {"coming": function, "going": function}} as the kernel
-    side takes it: [(module, coming or None, going or None)]."""
+    """{module: {"coming": function, "going": function, "check": function,
+    "cancel": function}} as the kernel side takes it: a list for
+    OBJHOOK_NAMES and one for OBJCHECK_NAMES, of (module, function or None,
+    function or None)."""
+    names = OBJHOOK_NAMES + OBJCHECK_NAMES
     res = []
     for obj in sorted(obj_hooks or {}):
         fns = obj_hooks[obj]
         if obj not in targets:
             raise ModuleError("hooks for %s, which is not a module the "
                               "patch changes" % obj)
-        for h in OBJHOOK_NAMES:
+        for h in names:
             if fns.get(h) and not C_NAME_RE.match(fns[h]):
                 raise ModuleError("invalid name of a hook function for "
                                   "%s: %r" % (obj, fns[h]))
-        if not any(fns.get(h) for h in OBJHOOK_NAMES):
+        if not any(fns.get(h) for h in names):
             raise ModuleError("no hook function for %s" % obj)
-        res.append((obj,) + tuple(fns.get(h) or None
-                                  for h in OBJHOOK_NAMES))
+        if fns.get("cancel") and not fns.get("check"):
+            raise ModuleError("the hook %s for %s is for what a check has "
+                              "made, and there is none" % (fns["cancel"],
+                                                           obj))
+        res.append(obj)
     if len(res) > MAX_OBJHOOKS:
         raise ModuleError("hooks for %d modules; the kernel side takes %d"
                           % (len(res), MAX_OBJHOOKS))
-    return res
+    return [[(obj,) + tuple(obj_hooks[obj].get(h) or None for h in kind)
+             for obj in res if any(obj_hooks[obj].get(h) for h in kind)]
+            for kind in (OBJHOOK_NAMES, OBJCHECK_NAMES)]
+
+
+def hook_kinds(obj_hooks):
+    """The lists that a patch with such hooks for modules has."""
+    given = {h for fns in (obj_hooks or {}).values() for h in fns if fns[h]}
+    return [symbol for symbol, kind in ((OBJHOOKS_SYMBOL, OBJHOOK_NAMES),
+                                        (OBJCHECKS_SYMBOL, OBJCHECK_NAMES))
+            if given & set(kind)]
 
 
 def stub_room(machine):
@@ -344,7 +375,8 @@ def render_meta_c(set_name, extractions, build_id, hooks=None, sources=None,
                   per_thread=False, stubs=False):
     """replace: a cumulative patch; replaces: the sets it replaces, by
     name (none: every enabled set); obj_hooks: {module: {"coming":
-    function, "going": function}}; per_thread: the set is switched
+    function, "going": function, "check": function, "cancel": function}};
+    per_thread: the set is switched
     thread by thread; stubs: the patch has room for that (brings_stubs()),
     as one with per_thread always has."""
     if not build_id or len(build_id) > BUILD_ID_MAX:
@@ -364,7 +396,8 @@ def render_meta_c(set_name, extractions, build_id, hooks=None, sources=None,
             if rec.obj not in known:
                 raise ModuleError("no module image for %r" % rec.obj)
     hooks = hooks or {}
-    obj_hooks = check_obj_hooks(obj_hooks, changed_modules(extractions))
+    obj_hooks, obj_checks = check_obj_hooks(obj_hooks,
+                                            changed_modules(extractions))
     sec = '__attribute__((__section__("%s"), __used__))'
     out = ["/*",
            " * Live patch '%s': records for the kernel's live-patching" %
@@ -384,12 +417,17 @@ def render_meta_c(set_name, extractions, build_id, hooks=None, sources=None,
             proto = "int %s(void);" if h.startswith("pre") else \
                 "void %s(int);"
             out.append(proto % hooks[h])
-    declared = set()
-    for _obj, coming, going in obj_hooks:
-        for fn in (coming, going):
-            if fn and fn not in declared:
-                declared.add(fn)
-                out.append("void %s(void);" % fn)
+    declared = {}
+    for records, protos in (
+            (obj_hooks, ("void %s(struct linker_file *);",) * 2),
+            (obj_checks, ("int %s(struct linker_file *);",
+                          "void %s(struct linker_file *);"))):
+        for rec in records:
+            for fn, proto in zip(rec[1:], protos):
+                if fn and declared.setdefault(fn, proto) != proto:
+                    raise ModuleError("the hook %s cannot be both one that "
+                                      "refuses and one that does not" % fn)
+    out += [declared[fn] % fn for fn in declared]
     funcs = [f for ex in extractions for f in ex.funcs]
     if not funcs and not data:
         raise ModuleError("no functions to patch")
@@ -444,6 +482,13 @@ def render_meta_c(set_name, extractions, build_id, hooks=None, sources=None,
             out.append("\t{ %s, %s, %s, %s }," % (
                 _cstr(set_name), _cstr(obj), coming or "0", going or "0"))
         out += ["\t{ 0, 0, 0, 0 },", "};", ""]
+    if obj_checks:
+        out.append("struct kpb_objcheck %s[] %s = {" %
+                   (OBJCHECKS_SYMBOL, sec % ".kpatch.objchecks"))
+        for obj, check, cancel in obj_checks:
+            out.append("\t{ %s, %s, %s, %s }," % (
+                _cstr(set_name), _cstr(obj), check, cancel or "0"))
+        out += ["\t{ 0, 0, 0, 0 },", "};", ""]
     if data:
         for name in sorted({n for r in data for n in (r.old_sym,
                                                       r.new_sym)}):
@@ -476,16 +521,17 @@ def render_relocs_list(extractions):
 
 
 def render_makefile(set_name, objs, srcdir, finalize_cmd, extra_srcs=(),
-                    targets=False, replaces=False, obj_hooks=False,
+                    targets=False, replaces=False, obj_hooks=(),
                     stubs=False, data=False):
     """targets: the patch changes modules, and the kernel side has to
-    find their list by its name too; replaces, obj_hooks, stubs, data:
-    the same for the list of sets it replaces, for the hooks for modules,
-    for the room for stubs and for the static data it changes."""
+    find their list by its name too; replaces, stubs, data: the same for
+    the list of sets it replaces, for the room for stubs and for the static
+    data it changes; obj_hooks: what kinds of hooks for modules it has
+    (hook_kinds())."""
     srcs = ["kpb_meta.c"] + [os.path.basename(s) for s in extra_srcs]
     export = [METADATA_SYMBOL] + ([OBJS_SYMBOL] if targets else []) + \
         ([REPLACES_SYMBOL] if replaces else []) + \
-        ([OBJHOOKS_SYMBOL] if obj_hooks else []) + \
+        list(obj_hooks) + \
         ([STUBS_SYMBOL] if stubs else []) + \
         ([DATA_SYMBOL] if data else [])
     return "\n".join([
@@ -648,7 +694,10 @@ class PatchModule:
                        if s.shndx == SHN_FREEBSD_KPATCH}
         self.objs = self._objs()
         self.replaces = self._replaces()
-        self.objhooks = self._objhooks()
+        self.objhooks = self._objhooks(OBJHOOKS_SYMBOL, "objhook",
+                                       OBJHOOK_NAMES)
+        self.objchecks = self._objhooks(OBJCHECKS_SYMBOL, "objcheck",
+                                        OBJCHECK_NAMES)
         self.data = self._data()
         self.stubs = self._stubs()
 
@@ -712,31 +761,31 @@ class PatchModule:
         raise ModuleError("%s: more than %d sets in '%s'" %
                           (self.path, MAX_REPLACES, REPLACES_SYMBOL))
 
-    def _objhooks(self):
-        """[{set, obj, coming, going}]: the hooks of sets for modules,
-        by the names of their functions."""
-        at = self._list(OBJHOOKS_SYMBOL)
+    def _objhooks(self, symbol, kind, names):
+        """[{set, obj, coming, going}], or with check and cancel: the hooks
+        of sets for modules, by the names of their functions."""
+        at = self._list(symbol)
         if at is None:
             return []
         sec, base = at
-        size, f = LAYOUT["objhook"]
+        size, f = LAYOUT[kind]
         res = []
         for i in range(MAX_OBJHOOKS + 1):
             o = base + i * size
             if o + size > len(sec.data):
                 raise ModuleError("%s: '%s' has no end" %
-                                  (self.path, OBJHOOKS_SYMBOL))
+                                  (self.path, symbol))
             name = self._str(sec, o + f["set"])
             if name is None:
                 return res
-            self.spans.append(("objhook", sec, o))
+            self.spans.append((kind, sec, o))
             rec = {"set": name, "obj": self._str(sec, o + f["obj"])}
-            for h in OBJHOOK_NAMES:
+            for h in names:
                 s = self._sym(sec, o + f[h])
                 rec[h] = None if s is None else s.name
             res.append(rec)
         raise ModuleError("%s: more than %d entries in '%s'" %
-                          (self.path, MAX_OBJHOOKS, OBJHOOKS_SYMBOL))
+                          (self.path, MAX_OBJHOOKS, symbol))
 
     def _data(self):
         """[{set, sym, obj, sympos, flags, off, size}]: the static data

@@ -231,16 +231,16 @@ In the order in which they are to be done, each in a PR of its own:
       15.1): the patch brings the new table, and the kernel turns the
       pointer of the class to it (2026-12-30; `methods.vm`,
       docs/DESIGN.md 4.14).
-- [ ] 3. Small things, in one PR:
-  - a warning for a macro that has another value with the patch (the
-    difference of `clang -E -dM`), like that for enumerations;
-  - the build of a module told by its data, too (the price: a module
-    built again in another directory may not fit);
-  - hooks of a module that can refuse, and get an argument, as in Linux;
-  - gcc's `foo.cold` as a second range of the old function;
-  - a patch that is loaded and enabled at boot: try and describe it
-    (`<name>_load="YES"` in `loader.conf`,
-    `kern.patch.<name>.enable=1` in `sysctl.conf`).
+- [x] 3. Small things, in one PR (2026-12-30):
+  - a warning for a macro that has another value with the patch, like
+    that for enumerations (`kpb/macros.py`);
+  - the build of a module told by its data, too, without the strings of
+    the compiler (docs/DESIGN.md 4.8);
+  - hooks of a module that can refuse, and get an argument, as in Linux
+    (`--obj-check`, `--obj-cancel`; `objhooks.vm`);
+  - gcc's `foo.cold` as a second range of the old function (`cold.vm`);
+  - a patch that is loaded and enabled at boot (README.md, "At boot";
+    `preload.vm`).
 - [ ] 4. State that one cumulative patch hands over to the next, with a
       version, as `klp_state` of Linux; and the compiler in the
       snapshot, when asked for.
@@ -490,8 +490,8 @@ not a plan to replace the author's subsystem.
 - [x] Hooks for a module that comes and goes: `build --obj-coming
       MODULE.ko=FUNC`, `--obj-going MODULE.ko=FUNC`,
       `livepatch_objhooks` in the module (2026-12-09;
-      `tests/realkernel/objhooks.vm`; docs/DESIGN.md 4.8). They
-      cannot refuse a module's load (docs/DESIGN.md 6).
+      `tests/realkernel/objhooks.vm`; docs/DESIGN.md 4.8). Those that
+      can refuse a module's load came on 2026-12-30 (`--obj-check`).
 - [x] arm64, functions of the kernel and of modules (see above).
 - [x] arm64: the patch loaded by the boot loader (`preload.vm`),
       `dtrace.vm`, `fuzz.vm`, switches thread by thread of functions of

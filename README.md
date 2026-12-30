@@ -202,6 +202,27 @@ sysctl kern.patch.fix_foo.enable=0
 kldunload fix_foo
 ```
 
+At boot: the boot loader loads the patch with the kernel, and the start
+of the system enables it, before the network comes up and any daemon
+runs:
+
+```sh
+cp /root/patches/fix_foo.ko /boot/modules/
+echo 'fix_foo_load="YES"' >> /boot/loader.conf
+echo 'kern.patch.fix_foo.enable=1' >> /etc/sysctl.conf
+```
+
+- Until then the old code runs: what the kernel does before it starts
+  `init(8)`, such as finding the devices, a patch cannot change.
+- A patch is for one build of the kernel. Under a new kernel it is not
+  loaded (`livepatch: fix_foo.ko: built for another kernel`), and the
+  system starts without it. Take the lines out then, or build the patch
+  for the new kernel.
+- `sysctl.conf` is not read in single-user mode (`boot -s` at the prompt
+  of the loader). So if the system does not come up with the patch, start
+  it there and take the lines out: a patch that is loaded and not enabled
+  changes nothing.
+
 `build` options:
 
 | Option | Meaning |
@@ -217,6 +238,7 @@ kldunload fix_foo
 | `--buildpatch PATH\|auto` | pack the module with `buildpatch(8)` of the author's branch (`auto`: from `$PATH` or built from the tree) instead of writing the records itself |
 | `--hooks FILE.c` + `--pre-patch/--post-patch/--pre-unpatch/--post-unpatch FUNC` | callbacks run around enabling and disabling (`hooks-template` writes a file to start from) |
 | `--obj-coming MODULE.ko=FUNC`, `--obj-going MODULE.ko=FUNC` | functions of `--hooks` to run when the patch's functions in that module come into effect and when they go out of it: around a switch with the module loaded, and when the module is loaded or unloaded under the enabled patch; can be repeated (`kernel/` only) |
+| `--obj-check MODULE.ko=FUNC`, `--obj-cancel MODULE.ko=FUNC` | a function of `--hooks` to run before they come into effect, which can refuse the enable of the patch or the load of the module, and one to undo what it has done when something else refuses; can be repeated (`kernel/` only) |
 | `--replace` | a cumulative patch: enabling it disables every other enabled patch in the same switch (`kernel/` only) |
 | `--replace-set SET` | a cumulative patch that takes the place of the patch `SET` only and leaves the other enabled ones alone; can be repeated (`kernel/` only) |
 | `--per-thread` | a patch that is switched thread by thread: enabling and disabling do not fail while threads are in the functions, each thread moves to the other code when it has left them (`kernel/` only) |
@@ -306,8 +328,11 @@ gets hooks of its own: `--obj-coming foo.ko=FUNC` runs when the patch's
 functions in `foo.ko` come into effect (the patch is enabled with the
 module loaded, or the module is loaded under the enabled patch, before
 any of its code runs), `--obj-going foo.ko=FUNC` when they go (the
-patch is disabled, or the module is unloaded). `hooks-template --module
-foo.ko` writes both to start from.
+patch is disabled, or the module is unloaded). `--obj-check foo.ko=FUNC`
+runs before the first of them and can refuse: the patch is not enabled
+then, or the module not loaded; `--obj-cancel foo.ko=FUNC` when something
+else refuses after it. Each is given the module, a `struct linker_file *`.
+`hooks-template --module foo.ko` writes all four to start from.
 
 A module that was built on its own (a port, a driver outside the tree)
 is named by the directory of its `Makefile`, where it was built:
@@ -391,7 +416,8 @@ kpatch-build inspect --kernel kernel.full fix.ko             # records, checked
   ([docs/DESIGN.md](docs/DESIGN.md#2-pieces)). A patch that only adds
   members can be built with `--keep-layout` on `kernel/`; one that gives
   a member another type or meaning cannot. `build` warns when constants of
-  an `enum` get other numbers, because the patch puts one before them;
+  an `enum` get other numbers, because the patch puts one before them, and
+  when a macro does;
 * static or global data that changes its size (a constant that only
   functions of its file read may); on the upstream kernel side no static
   data at all (see below);
@@ -593,7 +619,7 @@ that has left the function, with the return address of its call still
 on its stack, no longer keeps a set from being switched;
 `objhooks.vm` counts the calls of a
 patch's hooks for a module as the module comes and goes and the patch
-is switched; `data.vm` changes static data of a module and an operation
+is switched, and has one refuse each; `data.vm` changes static data of a module and an operation
 of the file system the VM runs from (`--change-data`); `methods.vm`
 gives drivers of a module and the PCI buses of the kernel other methods;
 `vars.vm` adds
@@ -623,7 +649,8 @@ their handler runs;
 `nop.vm`, for the kernel `LIVEPATCH-NOP` with a `nop` at every
 function's entry, checks that a switch there reads only a few stacks
 with the CPUs stopped, and then runs `perthread.vm`;
-`preload.vm` has the boot loader load the patch.
+`preload.vm` has the boot loader load the patch and `sysctl.conf` enable
+it.
 `run-cycle.sh --suite` runs all of them in one run of the VM (one boot,
 and two more for `preload.vm`); they also
 pass on `LIVEPATCH-GENERIC` (`GENERIC` with `options LIVEPATCH`).

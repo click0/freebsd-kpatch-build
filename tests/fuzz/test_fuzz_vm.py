@@ -51,7 +51,8 @@ class ModuleMutantTest(unittest.TestCase):
         helper2 = tp.PipelineTest("test_native_module")
         ex2, cls.hooked_ko = helper2.build_native_module(
             "mutants_hooked", obj_hooks={
-                "demo.ko": {"coming": "demo_up", "going": "demo_down"},
+                "demo.ko": {"coming": "demo_up", "going": "demo_down",
+                            "check": "demo_check"},
                 "more.ko": {"going": "demo_down"}})
         module.finalize(cls.hooked_ko, [r.local_name
                                         for r in module.reloc_order([ex2])])
@@ -305,11 +306,22 @@ class ModuleMutantTest(unittest.TestCase):
                 if k == "objhook"]
         self.assertEqual(base[1] - base[0], size)
         places = [b + f[h] for b in base for h in module.OBJHOOK_NAMES]
-        self.assertEqual([p for p, hook in seed.code if hook][-4:], places)
+        self.assertEqual([p for p, hook in seed.code if hook][-6:-2], places)
+        # The one that can refuse is in a list of its own.
+        (check, cancel), = [
+            [sec.offset + off + module.LAYOUT["objcheck"][1][h]
+             for h in module.OBJCHECK_NAMES]
+            for k, sec, off in pm.spans if k == "objcheck"]
+        self.assertEqual([p for p, hook in seed.code if hook][-2:],
+                         [check, cancel])
         entry = {}
         for off, (toff, _size) in seed.relas:
             entry[toff + struct.unpack_from("<Q", seed.data, off)[0]] = off
         self.assertNotIn(places[2], entry)      # more.ko has no coming()
+        self.assertNotIn(cancel, entry)
+        self.assertEqual(seed.reached[check],
+                         [entry[check - module.LAYOUT["objcheck"][1]
+                                ["check"]]])
         self.assertEqual(seed.reached[places[0]], [entry[base[0]]])
         self.assertEqual(seed.reached[places[3]],
                          [entry[base[0]], entry[base[1]]])
@@ -321,6 +333,9 @@ class ModuleMutantTest(unittest.TestCase):
             return fuzzmod.classify(seed, bytes(buf))
 
         self.assertEqual(kind(), "e")
+        # The end of the one list says nothing about the other.
+        self.assertEqual(kind((entry[check] + 16, "<q", 1),
+                              (entry[base[0]] + 16, "<q", 1)), "r")
         for place in (places[0], places[1], places[3]):
             self.assertEqual(kind((entry[place] + 16, "<q", 1)), "r")
             # Without its relocation the hook is none: allowed.
@@ -352,7 +367,8 @@ class ModuleMutantTest(unittest.TestCase):
         # symbol is loaded, and that alone.
         marked = info(seed.marked[0])
         self.assertEqual(sorted(seed.hook_relas),
-                         sorted(entry[p] for p in places if p in entry))
+                         sorted(entry[p] for p in places + [check]
+                                if p in entry))
         for place in (places[0], places[1], places[3]):
             self.assertEqual(kind((entry[place] + 8, "<Q", marked)), "k")
         self.assertEqual(kind((going + 8, "<Q", marked),

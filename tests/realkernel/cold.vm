@@ -1,0 +1,111 @@
+# cold.vm — a switch and a function in two parts (kpatch-build)
+#
+# Script for tools/vmtest/vm.py, run by tools/vmtest/run-cycle.sh on a tree
+# with kernel/ (also part of --suite).  gcc moves what it takes for seldom
+# run out of a function, foo(), to foo.cold, which foo() jumps to and which
+# jumps back into the middle of foo().  kpbmod.ko, the test module of
+# tests/realkernel/kpbmod, has such a function written by hand
+# (kpbmod_cold.c), whose second part keeps a thread asleep.  A patch
+# redirects the function only, and the sleeper would go on in the old code:
+# a switch with all threads at once must find it there, and one thread by
+# thread must wait for it.
+#
+#	debug.kpbmod.cold	50		150 mod_cold, pt_cold
+#	debug.kpbmod.cold_got	51 of a sleeper in the old code, 151 of one
+#				in the new
+#
+# Author: Vladyslav V. Prodan
+# Contact: github.com/click0
+# Version: 0.4.2
+# Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
+
+@module mod_cold module-cold.patch
+@module pt_cold module-cold.patch --per-thread
+@include boot.vm
+kldstat -q -n kpbmod.ko
+@expect-rc 1
+kldload kpbmod && kldload /mnt/mod_cold.ko && kldload /mnt/pt_cold.ko
+@expect-rc 0
+sysctl -n debug.kpbmod.cold debug.kpbmod.cold_hold debug.kpbmod.cold_got
+@expect (?s)^50\s+0\s+0\s*$
+# sleeper: one more that sleeps in the second part.  awake: they leave, and
+# what the last of them got.  settled NAME: its switch is over.
+sleeper() { w=$(($(sysctl -n debug.kpbmod.cold_hold) + 1)); daemon -f sysctl debug.kpbmod.cold_hold=1; n=0; until [ "$(sysctl -n debug.kpbmod.cold_hold)" = $w ] || [ $n -ge 100 ]; do sleep 0.1; n=$((n + 1)); done; sysctl -n debug.kpbmod.cold_hold; }
+awake() { sysctl debug.kpbmod.cold_hold=0 > /dev/null; n=0; until [ "$(sysctl -n debug.kpbmod.cold_hold)" = 0 ] || [ $n -ge 100 ]; do sleep 0.1; n=$((n + 1)); done; sleep 1; sysctl -n debug.kpbmod.cold_got; }
+settled() { n=0; until [ "$(sysctl -n kern.patch.$1.transition)" = 0 ] || [ $n -ge 100 ]; do sleep 0.1; n=$((n + 1)); done; sysctl -n kern.patch.$1.transition kern.patch.$1.enable; }
+
+# All threads at once, over a thread in the second part of the old function
+# and over one in the new code.
+sleeper
+@expect (?m)^1\s*$
+sysctl kern.patch.mod_cold.enable=1
+@expect-rc 1
+@expect Device busy
+dmesg | grep 'try again later' | tail -1
+@expect livepatch: mod_cold: thread \d+ \(pid \d+, sysctl\) is in kpbmod_cold\.cold \(0x[0-9a-f]+\); try again later
+sysctl -n kern.patch.mod_cold.enable debug.kpbmod.cold
+@expect (?s)^0\s+50\s*$
+awake
+@expect (?m)^51\s*$
+sysctl kern.patch.mod_cold.enable=1
+@expect-rc 0
+sysctl -n debug.kpbmod.cold
+@expect (?m)^150\s*$
+sleeper
+@expect (?m)^1\s*$
+sysctl kern.patch.mod_cold.enable=0
+@expect-rc 1
+@expect Device busy
+dmesg | grep 'try again later' | tail -1
+@expect livepatch: mod_cold: thread \d+ \(pid \d+, sysctl\) is in mod_cold\.ko \(0x[0-9a-f]+\); try again later
+awake
+@expect (?m)^151\s*$
+sysctl kern.patch.mod_cold.enable=0
+@expect-rc 0
+sysctl -n debug.kpbmod.cold
+@expect (?m)^50\s*$
+
+# Thread by thread: the switch waits for the thread, and every other one
+# runs the new code meanwhile.
+sleeper
+@expect (?m)^1\s*$
+sysctl kern.patch.pt_cold.enable=1
+@expect-rc 0
+sh -c 'n=0; until t=$(sysctl -n kern.patch.transition); echo "$t" | grep -q " in " || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; echo "$t"'
+@expect ^pt_cold: enabling, scan \d+, 1 thread\(s\) to go: \d+ \(pid \d+, sysctl\) in kpbmod_cold\.cold\s*$
+sysctl -n kern.patch.pt_cold.transition debug.kpbmod.cold
+@expect (?s)^1\s+150\s*$
+awake
+@expect (?m)^51\s*$
+settled pt_cold
+@expect (?s)^0\s+1\s*$
+# A disable over a sleeper in the new code, turned round over one more in
+# the second part of the old: that one is in the way then.
+sleeper
+@expect (?m)^1\s*$
+sysctl kern.patch.pt_cold.enable=0
+@expect-rc 0
+sysctl -n kern.patch.pt_cold.transition debug.kpbmod.cold
+@expect (?s)^1\s+50\s*$
+sleeper
+@expect (?m)^2\s*$
+sysctl kern.patch.pt_cold.enable=1
+@expect-rc 0
+sh -c 'n=0; until t=$(sysctl -n kern.patch.transition); echo "$t" | grep -q " in " || [ $n = 100 ]; do sleep 0.1; n=$((n+1)); done; echo "$t"'
+@expect 1 thread\(s\) to go: \d+ \(pid \d+, sysctl\) in kpbmod_cold\.cold\s*$
+awake
+@expect-rc 0
+settled pt_cold
+@expect (?s)^0\s+1\s*$
+sysctl -n debug.kpbmod.cold
+@expect (?m)^150\s*$
+sysctl kern.patch.pt_cold.enable=0
+@expect-rc 0
+settled pt_cold
+@expect (?s)^0\s+0\s*$
+kldunload pt_cold && kldunload mod_cold && kldunload kpbmod
+@expect-rc 0
+vmstat -m | awk '$1 == "livepatch" { print $1 "=" $2 }'
+@expect (?m)^livepatch=0\s*$
+dmesg | grep -c -e 'livepatch_' -e 'kern_livepatch'
+@expect (?m)^0\s*$

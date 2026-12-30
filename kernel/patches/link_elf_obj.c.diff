@@ -94,7 +94,7 @@ index 511a44006..e715acc3d 100644
  	link_elf_invoke_dtors(file);
  
  	/* Notify MD code that a module is being unloaded. */
-@@ -1483,6 +1513,121 @@
+@@ -1483,6 +1513,123 @@
  	return (error);
  }
  
@@ -160,18 +160,20 @@ index 511a44006..e715acc3d 100644
 +}
 +
 +/*
-+ * Go on with the CRC of a module over its code, as its file has it
-+ * (struct livepatch_md_obj): the relocations of each executable section,
-+ * and the section without what they have filled in.
++ * Go on with the CRC of a module over what it has loaded, as its file has
++ * it (struct livepatch_md_obj): the relocations of each section, and the
++ * section without what they have filled in.  The strings of the compiler
++ * are left out: some of them are the names of source files, which are
++ * others in another directory.
 + */
 +uint32_t
-+link_elf_obj_livepatch_crc(linker_file_t lf, uint32_t crc)
++link_elf_obj_livepatch_sum(linker_file_t lf, uint32_t crc)
 +{
 +	elf_file_t ef = (elf_file_t)lf;
 +	const Elf_Rela *rela;
 +	const Elf_Sym *sym;
 +	const char *name;
-+	uint8_t *code;
++	uint8_t *copy;
 +	uint64_t val[3];
 +	size_t size, len;
 +	long k;
@@ -179,10 +181,10 @@ index 511a44006..e715acc3d 100644
 +
 +	for (i = 0; i < ef->nprogtab; i++) {
 +		size = ef->progtab[i].size;
-+		if ((ef->progtab[i].flags & SHF_EXECINSTR) == 0 || size == 0)
++		if ((ef->progtab[i].flags & SHF_STRINGS) != 0 || size == 0)
 +			continue;
-+		code = malloc(size, M_LINKER, M_WAITOK);
-+		memcpy(code, ef->progtab[i].addr, size);
++		copy = malloc(size, M_LINKER, M_WAITOK);
++		memcpy(copy, ef->progtab[i].addr, size);
 +		for (j = 0; j < ef->nrelatab; j++) {
 +			if (ef->relatab[j].sec != ef->progtab[i].sec)
 +				continue;
@@ -203,11 +205,11 @@ index 511a44006..e715acc3d 100644
 +				crc = livepatch_crc(name, strlen(name) + 1, crc);
 +				len = val[1] == R_X86_64_64 ? 8 : 4;
 +				if (val[0] < size && size - val[0] >= len)
-+					memset(code + val[0], 0, len);
++					memset(copy + val[0], 0, len);
 +			}
 +		}
-+		crc = livepatch_crc(code, size, crc);
-+		free(code, M_LINKER);
++		crc = livepatch_crc(copy, size, crc);
++		free(copy, M_LINKER);
 +	}
 +	return (crc);
 +}
@@ -216,7 +218,7 @@ index 511a44006..e715acc3d 100644
  static int
  link_elf_lookup_symbol1(linker_file_t lf, const char *name, c_linker_sym_t *sym,
      bool see_local)
-@@ -1494,7 +1639,9 @@
+@@ -1494,7 +1641,9 @@
  
  	for (i = 0, symp = ef->ddbsymtab; i < ef->ddbsymcnt; i++, symp++) {
  		strp = ef->ddbstrtab + symp->st_name;
@@ -227,7 +229,7 @@ index 511a44006..e715acc3d 100644
  			if (see_local ||
  			    ELF_ST_BIND(symp->st_info) == STB_GLOBAL) {
  				*sym = (c_linker_sym_t) symp;
-@@ -1746,6 +1893,19 @@
+@@ -1746,6 +1895,19 @@
  
  	sym = ef->ddbsymtab + symidx;
  

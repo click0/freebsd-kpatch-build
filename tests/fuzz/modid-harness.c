@@ -18,6 +18,7 @@
  * Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
  */
 
+#include <sys/param.h>
 #include <elf.h>
 #include <endian.h>
 #include <stdbool.h>
@@ -30,9 +31,14 @@ typedef unsigned long u_long;
 typedef char *caddr_t;
 typedef Elf64_Sym Elf_Sym;
 typedef Elf64_Rela Elf_Rela;
+typedef Elf64_Addr Elf_Addr;
 #define	ELF_ST_TYPE(i)	ELF64_ST_TYPE(i)
 #define	ELF_R_SYM(i)	ELF64_R_SYM(i)
 #define	ELF_R_TYPE(i)	((uint32_t)ELF64_R_TYPE(i))
+
+#ifndef SHT_X86_64_UNWIND
+#define	SHT_X86_64_UNWIND	0x70000001
+#endif
 
 /* As sys/kern/link_elf_obj.c and sys/kern/link_elf.c have them. */
 typedef struct linker_file {
@@ -83,7 +89,9 @@ struct livepatch_mod {
 
 #define	M_LINKER	0
 #define	M_WAITOK	0
-#define	malloc(n, type, flags)	block(n)
+#define	M_ZERO		1
+#define	malloc(n, type, flags)						\
+	((flags) & M_ZERO ? memset(block(n), 0, n) : block(n))
 #define	free(p, type)	(free)(p)
 
 static void *
@@ -113,15 +121,15 @@ livepatch_crc(const void *buf, size_t size, uint32_t crc)
 }
 
 static bool shared;		/* which linker has loaded the module */
-static uint32_t	livepatch_md_code_crc(linker_file_t, uint32_t);
+static uint32_t	livepatch_md_module_sum(linker_file_t, uint32_t);
 
 #include "modid-body.c"
 
 static uint32_t
-livepatch_md_code_crc(linker_file_t lf, uint32_t crc)
+livepatch_md_module_sum(linker_file_t lf, uint32_t crc)
 {
-	return (shared ? link_elf_livepatch_crc(lf, crc) :
-	    link_elf_obj_livepatch_crc(lf, crc));
+	return (shared ? link_elf_livepatch_sum(lf, crc) :
+	    link_elf_obj_livepatch_sum(lf, crc));
 }
 
 static const uint8_t *file;
@@ -224,14 +232,17 @@ load(struct elf_file *ef)
 	}
 	for (i = 0; i < eh->e_shnum; i++) {
 		if (!shared && (sh[i].sh_type == SHT_PROGBITS ||
-		    sh[i].sh_type == SHT_NOBITS) &&
+		    sh[i].sh_type == SHT_NOBITS ||
+		    sh[i].sh_type == SHT_INIT_ARRAY ||
+		    sh[i].sh_type == SHT_FINI_ARRAY ||
+		    sh[i].sh_type == SHT_X86_64_UNWIND) &&
 		    (sh[i].sh_flags & SHF_ALLOC) != 0) {
 			j = ef->nprogtab++;
 			ef->progtab[j].size = sh[i].sh_size;
 			ef->progtab[j].flags = sh[i].sh_flags;
 			ef->progtab[j].sec = i;
 			ef->progtab[j].addr = sh[i].sh_type == SHT_NOBITS ?
-			    block(sh[i].sh_size) :
+			    memset(block(sh[i].sh_size), 0, sh[i].sh_size) :
 			    part(sh[i].sh_offset, sh[i].sh_size);
 			if (ef->progtab[j].addr == NULL)
 				return (false);

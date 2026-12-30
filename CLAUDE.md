@@ -61,6 +61,7 @@ kpb/data.py           static data that a patch changes (--change-data):
 kpb/dwarf.py          the types in an object's debug information (DWARF
                       2 to 5, stdlib only)
 kpb/layout.py         structures to which a patch gives another layout
+kpb/macros.py         macros to which a patch gives another value
 kpb/members.py        members that a patch adds, kept beside their objects
                       (--keep-layout): rewrites the patched sources in
                       the tree by the messages of clang
@@ -119,6 +120,7 @@ tests/                unittest suite, fixtures (filemon/: meta files
                       lists of patches; test_data: static data that a
                       patch changes, for both architectures;
                       test_layout: structures with another layout;
+                      test_macros: macros with another value;
                       test_members: new members beside their objects)
 tests/fuzz/           fuzz tests (README.md there): test_fuzz_*.py, one
                       per reader, with fuzzlib.py; C code of kernel/
@@ -186,7 +188,9 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       module-keep, module-keep-two) and a fourteenth
                       with two classes of kobj(9), one inheriting from
                       the other (kpbmod_meth.c, kpbmod_if.m,
-                      module-methods, module-methods-two), which
+                      module-methods, module-methods-two) and a
+                      fifteenth with a function in two parts, as gcc
+                      makes them (kpbmod_cold.c, module-cold), which
                       run-cycle.sh copies to sys/modules/kpbmod of the
                       tree, as it does kpbuse/, a module that takes a
                       function from kpbmod.ko (module-use)
@@ -219,6 +223,8 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       and builds as the port does;
                       busy.vm: switches
                       that find a thread in the code they change;
+                      cold.vm: the same with the thread in the other
+                      part of its function;
                       stale.vm: switches past a sleeper that has only
                       a left-over return address into that code;
                       objhooks.vm: the hooks of a set for a module
@@ -270,7 +276,9 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       nmi-bodies-14.patch for FreeBSD 14: run-cycle.sh
                       takes NAME-14.patch there when there is one);
                       preload.vm: the
-                      patch loaded by the boot loader;
+                      patch loaded by the boot loader and enabled by
+                      sysctl.conf (README, "At boot"), and one for
+                      another kernel that stays out;
                       stress.vm: switching and load cycles under load;
                       stress-upstream.vm: the same for the upstream branch;
                       sdt-upstream.vm: sdt probes in the new code of
@@ -457,7 +465,7 @@ applies to FreeBSD's branches, and opens an issue.
   sysctl, nanosleep, callout, shadow, follow, veto, replace,
   replace-set, module,
   twomodules, extmod, port (which fetches the source of a port once),
-  busy, ahead, stale, objhooks, data, methods, vars, own, keep,
+  busy, cold, ahead, stale, objhooks, data, methods, vars, own, keep,
   perthread, dtrace, nmi, mce, nmi-bodies and stress in one
   boot, then preload with two more. After a
   change to what it reads from a module (`livepatch_read()`, the link
@@ -524,8 +532,13 @@ applies to FreeBSD's branches, and opens an issue.
   jump from `foo()` and left by one into its middle.
   `diff.settle_parts()` takes the two into the patch together and
   redirects `foo()` only: never a part, whose first instruction may
-  have a thread with the frame of the old function. `build` warns that
-  a switch does not see a thread in the old part.
+  have a thread with the frame of the old function. `kernel/` finds the
+  old part by its name and a jump between the two
+  (`livepatch_cold_part()`, `__noinline`: the tool looks for its name
+  and warns that a switch does not see a thread there where the kernel
+  has none; `ColdPartTest`, `cold.vm`), as one more range of the code
+  that a switch leaves (`livepatch_range_cold()`: wherever an old
+  function becomes a range).
 - `kldunload` of a patch: `livepatch_kld_unload_try()` runs first
   (`EVENTHANDLER_PRI_FIRST`; `text_left_unload()` next), before sdt's
   handler takes the sites in the file out of its lists, which it does
@@ -562,7 +575,10 @@ applies to FreeBSD's branches, and opens an issue.
   (`build --obj-coming MODULE.ko=FUNC`, `--obj-going`:
   `livepatch_objhooks`, `struct livepatch_md_objhook`; they run when
   the set's functions in that module come into effect and go, by a
-  switch or by the module's load and unload, cannot refuse, and
+  switch or by the module's load and unload, and cannot refuse;
+  `--obj-check` and `--obj-cancel`, `livepatch_objchecks`, `struct
+  livepatch_md_objcheck`: one that runs before that and can, and one that
+  undoes it when something else refuses. All are given the module, and
   `hooks-template --module MODULE.ko` writes them),
   a set switched thread by thread (`build --per-thread`,
   `LIVEPATCH_SET_PERTHREAD` = `module.SET_PERTHREAD`, bit 1 of the set
@@ -981,17 +997,20 @@ applies to FreeBSD's branches, and opens an issue.
   (`PATCH_RELOC` with the module as object; the module's build makes
   its globals local, and such a symbol is the last local one of its
   name), and the patch lists the module with the number of its function
-  symbols and a CRC-32 of their names and sizes and of the module's
-  code (`livepatch_objs`, `struct livepatch_md_obj`;
+  symbols and a CRC-32 of the names and sizes of these and of its
+  variables and of the module's code and data, the strings of the compiler
+  left out (`livepatch_objs`, `struct livepatch_md_obj`;
   `ModuleImage.func_id()` and `livepatch_obj_id()` must agree:
-  `tests/fuzz/test_fuzz_modid.py`). The kernel makes it when the module
-  is linked: later its code has jumps and probes in it. So `foo.ko` in
+  `tests/fuzz/test_fuzz_modid.py`; `KernelImage.by_data`: an older
+  `kernel/` sums up the code alone). The kernel makes it when the module
+  is linked: later its code has jumps and probes in it, and its data is in
+  use. So `foo.ko` in
   the build directory must be the file that is loaded, byte for byte. The module may come and go while
   the patch is loaded: its records are unbound (`old_addr` 0, every
   loop over functions skips them) until `livepatch_link_finish()` runs
   for the module, before the module's code; then the patch's
   relocations are applied again (`link_elf_obj_livepatch_relocate()`
-  in the diff for `link_elf_obj.c`: with `link_elf_obj_livepatch_crc()`
+  in the diff for `link_elf_obj.c`: with `link_elf_obj_livepatch_sum()`
   the two functions the linker has for this code, next to the four hooks) and the functions of enabled
   sets are redirected without a transition. Of a module and a patch of
   different builds the one loaded second is refused. The tool needs

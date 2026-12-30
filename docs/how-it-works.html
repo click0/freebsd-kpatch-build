@@ -489,20 +489,21 @@ alone or together with functions of the kernel. The module may come and go while
   <ol class="steps k" style="margin-top:1rem">
     <li><b>kldload cc_dctcp</b><small><span lang="en">the patch is loaded and enabled; <code>kern.patch.fix.pending</code> is 1</span><span lang="uk">патч завантажено й увімкнено; <code>kern.patch.fix.pending</code> дорівнює 1</span></small></li>
     <li><b><span lang="en">the linker's finish hook, before any code of the module runs</span><span lang="uk">хук finish лінкера, до запуску будь-якого коду модуля</span></b></li>
-    <li><b><span lang="en">the same build as the patch was made for?</span><span lang="uk">та сама збірка, для якої зроблено патч?</span></b><small><span lang="en">the number of its functions and a checksum of their names, sizes and code; if not, the module is not loaded</span><span lang="uk">кількість функцій і контрольна сума їхніх назв, розмірів і коду; якщо ні, модуль не завантажується</span></small></li>
+    <li><b><span lang="en">the same build as the patch was made for?</span><span lang="uk">та сама збірка, для якої зроблено патч?</span></b><small><span lang="en">the number of its functions and a checksum of its code and data; if not, the module is not loaded</span><span lang="uk">кількість функцій і контрольна сума його коду й даних; якщо ні, модуль не завантажується</span></small></li>
     <li><b><span lang="en">resolve the records, apply the patch's relocations again, write the jumps</span><span lang="uk">розв'язати записи, ще раз застосувати релокації патча, записати переходи</span></b><small><span lang="en">nobody is in the new code yet, so no CPU has to stop</span><span lang="uk">у новому коді ще нікого немає, тож зупиняти процесори не треба</span></small></li>
     <li><b><span lang="en">the module initializes</span><span lang="uk">модуль ініціалізується</span></b><small><span lang="en">its first call already runs the patched function</span><span lang="uk">уже перший виклик виконує виправлену функцію</span></small></li>
   </ol>
   <figcaption><span lang="en">While the module is absent its records have no addresses and nothing of it is redirected.
-  Of a module and a patch that do not fit, the one loaded second is refused. A patch can have two more
+  Of a module and a patch that do not fit, the one loaded second is refused. A patch can have more
   callbacks for each module (<code>build --obj-coming</code>, <code>--obj-going</code>): they run when its
   functions in that module come into effect and when they go, whether it is the patch that is switched or the
-  module that is loaded or unloaded.</span><span lang="uk">Поки модуля немає,
+  module that is loaded or unloaded. One that runs before that (<code>--obj-check</code>) can refuse
+  it.</span><span lang="uk">Поки модуля немає,
   його записи не мають адрес і нічого з нього не перенаправлено. З модуля і патча, які не пасують один до одного,
-  відмову отримує той, кого завантажують другим. Патч може мати ще два зворотні виклики для кожного модуля
+  відмову отримує той, кого завантажують другим. Патч може мати ще й зворотні виклики для кожного модуля
   (<code>build --obj-coming</code>, <code>--obj-going</code>): вони виконуються, коли його функції в цьому
   модулі набувають чинності і коли її втрачають, хай то перемикають патч чи завантажують або вивантажують
-  модуль.</span></figcaption>
+  модуль. Той, що виконується перед цим (<code>--obj-check</code>), може відмовити.</span></figcaption>
 </figure>
 
 <h2 id="s11">11. <span lang="en">The commands</span><span lang="uk">Команди</span></h2>
