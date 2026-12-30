@@ -247,10 +247,11 @@ if [ "$FBTS" != none ] || [ "$FBT64S" != none ]; then
 fi
 FBTR=$FBTS
 [ "$FBTS$FBTN" != donetodo ] || FBTR=older
-# hooked TREE FILE WORD: whether the file, which has the word when it has
-# been changed, has the change of patches/ as it is now ("done"), or can
+# hooked TREE FILE WORD [HEAD]: whether the file, which has the word when it
+# has been changed, has the change of patches/ as it is now ("done"), or can
 # take it ("todo").  With another form of it this version may do less than
-# it says, or something else.
+# it says, or something else.  HEAD: the line that begins a function of the
+# file which the change gives another name without being next to it.
 hooked() {
 	d=$(basename "$2").diff
 	[ "$2" != amd64/amd64/trap.c ] || d=trap-nmi.c.diff
@@ -262,9 +263,9 @@ hooked() {
 			    "restore the file (git checkout) and run this again"
 		HOOKED=done
 	else
-		(cd "$1" && patch -p1 -N -s -F0 --dry-run \
-		    < "$HERE/patches/$d") > /dev/null ||
-			die "patches/$d does not apply to $1"
+		grep -qx "${4:-.*}" "$SYS/$2" && (cd "$1" &&
+		    patch -p1 -N -s -F0 --dry-run < "$HERE/patches/$d") \
+		    > /dev/null || die "patches/$d does not apply to $1"
 		HOOKED=todo
 	fi
 }
@@ -276,20 +277,23 @@ NMIS=done
 NMIF=
 NMI=$SYS/x86/x86/cpu_machdep.c
 [ -f "$NMI" ] || die "no sys/x86/x86/cpu_machdep.c in $1"
-for f in x86/x86/cpu_machdep.c amd64/amd64/trap.c; do
-	if [ "$f" = x86/x86/cpu_machdep.c ] && grep -q \
-	    '^nmi_handle_intr(u_int type, struct trapframe \*frame)$' "$NMI"
+for f in nmi_handle_intr:x86/x86/cpu_machdep.c trap:amd64/amd64/trap.c; do
+	fn=${f%%:*}
+	f=${f#*:}
+	if [ "$fn" = nmi_handle_intr ] && grep -qx \
+	    'nmi_handle_intr(u_int type, struct trapframe \*frame)' "$NMI"
 	then
 		continue
 	fi
-	hooked "$1" "$f" 'livepatch_md_(nmi_enter|bpt)'
+	hooked "$1" "$f" 'livepatch_md_(nmi_enter|bpt)' \
+	    "$fn(struct trapframe \*frame)"
 	[ "$HOOKED" = done ] || {
 		NMIS=todo
 		NMIF="$NMIF $f"
 	}
 done
 # Machine checks that come while a switch is made (livepatch_md_mc_enter()).
-hooked "$1" x86/x86/mca.c livepatch_md_mc_enter
+hooked "$1" x86/x86/mca.c livepatch_md_mc_enter 'mca_intr(void)'
 MCS=$HOOKED
 # Memory that is freed (LIVEPATCH_OBJECT_FREED(), LIVEPATCH_PAGE_FREED(),
 # sys/sys/livepatch.h).

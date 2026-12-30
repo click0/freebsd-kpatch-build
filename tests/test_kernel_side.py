@@ -4986,6 +4986,9 @@ class ApplyTest(unittest.TestCase):
     NMI = "sys/x86/x86/cpu_machdep.c"
     KLD = "sys/kern/kern_linker.c"
     MC = "sys/x86/x86/mca.c"
+    # The functions that get another name, which the diffs do not show.
+    BODIES = {NMI: "nmi_handle_intr(struct trapframe *frame)",
+              MC: "mca_intr(void)"}
     # The lines apply.sh looks for, in something like their places.
     PROVIDER = """\
 #include <sys/param.h>
@@ -5129,7 +5132,10 @@ fbt_unload(void)
                 # The function that is changed, by which apply.sh tells
                 # a kernel with FRED; and trap(), with a diff of its own.
                 before = self.before(NMI14_DIFF) + before
-                before.append("trap_fred_k(struct trapframe_fred *frame)")
+                before += ["trap(struct trapframe *frame)",
+                           "trap_fred_k(struct trapframe_fred *frame)"]
+            elif rel in self.BODIES:
+                before.append(self.BODIES[rel])
             elif rel == self.LINK64:
                 # The lookup with a diff of its own.
                 before += ["link_elf_lookup_debug_symbol_ctf(void)"]
@@ -5491,6 +5497,21 @@ fbt_unload(void)
             self.assertIn("mca.c.diff does not apply", out)
 
     @unittest.skipUnless(shutil.which("patch"), "needs patch")
+    def test_a_function_of_other_arguments(self):
+        # The diffs do not touch the functions that they rename.
+        for rel, name, diff in (
+                (self.NMI, "nmi_handle_intr", "cpu_machdep.c"),
+                (POKE_DIFFS[1][0], "trap", "trap-nmi.c"),
+                (self.MC, "mca_intr", "mca.c")):
+            text = self.get(rel)
+            self.assertIn("\n%s(" % name, text)
+            self.put(rel, text.replace("\n%s(" % name, "\n%s(int n, " % name))
+            rc, out = self.apply()
+            self.assertEqual(rc, 1, out)
+            self.assertIn("patches/%s.diff does not apply" % diff, out)
+            self.put(rel, text)
+
+    @unittest.skipUnless(shutil.which("patch"), "needs patch")
     def test_freebsd_14(self):
         # SDT probes that are no tracepoints, NMIs that trap() hands out,
         # no FRED, no lookup for the types of DDB, and another type in
@@ -5498,7 +5519,8 @@ fbt_unload(void)
         os.unlink(os.path.join(self.tmp, self.SDT))
         os.unlink(os.path.join(self.tmp, self.SDT64))
         trap = POKE_DIFFS[1][0]
-        self.put(trap, "\n".join(self.before(NMI14_DIFF)) + "\n")
+        self.put(trap, "\n".join(self.before(NMI14_DIFF) + [
+            "trap(struct trapframe *frame)"]) + "\n")
         nmi = ("nmi_handle_intr(u_int type, struct trapframe *frame)\n"
                "{\n}\n")
         self.put(self.NMI, nmi)
