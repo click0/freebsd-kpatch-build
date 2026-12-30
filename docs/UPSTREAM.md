@@ -4076,3 +4076,13 @@ with the USB sound card of QEMU, sound was played before it, under it and
 after it, and it was switched on and off 60 times while sound was played,
 on both; no switch was refused and no write to `/dev/dsp` failed. What is
 left of the fixes that were refused is in TODO.md ("Limits").
+
+The suites with `methods.vm`, all in QEMU, the kernels with `INVARIANTS` and
+`WITNESS`:
+
+| Run | Result |
+|---|---|
+| `main`, amd64: `--suite` on `LIVEPATCH-DEBUG` | 910 checks, passed |
+| `main`, arm64: `--suite` on `LIVEPATCH-ARM64-DEBUG` | 851 checks, passed |
+| 14.5, amd64: `--suite` and `swapped.vm` on `LIVEPATCH-DEBUG14` | 910 and 18 checks, passed |
+| `main`, amd64: `fuzz.vm` on `LIVEPATCH-DEBUG` | 2700 damaged modules, 300 of them of a patch with a new table of methods: none bad, nothing left allocated |

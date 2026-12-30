@@ -760,7 +760,8 @@ class FuzzScriptTest(unittest.TestCase):
         declared = [m[0] for m in mods]
         self.assertEqual(declared, ["hostname_tag", "nanosleep_edom",
                                     "dctcp_shift", "host_pt", "priv_note",
-                                    "own_probes", "pt_hold", "mod_data"])
+                                    "own_probes", "pt_hold", "mod_data",
+                                    "mod_methods"])
         # Two are switched thread by thread: they have room for stubs,
         # behind a symbol that is damaged too, and their sets go through
         # stubs.
@@ -771,9 +772,10 @@ class FuzzScriptTest(unittest.TestCase):
         self.assertEqual([m[2:] for m in mods if "--replace-set" in m],
                          [("--replace-set", "hostname_tag", "--replace-set",
                            "no_such_set")])
-        # The last changes static data: another list, with the values.
+        # The last two change static data: another list, with the values,
+        # or with a class of drivers and its new table of methods.
         self.assertEqual([m[0] for m in mods if "--change-data" in m],
-                         ["mod_data"])
+                         ["mod_data", "mod_methods"])
         # The patch for a module has hooks for it: one more list.
         self.assertEqual([m[0] for m in mods if "--obj-coming" in m and
                           "--obj-going" in m and "--hooks" in m],
@@ -789,7 +791,8 @@ class FuzzScriptTest(unittest.TestCase):
             target = {"dctcp_shift": "cc_dctcp",
                       "own_probes": "kpbmod",
                       "pt_hold": "kpbmod",
-                      "mod_data": "kpbmod"}.get(name)
+                      "mod_data": "kpbmod",
+                      "mod_methods": "kpbmod"}.get(name)
             self.assertEqual(len(run), 2 if target else 1, name)
             for i in run:
                 self.assertRegex(lines[i - 1], r"^@timeout \d{4}$")
