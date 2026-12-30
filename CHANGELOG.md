@@ -55,6 +55,11 @@
   uses `VNET_START` or `DPCPU_START`, got the patch's own set instead
   when the same patch brings a sysctl or a new `VNET_DEFINE()` or
   `DPCPU_DEFINE()` variable. It is the kernel's now, with any `kernel/`.
+- `build` warns of a macro that has another value with the patch (`JOB_BUSY
+  4 (was 2)`), as it does of the constants of an enumeration: the objects
+  that are there hold the old one. It asks the preprocessor of the build,
+  and only when a patched file defines a macro in another way.
+  `kpb/macros.py`, `tests/test_macros.py`; docs/DESIGN.md 2.
 
 ## 0.4.2 (2026-12-29)
 

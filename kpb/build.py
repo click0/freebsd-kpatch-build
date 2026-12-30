@@ -37,8 +37,8 @@ import tempfile
 import threading
 import time
 
-from . import (a64, bmeta, diff, elf, extract, layout, members, meta, module,
-               patchmap, snapshot)
+from . import (a64, bmeta, diff, elf, extract, layout, macros, members, meta,
+               module, patchmap, snapshot)
 from .kernel import (KernelError, KernelImage, ModuleImage, OtherModules,
                      REQUEST_PATH, comment_strings)
 
@@ -925,6 +925,62 @@ def compile_all(cmds, outdir, objdir, env, jobs, sections=True, stop=None,
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
         return dict(zip([c.obj for c in cmds], ex.map(one, cmds)))
+
+
+def macro_values(cmds, names, outdir, objdir, env, jobs, stop=None):
+    """{object: macros.values()} of the C sources of some commands, for the
+    tree as it is.  A source that cannot be asked has none: a warning is all
+    that depends on it."""
+    cmds = [c for c in cmds if c.src.endswith(".c")]
+    if not names or not cmds:
+        return {}
+    os.makedirs(outdir, exist_ok=True)
+    files = output_names(cmds)
+
+    def one(c):
+        if stop is not None and stop.stopping.is_set():
+            raise BuildError("stopped")
+        base = os.path.join(outdir, os.path.splitext(files[c.obj])[0])
+        with open(base + ".c", "w") as fh:
+            fh.write(macros.probe(c.src, names))
+        argv = [base + ".c" if a.endswith(".c") and not a.startswith("-")
+                else a for a in c.variant(base + ".i", False) if a != "-c"]
+        try:
+            run(argv + ["-E", "-P", "-w"], cwd=c.cwd or objdir, env=env,
+                capture=True)
+            text = read_bytes(base + ".i").decode("utf-8", "replace")
+        except (BuildError, OSError) as e:
+            return e
+        os.unlink(base + ".i")          # as long as all its headers
+        return macros.values(text)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
+        got = dict(zip([c.obj for c in cmds], ex.map(one, cmds)))
+    failed = sorted(o for o, v in got.items() if not isinstance(v, dict))
+    if failed:
+        said = str(got[failed[0]]).strip().splitlines()
+        log("note: the values of macros in %s are not known: %s" % (
+            listed(failed), next((t for t in said if "error:" in t),
+                                 said[-1])))
+    return {o: v for o, v in got.items() if isinstance(v, dict)}
+
+
+def warn_of_macros(diffs, cmds, before, after):
+    """Tell of the macros that have another value in the new code, once for
+    the kernel and for each module.  diffs: those of cmds, in their
+    order."""
+    found = {}                  # target -> (TUDiff, {name: values}, files)
+    for d, c in zip(diffs, cmds):
+        if not d.has_changes:
+            continue
+        got = macros.moved(before.get(c.obj, {}), after.get(c.obj, {}))
+        if got:
+            _d, known, files = found.setdefault(d.target, (d, {}, []))
+            for name, was, now in got:
+                known.setdefault(name, (was, now))
+            files.append(d.srcfile)
+    for d, known, files in found.values():
+        d.warnings.append(macros.other_values(known, files))
 
 
 # What a build may add to an object, or lay down otherwise, after the
@@ -2019,6 +2075,7 @@ def build_locked(args, locks):
                 intree = False
     for sp in sps:
         sp.check()
+    given = macros.changed([t for sp in sps for t in sp.texts.values()])
 
     def kept(found):
         return {k: v for k, v in found.items()
@@ -2178,6 +2235,8 @@ def build_locked(args, locks):
             patched = compile_all(clist, os.path.join(workdir, "patched"),
                                   objdir, env, args.jobs, stop=stop,
                                   include=include)
+            new_values = macro_values(clist, given, os.path.join(
+                workdir, "macros"), objdir, env, args.jobs, stop)
         finally:
             with held():
                 for sp in reversed(sps):
@@ -2185,6 +2244,10 @@ def build_locked(args, locks):
         log("compiling original sources")
         orig = compile_all(clist, os.path.join(workdir, "orig"), objdir,
                            env, args.jobs, stop=stop)
+        old_values = macro_values([
+            c for c in clist if new_values.get(c.obj) and
+            same_code(orig[c.obj], patched[c.obj])], given, os.path.join(
+                workdir, "macros"), objdir, env, args.jobs, stop)
     finally:
         try:
             with held():
@@ -2218,6 +2281,7 @@ def build_locked(args, locks):
                                                    for p in sp.patches]),
                                  other_modules(objdir, images), chosen,
                                  layouts)
+    warn_of_macros(diffs, clist, old_values, new_values)
     log("results:")
     print_report(diffs, extractions)
     with open(os.path.join(workdir, "report.json"), "w") as fh:

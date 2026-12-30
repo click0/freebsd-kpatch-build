@@ -266,7 +266,13 @@ patches and none in others, so `build` warns of them and goes on:
   diff has only the line of the new one. An object that holds the number
   of the old `ST_DEAD` is an `ST_RUN` to the new code. The warning names
   the constants with both numbers. It does not come when the new constant
-  is the last one, or when the others are given their numbers;
+  is the last one, or when the others are given their numbers. A constant
+  that is a macro is in no debug information: when a patch defines one in
+  another way, or changes a condition in a file that defines some, `build`
+  has the preprocessor say what it stands for in each changed object, with
+  the patch and without it, and warns when these are two numbers
+  (`kpb/macros.py`). A macro with arguments, and one that stands for more
+  than a constant expression, is not looked at;
 - a variable that the patch brings and that the kernel links into a list
   of its own: a callout, a task, an event handler, an `ifnet`, or a
   structure or an array that holds one. It is told by the names that
@@ -2680,10 +2686,10 @@ open; the branch's form has neither.
 - **The tool compares layouts, not meanings.** A structure that gets
   another layout is refused, or keeps the old one with its new members
   beside it (section 2), for the objects that are there have no room for
-  them, and a constant of an enumeration that gets another
-  number is named in a warning. What else the same bytes stand for no
-  debug information says: a macro with another value, a flag that is
-  used for something else, a lock that now protects one member more. New
+  them, and a constant of an enumeration or a macro that gets another
+  number is named in a warning. What else the same bytes stand for
+  nothing says: a flag that is used for something else, a lock that now
+  protects one member more. New
   code reads what old code has written, and the other way round after the
   patch is disabled, so look for such changes in the diff. Of an object
   whose debug information cannot be read `build` says so and goes on.

@@ -61,6 +61,7 @@ kpb/data.py           static data that a patch changes (--change-data):
 kpb/dwarf.py          the types in an object's debug information (DWARF
                       2 to 5, stdlib only)
 kpb/layout.py         structures to which a patch gives another layout
+kpb/macros.py         macros to which a patch gives another value
 kpb/members.py        members that a patch adds, kept beside their objects
                       (--keep-layout): rewrites the patched sources in
                       the tree by the messages of clang
@@ -119,6 +120,7 @@ tests/                unittest suite, fixtures (filemon/: meta files
                       lists of patches; test_data: static data that a
                       patch changes, for both architectures;
                       test_layout: structures with another layout;
+                      test_macros: macros with another value;
                       test_members: new members beside their objects)
 tests/fuzz/           fuzz tests (README.md there): test_fuzz_*.py, one
                       per reader, with fuzzlib.py; C code of kernel/

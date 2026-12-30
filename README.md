@@ -391,7 +391,8 @@ kpatch-build inspect --kernel kernel.full fix.ko             # records, checked
   ([docs/DESIGN.md](docs/DESIGN.md#2-pieces)). A patch that only adds
   members can be built with `--keep-layout` on `kernel/`; one that gives
   a member another type or meaning cannot. `build` warns when constants of
-  an `enum` get other numbers, because the patch puts one before them;
+  an `enum` get other numbers, because the patch puts one before them, and
+  when a macro does;
 * static or global data that changes its size (a constant that only
   functions of its file read may); on the upstream kernel side no static
   data at all (see below);
