@@ -4086,3 +4086,33 @@ The suites with `methods.vm`, all in QEMU, the kernels with `INVARIANTS` and
 | `main`, arm64: `--suite` on `LIVEPATCH-ARM64-DEBUG` | 851 checks, passed |
 | 14.5, amd64: `--suite` and `swapped.vm` on `LIVEPATCH-DEBUG14` | 910 and 18 checks, passed |
 | `main`, amd64: `fuzz.vm` on `LIVEPATCH-DEBUG` | 2700 damaged modules, 300 of them of a patch with a new table of methods: none bad, nothing left allocated |
+
+### 2026-12-30: hooks that refuse, code that gcc moved, the data of a module
+
+Five small limits of the plan in TODO.md ("Limits", step 3) are gone:
+
+- `build` warns of a macro that has another value with the patch
+  (`kpb/macros.py`).
+- A hook for a module can refuse (`--obj-check`, `--obj-cancel`), and all of
+  them are given the module (docs/DESIGN.md 4.8). `objhooks.vm` has one
+  refuse the switch and another refuse the load of the module.
+- A switch sees a thread in `foo.cold`, the part of a function that gcc
+  lays elsewhere. The clang of these kernels makes none, so `cold.vm` uses a
+  function of the test module written by hand in the shape gcc gives it
+  (`kpbmod_cold.c`), with a thread asleep in the part that was moved.
+- The build of a module is told by its data too, so a module built with
+  another first value of a variable is refused.
+- A patch that the loader loads and `sysctl.conf` enables is in force when
+  the system is up (`preload.vm`). In a second boot the loader also brings
+  a copy that names another kernel, as there is one after an update: it
+  stays out, and the boot goes on.
+
+The runs, all in QEMU, the kernels with `INVARIANTS` and `WITNESS`:
+
+| Run | Result |
+|---|---|
+| `main`, amd64: `--suite` on `LIVEPATCH-DEBUG` | 952 checks, passed |
+| 14.5, amd64: `--suite` and `swapped.vm` on `LIVEPATCH-DEBUG14` | 952 and 18 checks, passed |
+
+arm64 and `fuzz.vm` were run with the next change in as well (the states of
+a patch).
