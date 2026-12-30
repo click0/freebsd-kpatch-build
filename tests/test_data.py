@@ -172,6 +172,61 @@ static struct vop_vector mod_sub = { .vop_default = &mod_ops };
 VECTOR(mod_sub);
 """
 
+# Classes of drivers, as sys/kobj.h has them.
+KOBJ = """
+struct kobj_method { const void *desc; int (*func)(void *); };
+struct kobj_class {
+	const char *name;
+	const struct kobj_method *methods;
+	unsigned long size;
+	struct kobj_class *const *baseclasses;
+	unsigned refs;
+	void *ops;
+	unsigned long total;
+	char inited;
+};
+extern const int m_probe_desc, m_attach_desc, m_open_desc, m_close_desc;
+extern struct kobj_class bus_class;
+int bus_probe(void *), bus_attach(void *);
+"""
+# bus_class is one that others inherit from.
+CLASSES = KOBJ + """
+const int m_probe_desc = 1, m_attach_desc = 2, m_open_desc = 3;
+const int m_close_desc = 4;
+int bus_probe(void *v) { return (v != 0); }
+int bus_attach(void *v) { return (v == 0); }
+static const struct kobj_method bus_methods[] = {
+	{ &m_probe_desc, bus_probe },
+	{ &m_attach_desc, bus_attach },
+	{ 0, 0 }
+};
+struct kobj_class bus_class = { "bus", bus_methods, 8, 0, 0, 0, 0, 0 };
+static struct { struct kobj_class cls; int more; } wide = {
+	{ "wide", bus_methods, 8, 0, 0, 0, 0, 0 }, 1 };
+extern void *const known[];
+void *const known[] = { &wide, &bus_class };
+"""
+SUBCLASS = KOBJ + """
+static int %(p)s_open(void *v) { return (v == (void *)%(p)s_open); }
+static int %(p)s_close(void *v) { return (v == (void *)8); }
+static const struct kobj_method %(p)s_methods[] = {
+	{ &m_probe_desc, bus_probe },
+	{ &m_open_desc, %(p)s_open },
+	{ &m_close_desc, %(p)s_close },
+	{ 0, 0 }
+};
+static struct kobj_class *const %(p)s_bases[] = { &bus_class, 0 };
+static struct kobj_class %(p)s_class = {
+	"%(p)s", %(p)s_methods, 8, %(p)s_bases, 0, 0, 0, 0 };
+static struct kobj_class *const %(p)s_two[] = { &%(p)s_class, 0 };
+static struct kobj_class %(p)s_child = {
+	"%(p)s_child", 0, 8, %(p)s_two, 0, 0, 0, 0 };
+static struct kobj_class %(p)s_alone = {
+	"%(p)s_alone", 0, 8, 0, 0, 0, 0, 0 };
+extern void *const %(p)s_known[];
+void *const %(p)s_known[] = { &%(p)s_child, &%(p)s_alone };
+"""
+
 
 class DataTest(unittest.TestCase):
     ARM64 = False
@@ -189,7 +244,9 @@ class DataTest(unittest.TestCase):
         cls.sources = {"start.c": START, "kern_vfs.c": VFS,
                        "kern_users.c": USERS, "kern_table.c": TABLE,
                        "kern_shared.c": SHARED, "kern_vars.c": VARS,
-                       "kern_vars_user.c": VARS_USER}
+                       "kern_vars_user.c": VARS_USER,
+                       "kern_class.c": CLASSES,
+                       "kern_sub.c": SUBCLASS % {"p": "sub"}}
         objs = [cls.compile("k", f, t, cls.flags)
                 for f, t in cls.sources.items()]
         cls.kernel = os.path.join(cls.tmp, "kernel.full")
@@ -206,6 +263,8 @@ class DataTest(unittest.TestCase):
         cls.fs = cls.link("fs.ko", "mod_vfs.c")
         cls.tab = cls.link("tab.ko", "mod_table.c")
         cls.vars = cls.link("vars.ko", "mod_vars.c")
+        cls.sources["mod_class.c"] = SUBCLASS % {"p": "drv"}
+        cls.drv = cls.link("drv.ko", "mod_class.c")
 
     @classmethod
     def tearDownClass(cls):
@@ -383,14 +442,143 @@ class DataTest(unittest.TestCase):
         self.assertEqual((d.errors, ex.errors, ex.warnings), ([], [], []))
         self.assertEqual([(r.name, r.off) for r in ex.data],
                          [("methods", 24)])
-        # An entry for another method: a class may remember it had none.
+        # One for another method cannot be written where it is, and this
+        # table is in no class.
         d, ex = self.analyze("kern_table.c", TABLE.replace(
             "&dev_attach_desc, plain", "&dev_detach_desc, plain"),
             ["methods"])
+        self.assertIsNone(ex)
+        self.assertIn("nor does --change-data: it is a table of methods, "
+                      "and the patch changes which it has; it is not static",
+                      d.errors[0])
+
+    BUS = [("bus_class", "kernel", None), ("sub_class", "kernel",
+                                           "bus_class"),
+           ("drv_class", "drv.ko", "bus_class"),
+           ("sub_child", "kernel", "bus_class"),
+           ("drv_child", "drv.ko", "bus_class")]
+
+    def test_a_method_that_a_driver_gets(self):
+        new = CLASSES.replace("static const struct kobj_method bus", """
+static int bus_close(void *v) { return (v == (void *)bus_probe); }
+static const struct kobj_method bus""").replace(
+            "\t{ 0, 0 }\n", "\t{ &m_close_desc, bus_close },\n\t{ 0, 0 }\n")
+        d, ex = self.analyze("kern_class.c", new)
+        self.assertIn("unless the kernel shall give the new table of methods "
+                      "to what has the old one (--change-data bus_methods)",
+                      d.errors[0])
+        d, ex = self.analyze("kern_class.c", new, ["bus_methods"])
         self.assertEqual((d.errors, ex.errors), ([], []))
-        self.assertEqual([w.split(":")[0] for w in ex.warnings], [
-            "'methods' gets an entry for the method dev_detach"])
-        self.finish(ex)
+        self.assertEqual([t.as_dict() for t in d.tables], [
+            {"name": "bus_methods", "classes": ["bus_class", "wide"]}])
+        self.assertEqual([(r.name, r.obj, r.heir_of) for r in ex.data],
+                         self.BUS + [("wide", "kernel", None)])
+        self.assertEqual({(r.off, r.size) for r in ex.data}, {(8, 8)})
+        for r in ex.data:
+            self.assertEqual(
+                (self.value(ex, r.old_sym), self.value(ex, r.new_sym)),
+                (0, 0) if r.heir_of else ("bus_methods", "new bus_methods"))
+            self.assertEqual(r.old_sym == r.new_sym, bool(r.heir_of))
+        # Only what others inherit from is worth a word: no address of
+        # the new function stays behind.
+        self.assertEqual(len(ex.warnings), 1)
+        self.assertIn("other classes inherit the methods of 'bus_class' "
+                      "(drv_child, drv_class, sub_child, sub_class)",
+                      ex.warnings[0])
+        pm = self.finish(ex)
+        self.assertEqual([(r["sym"], r["flags"]) for r in pm.data],
+                         [(r.name, 9) for r in ex.data])
+        self.assertEqual([o["name"] for o in pm.objs], ["drv.ko"])
+        out = io.StringIO()
+        build.print_report([d], [ex], fh=out)
+        self.assertIn("    methods  bus_methods (the patch brings the new "
+                      "table; the kernel gives it to bus_class, wide when",
+                      out.getvalue())
+        self.assertIn("    data     drv_class (drv.ko) inherits methods from "
+                      "bus_class\n", out.getvalue())
+        self.assertNotIn("new data", out.getvalue())
+        # The entries: the kernel's functions, and the new one.
+        obj = elf.ElfFile(ex.out_path)
+        table = [t for t in obj.symbols if t.name == "bus_methods"][0]
+        self.assertEqual(table.size, 64)
+        self.assertEqual([obj.symbols[r.sym].name for r in sorted(
+            obj.relas_for(table.shndx), key=lambda r: r.offset)], [
+                "m_probe_desc", "bus_probe", "m_attach_desc", "bus_attach",
+                "m_close_desc", "bus_close"])
+
+    def test_a_method_that_a_driver_loses(self):
+        close = "\t{ &m_close_desc, %s_close },\n"
+        for name, p, target in (("kern_sub.c", "sub", None),
+                                ("mod_class.c", "drv",
+                                 ModuleImage(self.drv))):
+            src = self.sources[name]
+            gone = src.replace(close % p, "").replace(
+                "static int %s_close(void *v) { return (v == (void *)8); }"
+                % p, "")
+            swapped = src.replace(close % p, "").replace(
+                "\t{ &m_open_desc", close % p + "\t{ &m_open_desc")
+            for new in (gone, swapped):
+                d, ex = self.analyze(name, new, [p + "_methods"], target)
+                self.assertEqual((d.errors, ex.errors), ([], []))
+                self.assertEqual([(r.name, r.heir_of, r.table)
+                                  for r in ex.data], [
+                    (p + "_class", None, p + "_methods"),
+                    (p + "_child", p + "_class", p + "_methods")])
+                self.assertEqual(
+                    (self.value(ex, ex.data[0].old_sym, target),
+                     self.value(ex, ex.data[0].new_sym)),
+                    (p + "_methods", "new " + p + "_methods"))
+                pm = self.finish(ex)
+                self.assertEqual({r["obj"] for r in pm.data},
+                                 {target.name if target else "kernel"})
+
+    def test_methods_of_two_classes_at_once(self):
+        # sub_class gets another table itself: it is not one that only
+        # has to look again.
+        more = "\t{ &m_%s_desc, bus_probe },\n\t{ 0, 0 }\n"
+        d, one = self.analyze("kern_class.c", CLASSES.replace(
+            "\t{ 0, 0 }\n", more % "close"), ["bus_methods"])
+        kmod = self.kmod
+        e, two = self.analyze("kern_sub.c", self.sources["kern_sub.c"].replace(
+            "\t{ 0, 0 }\n", more % "attach"), ["sub_methods"])
+        self.assertEqual((d.errors, one.errors, e.errors, two.errors),
+                         ([], [], [], []))
+        self.assertNotEqual(kmod, self.kmod)
+        self.assertEqual([(r.name, r.heir_of) for r in module.data_order(
+            [one, two])], [
+                ("bus_class", None), ("drv_class", "bus_class"),
+                ("sub_child", "bus_class"), ("drv_child", "bus_class"),
+                ("wide", None), ("sub_class", None)])
+
+    def test_tables_of_methods_that_stay(self):
+        more = ("\t{ 0, 0 }\n", "\t{ &m_open_desc, bus_probe },\n\t{ 0, 0 }\n")
+        for subs, why in (
+                ((("static const struct kobj_method", "extern const struct "
+                   "kobj_method bus_methods[];\nconst struct kobj_method"),),
+                 "it is not static, and another file may use it"),
+                ((("extern void *const known[]", "const void *first(void);\n"
+                   "const void *first(void) { return (bus_methods); }\n"
+                   "extern void *const known[]"),),
+                 "'first' refers to it, which is not a class"),
+                ((("known[] = { ", "known[] = { (void *)bus_methods, "),),
+                 "'known' refers to it, which is not a class"),
+                ((('"wide", bus_methods', '"wide", 0'),),
+                 "the patch gives it to other classes")):
+            new = CLASSES
+            for a, b in subs + (more,):
+                self.assertIn(a, new)
+                new = new.replace(a, b)
+            d, ex = self.analyze("kern_class.c", new, ["bus_methods"])
+            self.assertIsNone(ex)
+            self.assertIn("it is a table of methods, and the patch changes "
+                          "which it has; " + why, "\n".join(d.errors))
+        # Another function for a method: written where it is, as ever.
+        d, ex = self.analyze("kern_class.c", CLASSES.replace(
+            "&m_probe_desc, bus_probe", "&m_probe_desc, bus_attach"),
+            ["bus_methods"])
+        self.assertEqual((d.errors, ex.errors), ([], []))
+        self.assertEqual([(r.name, r.off, r.table) for r in ex.data],
+                         [("bus_methods", 8, None)])
 
     def test_two_operations(self):
         d, ex = self.analyze("kern_vfs.c", self.vfs(
@@ -536,6 +724,14 @@ class DataTest(unittest.TestCase):
             self.assertIn("nor does --change-data: its size changes " + says,
                           d.errors[0])
             self.assertIsNone(ex)
+        # A shorter one: what is left over stays, and is not looked at.
+        d, ex = self.analyze("kern_table.c", TABLE.replace(
+            '{ "twice", twice, 20 },\n\t{ "shared", shared_get, 30 },',
+            '{ 0, 0, 0 },'), ["table"])
+        self.assertEqual((d.errors, ex.errors), ([], []))
+        self.assertEqual([(r.name, r.off, r.size) for r in ex.data],
+                         [("table", 24, 24)])
+        self.finish(ex)
 
     # -- constants -------------------------------------------------------------
 
@@ -623,11 +819,22 @@ class DataTest(unittest.TestCase):
                 with self.assertRaisesRegex(build.BuildError,
                                             "changes data and no function"):
                     build.check_data(self.kimg, None, True, [ex])
-        # The name is that of the function in kernel/.
+                _d, ex = self.analyze("kern_sub.c", self.sources[
+                    "kern_sub.c"].replace("\t{ &m_close_desc, sub_close },\n",
+                                          ""), ["sub_methods"])
+                with self.assertRaisesRegex(
+                        build.BuildError, "--change-data sub_methods: the "
+                        "kernel has an older version"):
+                    build.check_data(self.kimg, None, False, [ex])
+                with mock.patch.object(build, "_HAS_TABLES", "_start"):
+                    build.check_data(self.kimg, None, False, [ex])
+        # The names are those of functions in kernel/.
         with open(os.path.join(os.path.dirname(HERE), "kernel", "sys", "kern",
                                "kern_livepatch.c")) as fh:
-            self.assertIn("\nstatic int __noinline\n%s(" % build._HAS_DATA,
-                          fh.read())
+            text = fh.read()
+        self.assertIn("\nstatic int __noinline\n%s(" % build._HAS_DATA, text)
+        self.assertIn("\nstatic void __noinline\n%s(" % build._HAS_TABLES,
+                      text)
 
     def test_damaged_records(self):
         # What tests/fuzz/fuzz.vm gives the kernel; here the tool reads it.

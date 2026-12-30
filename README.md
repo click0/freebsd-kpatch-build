@@ -126,12 +126,13 @@ Checks before anything is built:
 * a changed constant that only functions of its file read comes along with
   the patch; other static data that is changed has to be named
   (`--change-data`), and the kernel writes the new values when the patch is
-  enabled and the old ones when it is disabled (`kernel/` only);
+  enabled and the old ones when it is disabled (`kernel/` only). A driver
+  that gets or loses a method gets the whole new table of the patch;
 * a new sysctl goes into the patch, and is there while the patch is
   loaded; so does a new variable of which every CPU or every network
   stack has its own (`DPCPU_DEFINE()`, `VNET_DEFINE()`);
 * changes that a live patch cannot express are refused: static data that
-  is not named so or changes its size, linker sets (SYSINIT, MODULE, a
+  is not named so or gets larger, linker sets (SYSINIT, MODULE, a
   sysctl that changes), assembly sources (a header that they include may
   change, as long as their code stays the same). A changed SYSINIT
   callback gets a warning, and so does a function that has run already for
@@ -219,7 +220,7 @@ kldunload fix_foo
 | `--replace` | a cumulative patch: enabling it disables every other enabled patch in the same switch (`kernel/` only) |
 | `--replace-set SET` | a cumulative patch that takes the place of the patch `SET` only and leaves the other enabled ones alone; can be repeated (`kernel/` only) |
 | `--per-thread` | a patch that is switched thread by thread: enabling and disabling do not fail while threads are in the functions, each thread moves to the other code when it has left them (`kernel/` only) |
-| `--change-data NAME` | the patch changes the first value of this static data (a function in a table of methods, a limit): the kernel writes the new values when the patch is enabled and the old ones when it is disabled, and refuses to enable it when the data holds something else by then; can be repeated (`kernel/` only) |
+| `--change-data NAME` | the patch changes the first value of this static data (a function in a table of methods, a limit; for a driver that gets or loses a method, the table): the kernel writes the new values when the patch is enabled and the old ones when it is disabled, and refuses to enable it when the data holds something else by then; can be repeated (`kernel/` only) |
 | `--layout-ok NAME` | the patch gives the structure `NAME` another layout (a member more, a member elsewhere), and no object of it that is there when the patch is enabled or disabled gets to code that expects the other layout, or that code can do with it (a new member in a hole of memory that was cleared is zero); can be repeated. Only you can know that; without the option `build` refuses the patch |
 | `--keep-layout NAME` | the patch adds members to the structure `NAME`: it keeps the layout it has, and the kernel keeps the new members beside its objects. They begin with zeros for an object that is there when the patch is enabled ([docs/DESIGN.md](docs/DESIGN.md#2-pieces)); can be repeated (`kernel/` and clang only) |
 | `--only OBJECT` | patch only this object: `kernel`, or a module by its file name (`cc_dctcp.ko`); can be repeated (default: the kernel and every module built with it that the patch changes) |
@@ -593,7 +594,9 @@ on its stack, no longer keeps a set from being switched;
 `objhooks.vm` counts the calls of a
 patch's hooks for a module as the module comes and goes and the patch
 is switched; `data.vm` changes static data of a module and an operation
-of the file system the VM runs from (`--change-data`); `vars.vm` adds
+of the file system the VM runs from (`--change-data`); `methods.vm`
+gives drivers of a module and the PCI buses of the kernel other methods;
+`vars.vm` adds
 per-CPU and per-vnet variables to `ip_input()` and to a module and counts
 packets in two jails; `own.vm` has a patch whose code asks for the
 module's own linker file and linker sets; `keep.vm` adds members to

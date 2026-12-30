@@ -187,6 +187,11 @@ the set is disabled.
 kern.patch.fix_foo.data: tmpfs_vnodeop_entries+424:8=new
 ```
 
+When a driver gets or loses a method, the patch brings the whole table of
+its methods, and the record is the pointer of its class to that
+(`kpbmod_base_class+8:8`). The class, and those that inherit from it, look
+for their methods again.
+
 The set is not enabled when the object no longer holds what it was built
 with (`EFTYPE`), and an object that something else has written to since
 stays as it is when the set is disabled; the console names it. `kldunload`

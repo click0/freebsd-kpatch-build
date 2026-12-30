@@ -5,7 +5,7 @@ and keeps its values.  Two kinds of change can be made all the same:
 
 - A constant that nothing but functions of the patch reads.  The patch
   brings the new one, as it brings what is new altogether: own_constant().
-- The first value of data that stays as large as it is, when the user
+- The first value of data that gets no larger than it is, when the user
   names the object (build --change-data).  The patch then holds what the
   build put into the places that differ and what the new source puts
   there (struct livepatch_md_data of kernel/), and the kernel writes the
@@ -18,6 +18,11 @@ that of the table it names as its default.  The kernel side knows that
 (LIVEPATCH_DATA_VOP), but not which tables have taken an operation from
 one that the patch changes: heirs() looks for them in the kernel and in
 its modules.
+
+A table of the methods of a driver (kobj(9)) is not written to when it
+gets a method, loses one or has them in another order: the patch brings
+the new one, and the kernel gives it to the classes that have the old one
+(LIVEPATCH_DATA_KOBJ): other_methods(), Table, class_heirs().
 
 Author: Vladyslav V. Prodan
 Contact: github.com/click0
@@ -38,6 +43,14 @@ _U64X2 = struct.Struct("<2Q")
 VOP_FIRST = 2 * POINTER
 # What VFS_VOP_VECTOR_REGISTER() makes of the name of a table.
 VOP_INIT = "vfs_vector_%s_f_sys_init"
+
+# struct kobj_method: desc, func.
+METHOD = 2 * POINTER
+# Of struct kobj_class, or what begins with KOBJ_CLASS_FIELDS: where
+# methods and baseclasses are, and how large it is at least.
+CLASS_METHODS = 8
+CLASS_BASES = 24
+CLASS_SIZE = 48
 
 
 class DataError(Exception):
@@ -74,11 +87,27 @@ class Change:
                 "places": [[p.off, p.size] for p in self.places]}
 
 
+class Table:
+    """A table of the methods of drivers of which the patch brings a new
+    one: name, that of the original; new_name, that of the patched object;
+    size: the original's; classes: [(name, name in the patched object)] of
+    those that have it."""
+
+    def __init__(self, name, new_name, size, classes):
+        self.name = name
+        self.new_name = new_name
+        self.size = size
+        self.classes = classes
+
+    def as_dict(self):
+        return {"name": self.name, "classes": [c for c, _new in self.classes]}
+
+
 class Record:
     """One struct livepatch_md_data of the patch."""
 
     def __init__(self, name, sympos, obj, off, size, old_sym, new_sym,
-                 vop=False, heir_of=None, bypass=False):
+                 vop=False, heir_of=None, bypass=False, table=None):
         self.name = name
         self.sympos = sympos
         self.obj = obj
@@ -87,8 +116,9 @@ class Record:
         self.old_sym = old_sym      # global symbols of the patch object
         self.new_sym = new_sym
         self.vop = vop
-        self.heir_of = heir_of      # the table it takes the operation from
-        self.bypass = bypass        # it has a vop_bypass of its own
+        self.heir_of = heir_of      # the table it takes the operation from,
+        self.bypass = bypass        # or the class; a vop_bypass of its own
+        self.table = table          # a class, and the table it gets
 
 
 def contents(obj, sym):
@@ -119,12 +149,16 @@ def changed_places(orig, osym, patched, psym, same_target, vop):
     """The Places in which the object differs, each as wide as what the
     object is made of can be (a pointer, or less when its alignment says
     so).  same_target(old relocation, new one): do they lead to one
-    place?"""
-    if osym.size != psym.size:
+    place?  What a shorter object no longer has stays as it is: the new
+    sources read nothing there."""
+    if osym.size < psym.size or vop and osym.size != psym.size:
         raise DataError("its size changes from %d to %d" % (osym.size,
                                                             psym.size))
-    old, new = contents(orig, osym), contents(patched, psym)
-    olds, news = pointers(orig, osym), pointers(patched, psym)
+    new = contents(patched, psym)
+    old = contents(orig, osym)[:len(new)]
+    news = pointers(patched, psym)
+    olds = {off: r for off, r in pointers(orig, osym).items()
+            if off < len(new)}
     unit = min(POINTER, *(max(o.sec(s.shndx).addralign, 1)
                           for o, s in ((orig, osym), (patched, psym))))
     if unit < POINTER and (olds or news):
@@ -153,6 +187,90 @@ def changed_places(orig, osym, patched, psym, same_target, vop):
                 raise DataError("it is a table of vnode operations, and the "
                                 "patch changes more of it than operations")
     return places
+
+
+def methods(obj, sym):
+    """The names of the methods in a table of the methods of a driver
+    (struct kobj_method[]), in their order; None for another object."""
+    if sym.size % METHOD or not sym.size or \
+            any(contents(obj, sym)[-METHOD:]):
+        return None
+    try:
+        there = pointers(obj, sym)
+    except DataError:
+        return None
+    names = []
+    for off in range(0, sym.size - METHOD, METHOD):
+        r = there.get(off)
+        to = obj.elf.symbols[r.sym] if r is not None else None
+        if to is not None and to.type == elf.STT_SECTION:
+            at, to = obj.section_target(r)
+            if to is not None and at != to.value:
+                return None
+        elif r is not None and r.addend:
+            return None
+        if to is None or not to.name.endswith("_desc"):
+            return None
+        names.append(to.name[:-len("_desc")])
+    if any(off >= sym.size - METHOD for off in there):
+        return None
+    return names
+
+
+def classes_of(obj, sym):
+    """The names of the classes of kobj(9) that have the table for their
+    methods.  Nothing else may lead to it: what does would go on with the
+    old one."""
+    if not sym.local:
+        raise DataError("it is not static, and another file may use it")
+    found = []
+    for idx, relas in sorted(obj.elf.relas.items()):
+        sec = obj.sec(idx)
+        if not sec.flags & elf.SHF_ALLOC:
+            continue
+        for r in relas:
+            to = obj.elf.symbols[r.sym]
+            at = to.value + r.addend
+            if to.type == elf.STT_SECTION:
+                at, to = obj.section_target(r)
+            if to is not sym:
+                continue
+            by = obj.owner_of(idx, r.offset)
+            if by is None or by.type != elf.STT_OBJECT or \
+                    not sec.flags & elf.SHF_WRITE or \
+                    r.type != pointer_type(obj) or at != sym.value or \
+                    r.offset - by.value != CLASS_METHODS or \
+                    by.size < CLASS_SIZE:
+                raise DataError("%s refers to it, which is not a class" % (
+                    "'%s'" % by.name if by else "something without a name"))
+            found.append(by.name)
+    if not found:
+        raise DataError("nothing in the file is a class that has it")
+    return sorted(found)
+
+
+def other_methods(orig, osym, patched, psym, name_of):
+    """The Table when both objects are tables of methods and the patch adds
+    one, takes one away or gives them another order; None for a change of
+    another kind.  name_of(name in the patched object): that in the
+    original.  Such a table is never changed where it is: kobj(9) reads
+    first the method of an entry and then its function, without a lock."""
+    old, new = methods(orig, osym), methods(patched, psym)
+    if old is None and new is None or old == new:
+        return None
+    if old is None or new is None:
+        if old or new:
+            raise DataError("it is a table of methods in one of the two "
+                            "versions only")
+        return None
+    try:
+        classes = [(name_of(n), n) for n in classes_of(patched, psym)]
+        if sorted(n for n, _new in classes) != classes_of(orig, osym):
+            raise DataError("the patch gives it to other classes")
+    except DataError as e:
+        raise DataError("it is a table of methods, and the patch changes "
+                        "which it has; %s" % e)
+    return Table(name_of(psym.name), psym.name, osym.size, classes)
 
 
 def is_vop_vector(obj, name):
@@ -320,3 +438,92 @@ def _takes_from(img, s, relas, where, image, table):
         return where is image and to.shndx == table.shndx and \
             to.value + r.addend == table.value
     return where is not image and to.name == table.name and r.addend == 0
+
+
+# -- classes that inherit methods from another -------------------------------
+
+def _object_at(image, sec, addr):
+    """The symbol of the object of an image with that address in it; sec:
+    the section, for a file with addresses of their own in each."""
+    for s in image.elf.symbols:
+        if s.type == elf.STT_OBJECT and s.defined and \
+                s.value <= addr < s.value + s.size and \
+                (sec is None or s.shndx == sec):
+            return s
+    return None
+
+
+def leading_to(image, home, sym, kimg):
+    """[(symbol, offset)] of the pointers in the objects of a module
+    (image; None: the kernel) to the start of the object sym of another
+    or the same (home; None: the kernel)."""
+    img = image or kimg
+    found = []
+    if image is None:
+        word = _U64.pack(sym.value)
+        for sec in img.elf.sections:
+            if not sec.flags & elf.SHF_ALLOC or sec.type != \
+                    elf.SHT_PROGBITS or sec.flags & elf.SHF_EXECINSTR:
+                continue
+            raw = bytes(sec.data)
+            at = raw.find(word)
+            while at >= 0:
+                if (sec.addr + at) % POINTER == 0:
+                    found.append((None, sec.addr + at))
+                at = raw.find(word, at + 1)
+    elif img.elf.e_type != elf.ET_REL:
+        for r in img.elf.dyn_relas():
+            if r.type == a64.R_RELATIVE:
+                hit = home is image and r.addend == sym.value
+            else:
+                to = img.elf.dynsymbols[r.sym]
+                hit = to.value + r.addend == sym.value \
+                    if to.defined and home is image else \
+                    home is not image and not to.defined and \
+                    to.name == sym.name and r.addend == 0
+            if hit:
+                found.append((None, r.offset))
+    else:
+        for idx, relas in sorted(img.elf.relas.items()):
+            sec = img.elf.sec(idx)
+            if not sec.flags & elf.SHF_ALLOC or \
+                    sec.flags & elf.SHF_EXECINSTR:
+                continue
+            for r in relas:
+                to = img.elf.symbols[r.sym]
+                if to.shndx == sym.shndx and home is image and \
+                        to.value + r.addend == sym.value or \
+                        home is not image and not to.defined and \
+                        to.name == sym.name and r.addend == 0:
+                    found.append((idx, r.offset))
+    out = []
+    for sec, addr in found:
+        by = _object_at(img, sec, addr)
+        if by is not None:
+            out.append((by, addr - by.value))
+    return out
+
+
+def class_heirs(sym, home, kimg, modules):
+    """[(ModuleImage or None, symbol)] of the classes of kobj(9) that
+    inherit methods from the class sym of home (None: the kernel), directly
+    or through another.  modules: as for heirs()."""
+    out = []
+    todo = [(home, sym)]
+    seen = {(home, sym.index)}
+    while todo:
+        where, cls = todo.pop(0)
+        images = [where]
+        if where is None or not kimg.matches(cls.name):
+            images += modules(cls.name, where)
+        for image in images:
+            lists = {s.index: s for s, _off in
+                     leading_to(image, where, cls, kimg)}
+            for _index, bases in sorted(lists.items()):
+                for s, off in leading_to(image, image, bases, kimg):
+                    if off == CLASS_BASES and s.size >= CLASS_SIZE and \
+                            (image, s.index) not in seen:
+                        seen.add((image, s.index))
+                        out.append((image, s))
+                        todo.append((image, s))
+    return out

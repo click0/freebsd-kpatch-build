@@ -30,6 +30,7 @@
 @include stale.vm
 @include objhooks.vm
 @include data.vm
+@include methods.vm
 @include vars.vm
 @include own.vm
 @include keep.vm

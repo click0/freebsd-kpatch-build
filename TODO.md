@@ -212,7 +212,7 @@ step 1, some with `--change-data` or `--per-thread`. The 18 others:
 |---|---|---|
 | a structure gets another layout | 13 | 8 yes (step 1); 2 are for the user (`--layout-ok`: the structure is on the stack only); 3 change what the data mean |
 | a changed `SYSINIT` that has run | 2 | no |
-| a table of methods with another size | 1 | step 2 |
+| a table of methods with another size | 1 | yes (step 2) |
 | a function that an NMI runs before `kernel/` can hold it back | 1 | yes (step 2) |
 | a function that a kernel thread never leaves | 1 | no; it builds, and works when the module comes after the patch |
 
@@ -227,9 +227,10 @@ In the order in which they are to be done, each in a PR of its own:
       them, and the bodies can be patched (2026-12-30; `nmi-bodies.vm`;
       `ea5714dd3`). Left: the two entries of FRED, for want of a
       processor or an emulator that has it.
-- [ ] Tables of methods with another size (`snd_uaudio` in 14.5 and
-      15.1): a shorter one can be written in place; for a longer one
-      each pointer to it has to be found and turned.
+- [x] Tables of methods with another size (`snd_uaudio` in 14.5 and
+      15.1): the patch brings the new table, and the kernel turns the
+      pointer of the class to it (2026-12-30; `methods.vm`,
+      docs/DESIGN.md 4.14).
 - [ ] 3. Small things, in one PR:
   - a warning for a macro that has another value with the patch (the
     difference of `clang -E -dM`), like that for enumerations;

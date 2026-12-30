@@ -2434,8 +2434,9 @@ The tool compares the object of the two builds in units of eight bytes
 differs, `struct livepatch_md_data`: set, object, offset, size, the old
 bytes and the new. A pointer in either is a relocation like any other of
 the patch; for the old one the tool reads in `kernel.full` or `foo.ko`
-where it leads. The size of the object must stay: what lies behind it
-belongs to others.
+where it leads. The object must not get larger: what lies behind it
+belongs to others. When it gets smaller, its new contents are written
+and the rest stays: the new code does not look there.
 
 The kernel writes the new values where no thread runs:
 
@@ -2477,12 +2478,39 @@ that of the table it takes from. (FFS has its operations from
 involved. A module that the build does not know and that inherits the
 operation keeps the old one.
 
-**Tables of driver methods.** `kobj(9)` remembers for each class of
-drivers where it has found a method: the address of the entry in the
-table. Another function in an entry is therefore seen by the next call.
-An entry that becomes one for another method is not, where the class has
-been asked for that method before and had none: it goes on with the
-default. The tool warns of such an entry.
+**Tables of driver methods.** A driver is a class of `kobj(9)`
+(`struct kobj_class`) with a pointer to its table of methods. Another
+function for a method that is there is a change like any other: its entry
+is written in place. The class remembers for each method the address of the
+entry it has found, so the next call sees the new function.
+
+A fix that adds a method, takes one away or puts them in another order
+does not fit into the old table: it has another size, or an entry would
+become that of another method while somebody reads it. So the patch brings
+the whole new table (`data.other_methods()`), and the kernel turns the
+pointer of the class to it, a record with `LIVEPATCH_DATA_KOBJ`:
+
+- The table is named, not the class: `--change-data ua_chan_methods`. The
+  tool finds the classes that have it. The table has to be static, and only
+  classes may lead to it: what else does would go on with the old one.
+- In the same stop the kernel empties what the class remembers
+  (`livepatch_kobj_forget()`), so the next call looks in the new table. A
+  thread that was just looking for a method notes in the class what it
+  has found when it goes on, an entry of the table before. So the
+  kernel empties it once more, in a stop of its own at which no thread
+  is in `kobj_lookup_method()`; none sleeps there. When it cannot get
+  such a stop, it says that a class may go on with a method it had before.
+- A class that inherits methods (`DEFINE_CLASS_1`) remembers entries of the
+  tables of those it inherits from. `data.class_heirs()` looks for such
+  classes in the kernel and all its modules, and each gets a record that
+  writes nothing and only has it look again. One in a module that the build
+  does not know is not told; `build` warns when a changed class has heirs.
+- An entry of the patch's table can be in a register or on the stack of a
+  thread after the set is disabled, like the function in it; the unload
+  looks for both (below).
+
+The tool goes by the name of `livepatch_kobj_forget()` to tell whether the
+kernel can do this.
 
 **Leaving the patch.** The new value of a method table leads into the
 patch module. After the set is disabled the kernel has no such pointer,
@@ -2501,16 +2529,17 @@ A set may have data and no function: a fix that adds a function and
 puts it into a table changes no other code. There is nothing to switch
 thread by thread then, and `--per-thread` is refused.
 
-What stays refused, with the option too: an object that changes its
-size, one that is read once, when the kernel starts or the module is
+What stays refused, with the option too: an object that gets larger and is
+no table of methods, one that is read once, when the kernel starts or the
+module is
 loaded (what an entry of `SYSINIT` or `MODULE` points to), and the first
 value of a variable of which every CPU or every network stack has a copy
 (`DPCPU_DEFINE`, `VNET_DEFINE`). And in a module of amd64 a changed pointer to something without a name, a string
 for one: the loader puts every section of such a module where it likes,
 and the patch has no name to ask for.
 
-`tests/realkernel/data.vm`, `tests/test_data.py`,
-`tests/fuzz/test_fuzz_data.py`.
+`tests/realkernel/data.vm`, `tests/realkernel/methods.vm`,
+`tests/test_data.py`, `tests/fuzz/test_fuzz_data.py`.
 
 ## 5. Why not the upstream branch's approach
 
@@ -2802,6 +2831,15 @@ open; the branch's form has neither.
     table gets its 65536 chains, half freed with their objects and
     half with `free_all`, after which it has 1024 again and the
     tables done with are freed;
+  - `tests/realkernel/methods.vm`: patches that give drivers other methods
+    (4.14). Two classes of the test module, one inheriting from the other,
+    gain a method and lose one: both see the change at once, though they
+    have kept what they found before; 100 switches while three threads look
+    for the methods all the time, 20 thread by thread; a thread that
+    sleeps with an entry of the patch's table in hand keeps the patch from
+    being unloaded; the module goes and comes under the enabled set. And
+    a method is taken from the class of PCI buses, a table of the kernel
+    whose class others inherit from;
   - `tests/realkernel/keep.vm`: patches that add members to a structure,
     built with `--keep-layout` (4.7). Five objects of the test module,
     in its data, inside others, in an array and from a zone, begin with

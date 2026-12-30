@@ -56,7 +56,8 @@ kpb/extract.py        builds the patch object, PATCH_RELOC for statics
 kpb/data.py           static data that a patch changes (--change-data):
                       the places that differ, constants that come along,
                       tables of vnode operations that take from a
-                      changed one
+                      changed one, tables of the methods of drivers
+                      and the classes that have or inherit them
 kpb/dwarf.py          the types in an object's debug information (DWARF
                       2 to 5, stdlib only)
 kpb/layout.py         structures to which a patch gives another layout
@@ -182,7 +183,10 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       sets (kpbmod_own.c, module-own) and a
                       thirteenth with five objects of one structure in
                       memory of each kind (kpbmod_keep.c, kpbmod_keep.h,
-                      module-keep, module-keep-two), which
+                      module-keep, module-keep-two) and a fourteenth
+                      with two classes of kobj(9), one inheriting from
+                      the other (kpbmod_meth.c, kpbmod_if.m,
+                      module-methods, module-methods-two), which
                       run-cycle.sh copies to sys/modules/kpbmod of the
                       tree, as it does kpbuse/, a module that takes a
                       function from kpbmod.ko (module-use)
@@ -222,6 +226,9 @@ tests/realkernel/     KPATCH, KPATCH-MINI, KPATCH-DEBUG, LIVEPATCH-MINI,
                       data.vm: static data that patches change, of the
                       test module and the vnode operations of UFS
                       (data-vop.patch);
+                      methods.vm: classes of drivers that get a method
+                      or lose one, of the test module and the PCI buses
+                      of the kernel (pci-pnpinfo.patch);
                       vars.vm: per-CPU and per-vnet variables that
                       patches add, one of them in ip_input()
                       (ip-vars.patch), with jails that have their own
@@ -450,7 +457,7 @@ applies to FreeBSD's branches, and opens an issue.
   sysctl, nanosleep, callout, shadow, follow, veto, replace,
   replace-set, module,
   twomodules, extmod, port (which fetches the source of a port once),
-  busy, ahead, stale, objhooks, data, vars, own, keep, perthread, dtrace, nmi, mce, nmi-bodies and stress in one
+  busy, ahead, stale, objhooks, data, methods, vars, own, keep, perthread, dtrace, nmi, mce, nmi-bodies and stress in one
   boot, then preload with two more. After a
   change to what it reads from a module (`livepatch_read()`, the link
   hooks), also run
@@ -867,7 +874,21 @@ applies to FreeBSD's branches, and opens an issue.
   with `LIVEPATCH_DATA_BYPASS` that the table has a `vop_bypass` of its
   own, which a registered one does not show), and the
   tables that take an operation from the changed one have records of
-  their own behind its record (`data.heirs()`). The data can have led a
+  their own behind its record (`data.heirs()`). A table of the methods of
+  a driver (`struct kobj_method[]`) is written in place only when the
+  methods stay the same, in the same order: kobj(9) reads an entry in two
+  steps without a lock. Else the patch brings the table
+  (`data.other_methods()`) and the record turns the `methods` pointer of
+  each class that has it (`LIVEPATCH_DATA_KOBJ`); a class that inherits
+  has a record whose two values are one symbol, which writes nothing
+  (`livepatch_kobj_heir()`). Either has the class forget what it keeps
+  (`livepatch_kobj_forget()`, by whose name the tool tells a kernel that
+  can do this), and `livepatch_kobj_settle()` does it once more when no
+  thread is in `kobj_lookup_method()`. The end of the patch's table is
+  looked for when the relocations have been applied
+  (`livepatch_kobj_table()`, from `livepatch_pointers_ok()`), never at
+  the bind: every entry looks like the end there, and the unload then let
+  a patch go whose entry a thread still had (`methods.vm`). The data can have led a
   thread into the patch which is in none of its code, so `kldunload`
   looks for those addresses in every stack and saved register
   (`livepatch_left()`, only when a value led there: `f->given`); a word
@@ -875,7 +896,8 @@ applies to FreeBSD's branches, and opens an issue.
   (`rv->dry`), leaves the replaced set with its places
   (`tests/fuzz/test_fuzz_data.py` runs these functions on the host
   against a model). A set may have data and no function; it is
-  switched with all threads at once. `data.vm`, `tests/test_data.py`.
+  switched with all threads at once. `data.vm`, `methods.vm`,
+  `tests/test_data.py`.
 - New variables of `DPCPU_DEFINE()` and `VNET_DEFINE()` (docs/DESIGN.md
   section 2) are in `set_pcpu` and `set_vnet` of the patch, one by one
   (`Extractor.define_variable()`: never the file's whole section, which

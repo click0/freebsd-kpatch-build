@@ -1263,8 +1263,10 @@ def check_targets(kimg, buildpatch):
                              "kernel" if side else "no live-patching code"))
 
 
-# kern_livepatch.c: what reads the list of static data of a patch.
+# kern_livepatch.c: what reads the list of static data of a patch, and what
+# has a class of drivers look for its methods again.
 _HAS_DATA = "livepatch_read_data"
+_HAS_TABLES = "livepatch_kobj_forget"
 
 
 def check_data(kimg, buildpatch, per_thread=False, extractions=None):
@@ -1282,6 +1284,12 @@ def check_data(kimg, buildpatch, per_thread=False, extractions=None):
                              "no data" if side == "livepatch" else
                              "the upstream code, which changes no data"
                              if side else "no live-patching code"))
+    tables = sorted({r.table for x in extractions or () for r in x.data
+                     if r.table})
+    if tables and not kimg.matches(_HAS_TABLES):
+        raise BuildError("--change-data %s: the kernel has an older version "
+                         "of kernel/ of kpatch-build, which cannot give a "
+                         "driver another table of methods" % tables[0])
     if per_thread and extractions is not None and \
             not any(x.funcs for x in extractions):
         raise BuildError("--per-thread: the patch changes data and no "
@@ -1290,7 +1298,7 @@ def check_data(kimg, buildpatch, per_thread=False, extractions=None):
 
 def check_chosen(diffs, chosen):
     """Every name of --change-data is that of data the patch changes."""
-    there = {c.name for d in diffs for c in d.data}
+    there = {c.name for d in diffs for c in d.data + d.tables}
     failed = {n for n in chosen
               if any("'%s'" % n in e for d in diffs for e in d.errors)}
     left = sorted(set(chosen) - there - failed)
@@ -1461,9 +1469,10 @@ def check_module(ko, name, extractions, kimg, per_thread=False):
         problems.append("relocation records differ")
     if [(r["set"], r["sym"], r["sympos"], r["obj"], r["off"], r["size"],
          bool(r["flags"] & module.DATA_VOP),
-         bool(r["flags"] & module.DATA_BYPASS)) for r in pm.data] != \
-            [(name, r.name, r.sympos, r.obj, r.off, r.size, r.vop, r.bypass)
-             for r in module.data_order(extractions)]:
+         bool(r["flags"] & module.DATA_BYPASS),
+         bool(r["flags"] & module.DATA_KOBJ)) for r in pm.data] != \
+            [(name, r.name, r.sympos, r.obj, r.off, r.size, r.vop, r.bypass,
+              bool(r.table)) for r in module.data_order(extractions)]:
         problems.append("records of static data differ")
     got = [(o["name"], o["funcs"], o["id"]) for o in pm.objs]
     if got != module.targets_of(extractions):
@@ -1784,8 +1793,10 @@ def print_report(diffs, extractions, fh=sys.stderr):
             print("    new      %s" % n, file=fh)
         for n in sorted(d.parts):
             print("    part     %s (of %s)" % (n, d.parts[n]), file=fh)
+        tables = getattr(d, "tables", ())
         for n in d.new_objects:
-            if n not in d.new_sysctls and n not in d.constants:
+            if n not in d.new_sysctls and n not in d.constants and \
+                    all(n != t.new_name for t in tables):
                 print("    new data %s%s" % (n, _COPIES.get(
                     getattr(d, "copies", {}).get(n), "")), file=fh)
         for n in sorted(getattr(d, "constants", {})):
@@ -1796,6 +1807,11 @@ def print_report(diffs, extractions, fh=sys.stderr):
                   "place(s) of it when the patch is enabled, and what was "
                   "there when it is disabled)" % (c.name, len(c.places)),
                   file=fh)
+        for t in tables:
+            print("    methods  %s (the patch brings the new table; the "
+                  "kernel gives it to %s when the patch is enabled, and the "
+                  "old one when it is disabled)" % (
+                      t.name, ", ".join(c for c, _new in t.classes)), file=fh)
         for f in getattr(d, "layouts", ()):
             if f.allowed:
                 print("    layout   %s (%s; let pass by --layout-ok)" %
@@ -1817,10 +1833,11 @@ def print_report(diffs, extractions, fh=sys.stderr):
         if ex.probe_sites:
             print("    note: %d DTrace SDT probe site(s) of the new code go "
                   "into the patch" % ex.probe_sites, file=fh)
-        for n, w, h in sorted({(r.name, r.obj, r.heir_of) for r in ex.data
-                               if r.heir_of}):
-            print("    data     %s%s takes its operation from %s" % (
-                n, "" if w == KERNEL else " (%s)" % w, h), file=fh)
+        for n, w, h, t in sorted({(r.name, r.obj, r.heir_of, bool(r.table))
+                                  for r in ex.data if r.heir_of}):
+            print("    data     %s%s %s from %s" % (
+                n, "" if w == KERNEL else " (%s)" % w, "inherits methods"
+                if t else "takes its operation", h), file=fh)
         for r in ex.relocs:
             print("    static ref %s (%s, sympos %d%s)" %
                   (r.real_name, r.srcfile, r.sympos,
@@ -1847,7 +1864,8 @@ def without_problems(diffs, extractions):
     problem was found in, when there is one elsewhere."""
     changed = {getattr(d, "target", KERNEL) for d in diffs if d.changed}
     bad = {getattr(d, "target", KERNEL) for d in diffs if d.errors}
-    changed |= {getattr(d, "target", KERNEL) for d in diffs if d.data}
+    changed |= {getattr(d, "target", KERNEL) for d in diffs
+                if d.data or d.tables}
     bad |= {KERNEL if x.target is None else x.target.name
             for x in extractions if x.errors}
     return sorted(changed - bad) if bad else []
@@ -1873,7 +1891,7 @@ def report_json(diffs, extractions, kimg, kept=None):
         "static_data": [
             {"name": r.name, "sympos": r.sympos, "object": r.obj,
              "offset": r.off, "size": r.size, "vnode_operation": r.vop,
-             "taken_from": r.heir_of}
+             "taken_from": r.heir_of, "methods": r.table}
             for ex in extractions for r in ex.data],
         "kept_members": [
             {"name": m.title, "id": "%08x" % m.id, "size": size,

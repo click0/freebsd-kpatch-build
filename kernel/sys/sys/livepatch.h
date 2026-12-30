@@ -211,6 +211,13 @@ struct livepatch_md_objhook {
  * that one.  A record with two null pointers is for a vector that takes
  * this operation from another one that the set changes; it follows the
  * record of that one.
+ *
+ * With LIVEPATCH_DATA_KOBJ the object is a class of kobj(9), a struct
+ * kobj_class or a structure that begins with one, and the place its pointer
+ * to the table of methods.  The second value is a table in the patch, which
+ * may have more methods than the first or fewer.  A record with old_val ==
+ * new_val is for a class that inherits methods from one the set changes:
+ * its own table stays.  Either forgets where it has found its methods.
  */
 struct livepatch_md_data {
 	const char	*set;		/* a set of this patch */
@@ -225,6 +232,7 @@ struct livepatch_md_data {
 };
 #define	LIVEPATCH_DATA_VOP	0x2
 #define	LIVEPATCH_DATA_BYPASS	0x4
+#define	LIVEPATCH_DATA_KOBJ	0x8
 
 struct livepatch_md {
 	int		version;	/* LIVEPATCH_MD_VERSION */

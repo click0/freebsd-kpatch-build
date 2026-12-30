@@ -4,13 +4,14 @@
  *
  * test_fuzz_data.py writes the functions of kernel/sys/kern/kern_livepatch.c
  * that write static data (livepatch_vop_taken() to livepatch_rv_data()) to
- * data-body.c and compiles this file around them.  It makes up a few objects
- * and tables of vnode operations that take operations from one another, and
- * patches that change them: the records, as the tool makes them, and what a
- * place has to hold with each.  Then it enables, replaces and disables sets,
- * tries what is only to be tried, writes to places as a sysctl does, and has
- * a module come and go, and compares the memory and what the kernel says with
- * what should be there.
+ * data-body.c and compiles this file around them.  It makes up a few objects,
+ * tables of vnode operations that take operations from one another and
+ * classes of drivers that inherit methods, and patches that change them: the
+ * records, as the tool makes them, and what a place has to hold with each.
+ * Then it enables, replaces and disables sets, tries what is only to be tried,
+ * writes to places as a sysctl does, asks the classes for their methods, and
+ * has a module come and go, and compares the memory and what the kernel says
+ * with what should be there.
  *
  * Usage: data-harness SEED CASES
  *
@@ -33,8 +34,13 @@
 #ifndef EFTYPE
 #define	EFTYPE		79
 #endif
+#define	nitems(x)	(sizeof((x)) / sizeof((x)[0]))
+#define	__noinline	__attribute__((__noinline__))
+#define	__DECONST(t, a)	((t)(uintptr_t)(const void *)(a))
 #define	NOPS		5
 #define	NVECS		5
+#define	NCLS		6
+#define	NDESC		6
 #define	NSETS		4
 #define	MAXREC		32
 #define	PLAIN		96
@@ -44,6 +50,25 @@ struct vop_vector {
 	uintptr_t	vop_bypass;
 	uintptr_t	op[NOPS];
 	bool		registered;
+};
+
+/* sys/kobj.h, with a cache in which methods share a place. */
+struct kobj_method {
+	const int	*desc;
+	uintptr_t	func;
+};
+typedef struct kobj_method kobj_method_t;
+struct kobj_ops {
+	kobj_method_t	*cache[4];
+	struct kobj_class *cls;
+};
+struct kobj_class {
+	const char	*name;
+	const struct kobj_method *methods;
+	size_t		size;
+	struct kobj_class *const *baseclasses;
+	unsigned	refs;
+	struct kobj_ops	*ops;
 };
 
 typedef void *linker_file_t;
@@ -57,6 +82,7 @@ struct livepatch_md_data {
 };
 #define	LIVEPATCH_DATA_VOP	0x2
 #define	LIVEPATCH_DATA_BYPASS	0x4
+#define	LIVEPATCH_DATA_KOBJ	0x8
 
 struct livepatch_target {
 	int		unused;
@@ -126,14 +152,16 @@ rnd(uint32_t n)
 }
 
 /*
- * The world.  The first tables are the kernel's, the last two and the second
- * half of the bytes a module's, which can be away.
+ * The world.  The first tables and classes are the kernel's, the last two and
+ * the second half of the bytes a module's, which can be away.
  */
 struct world {
 	uint8_t		plain[PLAIN];
 	struct vop_vector v[NVECS];
+	struct kobj_class c[NCLS];
 };
 #define	KERNVECS	3
+#define	KERNCLS		4
 
 static struct world src;	/* what the sources say */
 static _Alignas(16) struct world mem;		/* what is there */
@@ -184,13 +212,20 @@ place(struct world *w, const struct world *s, int from, int to)
 	}
 }
 
+/* The methods of the classes, and what a class keeps of them. */
+static const int desc[NDESC];
+static kobj_method_t deflt[NDESC], nothing;
+static kobj_method_t tables[NCLS][NDESC + 1];
+static struct kobj_ops ops[NCLS];
+static int inherits[NCLS];	/* the class it does from, or -1 */
+
 struct patch {
 	struct livepatch_file	file;
 	struct livepatch_set	set;
 	struct livepatch_md_data md[MAXREC];
 	struct livepatch_data	data[MAXREC];
 	_Alignas(16) uint8_t	old[MAXREC][24], new[MAXREC][24];
-	size_t			mdoff[MAXREC];	/* the record's object */
+	kobj_method_t		tables[NCLS][NDESC + 1];
 	struct world		src;		/* the patched sources */
 };
 static struct patch patches[NSETS];
@@ -208,8 +243,73 @@ static bool
 in_module(size_t at)
 {
 
-	return (at < PLAIN ? at >= PLAIN / 2 : at >= offsetof(struct world,
-	    v[KERNVECS]));
+	return (at < PLAIN ? at >= PLAIN / 2 : at < offsetof(struct world,
+	    c[0]) ? at >= offsetof(struct world, v[KERNVECS]) :
+	    at >= offsetof(struct world, c[KERNCLS]));
+}
+
+/* The methods of a class: some, in any order. */
+static void
+make_table(kobj_method_t *m, uintptr_t func)
+{
+	int i, n, start;
+
+	start = rnd(NDESC);
+	for (i = n = 0; i < NDESC; i++) {
+		if (rnd(3) == 0)
+			m[n++] = (kobj_method_t){
+			    &desc[(start + i) % NDESC], func + rnd(1000) };
+	}
+	m[n] = (kobj_method_t){ NULL, 0 };
+}
+
+static kobj_method_t *
+in_table(const kobj_method_t *m, const int *what)
+{
+
+	for (; m->desc != NULL; m++) {
+		if (m->desc == what)
+			return (__DECONST(kobj_method_t *, m));
+	}
+	return (NULL);
+}
+
+/* kobj_lookup_method(), for the class i of w. */
+static kobj_method_t *
+look(const struct world *w, int i, const int *what)
+{
+	kobj_method_t *ce;
+
+	for (; i >= 0; i = inherits[i]) {
+		ce = in_table(w->c[i].methods, what);
+		if (ce != NULL)
+			return (ce);
+	}
+	return (&deflt[what - desc]);
+}
+
+/* KOBJOPLOOKUP(), for a few methods of each class that has an object. */
+static bool
+methods_ok(void)
+{
+	kobj_method_t *ce, **cep;
+	int i, j;
+
+	for (i = 0; i < NCLS; i++) {
+		if (mem.c[i].ops == NULL || (!there && i >= KERNCLS))
+			continue;
+		for (j = 0; j < NDESC; j++) {
+			if (rnd(2) == 0)
+				continue;
+			cep = &mem.c[i].ops->cache[j % nitems(ops[i].cache)];
+			ce = *cep;
+			if (ce->desc != &desc[j])
+				ce = *cep = look(&mem, i, &desc[j]);
+			if (ce != look(&mem, i, &desc[j]))
+				return (false);
+		}
+	}
+	return (true);
 }
 
 static struct livepatch_md_data *
@@ -246,7 +346,7 @@ make_patch(int k)
 	size_t at, n;
 	int follows[NVECS], nf, i, j, r, o;
 	uintptr_t val;
-	bool seen[NVECS];
+	bool seen[NVECS], changed[NCLS];
 
 	memset(p, 0, sizeof(*p));
 	p->file.lf = (linker_file_t)(uintptr_t)(k + 1);
@@ -308,6 +408,35 @@ make_patch(int k)
 			}
 		}
 	}
+	/* Other methods for up to two classes; those that inherit follow. */
+	memset(changed, 0, sizeof(changed));
+	for (r = rnd(3); r > 0; r--) {
+		i = rnd(NCLS);
+		if (changed[i])
+			continue;
+		changed[i] = true;
+		make_table(p->tables[i], CODE(k) + rnd(0x1000));
+		p->src.c[i].methods = p->tables[i];
+		record(p, offsetof(struct world, c[i]),
+		    offsetof(struct kobj_class, methods), sizeof(val),
+		    1 | LIVEPATCH_DATA_KOBJ);
+		memcpy(p->old[p->file.ndata - 1], &src.c[i].methods,
+		    sizeof(val));
+		memcpy(p->new[p->file.ndata - 1], &p->src.c[i].methods,
+		    sizeof(val));
+	}
+	for (i = 0; i < NCLS; i++) {
+		if (changed[i])
+			continue;
+		for (j = inherits[i]; j >= 0 && !changed[j];)
+			j = inherits[j];
+		if (j < 0)
+			continue;
+		md = record(p, offsetof(struct world, c[i]),
+		    offsetof(struct kobj_class, methods), sizeof(val),
+		    1 | LIVEPATCH_DATA_KOBJ);
+		md->new_val = md->old_val;
+	}
 }
 
 /* Memory with one patch, or none, in it: want. */
@@ -317,6 +446,7 @@ fresh(const struct world *s)
 
 	memset(&want, 0, sizeof(want));
 	memcpy(want.plain, s->plain, PLAIN);
+	memcpy(want.c, s->c, sizeof(want.c));
 	place(&want, s, 0, NVECS);
 	registered(&want, 0, KERNVECS);
 	registered(&want, KERNVECS, NVECS);
@@ -353,6 +483,11 @@ compare(const struct world *w)
 	for (i = 0; i < NVECS; i++) {
 		if (!same(offsetof(struct world, v[i].op), &mem, w,
 		    sizeof(w->v[i].op)))
+			return (false);
+	}
+	for (i = 0; i < NCLS; i++) {
+		if (!same(offsetof(struct world, c[i].methods), &mem, w,
+		    sizeof(w->c[i].methods)))
 			return (false);
 	}
 	return (true);
@@ -407,8 +542,21 @@ one_case(long c)
 		if (src.v[k].vop_default == NULL && src.v[k].vop_bypass == 0)
 			src.v[k].vop_bypass = 0x102;
 	}
+	for (k = 0; k < NDESC; k++)
+		deflt[k] = (kobj_method_t){ &desc[k], 0x300 + k };
+	for (k = 0; k < NCLS; k++) {
+		inherits[k] = k > 0 && rnd(3) != 0 ? (int)rnd(k) : -1;
+		make_table(tables[k], 0x1000 * (k + 1));
+		src.c[k].methods = tables[k];
+		ops[k].cls = &mem.c[k];
+		for (i = 0; i < nitems(ops[k].cache); i++)
+			ops[k].cache[i] = &nothing;
+	}
 	there = rnd(4) != 0;
 	memcpy(mem.plain, src.plain, PLAIN);
+	memcpy(mem.c, src.c, sizeof(mem.c));
+	for (k = 0; k < NCLS; k++)
+		mem.c[k].ops = rnd(5) != 0 ? &ops[k] : NULL;
 	place(&mem, &src, 0, NVECS);
 	registered(&mem, 0, KERNVECS);
 	registered(&mem, KERNVECS, NVECS);
@@ -553,12 +701,16 @@ one_case(long c)
 			memset(mem.plain + PLAIN / 2, 0xee, PLAIN / 2);
 			memset(&mem.v[KERNVECS], 0xee, sizeof(mem.v[0]) *
 			    (NVECS - KERNVECS));
+			memset(&mem.c[KERNCLS], 0xee, sizeof(mem.c[0]) *
+			    (NCLS - KERNCLS));
 		} else if (what == 11 && !there) {
 			/* It comes, and its tables are registered later. */
 			there = true;
 			memcpy(mem.plain + PLAIN / 2, src.plain + PLAIN / 2,
 			    PLAIN / 2);
 			place(&mem, &src, KERNVECS, NVECS);
+			memcpy(&mem.c[KERNCLS], &src.c[KERNCLS],
+			    sizeof(mem.c[0]) * (NCLS - KERNCLS));
 			for (k = 0; k < NSETS; k++) {
 				for (i = 0; i < patches[k].file.ndata; i++) {
 					d = &patches[k].data[i];
@@ -576,9 +728,16 @@ one_case(long c)
 				livepatch_data_on(&now->set, &target, false);
 			}
 			registered(&mem, KERNVECS, NVECS);
+			for (k = KERNCLS; k < NCLS; k++) {
+				for (i = 0; i < nitems(ops[k].cache); i++)
+					ops[k].cache[i] = &nothing;
+				mem.c[k].ops = &ops[k];
+			}
 			fresh(now != NULL ? &now->src : &src);
 			memcpy(model.plain + PLAIN / 2, want.plain +
 			    PLAIN / 2, PLAIN / 2);
+			memcpy(&model.c[KERNCLS], &want.c[KERNCLS],
+			    sizeof(mem.c[0]) * (NCLS - KERNCLS));
 			/* The tables of the kernel cannot have changed. */
 			memcpy(&model.v[KERNVECS], &want.v[KERNVECS],
 			    sizeof(mem.v[0]) * (NVECS - KERNVECS));
@@ -588,6 +747,9 @@ one_case(long c)
 		if (!compare(&model))
 			return (bad(c, step, "the memory is not what it "
 			    "should be"));
+		if (!methods_ok())
+			return (bad(c, step, "a class goes on with a method "
+			    "it had before"));
 		now = enabled_patch();
 		for (k = 0; k < NSETS; k++) {
 			for (i = 0; i < patches[k].file.ndata; i++) {

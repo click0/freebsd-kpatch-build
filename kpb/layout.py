@@ -526,7 +526,8 @@ def linked_variables(d, types):
     out = []
     known = types.variables()
     for sym in d.new_objects:
-        if sym in d.new_sysctls or sym in getattr(d, "constants", {}):
+        if sym in d.new_sysctls or sym in getattr(d, "constants", {}) or \
+                any(sym == t.new_name for t in getattr(d, "tables", ())):
             continue
         # "func.name" is what a function keeps static, and a number behind
         # that tells two of one name apart.

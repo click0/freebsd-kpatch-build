@@ -271,6 +271,7 @@ class _Extractor:
         self.here = None      # the section whose relocations are read
         self.values = None    # the writer section of the values of data
         self.giving = False   # a pointer that the kernel takes back is read
+        self.tables = set()   # sections of tables of which it does so
 
     # -- sections ------------------------------------------------------------
 
@@ -685,23 +686,90 @@ class _Extractor:
     def carry_data(self):
         """The records of the static data that the patch changes, with
         the values before and after."""
-        for change in self.d.data:
+        for carry, change in [(self.carry_change, c) for c in self.d.data] + \
+                [(self.carry_table, t) for t in self.d.tables]:
             try:
-                self.carry_change(change)
+                carry(change)
             except (KernelError, data.DataError) as e:
                 self.res.errors.append(
                     "the static data '%s' cannot be changed: %s" % (
                         change.name, e))
 
+    def there(self, name, new_name, size):
+        """(position, symbol) of an object of the kernel or the module by
+        its names in the original and in the patched object, and its size
+        in the original."""
+        pos, there = self.t.find(
+            name, self.obj.srcfile,
+            want_local=self.was_local(self.obj.objects[new_name]))
+        if there.type != elf.STT_OBJECT or there.size != size:
+            raise data.DataError(
+                "in the %s %s has %d bytes, and %d in the original "
+                "sources" % ("kernel" if self.t is self.k else "module",
+                             name, there.size, size))
+        return pos, there
+
+    def carry_table(self, table):
+        """The patch's table of methods, and the records that give it to
+        the classes that have the old one."""
+        psym = self.obj.objects[table.new_name]
+        _pos, old = self.there(table.name, table.new_name, table.size)
+        new = self.resolve(psym)
+        self.tables.add(psym.shndx)
+        for name, new_name in table.classes:
+            pos, there = self.there(name, new_name,
+                                    self.obj.objects[new_name].size)
+            to = data.old_pointer(self.t, there, data.CLASS_METHODS)
+            if to is None or isinstance(to[0], str) or \
+                    to[0].value + to[1] != old.value:
+                raise data.DataError("the class '%s' has another one" % name)
+            names = []
+            for what, wsym in (("old", self.old_symbol(old)), ("new", new)):
+                names.append(self.made_name("__kpb_%s_%d_" % (
+                    what, self.tu), "%s_%d" % (name, data.CLASS_METHODS)))
+                sec, at = self.value(names[-1], data.POINTER)
+                self.w.add_rela(sec, at, wsym, self.pointer, 0)
+            self.res.data.append(data.Record(
+                name, pos, self.objname, data.CLASS_METHODS, data.POINTER,
+                names[0], names[1], table=table.name))
+            self.carry_class_heirs(name, there, table)
+
+    def carry_class_heirs(self, name, there, table):
+        """The records of the classes that inherit methods from one with
+        another table: they remember where they have found them."""
+        home = None if self.t is self.k else self.t
+        found = data.class_heirs(there, home, self.k, self.mentioning())
+        for image, sym in found:
+            pos, objname = self.elsewhere_in(image, sym)
+            none = self.made_name("__kpb_none_%d_" % self.tu, sym.name)
+            self.value(none, data.POINTER)
+            self.res.data.append(data.Record(
+                sym.name, pos, objname, data.CLASS_METHODS, data.POINTER,
+                none, none, heir_of=name, table=table.name))
+        if found:
+            self.res.warnings.append(
+                "other classes inherit the methods of '%s' (%s): one in a "
+                "module that this build does not know is not told of the "
+                "new table; unload such a module before the patch" % (
+                    name, ", ".join(sorted({s.name for _i, s in found}))))
+
+    def mentioning(self):
+        return self.others.mentioning if self.others is not None else \
+            lambda name, home: []
+
+    def elsewhere_in(self, image, sym):
+        """(position, object) of a symbol of the kernel (None) or of a
+        module, which the patch then changes, too."""
+        if image is not None and image is not self.t and \
+                image not in self.res.others:
+            self.res.others.append(image)
+        return (image or self.k).matches(sym.name).index(sym), \
+            KERNEL if image is None else image.name
+
     def carry_change(self, change):
         psym = self.obj.objects[change.new_name]
-        pos, there = self.t.find(change.name, self.obj.srcfile,
-                                 want_local=self.was_local(psym))
-        if there.type != elf.STT_OBJECT or there.size != psym.size:
-            raise data.DataError(
-                "in the %s it has %d bytes, and %d in the original "
-                "sources" % ("kernel" if self.t is self.k else "module",
-                             there.size, psym.size))
+        pos, there = self.there(change.name, change.new_name,
+                                len(change.old))
         new = data.contents(self.obj, psym)
         news = data.pointers(self.obj, psym)
         for p in change.places:
@@ -731,7 +799,6 @@ class _Extractor:
             self.fill(sec, at, new[p.off:p.off + p.size])
             for off, r in sorted(news.items()):
                 if p.off <= off < p.off + p.size:
-                    self.warn_method(change, off, r)
                     self.fill(sec, at + off - p.off, bytes(data.POINTER))
                     self.giving = True
                     wsym, addend = self.target_of(r, True)
@@ -745,32 +812,14 @@ class _Extractor:
         if change.vop:
             self.carry_heirs(change, there)
 
-    def warn_method(self, change, off, rela):
-        """kobj(9) remembers for each class where it found a method: the
-        address of its entry, so another function in that is seen at
-        once.  An entry for another method is not, where the class has
-        been asked for that method before and had none."""
-        name = self.obj.elf.symbols[rela.sym].name
-        if off % (2 * data.POINTER) == 0 and name.endswith("_desc"):
-            self.res.warnings.append(
-                "'%s' gets an entry for the method %s: a driver whose "
-                "class has been asked for it before goes on with the "
-                "default, which kobj(9) remembers" % (
-                    change.name, name[:-len("_desc")]))
-
     def carry_heirs(self, change, there):
         """The records of the tables that take one of the operations
         from the changed one."""
         home = None if self.t is self.k else self.t
-        modules = self.others.mentioning if self.others is not None else \
-            lambda name, home: []
         for image, sym, offs in data.heirs(
-                there, home, self.k, modules, [p.off for p in change.places]):
-            pos = (image or self.k).matches(sym.name).index(sym)
-            objname = KERNEL if image is None else image.name
-            if image is not None and image is not self.t and \
-                    image not in self.res.others:
-                self.res.others.append(image)
+                there, home, self.k, self.mentioning(),
+                [p.off for p in change.places]):
+            pos, objname = self.elsewhere_in(image, sym)
             for off in offs:
                 name = self.made_name("__kpb_none_%d_" % self.tu,
                                       "%s_%d" % (sym.name, off))
@@ -837,7 +886,8 @@ class _Extractor:
             return self.original_func(sym)
         wsym = self.resolve(sym)
         if ("def", sym.index) in self.symmap and \
-                self.here not in self.sysctls and not self.giving and \
+                self.here not in self.sysctls and \
+                self.here not in self.tables and not self.giving and \
                 sym.name not in self.d.changed + self.res.addressed:
             self.res.addressed.append(sym.name)
         return wsym

@@ -1,0 +1,23 @@
+--- a/sys/modules/kpbmod/kpbmod_meth.c
++++ b/sys/modules/kpbmod/kpbmod_meth.c
+@@ -58,16 +58,17 @@
+ 	return (v + 2);
+ }
+ 
++/* kpatch-build test: a method that the class did not have */
+ static int
+-kpbmod_meth_twice(kobj_t obj __unused, int v)
++kpbmod_meth_big(kobj_t obj __unused, int v)
+ {
+ 
+-	return (2 * v);
++	return (100 * v);
+ }
+ 
+ static kobj_method_t kpbmod_base_methods[] = {
+ 	KOBJMETHOD(kpbmod_plain,	kpbmod_meth_plain),
+-	KOBJMETHOD(kpbmod_twice,	kpbmod_meth_twice),
++	KOBJMETHOD(kpbmod_big,		kpbmod_meth_big),
+ 	KOBJMETHOD_END
+ };
+ DEFINE_CLASS_0(kpbmod_base, kpbmod_base_class, kpbmod_base_methods,
