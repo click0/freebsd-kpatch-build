@@ -4048,3 +4048,31 @@ and `WITNESS`:
 
 15.2 got the new diffs, too, for the fix above. arm64 has no such functions
 and was not run again.
+
+### 2026-12-30: drivers with other methods
+
+A fix that gives a driver a method, or takes one away, changes the size of
+the table of its methods and was refused for that, with `--change-data` too.
+The patch brings the new table now, and the kernel turns the pointer of the
+class to it and has the class, and those that inherit from it, look for
+their methods again (docs/DESIGN.md 4.14). An entry that would become that
+of another method is no longer written in place either: `kobj(9)` reads it
+in two steps without a lock.
+
+`methods.vm` gives two classes of the test module, one inheriting from the
+other, a method and takes one away: 100 switches while three threads look
+for the methods all the time, 20 thread by thread, a thread that sleeps
+with an entry of the patch in its hand; then it takes `bus_child_pnpinfo`
+from the PCI buses of the kernel and gives it back, 50 times. Its first
+runs found that the kernel let a patch be unloaded while such a thread was
+there, and panicked: the entries were counted when the patch met the
+module, before the relocations of the table were applied, when each of
+them looks like the end. They are counted afterwards now.
+
+The fix that was refused for this reason, of `snd_uaudio.ko`, for 14.5
+(`33e3dd9d5`) and for 15.1 (`cc642c826`), is a live patch, from its diff
+as it is, with the changes of the other sound drivers in it. In the VM,
+with the USB sound card of QEMU, sound was played before it, under it and
+after it, and it was switched on and off 60 times while sound was played,
+on both; no switch was refused and no write to `/dev/dsp` failed. What is
+left of the fixes that were refused is in TODO.md ("Limits").
