@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- The port (`port/sysutils/kpatch-build`) follows release 0.5.0.
+
 ## 0.5.0 (2026-12-31)
 
 `docs/releases/0.5.0.md` has the short version.

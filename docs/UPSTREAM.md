@@ -4191,3 +4191,6 @@ hooks for modules are those of 0.4.2, without an argument; `build` warns of
 them and goes on. The other way round, `kernel/apply.sh` of 0.5.0 on a tree
 with the `kernel/` of 0.4.2 stops at `sys/kern/link_elf_obj.c` and asks for
 the file as FreeBSD has it.
+
+The port follows the release. `tools/vmtest/port-check.sh` passed its 50
+checks in the amd64 VM and in the arm64 one (15.2-STABLE).
