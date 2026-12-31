@@ -4194,3 +4194,9 @@ the file as FreeBSD has it.
 
 The port follows the release. `tools/vmtest/port-check.sh` passed its 50
 checks in the amd64 VM and in the arm64 one (15.2-STABLE).
+
+After the release `fuzz.vm` ran on the kernels that were left, `main` for
+arm64 (`LIVEPATCH-ARM64-DEBUG`) and 14.5 for amd64 and arm64
+(`LIVEPATCH-DEBUG14`, `LIVEPATCH-ARM64-DEBUG14`): 2700 damaged modules on
+each, none bad, nothing left allocated. With that it has passed with the
+code of 0.5.0 on `main`, 15.2 and 14.5 for both architectures.
