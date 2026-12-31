@@ -12,7 +12,7 @@
 #
 # Author: Vladyslav V. Prodan
 # Contact: github.com/click0
-# Version: 0.4.2
+# Version: 0.5.0
 # Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 
 @module state_one hostname.patch --replace --per-thread --hooks state-hooks.c --pre-patch kpbstate1_pre_patch --post-patch kpbstate1_post_patch --post-unpatch kpbstate1_post_unpatch --state proc_limit

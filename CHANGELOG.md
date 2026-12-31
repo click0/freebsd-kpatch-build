@@ -1,7 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 (2026-12-31)
 
+`docs/releases/0.5.0.md` has the short version.
+
+- Version 0.5.0 (`kpb/__init__.py`, file headers, READMEs).
 - The port (`port/sysutils/kpatch-build`) follows release 0.4.2.
 - `snapshot --compiler` takes the compiler of the build along: clang, its
   headers and the shared libraries it loads, in a directory of the

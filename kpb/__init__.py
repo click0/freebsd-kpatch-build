@@ -2,8 +2,8 @@
 
 Author: Vladyslav V. Prodan
 Contact: github.com/click0
-Version: 0.4.2
+Version: 0.5.0
 Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 """
 
-__version__ = "0.4.2"
+__version__ = "0.5.0"
