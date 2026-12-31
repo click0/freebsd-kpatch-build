@@ -4111,8 +4111,8 @@ The runs, all in QEMU, the kernels with `INVARIANTS` and `WITNESS`:
 
 | Run | Result |
 |---|---|
-| `main`, amd64: `--suite` on `LIVEPATCH-DEBUG` | 952 checks, passed |
-| 14.5, amd64: `--suite` and `swapped.vm` on `LIVEPATCH-DEBUG14` | 952 and 18 checks, passed |
+| `main`, amd64: `--suite` on `LIVEPATCH-DEBUG` | 951 checks, passed |
+| 14.5, amd64: `--suite` and `swapped.vm` on `LIVEPATCH-DEBUG14` | 951 and 18 checks, passed |
 
 arm64 and `fuzz.vm` were run with the next change in as well (the states of
 a patch).
@@ -4165,7 +4165,29 @@ The suites with both steps, all in QEMU, the kernels of `main` and 14.5 with
 
 | Run | Result |
 |---|---|
-| `main`, amd64: `--suite` on `LIVEPATCH-DEBUG` | 979 checks, passed |
-| `main`, arm64: `--suite` on `LIVEPATCH-ARM64-DEBUG` | 920 checks, passed |
-| 14.5, amd64: `--suite` on `LIVEPATCH-DEBUG14` | 979 checks, passed |
+| `main`, amd64: `--suite` on `LIVEPATCH-DEBUG` | 978 checks, passed |
+| `main`, arm64: `--suite` on `LIVEPATCH-ARM64-DEBUG` | 919 checks, passed |
+| 14.5, amd64: `--suite` on `LIVEPATCH-DEBUG14` | 978 checks, passed |
 | `main`, amd64: `fuzz.vm` on `LIVEPATCH-DEBUG` | 2700 damaged modules, 300 of them of a patch with states: none bad, nothing left allocated |
+
+### 2026-12-31: before release 0.5.0
+
+Release 0.5.0 is the code of `main` after the entry above with another
+version in it. The suites of `main` and of 14.5 for amd64 had just run on
+that code; these came after it, three virtual machines at a time on 4 CPUs
+(15.2 compiled with LLVM 21.1.8, the others with 18):
+
+| Run | Result |
+|---|---|
+| 15.2, amd64: `--suite` on `LIVEPATCH-DEBUG14` | 978 checks, passed; no report of `WITNESS` |
+| 15.2, arm64: `--suite` on `LIVEPATCH-ARM64-DEBUG14` | 919 checks, passed; no report of `WITNESS` |
+| 14.5, arm64: `--suite` on `LIVEPATCH-ARM64-DEBUG14` | 919 checks, passed; `WITNESS` reported a lock of `vtnet(4)` only, as before 0.4.2 |
+| 15.2, amd64 and arm64: `fuzz.vm` on the same kernels | 2700 damaged modules on each: none bad, nothing left allocated |
+| the suite of 0.4.2 on a kernel with the `kernel/` of 0.4.2 (an older `main`, amd64, `LIVEPATCH-DEBUG`), its patches built by the tool of 0.5.0 | 833 checks, passed |
+| the host's tests | all 716 pass |
+
+The run on the older kernel is for those who take the new tool first. Its
+hooks for modules are those of 0.4.2, without an argument; `build` warns of
+them and goes on. The other way round, `kernel/apply.sh` of 0.5.0 on a tree
+with the `kernel/` of 0.4.2 stops at `sys/kern/link_elf_obj.c` and asks for
+the file as FreeBSD has it.

@@ -13,7 +13,7 @@ Exit status: 0 and the text on stdout, or 1 and one line on stderr.
 
 Author: Vladyslav V. Prodan
 Contact: github.com/click0
-Version: 0.4.2
+Version: 0.5.0
 Idea: Federico Angelilli (FreeBSD kernel live-patching, GSoC 2026)
 """
 
